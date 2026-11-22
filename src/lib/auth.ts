@@ -1,5 +1,8 @@
 import "server-only";
 
+import connectDB from "@/lib/db";
+import AdminModel, { type AdminPermissionKey } from "@/models/Admin";
+
 import {
   createHmac,
   randomBytes,
@@ -80,6 +83,21 @@ const JWT_HEADER = {
   alg: "HS256",
   typ: "JWT",
 } as const;
+
+const ADMIN_PERMISSION_KEYS: readonly AdminPermissionKey[] = [
+  "dashboard",
+  "students",
+  "applications",
+  "assessment",
+  "certificates",
+  "payments",
+  "internships",
+  "email",
+  "whatsapp",
+  "reports",
+  "settings",
+  "admins",
+];
 
 const VALID_ADMIN_ROLES: readonly AdminRole[] = [
   "Super Admin",
@@ -781,3 +799,134 @@ export function getAuthErrorMessage(error: unknown): string {
   }
   return "Authentication failed.";
 }
+
+
+export interface AuthenticatedAdmin extends AuthUser {
+  role: "admin";
+  adminRole: AdminRole;
+  permissions: Record<AdminPermissionKey, boolean>;
+  isActive: true;
+  isEmailVerified: true;
+}
+
+export async function getVerifiedAdminFromToken(
+  token: string,
+): Promise<AuthenticatedAdmin | null> {
+  const payload = verifyAccessToken(token);
+  if (
+    !payload ||
+    payload.role !== "admin" ||
+    !payload.adminRole ||
+    (payload.sessionType !== "admin" &&
+      payload.sessionType !== "student-admin" &&
+      payload.sessionType !== "legacy")
+  ) {
+    return null;
+  }
+
+  try {
+    await connectDB();
+
+    const admin = await AdminModel.findById(payload.sub)
+      .select("-password -refreshToken")
+      .lean()
+      .exec();
+
+    if (!admin) return null;
+
+    const storedRole = admin.role as AdminRole;
+    if (
+      admin.isActive !== true ||
+      admin.isEmailVerified !== true ||
+      storedRole !== payload.adminRole ||
+      !VALID_ADMIN_ROLES.includes(storedRole)
+    ) {
+      return null;
+    }
+
+    const security = admin.security as
+      | { accountLocked?: boolean; lockedUntil?: Date | string | null }
+      | undefined;
+
+    if (security?.accountLocked === true) {
+      return null;
+    }
+
+    if (security?.lockedUntil) {
+      const lockedUntil = new Date(security.lockedUntil);
+      if (
+        !Number.isNaN(lockedUntil.getTime()) &&
+        lockedUntil.getTime() > Date.now()
+      ) {
+        return null;
+      }
+    }
+
+    if (
+      payload.sessionType === "student-admin" &&
+      storedRole !== "Student Operations Admin"
+    ) {
+      return null;
+    }
+
+    if (
+      storedRole === "Student Operations Admin" &&
+      payload.sessionType !== "student-admin"
+    ) {
+      return null;
+    }
+
+    const rawPermissions = admin.permissions as
+      | Partial<Record<AdminPermissionKey, boolean>>
+      | undefined;
+
+    const permissions = Object.fromEntries(
+      ADMIN_PERMISSION_KEYS.map((key) => [
+        key,
+        rawPermissions?.[key] === true,
+      ]),
+    ) as Record<AdminPermissionKey, boolean>;
+
+    if (storedRole === "Super Admin") {
+      for (const key of ADMIN_PERMISSION_KEYS) {
+        permissions[key] = true;
+      }
+    }
+
+    return {
+      id: String(admin._id),
+      identifier: String(admin.email || payload.identifier),
+      role: "admin",
+      adminRole: storedRole,
+      sessionType: payload.sessionType,
+      sessionId: payload.jti,
+      permissions,
+      isActive: true,
+      isEmailVerified: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function hasVerifiedAdminPermission(
+  token: string,
+  permission: AdminPermissionKey,
+): Promise<boolean> {
+  if (!ADMIN_PERMISSION_KEYS.includes(permission)) return false;
+
+  const admin = await getVerifiedAdminFromToken(token);
+  if (!admin) return false;
+
+  return admin.adminRole === "Super Admin" || admin.permissions[permission] === true;
+}
+
+export async function isVerifiedSuperAdmin(token: string): Promise<boolean> {
+  const admin = await getVerifiedAdminFromToken(token);
+  return admin?.adminRole === "Super Admin";
+}
+
+export const ADMIN_AUTH_SESSION_TYPES: readonly AuthSessionType[] = [
+  "admin",
+  "student-admin",
+];

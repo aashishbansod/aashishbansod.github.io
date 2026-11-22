@@ -33,13 +33,13 @@ const MAIN_PASSWORD_LENGTH = 14;
 
 const DASHBOARD_PASSWORD_LENGTH = 16;
 
-const MAIN_CREDENTIAL_EXPIRY_DAYS = 30;
+const MAIN_CREDENTIAL_EXPIRY_DAYS = 3;
 
 
 
 const INTERNSHIP_SELECTION_WINDOW_HOURS = 72;
 
-const DEFAULT_PASSING_SCORE = 60;
+const DEFAULT_PASSING_SCORE = 40;
 
 const MAX_ID_ATTEMPTS = 30;
 
@@ -2378,17 +2378,13 @@ export async function startAssessment(
     }
 
     if (
-      !isStatus(
-        student.applicationStatus,
-        "approved",
-      )
+      !isStatus(student.applicationStatus, "approved") ||
+      !isStatus(student.adminApprovalStatus, "approved")
     ) {
       return {
         success: false,
-        message:
-          "Application is not approved.",
-        code:
-          "APPLICATION_NOT_APPROVED",
+        message: "Main Admin application approval is required.",
+        code: "APPLICATION_NOT_APPROVED",
       };
     }
 
@@ -2496,17 +2492,13 @@ export async function submitAssessmentResult(
     }
 
     if (
-      !isStatus(
-        student.applicationStatus,
-        "approved",
-      )
+      !isStatus(student.applicationStatus, "approved") ||
+      !isStatus(student.adminApprovalStatus, "approved")
     ) {
       return {
         success: false,
-        message:
-          "Application is not approved.",
-        code:
-          "APPLICATION_NOT_APPROVED",
+        message: "Main Admin application approval is required.",
+        code: "APPLICATION_NOT_APPROVED",
       };
     }
 
@@ -2678,25 +2670,19 @@ export async function selectInternship(
     }
 
     if (
-      !isStatus(
-        student.applicationStatus,
-        "approved",
-      )
+      !isStatus(student.applicationStatus, "approved") ||
+      !isStatus(student.adminApprovalStatus, "approved")
     ) {
       return {
         success: false,
-        message:
-          "Application is not approved.",
-        code:
-          "APPLICATION_NOT_APPROVED",
+        message: "Main Admin application approval is required.",
+        code: "APPLICATION_NOT_APPROVED",
       };
     }
 
     if (
-      !isStatus(
-        student.assessmentStatus,
-        "passed",
-      )
+      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.resultStatus, "passed")
     ) {
       return {
         success: false,
@@ -2772,8 +2758,10 @@ export async function selectInternship(
       selectedAt;
     const atomicFilter: Record<string, unknown> = {
       _id: student._id,
-      applicationStatus: student.applicationStatus,
-      assessmentStatus: student.assessmentStatus,
+      applicationStatus: "approved",
+      adminApprovalStatus: "approved",
+      assessmentStatus: "passed",
+      resultStatus: "passed",
       internshipApplicationAllowed: true,
       paymentStatus: { $ne: "paid" },
       $and: [
@@ -3068,12 +3056,18 @@ export async function markPaymentPending(
 
     if (
       !isStatus(student.applicationStatus, "approved") ||
+      !isStatus(student.adminApprovalStatus, "approved") ||
       !isStatus(student.assessmentStatus, "passed") ||
-      student.internshipApplicationAllowed !== true
+      !isStatus(student.resultStatus, "passed") ||
+      student.internshipApplicationAllowed !== true ||
+      student.loginEnabled !== true ||
+      student.accountLocked === true ||
+      student.journeyExpired === true ||
+      student.emailVerified !== true
     ) {
       return {
         success: false,
-        message: "Payment is available only after application approval and a passed assessment.",
+        message: "Payment requires verified email, active student login, Main Admin approval, a passed assessment, and an active internship selection.",
         code: "PAYMENT_NOT_ELIGIBLE",
       };
     }
@@ -3157,8 +3151,14 @@ export async function markPaymentPending(
         paymentStatus: { $nin: ["paid", "refunded"] },
         internshipStatus: "payment-pending",
         applicationStatus: "approved",
+        adminApprovalStatus: "approved",
         assessmentStatus: "passed",
+        resultStatus: "passed",
         internshipApplicationAllowed: true,
+        loginEnabled: true,
+        accountLocked: { $ne: true },
+        journeyExpired: { $ne: true },
+        emailVerified: true,
         $and: [
           {
             $or: [
@@ -3313,6 +3313,19 @@ export async function recordVerifiedPayment(
       };
     }
 
+    if (
+      !isStatus(student.applicationStatus, "approved") ||
+      !isStatus(student.adminApprovalStatus, "approved") ||
+      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.resultStatus, "passed")
+    ) {
+      return {
+        success: false,
+        message: "Main Admin approval and a passed assessment are required before payment can be committed.",
+        code: "PAYMENT_NOT_ELIGIBLE",
+      };
+    }
+
     const incomingCurrency =
       cleanString(
         input.currency,
@@ -3396,6 +3409,17 @@ export async function recordVerifiedPayment(
       };
     }
 
+    const selectionDeadline = ensureInternshipSelectionDeadline(student);
+    if (
+      student.internshipSelectionWindowExpired === true ||
+      selectionDeadline.getTime() <= Date.now()
+    ) {
+      return {
+        success: false,
+        message: "The 72-hour selection window has expired. A captured payment must be handled through manual reconciliation and must not be paid again.",
+        code: "INTERNSHIP_SELECTION_WINDOW_EXPIRED",
+      };
+    }
 
     if (!cleanString(student.razorpayOrderId) || student.razorpayOrderId !== orderId) {
       return {
@@ -3434,6 +3458,10 @@ export async function recordVerifiedPayment(
       {
         _id: student._id,
         razorpayOrderId: orderId,
+        applicationStatus: "approved",
+        adminApprovalStatus: "approved",
+        assessmentStatus: "passed",
+        resultStatus: "passed",
         paymentStatus: { $nin: ["paid", "refunded"] },
         paymentAmount: officialPlan.amount,
         paymentCurrency: officialPlan.currency,
@@ -3596,10 +3624,11 @@ export async function approveStudentOperations(
     }
 
     if (
-      !isStatus(
-        student.applicationStatus,
-        "approved",
-      ) || !isStatus(student.assessmentStatus, "passed")
+      !isStatus(student.applicationStatus, "approved") ||
+      !isStatus(student.adminApprovalStatus, "approved") ||
+      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.resultStatus, "passed") ||
+      student.internshipApplicationAllowed !== true
     ) {
       return {
         success: false,
@@ -4082,17 +4111,48 @@ export async function generateDashboardCredentials(
     }
 
     if (
-      !isStatus(
-        student.studentOpsStatus,
-        "active",
-      )
+      !isStatus(student.studentOpsStatus, "active")
     ) {
       return {
         success: false,
-        message:
-          "Student Operations account is not active.",
-        code:
-          "STUDENT_OPS_NOT_ACTIVE",
+        message: "Student Operations account is not active.",
+        code: "STUDENT_OPS_NOT_ACTIVE",
+      };
+    }
+
+    if (
+      !isStatus(student.applicationStatus, "approved") ||
+      !isStatus(student.adminApprovalStatus, "approved") ||
+      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.resultStatus, "passed")
+    ) {
+      return {
+        success: false,
+        message: "Main Admin approval and a passed assessment are required before dashboard credentials can be generated.",
+        code: "STUDENT_NOT_ELIGIBLE",
+      };
+    }
+
+    const selectedPlan = normalizeInternshipPlan(student.internshipPlanCode || student.internshipPlan);
+    if (!selectedPlan) {
+      return {
+        success: false,
+        message: "A valid internship plan is required before dashboard credentials can be generated.",
+        code: "INTERNSHIP_PLAN_REQUIRED",
+      };
+    }
+
+    const officialPlan = INTERNSHIP_PLANS[selectedPlan];
+    if (
+      numberValue(student.paymentAmount, -1) !== officialPlan.amount ||
+      cleanString(student.paymentCurrency).toUpperCase() !== officialPlan.currency ||
+      !cleanString(student.razorpayOrderId) ||
+      !cleanString(student.razorpayPaymentId)
+    ) {
+      return {
+        success: false,
+        message: "Verified payment details do not match the selected internship plan.",
+        code: "PAYMENT_PLAN_MISMATCH",
       };
     }
 
@@ -4341,28 +4401,31 @@ export async function updateDashboardStatus(
       "active"
     ) {
       if (
-        !isStatus(
-          student.studentOpsApprovalStatus,
-          "approved",
-        )
+        !isStatus(student.paymentStatus, "paid") ||
+        !isStatus(student.studentOpsApprovalStatus, "approved") ||
+        !isStatus(student.studentOpsStatus, "active")
       ) {
         return {
           success: false,
           message:
-            "Student Operations approval is required.",
+            "Verified payment and active Student Operations approval are required.",
           code:
             "STUDENT_OPS_NOT_APPROVED",
         };
       }
 
+      const credentialExpiry = dateOrNull(student.dashboardCredentialsExpiresAt);
+      const internshipExpiry = dateOrNull(student.internshipEndsAt);
       if (
-        student.dashboardCredentialsGenerated !==
-        true
+        student.dashboardCredentialsGenerated !== true ||
+        student.dashboardCredentialsEmailSent !== true ||
+        (credentialExpiry !== null && credentialExpiry.getTime() <= Date.now()) ||
+        (internshipExpiry !== null && internshipExpiry.getTime() <= Date.now())
       ) {
         return {
           success: false,
           message:
-            "Dashboard credentials must be generated first.",
+            "Valid, emailed dashboard credentials are required before activation.",
           code:
             "DASHBOARD_CREDENTIALS_NOT_GENERATED",
         };
@@ -4486,10 +4549,13 @@ export async function canAccessDashboard(
       ],
 
       [
-        isStatus(
-          student.assessmentStatus,
-          "passed",
-        ),
+        isStatus(student.adminApprovalStatus, "approved"),
+        "APPLICATION_NOT_APPROVED",
+        "Main Admin approval is not complete.",
+      ],
+      [
+        isStatus(student.assessmentStatus, "passed") &&
+          isStatus(student.resultStatus, "passed"),
         "ASSESSMENT_NOT_PASSED",
         "Assessment has not been passed.",
       ],

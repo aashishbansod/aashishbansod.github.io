@@ -47,6 +47,12 @@ export interface AuthUser {
   resultStatus?: string;
   internshipStatus?: string;
   paymentStatus?: string;
+  internshipPlan?: string;
+  internshipPlanCode?: string;
+  internshipDurationMonths?: number;
+  internshipDurationDays?: number;
+  paymentAmount?: number;
+  paymentCurrency?: string;
   adminApprovalStatus?: string;
   studentOpsApprovalStatus?: string;
   studentOpsStatus?: string;
@@ -85,6 +91,83 @@ const MAX_PASSWORD_LENGTH = 128;
 const MAX_NAME_LENGTH = 120;
 const REQUIRE_EMAIL_VERIFICATION =
   process.env.REQUIRE_EMAIL_VERIFICATION === "true";
+
+const INTERNSHIP_PLANS = {
+  ONE_MONTH: { name: "1 Month", legacyName: "1 month", months: 1, days: 30, amount: 499 },
+  THREE_MONTHS: { name: "3 Months", legacyName: "3 months", months: 3, days: 90, amount: 999 },
+  SIX_MONTHS: { name: "6 Months", legacyName: "6 months", months: 6, days: 180, amount: 1699 },
+} as const;
+
+type InternshipPlanCode = keyof typeof INTERNSHIP_PLANS;
+
+function resolveInternshipPlan(student: DatabaseRecord): InternshipPlanCode | null {
+  const code = stringValue(student.internshipPlanCode || student.planCode)
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+  const legacy = stringValue(student.internshipPlan || student.planName)
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (code === "ONE_MONTH" || code === "1_MONTH" || legacy === "1 month") return "ONE_MONTH";
+  if (code === "THREE_MONTHS" || code === "3_MONTHS" || legacy === "3 months") return "THREE_MONTHS";
+  if (code === "SIX_MONTHS" || code === "6_MONTHS" || legacy === "6 months") return "SIX_MONTHS";
+  return null;
+}
+
+function validatePaidPlan(student: DatabaseRecord): LoginFailure | null {
+  const planCode = resolveInternshipPlan(student);
+  if (!planCode) {
+    return failure("A valid internship plan is not linked to this payment.", "INTERNSHIP_PLAN_INVALID");
+  }
+
+  const plan = INTERNSHIP_PLANS[planCode];
+  const amount = numberValue(student.paymentAmount, -1);
+  const currency = stringValue(student.paymentCurrency).toUpperCase();
+  const months = numberValue(student.internshipDurationMonths, -1);
+  const days = numberValue(student.internshipDurationDays, -1);
+
+  if (amount !== plan.amount || currency !== "INR") {
+    return failure("Verified payment amount or currency does not match the selected internship plan.", "PAYMENT_PLAN_MISMATCH");
+  }
+
+  if ((months !== 0 && months !== plan.months) || (days !== 0 && days !== plan.days)) {
+    return failure("Internship duration does not match the selected plan.", "INTERNSHIP_DURATION_MISMATCH");
+  }
+
+  if (!stringValue(student.razorpayOrderId) || !stringValue(student.razorpayPaymentId)) {
+    return failure("Payment transaction details are incomplete. Contact Main Admin for reconciliation.", "PAYMENT_RECONCILIATION_REQUIRED");
+  }
+
+  return null;
+}
+
+function isDatabaseUnavailable(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+
+  const candidate = error as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+
+  const name = typeof candidate.name === "string" ? candidate.name : "";
+  const code = typeof candidate.code === "string" ? candidate.code : "";
+  const message = typeof candidate.message === "string" ? candidate.message : "";
+
+  return (
+    /MongoServerSelectionError|MongooseServerSelectionError|MongoNetworkError|MongoNetworkTimeoutError|MongoNotConnectedError|MongoTopologyClosedError/i.test(name) ||
+    /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ECONNRESET|EHOSTUNREACH/i.test(code) ||
+    /server selection timed out|failed to connect|not connected to MongoDB|connection refused/i.test(message)
+  );
+}
+
+function databaseUnavailableFailure(): LoginFailure {
+  return failure(
+    "Authentication database is temporarily unavailable. Check the MongoDB connection, network access list, and database URI configuration.",
+    "DATABASE_UNAVAILABLE",
+  );
+}
 
 function logAuthenticationFailure(context: string, error: unknown): void {
   const candidate =
@@ -425,6 +508,12 @@ function sanitizeStudent(
     resultStatus: stringValue(student.resultStatus),
     internshipStatus: stringValue(student.internshipStatus),
     paymentStatus: stringValue(student.paymentStatus),
+    internshipPlan: stringValue(student.internshipPlan),
+    internshipPlanCode: stringValue(student.internshipPlanCode),
+    internshipDurationMonths: numberValue(student.internshipDurationMonths),
+    internshipDurationDays: numberValue(student.internshipDurationDays),
+    paymentAmount: numberValue(student.paymentAmount),
+    paymentCurrency: stringValue(student.paymentCurrency).toUpperCase(),
     adminApprovalStatus: stringValue(student.adminApprovalStatus),
     studentOpsApprovalStatus: stringValue(student.studentOpsApprovalStatus),
     studentOpsStatus: stringValue(student.studentOpsStatus),
@@ -824,6 +913,10 @@ async function authenticateAdmin(
     return failure("This admin account is inactive.", "ACCOUNT_DISABLED");
   }
 
+  if (admin.isEmailVerified === false) {
+    return failure("Please verify the Main Admin email before signing in.", "EMAIL_NOT_VERIFIED");
+  }
+
   if (adminIsLocked(admin)) {
     const security = getAdminSecurity(admin);
     return {
@@ -954,11 +1047,7 @@ async function authenticateStudentAdmin(
 }
 
 function validateMainStudentWorkflow(student: DatabaseRecord): LoginFailure | null {
-  if (REQUIRE_EMAIL_VERIFICATION && student.emailVerified !== true) {
-    return failure("Please verify your email before signing in.", "EMAIL_NOT_VERIFIED");
-  }
-
-  if (student.applicationStatus && !isStatus(student.applicationStatus, "approved")) {
+  if (!isStatus(student.applicationStatus, "approved")) {
     if (isStatus(student.applicationStatus, "pending", "submitted", "under review")) {
       return failure(
         "Your application is still awaiting Main Admin approval.",
@@ -969,6 +1058,17 @@ function validateMainStudentWorkflow(student: DatabaseRecord): LoginFailure | nu
       return failure("Your application has been rejected.", "APPLICATION_REJECTED");
     }
     return failure("Your application is not approved yet.", "APPLICATION_NOT_APPROVED");
+  }
+
+  if (!isStatus(student.adminApprovalStatus, "approved")) {
+    return failure(
+      "Main Admin approval is required before student login.",
+      "MAIN_ADMIN_APPROVAL_REQUIRED",
+    );
+  }
+
+  if (REQUIRE_EMAIL_VERIFICATION && student.emailVerified !== true) {
+    return failure("Please verify your email before signing in.", "EMAIL_NOT_VERIFIED");
   }
 
   if (student.credentialsGenerated !== true) {
@@ -1060,6 +1160,9 @@ async function validateDashboardWorkflow(
   if (!isStatus(student.applicationStatus, "approved")) {
     return failure("Your application is not approved.", "APPLICATION_NOT_APPROVED");
   }
+  if (!isStatus(student.adminApprovalStatus, "approved")) {
+    return failure("Main Admin approval is required for dashboard access.", "MAIN_ADMIN_APPROVAL_REQUIRED");
+  }
   if (
     !isStatus(student.assessmentStatus, "passed", "evaluated") ||
     !isStatus(student.resultStatus, "passed")
@@ -1075,6 +1178,9 @@ async function validateDashboardWorkflow(
   if (!isStatus(student.paymentStatus, "paid")) {
     return failure("Internship payment has not been verified.", "PAYMENT_NOT_VERIFIED");
   }
+
+  const paymentPlanError = validatePaidPlan(student);
+  if (paymentPlanError) return paymentPlanError;
   if (!isStatus(student.studentOpsApprovalStatus, "approved")) {
     return failure("Student Operations approval is still pending.", "STUDENT_OPS_NOT_APPROVED");
   }
@@ -1169,7 +1275,9 @@ export async function loginStudentDashboard(
     };
   } catch (error) {
     logAuthenticationFailure("Dashboard login failed", error);
-    return failure("Unable to complete dashboard login.", "INTERNAL_SERVER_ERROR");
+    return isDatabaseUnavailable(error)
+      ? databaseUnavailableFailure()
+      : failure("Unable to complete dashboard login.", "INTERNAL_SERVER_ERROR");
   }
 }
 
@@ -1213,10 +1321,12 @@ export async function login(input: LoginInput): Promise<LoginResult> {
         logAuthenticationFailure("Student Operations authentication lookup failed", error);
 
         if (mode === "student-admin") {
-          return failure(
-            "Student Operations authentication is temporarily unavailable. Check the Student Operations MongoDB connection and network access list.",
-            "INTERNAL_SERVER_ERROR",
-          );
+          return isDatabaseUnavailable(error)
+            ? databaseUnavailableFailure()
+            : failure(
+                "Student Operations authentication is temporarily unavailable.",
+                "INTERNAL_SERVER_ERROR",
+              );
         }
       }
     }
@@ -1284,9 +1394,14 @@ export async function login(input: LoginInput): Promise<LoginResult> {
         const verifiedDashboardFailureCodes = new Set([
           "EMAIL_NOT_VERIFIED",
           "APPLICATION_NOT_APPROVED",
+          "MAIN_ADMIN_APPROVAL_REQUIRED",
           "ASSESSMENT_NOT_PASSED",
           "INTERNSHIP_NOT_APPROVED",
           "PAYMENT_NOT_VERIFIED",
+          "INTERNSHIP_PLAN_INVALID",
+          "PAYMENT_PLAN_MISMATCH",
+          "INTERNSHIP_DURATION_MISMATCH",
+          "PAYMENT_RECONCILIATION_REQUIRED",
           "STUDENT_OPS_NOT_APPROVED",
           "STUDENT_OPS_NOT_ACTIVE",
           "DASHBOARD_NOT_ACTIVE",
@@ -1320,7 +1435,9 @@ export async function login(input: LoginInput): Promise<LoginResult> {
     return invalidCredentials();
   } catch (error) {
     logAuthenticationFailure("Login failed", error);
-    return failure("Unable to complete login.", "INTERNAL_SERVER_ERROR");
+    return isDatabaseUnavailable(error)
+      ? databaseUnavailableFailure()
+      : failure("Unable to complete login.", "INTERNAL_SERVER_ERROR");
   }
 }
 
@@ -1377,8 +1494,10 @@ export async function canAccessStudentDashboard(
     logAuthenticationFailure("Dashboard access check failed", error);
     return {
       allowed: false,
-      code: "INTERNAL_SERVER_ERROR",
-      message: "Unable to verify dashboard access.",
+      code: isDatabaseUnavailable(error) ? "DATABASE_UNAVAILABLE" : "INTERNAL_SERVER_ERROR",
+      message: isDatabaseUnavailable(error)
+        ? "Authentication database is temporarily unavailable."
+        : "Unable to verify dashboard access.",
     };
   }
 }

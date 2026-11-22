@@ -79,28 +79,27 @@ function normalize(value: unknown): string {
 }
 
 function isOperationsUser(user: LoginUser): boolean {
-  const role = normalize(user.role || user.adminRole);
+  const roles = [user.adminRole, user.role, user.userType, user.type].map(normalize);
   const authenticationMode = normalize(user.authenticationMode);
+  const sessionType = normalize(user.sessionType);
 
   return (
     authenticationMode === "student admin" ||
-    role === "student operations admin" ||
-    role === "student operations" ||
-    role === "student admin"
+    sessionType === "student admin" ||
+    roles.some((role) =>
+      ["student operations admin", "student operations", "student admin"].includes(role)
+    )
   );
 }
 
 function isAdminUser(user: LoginUser): boolean {
-  const role = normalize(user.adminRole || user.role);
+  const roles = [user.adminRole, user.role].map(normalize);
 
   return (
     normalize(user.authenticationMode) === "admin" ||
-    role === "admin" ||
-    role === "super admin" ||
-    role === "superadmin" ||
-    role === "hr" ||
-    role === "assessment manager" ||
-    role === "support"
+    roles.some((role) =>
+      ["admin", "super admin", "superadmin", "hr", "assessment manager", "support"].includes(role)
+    )
   );
 }
 
@@ -123,25 +122,30 @@ function isDashboardSession(user: LoginUser): boolean {
 }
 
 function safeInternalPath(value: string | null): string | null {
-  if (!value) return null;
+  if (!value || value.length > 2048) return null;
 
   try {
     const decoded = decodeURIComponent(value);
-
     if (
-      decoded.startsWith("/") &&
-      !decoded.startsWith("//") &&
-      !decoded.includes("\\") &&
-      !decoded.includes("\r") &&
-      !decoded.includes("\n")
+      !decoded.startsWith("/") ||
+      decoded.startsWith("//") ||
+      decoded.includes("\\\\") ||
+      /[\\u0000-\\u001f\\u007f]/.test(decoded)
     ) {
-      return decoded;
+      return null;
     }
+
+    const parsed = new URL(decoded, window.location.origin);
+    if (parsed.origin !== window.location.origin) return null;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return null;
   }
+}
 
-  return null;
+
+function pathWithin(path: string | null, base: string): path is string {
+  return Boolean(path && (path === base || path.startsWith(`${base}/`)));
 }
 
 function getStudentDestination(
@@ -381,7 +385,7 @@ function LoginPageContent() {
         setStatus("idle");
 
         router.replace(
-          nextPath?.startsWith("/student-admin")
+          pathWithin(nextPath, "/student-admin")
             ? nextPath
             : OPERATIONS_HOME,
         );
@@ -394,7 +398,7 @@ function LoginPageContent() {
         setStatus("idle");
 
         router.replace(
-          nextPath?.startsWith("/admin") ? nextPath : ADMIN_HOME,
+          pathWithin(nextPath, "/admin") ? nextPath : ADMIN_HOME,
         );
 
         router.refresh();
@@ -569,6 +573,7 @@ function LoginPageContent() {
             <button
               type="submit"
               disabled={status === "loading"}
+              aria-busy={status === "loading"}
               className="group inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-600 to-cyan-500 px-6 text-sm font-black text-white shadow-lg shadow-blue-600/20 transition hover:-translate-y-0.5 hover:shadow-xl disabled:cursor-not-allowed disabled:translate-y-0 disabled:opacity-70"
             >
               {status === "loading" ? (

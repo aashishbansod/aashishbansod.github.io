@@ -1,6 +1,7 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
+import mongoose from "mongoose";
+
 import connectDB from "@/lib/db";
 import StudentModel from "@/models/Student";
 import ApplicationModel from "@/models/Application";
@@ -14,17 +15,37 @@ export const revalidate = 0;
 
 const MAX_BODY_BYTES = 512 * 1024;
 const INR = "INR";
+const RAZORPAY_API = "https://api.razorpay.com/v1";
+const REQUEST_TIMEOUT_MS = 12_000;
+const MAX_PAYMENT_ATTEMPTS = 100;
 
 const PAYMENT_PLANS = {
-  ONE_MONTH: { amount: 499, paise: 49_900, durationDays: 30, duration: "1 Month" },
-  THREE_MONTHS: { amount: 999, paise: 99_900, durationDays: 90, duration: "3 Months" },
-  SIX_MONTHS: { amount: 1_699, paise: 169_900, durationDays: 180, duration: "6 Months" },
+  ONE_MONTH: {
+    code: "ONE_MONTH",
+    amount: 499,
+    paise: 49_900,
+    durationDays: 30,
+    duration: "1 Month",
+  },
+  THREE_MONTHS: {
+    code: "THREE_MONTHS",
+    amount: 999,
+    paise: 99_900,
+    durationDays: 90,
+    duration: "3 Months",
+  },
+  SIX_MONTHS: {
+    code: "SIX_MONTHS",
+    amount: 1_699,
+    paise: 169_900,
+    durationDays: 180,
+    duration: "6 Months",
+  },
 } as const;
 
-type InternshipPlanCode = keyof typeof PAYMENT_PLANS;
-
+type PlanCode = keyof typeof PAYMENT_PLANS;
+type LedgerStatus = "success" | "pending" | "failed" | "refunded";
 type JsonObject = Record<string, unknown>;
-type PaymentStatus = "success" | "pending" | "failed" | "refunded";
 
 type RazorpayPayment = {
   id?: unknown;
@@ -33,13 +54,22 @@ type RazorpayPayment = {
   currency?: unknown;
   status?: unknown;
   captured?: unknown;
+  method?: unknown;
   notes?: unknown;
+  error_code?: unknown;
+  error_description?: unknown;
+  error_source?: unknown;
+  created_at?: unknown;
+  captured_at?: unknown;
 };
 
 type RazorpayOrder = {
   id?: unknown;
   amount?: unknown;
+  amount_paid?: unknown;
+  amount_due?: unknown;
   currency?: unknown;
+  status?: unknown;
   notes?: unknown;
 };
 
@@ -48,10 +78,7 @@ type RazorpayRefund = {
   payment_id?: unknown;
   amount?: unknown;
   status?: unknown;
-};
-
-type RazorpayRefundList = {
-  items?: RazorpayRefund[];
+  created_at?: unknown;
 };
 
 type WebhookPayload = {
@@ -67,77 +94,85 @@ type StudentRecord = {
   _id?: unknown;
   studentId?: unknown;
   applicationId?: unknown;
-  name?: unknown;
   fullName?: unknown;
+  name?: unknown;
   studentName?: unknown;
   email?: unknown;
-  internship?: unknown;
-  internshipName?: unknown;
   selectedInternship?: unknown;
+  internshipName?: unknown;
+  internship?: unknown;
+  internshipTrack?: unknown;
+  internshipPlan?: unknown;
+  internshipPlanCode?: unknown;
+  internshipDurationDays?: unknown;
   paymentAmount?: unknown;
   paymentCurrency?: unknown;
   paymentStatus?: unknown;
   razorpayOrderId?: unknown;
   razorpayPaymentId?: unknown;
-  dashboardStatus?: unknown;
-  dashboardLoginEnabled?: unknown;
-  internshipTrack?: unknown;
-  internshipPlan?: unknown;
-  internshipDurationDays?: unknown;
+  paymentAttemptGroupId?: unknown;
+  internshipStatus?: unknown;
   studentOpsApprovalStatus?: unknown;
   studentOpsStatus?: unknown;
-  paymentAttemptGroupId?: unknown;
+  dashboardStatus?: unknown;
+  dashboardLoginEnabled?: unknown;
+  dashboardCredentialsGenerated?: unknown;
+  internshipSelectionDeadlineAt?: unknown;
+  internshipSelectionWindowExpired?: unknown;
+  receiptEmailSent?: unknown;
+};
+
+type PaymentAttemptStatus =
+  | "authorized"
+  | "captured"
+  | "failed"
+  | "pending"
+  | "unknown"
+  | "refunded";
+
+type PaymentAttempt = {
+  paymentId: string;
+  status: PaymentAttemptStatus;
+  amount: number;
+  amountInPaise: number;
+  currency: string;
+  method: string;
+  errorCode: string;
+  errorDescription: string;
+  errorSource: string;
+  createdAt: Date;
+  authorizedAt: Date | null;
+  capturedAt: Date | null;
+  failedAt: Date | null;
+  refundedAt: Date | null;
+  updatedAt: Date;
+};
+
+type PaymentLedger = {
+  _id?: unknown;
+  studentId?: unknown;
+  applicationId?: unknown;
+  email?: unknown;
+  studentName?: unknown;
+  internship?: unknown;
+  internshipId?: unknown;
+  planCode?: unknown;
+  planName?: unknown;
+  planDurationDays?: unknown;
+  amount?: unknown;
+  currency?: unknown;
+  status?: unknown;
+  paymentId?: unknown;
+  orderId?: unknown;
+  attemptGroupId?: unknown;
+  paymentAttempts?: PaymentAttempt[];
+  totalRefundedAmount?: unknown;
+  totalRefundedAmountInPaise?: unknown;
 };
 
 function clean(value: unknown, max = 200): string {
   if (typeof value !== "string") return "";
   return value.replace(/\u0000/g, "").trim().slice(0, max);
-}
-
-function asNumber(value: unknown): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-
-  return 0;
-}
-
-function normalizePlanCode(value: unknown): InternshipPlanCode | null {
-  const key = clean(value, 60).toUpperCase().replace(/[\\s-]+/g, "_");
-
-  if (["ONE_MONTH", "1_MONTH", "1M"].includes(key)) return "ONE_MONTH";
-  if (["THREE_MONTHS", "3_MONTHS", "3M"].includes(key)) return "THREE_MONTHS";
-  if (["SIX_MONTHS", "6_MONTHS", "6M"].includes(key)) return "SIX_MONTHS";
-
-  return null;
-}
-
-function resolveStudentPlan(student: StudentRecord): InternshipPlanCode | null {
-  return normalizePlanCode(student.internshipPlan);
-}
-
-function asObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function getStudentRecord(student: unknown): StudentRecord {
-  if (!asObject(student)) return {} as StudentRecord;
-
-  const document = student as {
-    toObject?: () => unknown;
-  };
-
-  const value =
-    typeof document.toObject === "function"
-      ? document.toObject()
-      : student;
-
-  return asObject(value) ? (value as StudentRecord) : ({} as StudentRecord);
 }
 
 function textValue(value: unknown, max = 200): string {
@@ -156,29 +191,117 @@ function firstText(...values: unknown[]): string {
   return "";
 }
 
-function response(body: JsonObject, status = 200): NextResponse {
+function numberValue(value: unknown): number | null {
+  if (typeof value !== "number" && typeof value !== "string") {
+    return null;
+  }
+
+  if (typeof value === "string" && !value.trim()) {
+    return null;
+  }
+
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function statusOf(value: unknown): string {
+  return clean(value).toLowerCase().replace(/[\s_]+/g, "-");
+}
+
+function normalizePlanCode(value: unknown): PlanCode | null {
+  const key = clean(value, 60).toUpperCase().replace(/[\s-]+/g, "_");
+
+  if (["ONE_MONTH", "1_MONTH", "1M"].includes(key)) {
+    return "ONE_MONTH";
+  }
+
+  if (["THREE_MONTHS", "3_MONTHS", "3M"].includes(key)) {
+    return "THREE_MONTHS";
+  }
+
+  if (["SIX_MONTHS", "6_MONTHS", "6M"].includes(key)) {
+    return "SIX_MONTHS";
+  }
+
+  return null;
+}
+
+function asObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getStudentRecord(value: unknown): StudentRecord {
+  if (!asObject(value)) return {};
+
+  const document = value as { toObject?: () => unknown };
+  const result =
+    typeof document.toObject === "function"
+      ? document.toObject()
+      : value;
+
+  return asObject(result) ? (result as StudentRecord) : {};
+}
+
+function getStudentName(student: StudentRecord): string {
+  return firstText(student.fullName, student.name, student.studentName);
+}
+
+function getStudentEmail(student: StudentRecord): string {
+  return clean(student.email, 254).toLowerCase();
+}
+
+function getStudentInternship(student: StudentRecord): string {
+  return firstText(
+    student.selectedInternship,
+    student.internshipName,
+    student.internship,
+    student.internshipTrack,
+  );
+}
+
+function getStudentPlan(student: StudentRecord): PlanCode | null {
+  return (
+    normalizePlanCode(student.internshipPlanCode) ||
+    normalizePlanCode(student.internshipPlan)
+  );
+}
+
+function rupeesToPaise(value: unknown): number {
+  const amount = numberValue(value);
+  if (amount === null || amount <= 0) return 0;
+
+  const paise = Math.round(amount * 100);
+  return Number.isSafeInteger(paise) ? paise : 0;
+}
+
+function response(
+  body: JsonObject,
+  status = 200,
+): NextResponse {
   return NextResponse.json(body, {
     status,
     headers: {
-      "Cache-Control": "no-store, no-cache, must-revalidate",
+      "Cache-Control": "no-store, no-cache, must-revalidate, private",
       Pragma: "no-cache",
+      Expires: "0",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      Allow: "POST, OPTIONS",
     },
   });
 }
 
 function verifySignature(
   rawBody: string,
-  received: string,
-  secret: string
+  receivedSignature: string,
+  secret: string,
 ): boolean {
   if (
     !rawBody ||
-    !received ||
     !secret ||
-    !/^[a-f0-9]{64}$/i.test(received)
+    !/^[a-f0-9]{64}$/i.test(receivedSignature)
   ) {
     return false;
   }
@@ -188,16 +311,16 @@ function verifySignature(
     .update(rawBody, "utf8")
     .digest();
 
-  const supplied = Buffer.from(received, "hex");
+  const received = Buffer.from(receivedSignature, "hex");
 
   return (
-    supplied.length === expected.length &&
-    crypto.timingSafeEqual(expected, supplied)
+    received.length === expected.length &&
+    crypto.timingSafeEqual(expected, received)
   );
 }
 
 async function readBoundedBody(
-  request: NextRequest
+  request: NextRequest,
 ): Promise<
   | { success: true; rawBody: string }
   | { success: false; tooLarge: boolean }
@@ -214,8 +337,8 @@ async function readBoundedBody(
   try {
     while (true) {
       const result = await reader.read();
-
       if (result.done) break;
+      if (!result.value) continue;
 
       totalBytes += result.value.byteLength;
 
@@ -227,28 +350,22 @@ async function readBoundedBody(
       chunks.push(result.value);
     }
 
+    const buffer = Buffer.concat(
+      chunks.map((chunk) => Buffer.from(chunk)),
+    );
+
     return {
       success: true,
-      rawBody: Buffer.concat(
-        chunks.map((chunk) => Buffer.from(chunk))
-      ).toString("utf8"),
+      rawBody: new TextDecoder("utf-8", { fatal: true }).decode(buffer),
     };
   } finally {
     reader.releaseLock();
   }
 }
 
-function paiseFromRupees(value: unknown): number {
-  const amount = asNumber(value);
-
-  return Number.isFinite(amount) && amount > 0
-    ? Math.round(amount * 100)
-    : 0;
-}
-
 function notesBelongToStudent(
   notes: unknown,
-  student: StudentRecord
+  student: StudentRecord,
 ): boolean {
   if (!asObject(notes)) return true;
 
@@ -258,15 +375,14 @@ function notesBelongToStudent(
     ["studentObjectId", student._id],
   ];
 
-  for (const [key, studentValue] of checks) {
-    const noteValue = clean(notes[key]);
-
+  for (const [key, value] of checks) {
+    const noteValue = clean(notes[key], 150);
     if (!noteValue) continue;
 
     const storedValue =
       key === "studentObjectId"
-        ? String(studentValue ?? "")
-        : textValue(studentValue);
+        ? String(value ?? "")
+        : textValue(value, 150);
 
     if (!storedValue || noteValue !== storedValue) {
       return false;
@@ -276,27 +392,249 @@ function notesBelongToStudent(
   return true;
 }
 
-function getPaymentStudentDetails(student: StudentRecord) {
+function makePaymentAttempt(
+  payment: RazorpayPayment,
+): PaymentAttempt | null {
+  const paymentId = clean(payment.id, 100);
+  const amountInPaise = numberValue(payment.amount);
+  const currency = clean(payment.currency).toUpperCase();
+  const gatewayStatus = statusOf(payment.status);
+
+  if (
+    !/^pay_[A-Za-z0-9]+$/.test(paymentId) ||
+    amountInPaise === null ||
+    !Number.isSafeInteger(amountInPaise) ||
+    amountInPaise <= 0 ||
+    currency !== INR
+  ) {
+    return null;
+  }
+
+  const now = new Date();
+  const createdAtSeconds = numberValue(payment.created_at);
+  const capturedAtSeconds = numberValue(payment.captured_at);
+
+  const createdAt =
+    createdAtSeconds !== null && createdAtSeconds > 0
+      ? new Date(createdAtSeconds * 1000)
+      : now;
+
+  const captured =
+    payment.captured === true || gatewayStatus === "captured";
+
+  let status: PaymentAttemptStatus = "unknown";
+
+  if (captured) {
+    status = "captured";
+  } else if (gatewayStatus === "authorized") {
+    status = "authorized";
+  } else if (gatewayStatus === "failed") {
+    status = "failed";
+  } else if (["created", "pending"].includes(gatewayStatus)) {
+    status = "pending";
+  } else if (gatewayStatus === "refunded") {
+    status = "refunded";
+  }
+
   return {
-    studentName: firstText(
-      student.fullName,
-      student.name,
-      student.studentName
-    ),
-    studentId: textValue(student.studentId),
-    email: clean(student.email, 254).toLowerCase(),
-    internship: firstText(
-      student.selectedInternship,
-      student.internshipName,
-      student.internship
-    ),
+    paymentId,
+    status,
+    amount: amountInPaise / 100,
+    amountInPaise,
+    currency,
+    method: clean(payment.method, 80),
+    errorCode: clean(payment.error_code, 120),
+    errorDescription: clean(payment.error_description, 500),
+    errorSource: clean(payment.error_source, 100),
+    createdAt,
+    authorizedAt: status === "authorized" ? now : null,
+    capturedAt:
+      capturedAtSeconds !== null && capturedAtSeconds > 0
+        ? new Date(capturedAtSeconds * 1000)
+        : captured
+          ? now
+          : null,
+    failedAt: status === "failed" ? now : null,
+    refundedAt: status === "refunded" ? now : null,
+    updatedAt: now,
   };
+}
+
+function mergePaymentAttempts(
+  existing: unknown,
+  incoming: PaymentAttempt,
+): PaymentAttempt[] {
+  const attempts = Array.isArray(existing)
+    ? (existing as PaymentAttempt[])
+    : [];
+
+  const map = new Map<string, PaymentAttempt>();
+
+  for (const attempt of attempts) {
+    const id = clean(attempt?.paymentId, 100);
+    if (id) map.set(id, attempt);
+  }
+
+  const previous = map.get(incoming.paymentId);
+
+  if (previous?.status === "captured" && incoming.status !== "captured") {
+    return Array.from(map.values()).slice(-MAX_PAYMENT_ATTEMPTS);
+  }
+
+  map.set(incoming.paymentId, {
+    ...previous,
+    ...incoming,
+    authorizedAt:
+      incoming.authorizedAt || previous?.authorizedAt || null,
+    capturedAt:
+      incoming.capturedAt || previous?.capturedAt || null,
+    failedAt: incoming.failedAt || previous?.failedAt || null,
+    refundedAt: incoming.refundedAt || previous?.refundedAt || null,
+  });
+
+  return Array.from(map.values()).slice(-MAX_PAYMENT_ATTEMPTS);
+}
+
+function getRazorpayCredentials(): {
+  keyId: string;
+  keySecret: string;
+} {
+  const keyId = clean(
+    process.env.RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY,
+    200,
+  );
+
+  const keySecret = clean(
+    process.env.RAZORPAY_KEY_SECRET || process.env.RAZORPAY_SECRET,
+    500,
+  );
+
+  if (!keyId || !keySecret) {
+    throw new Error("RAZORPAY_API_CREDENTIALS_MISSING");
+  }
+
+  return { keyId, keySecret };
+}
+
+async function razorpayGet<T>(path: string): Promise<T> {
+  const credentials = getRazorpayCredentials();
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(),
+    REQUEST_TIMEOUT_MS,
+  );
+
+  try {
+    const result = await fetch(`${RAZORPAY_API}${path}`, {
+      method: "GET",
+      cache: "no-store",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        Authorization: `Basic ${Buffer.from(
+          `${credentials.keyId}:${credentials.keySecret}`,
+          "utf8",
+        ).toString("base64")}`,
+      },
+    });
+
+    const data: unknown = await result.json().catch(() => null);
+
+    if (!result.ok || !asObject(data)) {
+      throw new Error(`RAZORPAY_API_ERROR_${result.status}`);
+    }
+
+    return data as T;
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new Error("RAZORPAY_API_TIMEOUT");
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function findStudentForOrder(
+  orderId: string,
+): Promise<{ student: StudentRecord; document: unknown; ledger: PaymentLedger | null } | null> {
+  const ledger = (await Payment.findOne({ orderId })
+    .select(
+      "studentId applicationId email studentName internship internshipId planCode planName planDurationDays amount currency status paymentId orderId attemptGroupId paymentAttempts totalRefundedAmount totalRefundedAmountInPaise",
+    )
+    .lean()
+    .exec()) as PaymentLedger | null;
+
+  let document = await StudentModel.findOne({
+    razorpayOrderId: orderId,
+  }).exec();
+
+  if (!document && ledger) {
+    const alternatives: JsonObject[] = [];
+
+    const ledgerStudentId = clean(ledger.studentId, 100);
+    const applicationId = clean(ledger.applicationId, 120);
+
+    if (ledgerStudentId) {
+      alternatives.push({ studentId: ledgerStudentId });
+
+      if (mongoose.isValidObjectId(ledgerStudentId)) {
+        alternatives.push({
+          _id: new mongoose.Types.ObjectId(ledgerStudentId),
+        });
+      }
+    }
+
+    if (applicationId) {
+      alternatives.push({ applicationId });
+    }
+
+    if (alternatives.length) {
+      document = await StudentModel.findOne({
+        $or: alternatives,
+      }).exec();
+    }
+  }
+
+  if (!document) return null;
+
+  const student = getStudentRecord(document);
+
+  if (ledger) {
+    const ledgerStudentId = clean(ledger.studentId, 100);
+    const actualIds = [
+      clean(student.studentId, 100),
+      String(student._id ?? ""),
+    ].filter(Boolean);
+
+    if (
+      ledgerStudentId &&
+      !actualIds.includes(ledgerStudentId)
+    ) {
+      return null;
+    }
+
+    const ledgerApplicationId = clean(ledger.applicationId, 120);
+    const studentApplicationId = clean(student.applicationId, 120);
+
+    if (
+      ledgerApplicationId &&
+      studentApplicationId &&
+      ledgerApplicationId !== studentApplicationId
+    ) {
+      return null;
+    }
+  }
+
+  return { student, document, ledger };
 }
 
 async function syncApplicationPayment(
   applicationId: string,
   paymentStatus: "paid" | "failed" | "refunded",
-  paymentId?: string
+  paymentId?: string,
+  planCode?: PlanCode,
 ): Promise<void> {
   if (!applicationId) return;
 
@@ -306,29 +644,120 @@ async function syncApplicationPayment(
       $set: {
         paymentStatus,
         ...(paymentId ? { paymentId } : {}),
+        ...(planCode
+          ? {
+              planCode,
+              selectedDuration: PAYMENT_PLANS[planCode].duration,
+              durationMonths:
+                planCode === "ONE_MONTH" ? 1 : planCode === "THREE_MONTHS" ? 3 : 6,
+              price: PAYMENT_PLANS[planCode].amount,
+              priceInPaise: PAYMENT_PLANS[planCode].paise,
+              currency: INR,
+              ...(paymentStatus === "paid" ? { paymentPaidAt: new Date() } : {}),
+            }
+          : {}),
       },
-    }
+    },
   ).exec();
 }
 
-async function syncPaymentLedger(
-  student: StudentRecord,
-  orderId: string,
-  paymentId: string,
-  status: PaymentStatus,
-  notes: string
-): Promise<void> {
-  const amount = asNumber(student.paymentAmount);
-  const planCode = resolveStudentPlan(student);
-  const plan = planCode ? PAYMENT_PLANS[planCode] : null;
+async function syncPaymentLedger(input: {
+  student: StudentRecord;
+  orderId: string;
+  payment: RazorpayPayment;
+  status: LedgerStatus;
+  notes: string;
+  planCode: PlanCode;
+  manualReconciliation?: boolean;
+  refund?: {
+    refundId: string;
+    refundStatus: string;
+    totalRefundedPaise: number;
+  };
+}): Promise<void> {
+  const { student, orderId, payment, status, planCode } = input;
+  const attempt = makePaymentAttempt(payment);
 
-  if (!orderId || !Number.isFinite(amount) || amount <= 0) {
-    throw new Error("Payment ledger data is invalid.");
+  if (!attempt) {
+    throw new Error("INVALID_PAYMENT_ATTEMPT_DATA");
   }
 
-  const details = getPaymentStudentDetails(student);
+  const plan = PAYMENT_PLANS[planCode];
+  const paymentId = attempt.paymentId;
+  const amount = numberValue(student.paymentAmount);
 
-  const existingPayment = await Payment.findOne({
+  if (
+    amount === null ||
+    Math.round(amount * 100) !== plan.paise ||
+    attempt.amountInPaise !== plan.paise
+  ) {
+    throw new Error("PAYMENT_LEDGER_AMOUNT_MISMATCH");
+  }
+
+  const details = {
+    studentName: getStudentName(student),
+    studentId: textValue(student.studentId) || String(student._id ?? ""),
+    applicationId: textValue(student.applicationId, 120),
+    email: getStudentEmail(student),
+    internship: getStudentInternship(student),
+    planCode,
+    planName: plan.duration,
+    planDurationDays: plan.durationDays,
+    amount: plan.amount,
+    currency: INR,
+    status,
+    method: attempt.method || "Razorpay",
+    paymentId,
+    orderId,
+    attemptGroupId: textValue(student.paymentAttemptGroupId, 120),
+    paymentAttempts: [] as PaymentAttempt[],
+    checkoutExpiresAt: null,
+    selectionWindowExpiresAt:
+      student.internshipSelectionDeadlineAt instanceof Date
+        ? student.internshipSelectionDeadlineAt
+        : null,
+    expiredAt: null,
+    gatewayOrderStatus: status === "success" ? "paid" : status,
+    gatewayPaymentStatus: statusOf(payment.status),
+    adminReviewStatus: input.manualReconciliation ? "pending" : "not_required",
+    adminReviewReason: input.manualReconciliation
+      ? "Captured payment requires Main Admin review before Student Operations synchronization."
+      : "",
+    notes: clean(input.notes, 2000),
+  };
+
+  const existing = (await Payment.findOne({ orderId })
+    .select(
+      "studentId paymentId status paymentAttempts attemptGroupId totalRefundedAmount totalRefundedAmountInPaise",
+    )
+    .lean()
+    .exec()) as PaymentLedger | null;
+
+  if (
+    existing &&
+    clean(existing.studentId) &&
+    clean(existing.studentId) !== details.studentId
+  ) {
+    throw new Error("PAYMENT_ORDER_LEDGER_OWNERSHIP_MISMATCH");
+  }
+
+  const existingStatus = statusOf(existing?.status);
+
+  if (
+    ["success", "refunded"].includes(existingStatus) &&
+    status !== "refunded"
+  ) {
+    if (
+      existingStatus === "success" &&
+      clean(existing?.paymentId) === paymentId
+    ) {
+      return;
+    }
+
+    throw new Error("PAYMENT_LEDGER_FINAL_STATE_CONFLICT");
+  }
+
+  const paymentIdConflict = await Payment.findOne({
     paymentId,
     orderId: { $ne: orderId },
   })
@@ -336,94 +765,115 @@ async function syncPaymentLedger(
     .lean()
     .exec();
 
-  if (existingPayment) {
-    throw new Error("Payment ID is already linked to another order.");
+  if (paymentIdConflict) {
+    throw new Error("PAYMENT_ID_ALREADY_LINKED");
   }
 
-  const ledgerFilter: JsonObject = {
-    orderId,
-    ...(status === "failed"
+  details.paymentAttempts = mergePaymentAttempts(
+    existing?.paymentAttempts,
+    attempt,
+  );
+
+  const update: JsonObject = {
+    ...details,
+    verifiedAt: status === "success" || status === "refunded"
+      ? new Date()
+      : null,
+    verificationSource:
+      status === "success" || status === "refunded"
+        ? "razorpay_webhook"
+        : "",
+    receiptEmailStatus:
+      status === "success"
+        ? "pending"
+        : "not_required",
+    ...(input.refund
       ? {
-          status: { $nin: ["success", "refunded"] },
-          $or: [
-            { paymentId: "" },
-            { paymentId },
-            { paymentId: { $exists: false } },
-            { paymentId: null },
-          ],
+          refundId: input.refund.refundId,
+          refundStatus: input.refund.refundStatus,
+          totalRefundedAmountInPaise:
+            input.refund.totalRefundedPaise,
+          totalRefundedAmount:
+            input.refund.totalRefundedPaise / 100,
+          refundedAt: new Date(),
         }
-      : {
-          status: { $ne: "refunded" },
-          $or: [
-            { paymentId: "" },
-            { paymentId },
-            { paymentId: { $exists: false } },
-            { paymentId: null },
-          ],
-        }),
+      : {}),
+  };
+
+  if (status === "failed") {
+    update.paymentId = "";
+    update.verifiedAt = null;
+    update.verificationSource = "";
+    update.receiptEmailStatus = "not_required";
+  }
+
+  const filter: JsonObject = {
+    orderId,
+    ...(existing
+      ? {
+          studentId: details.studentId,
+          status:
+            status === "refunded"
+              ? { $in: ["success", "refunded"] }
+              : { $nin: ["success", "refunded"] },
+        }
+      : {}),
   };
 
   try {
-    const ledger = await Payment.findOneAndUpdate(
-      ledgerFilter,
+    const result = await Payment.findOneAndUpdate(
+      filter,
       {
-        $set: {
-          ...details,
-          amount,
-          currency: INR,
-          status,
-          method: "Razorpay",
-          paymentId,
-          orderId,
-          notes,
-          ...(planCode ? {
-            planCode,
-            planName: plan?.duration,
-            planDurationDays: plan?.durationDays,
-          } : {}),
-          attemptGroupId: textValue(student.paymentAttemptGroupId, 120),
-          checkoutExpiresAt: null,
-          expiredAt: null,
-          verifiedAt: status === "success" ? new Date() : null,
-          verificationSource: status === "success" ? "razorpay_webhook" : undefined,
+        $set: update,
+        $setOnInsert: {
+          receiptEmailAttempts: 0,
+          receiptEmailLastAttemptAt: null,
+          receiptEmailSentAt: null,
+          receiptEmailError: "",
+          auditHistory: [],
           archivedAt: null,
           archivedBy: "",
         },
       },
       {
-        upsert: true,
+        upsert: !existing,
         new: true,
         runValidators: true,
         setDefaultsOnInsert: true,
-      }
-    ).select("_id paymentId status").lean().exec();
+      },
+    )
+      .select("_id paymentId status")
+      .lean()
+      .exec();
 
     if (
-      !ledger ||
-      clean(ledger.paymentId) !== paymentId ||
-      clean(ledger.status).toLowerCase() !== status
+      !result ||
+      (
+        status !== "failed" &&
+        clean(result.paymentId) !== paymentId
+      ) ||
+      statusOf(result.status) !== status
     ) {
-      throw new Error("Payment ledger state could not be safely reconciled.");
+      throw new Error("PAYMENT_LEDGER_STATE_NOT_CONFIRMED");
     }
   } catch (error) {
-    const code =
-      error && typeof error === "object" && "code" in error
-        ? Number((error as { code?: unknown }).code)
-        : 0;
+    const duplicateKey =
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      Number((error as { code?: unknown }).code) === 11000;
 
-    if (code === 11000) {
-      const existing = await Payment.findOne({ orderId })
-        .select("_id paymentId status")
+    if (duplicateKey) {
+      const latest = await Payment.findOne({ orderId })
+        .select("studentId paymentId status")
         .lean()
         .exec();
 
       if (
-        existing &&
-        clean(existing.paymentId) === paymentId &&
-        (
-          clean(existing.status).toLowerCase() === status ||
-          (status === "failed" && ["success", "refunded"].includes(clean(existing.status).toLowerCase()))
-        )
+        latest &&
+        clean(latest.studentId) === details.studentId &&
+        clean(latest.paymentId) === paymentId &&
+        statusOf(latest.status) === status
       ) {
         return;
       }
@@ -433,14 +883,186 @@ async function syncPaymentLedger(
   }
 }
 
+async function commitCapturedPayment(input: {
+  student: StudentRecord;
+  orderId: string;
+  paymentId: string;
+  planCode: PlanCode;
+}): Promise<{
+  committed: boolean;
+  duplicate: boolean;
+  manualReconciliation: boolean;
+}> {
+  const { student, orderId, paymentId, planCode } = input;
+  const studentObjectId = String(student._id ?? "");
 
-async function syncStudentOperationsRefund(student: StudentRecord): Promise<void> {
-  const mainStudentId = textValue(student._id, 100);
-  const fullName = firstText(student.fullName, student.name, student.studentName);
-  const email = clean(student.email, 254).toLowerCase();
+  if (!mongoose.isValidObjectId(studentObjectId)) {
+    return {
+      committed: false,
+      duplicate: false,
+      manualReconciliation: true,
+    };
+  }
 
-  if (!mainStudentId || fullName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    throw new Error("Student Operations refund sync data is incomplete.");
+  const currentOrderId = clean(student.razorpayOrderId, 100);
+  const currentPaymentId = clean(student.razorpayPaymentId, 100);
+  const currentStatus = statusOf(student.paymentStatus);
+
+  if (
+    currentStatus === "paid" &&
+    currentOrderId === orderId &&
+    currentPaymentId === paymentId
+  ) {
+    return {
+      committed: true,
+      duplicate: true,
+      manualReconciliation: false,
+    };
+  }
+
+  if (
+    currentStatus === "paid" &&
+    currentPaymentId &&
+    currentPaymentId !== paymentId
+  ) {
+    return {
+      committed: false,
+      duplicate: false,
+      manualReconciliation: true,
+    };
+  }
+
+  if (currentOrderId && currentOrderId !== orderId) {
+    return {
+      committed: false,
+      duplicate: false,
+      manualReconciliation: true,
+    };
+  }
+
+  const committed = await recordVerifiedPayment({
+    studentId: studentObjectId,
+    razorpayOrderId: orderId,
+    razorpayPaymentId: paymentId,
+    amount: PAYMENT_PLANS[planCode].amount,
+    currency: INR,
+  });
+
+  if (committed.success) {
+    return {
+      committed: true,
+      duplicate: false,
+      manualReconciliation: false,
+    };
+  }
+
+  if (committed.code === "PAYMENT_ALREADY_VERIFIED") {
+    const latest = await StudentModel.findById(studentObjectId)
+      .select("paymentStatus razorpayOrderId razorpayPaymentId")
+      .lean()
+      .exec();
+
+    const samePayment =
+      statusOf(latest?.paymentStatus) === "paid" &&
+      clean(latest?.razorpayOrderId) === orderId &&
+      clean(latest?.razorpayPaymentId) === paymentId;
+
+    if (samePayment) {
+      return {
+        committed: true,
+        duplicate: true,
+        manualReconciliation: false,
+      };
+    }
+  }
+
+  if (
+    committed.code !== "INTERNSHIP_SELECTION_WINDOW_EXPIRED"
+  ) {
+    return {
+      committed: false,
+      duplicate: false,
+      manualReconciliation: true,
+    };
+  }
+
+  const now = new Date();
+
+  const reconciliation = await StudentModel.updateOne(
+    {
+      _id: new mongoose.Types.ObjectId(studentObjectId),
+      razorpayOrderId: orderId,
+      paymentStatus: { $in: ["pending", "failed", "paid"] },
+      $or: [
+        { razorpayPaymentId: "" },
+        { razorpayPaymentId: paymentId },
+        { razorpayPaymentId: { $exists: false } },
+        { razorpayPaymentId: null },
+      ],
+    },
+    {
+      $set: {
+        paymentStatus: "paid",
+        razorpayPaymentId: paymentId,
+        paymentCompletedAt: now,
+        paymentVerifiedAt: now,
+        paymentVerificationSource: "razorpay_webhook",
+        internshipPlanCode: planCode,
+        internshipPlan: PAYMENT_PLANS[planCode].duration,
+        internshipDurationMonths:
+          planCode === "ONE_MONTH" ? 1 : planCode === "THREE_MONTHS" ? 3 : 6,
+        internshipDurationDays: PAYMENT_PLANS[planCode].durationDays,
+        internshipStatus: "payment-completed",
+        studentOpsApprovalStatus: "pending",
+        studentOpsStatus: "pending-review",
+        dashboardStatus: "locked",
+        dashboardLoginEnabled: false,
+        dashboardCredentialsGenerated: false,
+        operationsSyncStatus: "pending",
+        operationsSyncError:
+          "Captured payment requires manual reconciliation because the internship selection window expired.",
+      },
+    },
+  ).exec();
+
+  if (reconciliation.matchedCount === 1) {
+    return {
+      committed: true,
+      duplicate: false,
+      manualReconciliation: true,
+    };
+  }
+
+  const latest = await StudentModel.findById(studentObjectId)
+    .select("paymentStatus razorpayOrderId razorpayPaymentId")
+    .lean()
+    .exec();
+
+  const alreadyCommitted =
+    statusOf(latest?.paymentStatus) === "paid" &&
+    clean(latest?.razorpayOrderId) === orderId &&
+    clean(latest?.razorpayPaymentId) === paymentId;
+
+  return {
+    committed: alreadyCommitted,
+    duplicate: alreadyCommitted,
+    manualReconciliation: !alreadyCommitted,
+  };
+}
+
+async function syncStudentOperationsRefund(
+  student: StudentRecord,
+): Promise<void> {
+  const mainStudentId = String(student._id ?? "");
+  const fullName = getStudentName(student);
+  const email = getStudentEmail(student);
+
+  if (
+    !mainStudentId ||
+    fullName.length < 2 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+  ) {
+    throw new Error("STUDENT_OPERATIONS_REFUND_DATA_INVALID");
   }
 
   const OperationsModel = await getStudentOperationsModel();
@@ -450,13 +1072,16 @@ async function syncStudentOperationsRefund(student: StudentRecord): Promise<void
     {
       $set: {
         mainStudentId,
-        applicationId: textValue(student.applicationId, 50),
-        studentId: textValue(student.studentId, 50),
+        applicationId: textValue(student.applicationId, 120),
+        studentId: textValue(student.studentId, 100),
         fullName,
         email,
         internshipTrack: textValue(student.internshipTrack, 150),
         internshipPlan: textValue(student.internshipPlan, 30),
-        internshipDurationDays: Math.max(0, asNumber(student.internshipDurationDays)),
+        internshipDurationDays: Math.max(
+          0,
+          numberValue(student.internshipDurationDays) || 0,
+        ),
         operationsApprovalStatus: "rejected",
         operationsReviewedAt: new Date(),
         operationsRejectionReason: "Payment fully refunded.",
@@ -472,549 +1097,439 @@ async function syncStudentOperationsRefund(student: StudentRecord): Promise<void
       upsert: true,
       runValidators: true,
       setDefaultsOnInsert: true,
-    }
+    },
   ).exec();
 }
 
-async function fetchProcessedRefundTotal(paymentId: string): Promise<number> {
-  const keyId = clean(process.env.RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY, 200);
-  const keySecret = clean(process.env.RAZORPAY_KEY_SECRET || process.env.RAZORPAY_SECRET, 500);
+async function fetchProcessedRefundTotal(
+  paymentId: string,
+): Promise<number> {
+  const result = await razorpayGet<{
+    items?: RazorpayRefund[];
+    count?: number;
+  }>(
+    `/payments/${encodeURIComponent(paymentId)}/refunds?count=100`,
+  );
 
-  if (!keyId || !keySecret) {
-    throw new Error("Razorpay API credentials are not configured for refund reconciliation.");
-  }
+  const items = Array.isArray(result.items) ? result.items : [];
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
+  return items.reduce((total, refund) => {
+    if (statusOf(refund.status) !== "processed") return total;
 
-  try {
-    const response = await fetch(
-      `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/refunds?count=100`,
-      {
-        method: "GET",
-        cache: "no-store",
-        signal: controller.signal,
-        headers: {
-          Accept: "application/json",
-          Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`, "utf8").toString("base64")}`,
-        },
-      }
-    );
-
-    const result: unknown = await response.json().catch(() => null);
-
-    if (!response.ok || !asObject(result)) {
-      throw new Error(`Razorpay refund lookup failed with status ${response.status}.`);
+    const amount = numberValue(refund.amount);
+    if (amount === null || !Number.isSafeInteger(amount) || amount < 0) {
+      return total;
     }
 
-    const items = Array.isArray(result.items) ? result.items as RazorpayRefund[] : [];
-    return items.reduce((total, item) => {
-      const status = clean(item.status).toLowerCase();
-      return status === "processed" ? total + Math.max(0, Math.round(asNumber(item.amount))) : total;
-    }, 0);
-  } finally {
-    clearTimeout(timeout);
-  }
+    return total + amount;
+  }, 0);
 }
 
 async function handleCapturedPayment(
   payload: WebhookPayload,
-  event: string
+  event: string,
 ): Promise<NextResponse> {
   const payment = payload.payload?.payment?.entity;
   const order = payload.payload?.order?.entity;
 
-  const paymentOrderId = clean(payment?.order_id);
-  const eventOrderId = clean(order?.id);
+  const paymentOrderId = clean(payment?.order_id, 100);
+  const eventOrderId = clean(order?.id, 100);
   const orderId = paymentOrderId || eventOrderId;
-  const paymentId = clean(payment?.id);
+  const paymentId = clean(payment?.id, 100);
 
-  if (paymentOrderId && eventOrderId && paymentOrderId !== eventOrderId) {
-    return response(
-      {
-        success: false,
-        code: "EVENT_ORDER_ID_MISMATCH",
-        message: "Payment and order entities refer to different orders.",
-      },
-      409
-    );
+  if (
+    paymentOrderId &&
+    eventOrderId &&
+    paymentOrderId !== eventOrderId
+  ) {
+    return response({
+      success: false,
+      code: "EVENT_ORDER_ID_MISMATCH",
+      message: "Payment and order entities refer to different orders.",
+    }, 409);
   }
 
-  if (!orderId || !paymentId) {
-    return response(
-      {
-        success: false,
-        code: "PAYMENT_IDENTIFIERS_MISSING",
-        message: "Payment/order identifiers are missing.",
-      },
-      400
-    );
+  if (
+    !/^order_[A-Za-z0-9]+$/.test(orderId) ||
+    !/^pay_[A-Za-z0-9]+$/.test(paymentId)
+  ) {
+    return response({
+      success: false,
+      code: "PAYMENT_IDENTIFIERS_INVALID",
+      message: "Valid payment and order identifiers are required.",
+    }, 400);
   }
 
-  const studentDocument = await StudentModel.findOne({
-    razorpayOrderId: orderId,
-  }).exec();
-
-  if (!studentDocument) {
-    console.warn("[RAZORPAY WEBHOOK] Unknown order; retry required", { event, orderId });
-
-    return response(
-      {
-        success: false,
-        handled: false,
-        code: "STUDENT_ORDER_NOT_FOUND",
-        message: "The student order is not available yet. Razorpay should retry this webhook.",
-      },
-      500
-    );
+  if (!payment) {
+    return response({
+      success: false,
+      code: "PAYMENT_ENTITY_MISSING",
+      message: "Razorpay payment entity is missing.",
+    }, 400);
   }
 
-  const student = getStudentRecord(studentDocument);
+  const lookup = await findStudentForOrder(orderId);
 
-  if (textValue(student.razorpayOrderId) !== orderId) {
-    return response(
-      {
-        success: false,
-        code: "ORDER_OWNERSHIP_MISMATCH",
-        message: "Order does not match the student record.",
-      },
-      409
-    );
+  if (!lookup) {
+    console.error("[RAZORPAY WEBHOOK] Student order mapping unavailable.", {
+      event,
+      orderId,
+      paymentId,
+    });
+
+    return response({
+      success: false,
+      handled: false,
+      code: "STUDENT_ORDER_NOT_FOUND",
+      message: "Student order mapping is unavailable. Webhook retry is required.",
+    }, 500);
   }
 
-  const currentStatus = clean(student.paymentStatus).toLowerCase();
-  const currentPaymentId = textValue(student.razorpayPaymentId);
+  const student = lookup.student;
+  const paymentStatus = statusOf(payment.status);
+  const captured =
+    payment.captured === true || paymentStatus === "captured";
+
+  if (!captured) {
+    return response({
+      success: false,
+      code: "PAYMENT_NOT_CAPTURED",
+      message: "Razorpay has not confirmed this payment as captured.",
+    }, 409);
+  }
+
+  const planCode =
+    getStudentPlan(student) || normalizePlanCode(lookup.ledger?.planCode);
+
+  if (!planCode) {
+    return response({
+      success: false,
+      code: "STUDENT_PLAN_CODE_INVALID",
+      message: "The selected plan is invalid. Payment requires manual reconciliation.",
+    }, 409);
+  }
+
+  const plan = PAYMENT_PLANS[planCode];
+  const expectedAmountPaise = plan.paise;
+  const receivedAmountPaise = numberValue(payment.amount);
+  const paymentCurrency = clean(payment.currency).toUpperCase();
+
+  if (
+    receivedAmountPaise === null ||
+    !Number.isSafeInteger(receivedAmountPaise) ||
+    receivedAmountPaise !== expectedAmountPaise
+  ) {
+    return response({
+      success: false,
+      code: "PAYMENT_AMOUNT_MISMATCH",
+      message: "Captured payment amount does not match the selected plan.",
+    }, 409);
+  }
+
+  if (paymentCurrency !== INR) {
+    return response({
+      success: false,
+      code: "PAYMENT_CURRENCY_MISMATCH",
+      message: "Captured payment currency does not match the selected plan.",
+    }, 409);
+  }
+
+  const studentAmountPaise = rupeesToPaise(student.paymentAmount);
+
+  if (studentAmountPaise !== expectedAmountPaise) {
+    return response({
+      success: false,
+      code: "STUDENT_PAYMENT_AMOUNT_MISMATCH",
+      message: "Stored student payment amount does not match the selected plan.",
+    }, 409);
+  }
+
+  if (
+    student.paymentCurrency &&
+    clean(student.paymentCurrency).toUpperCase() !== INR
+  ) {
+    return response({
+      success: false,
+      code: "STUDENT_PAYMENT_CURRENCY_MISMATCH",
+      message: "Stored student payment currency is invalid.",
+    }, 409);
+  }
+
+  const orderNotes = asObject(order?.notes) ? order?.notes : null;
+  const paymentNotes = asObject(payment.notes) ? payment.notes : null;
+  const notes = paymentNotes || orderNotes;
+
+  if (notes && !notesBelongToStudent(notes, student)) {
+    return response({
+      success: false,
+      code: "PAYMENT_OWNERSHIP_MISMATCH",
+      message: "Payment metadata does not match the student account.",
+    }, 409);
+  }
+
+  const notesPlan = normalizePlanCode(
+    paymentNotes?.planCode ?? orderNotes?.planCode,
+  );
+
+  if (notesPlan && notesPlan !== planCode) {
+    return response({
+      success: false,
+      code: "RAZORPAY_PLAN_MISMATCH",
+      message: "Razorpay payment metadata does not match the selected plan.",
+    }, 409);
+  }
+
+  if (order) {
+    const orderAmount = numberValue(order.amount);
+    const orderCurrency = clean(order.currency).toUpperCase();
+
+    if (
+      orderAmount === null ||
+      orderAmount !== expectedAmountPaise ||
+      orderCurrency !== INR
+    ) {
+      return response({
+        success: false,
+        code: "RAZORPAY_ORDER_CONFIGURATION_MISMATCH",
+        message: "Razorpay order amount or currency does not match the plan.",
+      }, 409);
+    }
+
+    if (clean(order.id) !== orderId) {
+      return response({
+        success: false,
+        code: "RAZORPAY_ORDER_ID_MISMATCH",
+        message: "Razorpay order identifier mismatch.",
+      }, 409);
+    }
+  }
+
+  const attempt = makePaymentAttempt(payment);
+
+  if (!attempt) {
+    return response({
+      success: false,
+      code: "PAYMENT_ATTEMPT_INVALID",
+      message: "Payment attempt data could not be validated.",
+    }, 409);
+  }
+
+  const paymentIdConflict = await Payment.findOne({
+    paymentId,
+    orderId: { $ne: orderId },
+  })
+    .select("_id")
+    .lean()
+    .exec();
+
+  if (paymentIdConflict) {
+    return response({
+      success: false,
+      code: "PAYMENT_ID_ALREADY_LINKED",
+      message: "This Razorpay payment is already linked to another order.",
+    }, 409);
+  }
+
+  const currentStatus = statusOf(student.paymentStatus);
+  const currentPaymentId = clean(student.razorpayPaymentId, 100);
+  const currentOrderId = clean(student.razorpayOrderId, 100);
 
   if (
     currentStatus === "paid" &&
     currentPaymentId &&
     currentPaymentId !== paymentId
   ) {
-    console.error(
-      "[RAZORPAY WEBHOOK] Different payment for an already-paid order",
-      {
-        studentId: textValue(student.studentId),
-        orderId,
-        currentPaymentId,
-        paymentId,
-      }
-    );
-
-    return response(
-      {
-        success: false,
-        code: "PAYMENT_ALREADY_COMPLETED",
-        message: "A different payment is already recorded for this order.",
-      },
-      409
-    );
-  }
-
-  const storedCurrency = clean(student.paymentCurrency).toUpperCase();
-  if (storedCurrency && storedCurrency !== INR) {
-    return response(
-      {
-        success: false,
-        code: "STUDENT_PAYMENT_CURRENCY_MISMATCH",
-        message: "Stored student payment currency is not INR.",
-      },
-      409
-    );
-  }
-
-  const planCode = resolveStudentPlan(student);
-  if (!planCode) {
-    return response(
-      {
-        success: false,
-        code: "STUDENT_PLAN_CODE_INVALID",
-        message: "The student's selected internship plan is missing or invalid. Payment requires reconciliation.",
-      },
-      409
-    );
-  }
-
-  const selectedPlan = PAYMENT_PLANS[planCode];
-  const expectedAmountPaise = paiseFromRupees(student.paymentAmount);
-  if (
-    expectedAmountPaise !== selectedPlan.paise ||
-    Math.round(asNumber(student.internshipDurationDays)) !== selectedPlan.durationDays
-  ) {
-    return response(
-      {
-        success: false,
-        code: "STUDENT_PLAN_CONFIGURATION_MISMATCH",
-        message: "Stored internship plan amount or duration does not match the approved plan configuration.",
-      },
-      409
-    );
-  }
-
-  const paymentNotes = asObject(payment?.notes) ? payment?.notes : null;
-  const orderNotes = asObject(order?.notes) ? order?.notes : null;
-  const notesPlanCode = normalizePlanCode(
-    paymentNotes?.planCode ?? orderNotes?.planCode
-  );
-  if (notesPlanCode && notesPlanCode !== planCode) {
-    return response(
-      {
-        success: false,
-        code: "RAZORPAY_PLAN_MISMATCH",
-        message: "Razorpay payment metadata does not match the student's selected plan.",
-      },
-      409
-    );
-  }
-
-  const expectedAmountPaiseFromPlan = selectedPlan.paise;
-  const receivedAmountPaise = Math.round(asNumber(payment?.amount));
-  const paymentCurrency = clean(
-    payment?.currency || order?.currency
-  ).toUpperCase();
-  const orderAmountPaise = Math.round(asNumber(order?.amount));
-  const orderCurrency = clean(order?.currency).toUpperCase();
-
-  if (
-    expectedAmountPaiseFromPlan < 100 ||
-    receivedAmountPaise <= 0 ||
-    receivedAmountPaise !== expectedAmountPaiseFromPlan
-  ) {
-    console.error("[RAZORPAY WEBHOOK] Amount mismatch", {
-      orderId,
-      paymentId,
-      expectedAmountPaise,
-      receivedAmountPaise,
-    });
-
-    return response(
-      {
-        success: false,
-        code: "PAYMENT_AMOUNT_MISMATCH",
-        message: "Payment amount does not match the selected plan.",
-      },
-      409
-    );
+    return response({
+      success: false,
+      code: "PAYMENT_ALREADY_COMPLETED",
+      message: "A different payment is already recorded for this student.",
+    }, 409);
   }
 
   if (
-    paymentCurrency !== INR ||
-    (orderCurrency && orderCurrency !== INR)
+    currentOrderId &&
+    currentOrderId !== orderId &&
+    currentStatus !== "paid"
   ) {
-    return response(
-      {
-        success: false,
-        code: "PAYMENT_CURRENCY_MISMATCH",
-        message: "Payment currency does not match the expected currency.",
-      },
-      409
-    );
+    return response({
+      success: false,
+      code: "ORDER_REPLACED_REQUIRES_RECONCILIATION",
+      message: "This captured payment belongs to an earlier order and requires manual reconciliation.",
+    }, 500);
   }
 
-  if (
-    order &&
-    (!orderAmountPaise || orderAmountPaise !== expectedAmountPaiseFromPlan)
-  ) {
-    return response(
-      {
-        success: false,
-        code: "ORDER_AMOUNT_MISMATCH",
-        message: "Razorpay order amount does not match the stored amount.",
-      },
-      409
-    );
-  }
-
-  const paymentStatus = clean(payment?.status).toLowerCase();
-  const captured =
-    payment?.captured === true || paymentStatus === "captured";
-
-  if (!captured) {
-    return response(
-      {
-        success: false,
-        code: "PAYMENT_NOT_CAPTURED",
-        message: "Payment has not been confirmed as captured.",
-      },
-      409
-    );
-  }
-
-  if (
-    !notesBelongToStudent(payment?.notes || order?.notes, student)
-  ) {
-    return response(
-      {
-        success: false,
-        code: "PAYMENT_OWNERSHIP_MISMATCH",
-        message: "Payment ownership validation failed.",
-      },
-      409
-    );
-  }
-
-  const paymentIdConflict = await Payment.findOne({
-    paymentId,
-    orderId: { $ne: orderId },
-  }).select("_id").lean().exec();
-
-  if (paymentIdConflict) {
-    return response(
-      {
-        success: false,
-        code: "PAYMENT_ID_ALREADY_LINKED",
-        message: "This Razorpay payment is already linked to another order.",
-      },
-      409
-    );
-  }
-
-  let duplicate = false;
-
-  if (currentStatus === "paid" && currentPaymentId === paymentId) {
-    duplicate = true;
-  } else {
-    const result = await recordVerifiedPayment({
-      studentId: String(student._id ?? ""),
-      razorpayOrderId: orderId,
-      razorpayPaymentId: paymentId,
-      amount: asNumber(student.paymentAmount),
-      currency: INR,
-    });
-
-    if (!result.success) {
-      if (result.code === "PAYMENT_ALREADY_VERIFIED") {
-        duplicate = true;
-      } else if (result.code === "INTERNSHIP_SELECTION_WINDOW_EXPIRED") {
-        const reconciliationAt = new Date();
-        const reconciliation = await StudentModel.updateOne(
-          {
-            _id: student._id,
-            razorpayOrderId: orderId,
-            paymentStatus: { $in: ["pending", "paid"] },
-            $or: [
-              { razorpayPaymentId: "" },
-              { razorpayPaymentId: paymentId },
-              { razorpayPaymentId: { $exists: false } },
-              { razorpayPaymentId: null },
-            ],
-          },
-          {
-            $set: {
-              paymentStatus: "paid",
-              razorpayPaymentId: paymentId,
-              paymentCompletedAt: reconciliationAt,
-              internshipStatus: "pending-review",
-              studentOpsApprovalStatus: "pending",
-              studentOpsStatus: "pending-review",
-              dashboardStatus: "locked",
-              dashboardLoginEnabled: false,
-              dashboardCredentialsGenerated: false,
-              operationsSyncStatus: "pending",
-              operationsSyncError:
-                "Captured payment requires manual reconciliation because the internship selection window expired.",
-            },
-          },
-        ).exec();
-
-        if (reconciliation.matchedCount === 0) {
-          const latest = await StudentModel.findById(student._id)
-            .select("paymentStatus razorpayOrderId razorpayPaymentId")
-            .lean()
-            .exec();
-
-          const alreadyReconciled =
-            clean(latest?.paymentStatus).toLowerCase() === "paid" &&
-            clean(latest?.razorpayOrderId) === orderId &&
-            clean(latest?.razorpayPaymentId) === paymentId;
-
-          if (!alreadyReconciled) {
-            console.error("[RAZORPAY WEBHOOK] Captured payment reconciliation failed", {
-              studentId: textValue(student.studentId),
-              orderId,
-              paymentId,
-            });
-
-            return response(
-              {
-                success: false,
-                code: "CAPTURED_PAYMENT_RECONCILIATION_REQUIRED",
-                message:
-                  "Razorpay captured the payment, but the student payment record requires manual reconciliation.",
-              },
-              500,
-            );
-          }
-        }
-
-        duplicate = false;
-      } else {
-        console.error("[RAZORPAY WEBHOOK] Payment commit failed", {
-          studentId: textValue(student.studentId),
-          orderId,
-          paymentId,
-          code: result.code,
-          message: result.message,
-        });
-
-        return response(
-          {
-            success: false,
-            code: "PAYMENT_COMMIT_FAILED",
-            message:
-              "Payment could not be reconciled. Razorpay may retry this webhook.",
-          },
-          500
-        );
-      }
-    }
-  }
-
-  await syncApplicationPayment(
-    textValue(student.applicationId),
-    "paid",
-    paymentId
-  );
-
-  await syncPaymentLedger(
+  const commit = await commitCapturedPayment({
     student,
     orderId,
     paymentId,
-    "success",
-    "Verified through Razorpay webhook."
+    planCode,
+  });
+
+  if (!commit.committed) {
+    console.error("[RAZORPAY WEBHOOK] Captured payment commit failed.", {
+      studentId: textValue(student.studentId),
+      orderId,
+      paymentId,
+    });
+
+    return response({
+      success: false,
+      handled: false,
+      code: "CAPTURED_PAYMENT_RECONCILIATION_REQUIRED",
+      message: "Razorpay captured the payment, but the student record requires manual reconciliation.",
+    }, 500);
+  }
+
+  await syncApplicationPayment(
+    textValue(student.applicationId, 120),
+    "paid",
+    paymentId,
+    planCode,
   );
+
+  await syncPaymentLedger({
+    student,
+    orderId,
+    payment,
+    status: "success",
+    planCode,
+    manualReconciliation: commit.manualReconciliation,
+    notes: commit.manualReconciliation
+      ? "Razorpay captured payment. Main Admin reconciliation is required because the selection window expired or student payment state needs review."
+      : "Verified through Razorpay webhook.",
+  });
 
   return response({
     success: true,
     handled: true,
-    duplicate,
+    duplicate: commit.duplicate,
+    reconciliationRequired: commit.manualReconciliation,
     event,
     studentId: textValue(student.studentId),
     orderId,
     paymentId,
     paymentStatus: "paid",
     planCode,
-    planName: selectedPlan.duration,
-    durationDays: selectedPlan.durationDays,
-    amount: selectedPlan.amount,
+    planName: plan.duration,
+    durationDays: plan.durationDays,
+    amount: plan.amount,
     currency: INR,
+    internshipStatus: "payment-completed",
     studentOperationsStatus: "pending-review",
+    studentOpsApprovalStatus: "pending",
     dashboardStatus: "locked",
+    dashboardLoginEnabled: false,
   });
 }
 
 async function handleFailedPayment(
-  payload: WebhookPayload
+  payload: WebhookPayload,
 ): Promise<NextResponse> {
   const payment = payload.payload?.payment?.entity;
   const order = payload.payload?.order?.entity;
 
-  const orderId =
-    clean(payment?.order_id) || clean(order?.id);
+  const paymentOrderId = clean(payment?.order_id, 100);
+  const eventOrderId = clean(order?.id, 100);
+  const orderId = paymentOrderId || eventOrderId;
+  const paymentId = clean(payment?.id, 100);
 
-  const paymentId = clean(payment?.id);
-
-  if (!orderId) {
-    return response(
-      {
-        success: false,
-        code: "ORDER_ID_MISSING",
-        message: "Failed payment order ID is missing.",
-      },
-      400
-    );
+  if (!/^order_[A-Za-z0-9]+$/.test(orderId)) {
+    return response({
+      success: false,
+      code: "ORDER_ID_INVALID",
+      message: "Failed payment order ID is missing or invalid.",
+    }, 400);
   }
 
-  const studentDocument = await StudentModel.findOne({
-    razorpayOrderId: orderId,
-  }).exec();
-
-  if (!studentDocument) {
-    return response(
-      {
-        success: false,
-        handled: false,
-        code: "STUDENT_ORDER_NOT_FOUND",
-        message: "The student order is not available yet. Razorpay should retry this webhook.",
-      },
-      500
-    );
+  if (
+    paymentOrderId &&
+    eventOrderId &&
+    paymentOrderId !== eventOrderId
+  ) {
+    return response({
+      success: false,
+      code: "PAYMENT_ORDER_MISMATCH",
+      message: "Failed payment does not belong to the supplied order.",
+    }, 409);
   }
 
-  const student = getStudentRecord(studentDocument);
+  if (payment && statusOf(payment.status) !== "failed") {
+    return response({
+      success: false,
+      code: "INVALID_FAILED_PAYMENT_STATUS",
+      message: "Razorpay payment entity is not marked as failed.",
+    }, 409);
+  }
 
-  if (clean(student.paymentStatus).toLowerCase() === "paid") {
+  const lookup = await findStudentForOrder(orderId);
+
+  if (!lookup) {
+    return response({
+      success: false,
+      handled: false,
+      code: "STUDENT_ORDER_NOT_FOUND",
+      message: "Student order mapping is unavailable. Webhook retry is required.",
+    }, 500);
+  }
+
+  const student = lookup.student;
+  const currentStatus = statusOf(student.paymentStatus);
+
+  if (["paid", "refunded"].includes(currentStatus)) {
     return response({
       success: true,
       handled: true,
       ignored: true,
-      paymentStatus: "paid",
+      paymentStatus: currentStatus,
+      orderId,
+      paymentId,
     });
   }
 
-  const failedStatus = clean(payment?.status).toLowerCase();
-  if (payment && failedStatus && failedStatus !== "failed") {
-    return response(
-      {
-        success: false,
-        code: "INVALID_FAILED_PAYMENT_STATUS",
-        message: "Razorpay payment entity is not marked as failed.",
-      },
-      409
-    );
+  const planCode =
+    getStudentPlan(student) || normalizePlanCode(lookup.ledger?.planCode);
+
+  if (!planCode) {
+    return response({
+      success: false,
+      code: "STUDENT_PLAN_CODE_INVALID",
+      message: "Failed payment cannot be reconciled because the selected plan is invalid.",
+    }, 409);
   }
 
-  const paymentOrderId = clean(payment?.order_id);
-  const eventOrderId = clean(order?.id);
+  const plan = PAYMENT_PLANS[planCode];
 
-  if (
-    (paymentOrderId && paymentOrderId !== orderId) ||
-    (eventOrderId && eventOrderId !== orderId) ||
-    (paymentOrderId && eventOrderId && paymentOrderId !== eventOrderId)
-  ) {
-    return response(
-      {
+  if (payment) {
+    const amount = numberValue(payment.amount);
+    const currency = clean(payment.currency).toUpperCase();
+
+    if (
+      amount !== null &&
+      amount > 0 &&
+      amount !== plan.paise
+    ) {
+      return response({
         success: false,
-        code: "PAYMENT_ORDER_MISMATCH",
-        message: "Failed payment does not belong to the stored order.",
-      },
-      409
-    );
-  }
+        code: "FAILED_PAYMENT_AMOUNT_MISMATCH",
+        message: "Failed payment amount does not match the selected plan.",
+      }, 409);
+    }
 
-  const currency = clean(
-    payment?.currency || order?.currency
-  ).toUpperCase();
-
-  const storedCurrency =
-    clean(student.paymentCurrency).toUpperCase() || INR;
-
-  if (currency && currency !== storedCurrency) {
-    return response(
-      {
+    if (currency && currency !== INR) {
+      return response({
         success: false,
-        code: "PAYMENT_CURRENCY_MISMATCH",
-        message: "Failed payment currency mismatch.",
-      },
-      409
-    );
-  }
+        code: "FAILED_PAYMENT_CURRENCY_MISMATCH",
+        message: "Failed payment currency does not match the selected plan.",
+      }, 409);
+    }
 
-  const expectedAmountPaise = paiseFromRupees(student.paymentAmount);
-  const failedAmountPaise = Math.round(asNumber(payment?.amount));
-
-  if (
-    failedAmountPaise > 0 &&
-    expectedAmountPaise > 0 &&
-    failedAmountPaise !== expectedAmountPaise
-  ) {
-    return response(
-      {
+    if (paymentId && !/^pay_[A-Za-z0-9]+$/.test(paymentId)) {
+      return response({
         success: false,
-        code: "PAYMENT_AMOUNT_MISMATCH",
-        message: "Failed payment amount does not match the stored order.",
-      },
-      409
-    );
+        code: "FAILED_PAYMENT_ID_INVALID",
+        message: "Failed payment identifier is invalid.",
+      }, 400);
+    }
   }
 
   const updated = await StudentModel.updateOne(
@@ -1027,64 +1542,62 @@ async function handleFailedPayment(
       $set: {
         paymentStatus: "failed",
         internshipStatus: "payment-pending",
+        dashboardStatus: "locked",
+        dashboardLoginEnabled: false,
       },
-    }
+    },
   ).exec();
 
   if (updated.matchedCount === 0) {
     const latest = await StudentModel.findById(student._id)
-      .select("paymentStatus")
+      .select("paymentStatus razorpayOrderId razorpayPaymentId")
       .lean()
       .exec();
 
-    if (["paid", "refunded"].includes(clean(latest?.paymentStatus).toLowerCase())) {
+    const latestStatus = statusOf(latest?.paymentStatus);
+
+    if (["paid", "refunded"].includes(latestStatus)) {
       return response({
         success: true,
         handled: true,
         ignored: true,
-        paymentStatus: clean(latest?.paymentStatus).toLowerCase(),
+        paymentStatus: latestStatus,
       });
     }
 
-    return response(
-      {
-        success: false,
-        code: "FAILED_PAYMENT_UPDATE_FAILED",
-        message: "Unable to update failed payment status.",
-      },
-      500
-    );
+    if (clean(latest?.razorpayOrderId) !== orderId) {
+      return response({
+        success: true,
+        handled: true,
+        ignored: true,
+        code: "STALE_PAYMENT_FAILURE",
+      });
+    }
+
+    return response({
+      success: false,
+      code: "FAILED_PAYMENT_UPDATE_FAILED",
+      message: "Unable to update failed payment status.",
+    }, 500);
   }
 
-  const latestAfterFailure = await StudentModel.findById(student._id)
-    .select("paymentStatus")
-    .lean()
-    .exec();
-
-  if (clean(latestAfterFailure?.paymentStatus).toLowerCase() !== "failed") {
-    return response({
-      success: true,
-      handled: true,
-      ignored: true,
-      paymentStatus: clean(latestAfterFailure?.paymentStatus).toLowerCase() || "pending",
+  if (payment && paymentId) {
+    await syncPaymentLedger({
+      student,
+      orderId,
+      payment,
+      status: "failed",
+      planCode,
+      notes: `Razorpay payment failed. ${clean(payment.error_description, 300)}`,
     });
   }
 
   await syncApplicationPayment(
-    textValue(student.applicationId),
+    textValue(student.applicationId, 120),
     "failed",
-    paymentId || undefined
+    paymentId || undefined,
+    planCode,
   );
-
-  if (paymentId) {
-    await syncPaymentLedger(
-      student,
-      orderId,
-      paymentId,
-      "failed",
-      "Razorpay payment failed."
-    );
-  }
 
   return response({
     success: true,
@@ -1093,47 +1606,69 @@ async function handleFailedPayment(
     orderId,
     paymentId,
     paymentStatus: "failed",
+    retryAllowed: true,
+    dashboardStatus: "locked",
   });
 }
 
 async function handleRefund(
   payload: WebhookPayload,
-  event: string
+  event: string,
 ): Promise<NextResponse> {
   const refund = payload.payload?.refund?.entity;
-  const paymentId = clean(refund?.payment_id);
-  const refundId = clean(refund?.id);
-  const refundStatus = clean(refund?.status).toLowerCase();
+  const paymentId = clean(refund?.payment_id, 100);
+  const refundId = clean(refund?.id, 100);
+  const refundStatus = statusOf(refund?.status);
 
-  if (!paymentId) {
-    return response(
-      {
-        success: false,
-        code: "REFUND_PAYMENT_ID_MISSING",
-        message: "Refund payment ID is missing.",
-      },
-      400
-    );
+  if (
+    !/^pay_[A-Za-z0-9]+$/.test(paymentId) ||
+    !/^rfnd_[A-Za-z0-9]+$/.test(refundId)
+  ) {
+    return response({
+      success: false,
+      code: "REFUND_IDENTIFIERS_INVALID",
+      message: "Valid refund and payment identifiers are required.",
+    }, 400);
   }
+
+  const ledger = (await Payment.findOne({ paymentId })
+    .select("orderId studentId applicationId amount currency planCode status")
+    .lean()
+    .exec()) as PaymentLedger | null;
 
   const studentDocument = await StudentModel.findOne({
     razorpayPaymentId: paymentId,
   }).exec();
 
-  if (!studentDocument) {
-    return response({
-      success: true,
-      handled: false,
-      event,
-      paymentId,
-      refundId,
-    });
+  let student: StudentRecord | null = studentDocument
+    ? getStudentRecord(studentDocument)
+    : null;
+
+  if (!student && ledger?.orderId) {
+    const lookup = await findStudentForOrder(clean(ledger.orderId, 100));
+    student = lookup?.student || null;
   }
 
-  const student = getStudentRecord(studentDocument);
-  const currentPaymentStatus = clean(student.paymentStatus).toLowerCase();
+  if (!student || !ledger) {
+    return response({
+      success: false,
+      handled: false,
+      code: "REFUND_PAYMENT_MAPPING_NOT_FOUND",
+      message: "Refund payment mapping is unavailable. Webhook retry is required.",
+    }, 500);
+  }
 
-  if (event === "refund.created" || event === "refund.failed" || refundStatus !== "processed") {
+  const originalAmountPaise = rupeesToPaise(ledger.amount);
+
+  if (originalAmountPaise < 100) {
+    return response({
+      success: false,
+      code: "INVALID_ORIGINAL_PAYMENT_AMOUNT",
+      message: "Original payment amount could not be validated.",
+    }, 409);
+  }
+
+  if (event !== "refund.processed" || refundStatus !== "processed") {
     return response({
       success: true,
       handled: true,
@@ -1141,68 +1676,76 @@ async function handleRefund(
       paymentId,
       refundId,
       refundStatus,
-      paymentStatus: currentPaymentStatus,
+      paymentStatus: statusOf(student.paymentStatus),
     });
   }
 
-  const originalAmountPaise = paiseFromRupees(student.paymentAmount);
+  const refundAmount = numberValue(refund?.amount);
 
-  if (originalAmountPaise < 100) {
-    return response(
-      {
-        success: false,
-        code: "INVALID_ORIGINAL_PAYMENT_AMOUNT",
-        message: "Original payment amount could not be validated.",
-      },
-      409
-    );
+  if (
+    refundAmount === null ||
+    !Number.isSafeInteger(refundAmount) ||
+    refundAmount <= 0
+  ) {
+    return response({
+      success: false,
+      code: "INVALID_REFUND_AMOUNT",
+      message: "Processed refund amount is invalid.",
+    }, 409);
   }
 
-  let totalProcessedRefundPaise: number;
+  let totalRefundedPaise: number;
 
   try {
-    totalProcessedRefundPaise = await fetchProcessedRefundTotal(paymentId);
+    totalRefundedPaise = await fetchProcessedRefundTotal(paymentId);
   } catch (error) {
-    console.error("[RAZORPAY WEBHOOK] Refund reconciliation lookup failed", {
+    console.error("[RAZORPAY WEBHOOK] Refund reconciliation lookup failed.", {
       paymentId,
       refundId,
-      error: error instanceof Error ? error.message : "unknown",
+      error: error instanceof Error ? error.message : "UnknownError",
     });
 
-    return response(
-      {
-        success: false,
-        code: "REFUND_RECONCILIATION_UNAVAILABLE",
-        message: "Refund status could not be reconciled. Razorpay should retry this webhook.",
-      },
-      500
-    );
+    return response({
+      success: false,
+      code: "REFUND_RECONCILIATION_UNAVAILABLE",
+      message: "Refund status could not be reconciled. Webhook retry is required.",
+    }, 500);
   }
 
   if (
-    totalProcessedRefundPaise <= 0 ||
-    totalProcessedRefundPaise > originalAmountPaise
+    totalRefundedPaise <= 0 ||
+    totalRefundedPaise > originalAmountPaise
   ) {
-    return response(
-      {
-        success: false,
-        code: "INVALID_REFUND_TOTAL",
-        message: "Processed refund total does not match the original payment.",
-      },
-      409
-    );
+    return response({
+      success: false,
+      code: "INVALID_REFUND_TOTAL",
+      message: "Processed refund total does not match the original payment.",
+    }, 409);
   }
 
-  const isFullyRefunded = totalProcessedRefundPaise >= originalAmountPaise;
-  const orderId = textValue(student.razorpayOrderId);
-  const refundNote = isFullyRefunded
-    ? `Full refund processed${refundId ? ` (${refundId})` : ""}.`
-    : `Partial refund processed; total refunded INR ${(totalProcessedRefundPaise / 100).toFixed(2)}${refundId ? ` (${refundId})` : ""}.`;
+  const fullyRefunded = totalRefundedPaise >= originalAmountPaise;
+  const orderId = clean(ledger.orderId, 100);
+  const refundNote = fullyRefunded
+    ? `Full refund processed (${refundId}).`
+    : `Partial refund processed. Total refunded INR ${(totalRefundedPaise / 100).toFixed(2)} (${refundId}).`;
 
-  if (!isFullyRefunded) {
+  if (!fullyRefunded) {
     await Payment.updateOne(
-      { orderId, paymentId },
-      { $set: { notes: refundNote } }
+      {
+        orderId,
+        paymentId,
+        status: { $in: ["success", "refunded"] },
+      },
+      {
+        $set: {
+          totalRefundedAmountInPaise: totalRefundedPaise,
+          totalRefundedAmount: totalRefundedPaise / 100,
+          refundId,
+          refundStatus,
+          refundedAt: new Date(),
+          notes: refundNote,
+        },
+      },
     ).exec();
 
     return response({
@@ -1212,10 +1755,12 @@ async function handleRefund(
       event,
       paymentId,
       refundId,
-      refundedAmount: totalProcessedRefundPaise / 100,
-      paymentStatus: currentPaymentStatus || "paid",
+      refundedAmount: totalRefundedPaise / 100,
+      paymentStatus: statusOf(student.paymentStatus) || "paid",
     });
   }
+
+  const currentPaymentStatus = statusOf(student.paymentStatus);
 
   if (currentPaymentStatus !== "refunded") {
     const updated = await StudentModel.updateOne(
@@ -1233,45 +1778,75 @@ async function handleRefund(
           dashboardStatus: "locked",
           dashboardLoginEnabled: false,
           dashboardActivatedAt: null,
+          dashboardCredentialsGenerated: false,
           studentOpsRejectionReason: "Payment fully refunded.",
         },
-      }
+      },
     ).exec();
 
     if (updated.matchedCount === 0) {
       const latest = await StudentModel.findById(student._id)
-        .select("paymentStatus")
+        .select("paymentStatus razorpayPaymentId")
         .lean()
         .exec();
 
-      if (clean(latest?.paymentStatus).toLowerCase() !== "refunded") {
-        return response(
-          {
-            success: false,
-            code: "FULL_REFUND_STUDENT_UPDATE_FAILED",
-            message: "Unable to update the student after full refund.",
-          },
-          500
-        );
+      if (
+        statusOf(latest?.paymentStatus) !== "refunded" ||
+        clean(latest?.razorpayPaymentId) !== paymentId
+      ) {
+        return response({
+          success: false,
+          code: "FULL_REFUND_STUDENT_UPDATE_FAILED",
+          message: "Unable to update the student after full refund.",
+        }, 500);
       }
     }
   }
 
   await syncApplicationPayment(
-    textValue(student.applicationId),
+    textValue(student.applicationId, 120),
     "refunded",
-    paymentId
+    paymentId,
+    getStudentPlan(student) || undefined,
   );
 
-  await Payment.updateOne(
-    { orderId, paymentId },
+  const ledgerUpdate = await Payment.updateOne(
+    {
+      orderId,
+      paymentId,
+      status: { $in: ["success", "refunded"] },
+    },
     {
       $set: {
         status: "refunded",
+        gatewayPaymentStatus: "refunded",
+        totalRefundedAmountInPaise: totalRefundedPaise,
+        totalRefundedAmount: totalRefundedPaise / 100,
+        refundId,
+        refundStatus,
+        refundedAt: new Date(),
         notes: refundNote,
       },
-    }
+    },
   ).exec();
+
+  if (ledgerUpdate.matchedCount === 0) {
+    const latestLedger = await Payment.findOne({
+      orderId,
+      paymentId,
+    })
+      .select("status")
+      .lean()
+      .exec();
+
+    if (statusOf(latestLedger?.status) !== "refunded") {
+      return response({
+        success: false,
+        code: "REFUND_LEDGER_UPDATE_FAILED",
+        message: "Refund was applied to the student but payment ledger synchronization failed.",
+      }, 500);
+    }
+  }
 
   try {
     await syncStudentOperationsRefund({
@@ -1283,20 +1858,17 @@ async function handleRefund(
       dashboardLoginEnabled: false,
     });
   } catch (error) {
-    console.error("[RAZORPAY WEBHOOK] Student Operations refund sync failed", {
+    console.error("[RAZORPAY WEBHOOK] Student Operations refund sync failed.", {
       studentId: textValue(student.studentId),
       paymentId,
-      error: error instanceof Error ? error.message : "unknown",
+      error: error instanceof Error ? error.message : "UnknownError",
     });
 
-    return response(
-      {
-        success: false,
-        code: "STUDENT_OPERATIONS_REFUND_SYNC_FAILED",
-        message: "Refund was recorded, but Student Operations sync is pending. Webhook retry is required.",
-      },
-      500
-    );
+    return response({
+      success: false,
+      code: "STUDENT_OPERATIONS_REFUND_SYNC_FAILED",
+      message: "Refund was recorded, but Student Operations synchronization requires retry.",
+    }, 500);
   }
 
   return response({
@@ -1306,27 +1878,31 @@ async function handleRefund(
     paymentId,
     refundId,
     paymentStatus: "refunded",
-    refundedAmount: totalProcessedRefundPaise / 100,
+    refundedAmount: totalRefundedPaise / 100,
     studentOperationsStatus: "suspended",
     dashboardStatus: "locked",
+    dashboardLoginEnabled: false,
   });
 }
 
 export async function POST(
-  request: NextRequest
+  request: NextRequest,
 ): Promise<NextResponse> {
   try {
-    const contentType = clean(request.headers.get("content-type"), 100).toLowerCase();
+    const contentType = clean(
+      request.headers.get("content-type"),
+      100,
+    ).toLowerCase();
 
-    if (contentType && !contentType.includes("application/json")) {
-      return response(
-        {
-          success: false,
-          code: "INVALID_WEBHOOK_CONTENT_TYPE",
-          message: "Webhook content type must be application/json.",
-        },
-        415
-      );
+    if (
+      contentType &&
+      !contentType.includes("application/json")
+    ) {
+      return response({
+        success: false,
+        code: "INVALID_WEBHOOK_CONTENT_TYPE",
+        message: "Webhook content type must be application/json.",
+      }, 415);
     }
 
     const contentLengthHeader = request.headers.get("content-length");
@@ -1338,94 +1914,70 @@ export async function POST(
         Number.isFinite(contentLength) &&
         contentLength > MAX_BODY_BYTES
       ) {
-        return response(
-          {
-            success: false,
-            code: "WEBHOOK_PAYLOAD_TOO_LARGE",
-            message: "Webhook payload is too large.",
-          },
-          413
-        );
+        return response({
+          success: false,
+          code: "WEBHOOK_PAYLOAD_TOO_LARGE",
+          message: "Webhook payload is too large.",
+        }, 413);
       }
     }
 
     const receivedSignature = clean(
       request.headers.get("x-razorpay-signature"),
-      256
+      256,
     );
 
     if (!receivedSignature) {
-      return response(
-        {
-          success: false,
-          code: "WEBHOOK_SIGNATURE_MISSING",
-          message: "Razorpay webhook signature is required.",
-        },
-        401
-      );
+      return response({
+        success: false,
+        code: "WEBHOOK_SIGNATURE_MISSING",
+        message: "Razorpay webhook signature is required.",
+      }, 401);
     }
 
-    const webhookSecret =
-      process.env.RAZORPAY_WEBHOOK_SECRET?.trim();
+    const webhookSecret = clean(
+      process.env.RAZORPAY_WEBHOOK_SECRET,
+      500,
+    );
 
     if (!webhookSecret) {
-      console.error(
-        "[RAZORPAY WEBHOOK] RAZORPAY_WEBHOOK_SECRET is not configured."
-      );
+      console.error("[RAZORPAY WEBHOOK] Webhook secret is not configured.");
 
-      return response(
-        {
-          success: false,
-          code: "WEBHOOK_NOT_CONFIGURED",
-          message: "Payment webhook is not configured.",
-        },
-        503
-      );
+      return response({
+        success: false,
+        code: "WEBHOOK_NOT_CONFIGURED",
+        message: "Payment webhook is not configured.",
+      }, 503);
     }
 
     const bodyResult = await readBoundedBody(request);
 
     if (!bodyResult.success) {
-      return response(
-        {
-          success: false,
-          code: "WEBHOOK_PAYLOAD_TOO_LARGE",
-          message: "Webhook payload is too large.",
-        },
-        413
-      );
+      return response({
+        success: false,
+        code: "WEBHOOK_PAYLOAD_TOO_LARGE",
+        message: "Webhook payload is too large.",
+      }, 413);
     }
 
     const rawBody = bodyResult.rawBody;
 
     if (!rawBody) {
-      return response(
-        {
-          success: false,
-          code: "WEBHOOK_BODY_EMPTY",
-          message: "Webhook body is empty.",
-        },
-        400
-      );
+      return response({
+        success: false,
+        code: "WEBHOOK_BODY_EMPTY",
+        message: "Webhook body is empty.",
+      }, 400);
     }
 
-    if (
-      !verifySignature(
-        rawBody,
-        receivedSignature,
-        webhookSecret
-      )
-    ) {
+    if (!verifySignature(rawBody, receivedSignature, webhookSecret)) {
       console.warn("[RAZORPAY WEBHOOK] Invalid signature rejected.");
 
-      return response(
-        {
-          success: false,
-          code: "INVALID_WEBHOOK_SIGNATURE",
-          message: "Invalid Razorpay webhook signature.",
-        },
-        401
-      );
+      return response({
+        success: false,
+        code: "INVALID_WEBHOOK_SIGNATURE",
+        message: "Invalid Razorpay webhook signature.",
+      }, 401);
     }
 
     let parsed: unknown;
@@ -1433,39 +1985,30 @@ export async function POST(
     try {
       parsed = JSON.parse(rawBody);
     } catch {
-      return response(
-        {
-          success: false,
-          code: "INVALID_WEBHOOK_JSON",
-          message: "Invalid webhook JSON.",
-        },
-        400
-      );
+      return response({
+        success: false,
+        code: "INVALID_WEBHOOK_JSON",
+        message: "Invalid webhook JSON.",
+      }, 400);
     }
 
     if (!asObject(parsed)) {
-      return response(
-        {
-          success: false,
-          code: "INVALID_WEBHOOK_PAYLOAD",
-          message: "Invalid webhook payload.",
-        },
-        400
-      );
+      return response({
+        success: false,
+        code: "INVALID_WEBHOOK_PAYLOAD",
+        message: "Invalid webhook payload.",
+      }, 400);
     }
 
     const payload = parsed as WebhookPayload;
     const event = clean(payload.event, 100).toLowerCase();
 
     if (!event) {
-      return response(
-        {
-          success: false,
-          code: "WEBHOOK_EVENT_MISSING",
-          message: "Webhook event is missing.",
-        },
-        400
-      );
+      return response({
+        success: false,
+        code: "WEBHOOK_EVENT_MISSING",
+        message: "Webhook event is missing.",
+      }, 400);
     }
 
     await connectDB();
@@ -1492,77 +2035,60 @@ export async function POST(
       event,
     });
   } catch (error) {
-    console.error("[RAZORPAY WEBHOOK] Processing failed", {
-      error:
-        error instanceof Error
-          ? error.message
-          : "Unknown error",
+    console.error("[RAZORPAY WEBHOOK] Processing failed.", {
+      name: error instanceof Error ? error.name : "UnknownError",
+      message: error instanceof Error ? error.message : "UnknownError",
     });
 
-    return response(
-      {
-        success: false,
-        code: "WEBHOOK_INTERNAL_ERROR",
-        message: "Unable to process Razorpay webhook. Retry later.",
-      },
-      500
-    );
+    return response({
+      success: false,
+      code: "WEBHOOK_INTERNAL_ERROR",
+      message: "Unable to process Razorpay webhook. Retry later.",
+    }, 500);
   }
 }
 
 export async function GET(): Promise<NextResponse> {
-  return response(
-    {
-      success: false,
-      code: "METHOD_NOT_ALLOWED",
-      message: "GET is not supported.",
-    },
-    405
-  );
+  return response({
+    success: false,
+    code: "METHOD_NOT_ALLOWED",
+    message: "GET is not supported.",
+  }, 405);
 }
 
 export async function PUT(): Promise<NextResponse> {
-  return response(
-    {
-      success: false,
-      code: "METHOD_NOT_ALLOWED",
-      message: "PUT is not supported.",
-    },
-    405
-  );
+  return response({
+    success: false,
+    code: "METHOD_NOT_ALLOWED",
+    message: "PUT is not supported.",
+  }, 405);
 }
 
 export async function PATCH(): Promise<NextResponse> {
-  return response(
-    {
-      success: false,
-      code: "METHOD_NOT_ALLOWED",
-      message: "PATCH is not supported.",
-    },
-    405
-  );
+  return response({
+    success: false,
+    code: "METHOD_NOT_ALLOWED",
+    message: "PATCH is not supported.",
+  }, 405);
 }
 
 export async function DELETE(): Promise<NextResponse> {
-  return response(
-    {
-      success: false,
-      code: "METHOD_NOT_ALLOWED",
-      message: "DELETE is not supported.",
-    },
-    405
-  );
+  return response({
+    success: false,
+    code: "METHOD_NOT_ALLOWED",
+    message: "DELETE is not supported.",
+  }, 405);
 }
 
 export async function HEAD(): Promise<NextResponse> {
-  return response(
-    {
-      success: false,
-      code: "METHOD_NOT_ALLOWED",
-      message: "HEAD is not supported.",
+  return new NextResponse(null, {
+    status: 405,
+    headers: {
+      Allow: "POST, OPTIONS",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
-    405
-  );
+  });
 }
 
 export async function OPTIONS(): Promise<NextResponse> {

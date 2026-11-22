@@ -502,6 +502,13 @@ applicationSchema.pre("validate", async function () {
     application.internshipTrack = normalizeText(application.internshipTrack);
   }
 
+  if (
+    (!application.internshipDomain || !application.internshipDomain.trim()) &&
+    application.internshipTrack
+  ) {
+    application.internshipDomain = application.internshipTrack;
+  }
+
   if (typeof application.internshipTitle === "string") {
     application.internshipTitle = normalizeText(application.internshipTitle);
   }
@@ -570,6 +577,10 @@ applicationSchema.index({ assessmentStatus: 1, createdAt: -1 });
 applicationSchema.index({ paymentStatus: 1, createdAt: -1 });
 applicationSchema.index({ studentId: 1 });
 applicationSchema.index({ internshipId: 1, createdAt: -1 });
+applicationSchema.index({ internshipDomain: 1, status: 1, createdAt: -1 });
+applicationSchema.index({ internshipDomain: 1, assessmentStatus: 1, createdAt: -1 });
+applicationSchema.index({ internshipDomain: 1, paymentStatus: 1, createdAt: -1 });
+applicationSchema.index({ internshipDomain: 1, planCode: 1, selectedDuration: 1, createdAt: -1 });
 applicationSchema.index({ planCode: 1, selectedDuration: 1, createdAt: -1 });
 applicationSchema.index({ internshipEligible: 1, createdAt: -1 });
 applicationSchema.index({ emailVerified: 1, status: 1, createdAt: -1 });

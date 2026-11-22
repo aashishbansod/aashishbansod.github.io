@@ -18,7 +18,6 @@ import {
   Loader2,
   Mail,
   Phone,
-  ShieldCheck,
   UserRound,
   X,
 } from "lucide-react";
@@ -29,72 +28,16 @@ import {
   useState,
 } from "react";
 
-/* ============================================================================
-   CYBERNET CAREERS
-   APPLICATION PAGE
-
-   FLOW
-
-   Application
-        ↓
-   Email OTP Verification
-        ↓
-   Admin Review
-        ↓
-   Admin Approval
-        ↓
-   Student ID + Password
-        ↓
-   Selected Domain Assessment
-        ↓
-   Pass
-        ↓
-   Internship Plan
-        ↓
-   Razorpay Payment
-        ↓
-   Payment Verification
-        ↓
-   Internship Dashboard
-
-   IMPORTANT
-   ----------------------------------------------------------------------------
-   This page does NOT select an internship plan.
-   This page does NOT collect payment.
-   This page only submits the internship application and verifies email.
-============================================================================ */
-
-/* ============================================================================
-   API
-============================================================================ */
-
 const APPLY_API = "/api/apply";
 const VERIFY_API = "/api/apply/verify";
 const INTERNSHIPS_API = "/api/internships";
-
-/* ============================================================================
-   CONSTANTS
-============================================================================ */
 
 const OTP_DEFAULT_SECONDS = 600;
 const OTP_COOLDOWN_SECONDS = 60;
 
 const CURRENT_YEAR = new Date().getFullYear();
 
-const APPROVED_DOMAINS = [
-  "Java Full Stack Development",
-  "Python Full Stack Development",
-  "Frontend Development",
-  "Backend Development",
-  "Web Development",
-  "MERN Stack Development",
-] as const;
-
-/* ============================================================================
-   TYPES
-============================================================================ */
-
-type Domain = (typeof APPROVED_DOMAINS)[number];
+type Domain = string;
 
 type ApplicantForm = {
   fullName: string;
@@ -146,10 +89,6 @@ type InternshipAvailability = {
   available: boolean;
 };
 
-/* ============================================================================
-   INITIAL FORM
-============================================================================ */
-
 const INITIAL_FORM: ApplicantForm = {
   fullName: "",
   email: "",
@@ -161,10 +100,6 @@ const INITIAL_FORM: ApplicantForm = {
   internshipTrack: "",
   skills: [],
 };
-
-/* ============================================================================
-   EDUCATION
-============================================================================ */
 
 const COURSE_OPTIONS = [
   "B.E.",
@@ -199,10 +134,6 @@ const GRADUATION_YEARS = Array.from(
   (_, index) => String(2020 + index),
 );
 
-/* ============================================================================
-   HELPERS
-============================================================================ */
-
 function normalizeText(
   value: string,
 ): string {
@@ -226,8 +157,6 @@ function normalizePhone(
   const hasPlus = trimmed.startsWith("+");
   const digits = trimmed.replace(/\D/g, "");
 
-  // Accept common Indian input styles and normalize them to E.164:
-  // 9876543210, 09876543210, 919876543210, +91 9876543210.
   if (digits.length === 10) {
     return `+91${digits}`;
   }
@@ -240,12 +169,10 @@ function normalizePhone(
     return `+${digits}`;
   }
 
-  // Preserve explicitly supplied international country codes.
   if (hasPlus) {
     return `+${digits}`.slice(0, 16);
   }
 
-  // Do not guess a country code for other digit lengths.
   return digits.slice(0, 15);
 }
 
@@ -330,71 +257,83 @@ function getRetrySeconds(
   return 0;
 }
 
-function isApprovedDomain(
-  value: string,
-): value is Domain {
-  return (
-    APPROVED_DOMAINS as readonly string[]
-  ).includes(value);
+function isValidDomain(value: string): boolean {
+  return value.trim().length >= 2 && value.trim().length <= 120;
 }
 
-function getDomainFromItem(
-  item: unknown,
-): string {
-  if (
-    typeof item !== "object" ||
-    item === null
-  ) {
+function isPubliclyAvailable(item: Record<string, unknown>): boolean {
+  if (item.isActive === false || item.active === false || item.isAvailable === false || item.available === false || item.isPublished === false) {
+    return false;
+  }
+
+  const status = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+  if (status && !["active", "published", "available", "open", "live"].includes(status)) {
+    return false;
+  }
+
+  return true;
+}
+
+function cleanDomainLabel(value: string): string {
+  return normalizeText(value)
+    .replace(/\s*[-|:]?\s*(internship|intern|training program)\s*$/i, "")
+    .replace(/\s*[-|:]?\s*(1|3|6)\s*months?\s*$/i, "")
+    .replace(/\s*\((1|3|6)\s*months?\)\s*$/i, "")
+    .trim();
+}
+
+function getDomainFromItem(item: unknown): string {
+  if (typeof item !== "object" || item === null || Array.isArray(item)) {
     return "";
   }
 
-  const record =
-    item as Record<
-      string,
-      unknown
-    >;
-
+  const record = item as Record<string, unknown>;
   const values = [
     record.domain,
+    record.internshipDomain,
     record.assessmentDomain,
     record.internshipTrack,
+    record.internshipTitle,
+    record.internshipName,
+    record.technologyDomain,
+    record.track,
+    record.technology,
+    record.category,
     record.title,
     record.name,
+    record.role,
   ];
 
   for (const value of values) {
-    if (
-      typeof value === "string" &&
-      value.trim()
-    ) {
-      return normalizeText(value);
+    if (typeof value === "string" && value.trim()) {
+      const label = cleanDomainLabel(value);
+      if (isValidDomain(label)) return label;
     }
   }
 
   return "";
 }
 
-function getItemsFromResponse(
-  data: ApiResponse | null,
-): unknown[] {
-  if (
-    Array.isArray(data?.internships)
-  ) {
-    return data.internships;
+function collectInternshipItems(value: unknown, depth = 0): unknown[] {
+  if (depth > 5 || value === null || value === undefined) return [];
+  if (Array.isArray(value)) return value.flatMap((item) => collectInternshipItems(item, depth + 1));
+  if (typeof value !== "object") return [];
+
+  const record = value as Record<string, unknown>;
+  for (const key of ["internships", "items", "results", "records"]) {
+    if (Array.isArray(record[key])) return record[key] as unknown[];
   }
 
-  if (
-    Array.isArray(data?.data)
-  ) {
-    return data.data;
-  }
-
+  if (Array.isArray(record.data)) return record.data;
+  if (record.data && typeof record.data === "object") return collectInternshipItems(record.data, depth + 1);
+  if (record.result && typeof record.result === "object") return collectInternshipItems(record.result, depth + 1);
+  if (record.payload && typeof record.payload === "object") return collectInternshipItems(record.payload, depth + 1);
   return [];
 }
 
-/* ============================================================================
-   COMPONENT
-============================================================================ */
+function getItemsFromResponse(data: ApiResponse | null): unknown[] {
+  return collectInternshipItems(data);
+}
 
 export default function ApplyPage() {
   const [form, setForm] =
@@ -502,9 +441,7 @@ export default function ApplyPage() {
     setSkillSearch,
   ] = useState("");
 
-  /* ========================================================================
-     LOAD AVAILABLE INTERNSHIPS
-  ======================================================================== */
+  
 
   useEffect(() => {
     let active = true;
@@ -552,53 +489,33 @@ export default function ApplyPage() {
             data,
           );
 
-        const activeDomains =
-          new Set<Domain>();
+        const domainLabels = new Map<string, string>();
 
-        for (
-          const item of items
-        ) {
-          const domain =
-            getDomainFromItem(
-              item,
-            );
+        for (const item of items) {
+          if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+          const record = item as Record<string, unknown>;
+          if (!isPubliclyAvailable(record)) continue;
 
-          if (
-            isApprovedDomain(
-              domain,
-            )
-          ) {
-            activeDomains.add(
-              domain,
-            );
-          }
+          const domain = getDomainFromItem(item);
+          if (!domain) continue;
+
+          const key = domain.toLocaleLowerCase("en-IN");
+          if (!domainLabels.has(key)) domainLabels.set(key, domain);
         }
 
-        if (!active) {
-          return;
-        }
+        if (!active) return;
 
         setAvailability(
-          APPROVED_DOMAINS.map(
-            (domain) => ({
-              domain,
-              available:
-                activeDomains.has(
-                  domain,
-                ),
-            }),
-          ),
+          Array.from(domainLabels.values())
+            .sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }))
+            .map((domain) => ({ domain, available: true })),
         );
       } catch (error) {
         if (!active) {
           return;
         }
 
-        /*
-         * Do not silently show fake availability.
-         * If the internship API cannot be checked, the applicant cannot
-         * safely submit a new application.
-         */
+        
         setAvailability([]);
         setInternshipError(
           error instanceof Error
@@ -621,9 +538,7 @@ export default function ApplyPage() {
     };
   }, []);
 
-  /* ========================================================================
-     AVAILABLE DOMAINS
-  ======================================================================== */
+  
 
   const availableDomains =
     useMemo(() => {
@@ -633,9 +548,7 @@ export default function ApplyPage() {
       );
     }, [availability]);
 
-  /* ========================================================================
-     SELECTED DOMAIN AVAILABILITY
-  ======================================================================== */
+  
 
   const selectedDomainAvailable =
     useMemo(() => {
@@ -656,9 +569,7 @@ export default function ApplyPage() {
       form.internshipTrack,
     ]);
 
-  /* ========================================================================
-     OTP TIMER
-  ======================================================================== */
+  
 
   useEffect(() => {
     if (!otpMode) {
@@ -691,9 +602,7 @@ export default function ApplyPage() {
     };
   }, [otpMode]);
 
-  /* ========================================================================
-     CHANGE HANDLER
-  ======================================================================== */
+  
 
   const handleChange = (
     event: ChangeEvent<
@@ -750,9 +659,7 @@ export default function ApplyPage() {
     );
   };
 
-  /* ========================================================================
-     ADD CUSTOM SKILL
-  ======================================================================== */
+  
 
   const addSkill = (rawSkill: string = skillSearch) => {
     const skill = normalizeText(rawSkill).replace(/[,;]+$/, "").trim();
@@ -798,9 +705,7 @@ export default function ApplyPage() {
     }));
   };
 
-  /* ========================================================================
-     REMOVE SKILL
-  ======================================================================== */
+  
 
   const removeSkill = (
     skill: string,
@@ -817,9 +722,7 @@ export default function ApplyPage() {
     );
   };
 
-  /* ========================================================================
-     VALIDATION
-  ======================================================================== */
+  
 
   const validateForm =
     (): ErrorMap => {
@@ -907,9 +810,8 @@ export default function ApplyPage() {
       }
 
       if (
-        !isApprovedDomain(
-          form.internshipTrack,
-        )
+        !isValidDomain(form.internshipTrack) ||
+        !availableDomains.some((item) => item.domain === form.internshipTrack)
       ) {
         next.internshipTrack =
           "Select a valid internship domain.";
@@ -948,9 +850,7 @@ export default function ApplyPage() {
       return next;
     };
 
-  /* ========================================================================
-     PAYLOAD
-  ======================================================================== */
+  
 
   const buildPayload =
     () => ({
@@ -999,9 +899,7 @@ export default function ApplyPage() {
         declarationAccepted,
     });
 
-  /* ========================================================================
-     SUBMIT APPLICATION
-  ======================================================================== */
+  
 
   const handleSubmit = async (
     event: FormEvent<HTMLFormElement>,
@@ -1178,9 +1076,7 @@ export default function ApplyPage() {
     }
   };
 
-  /* ========================================================================
-     VERIFY OTP
-  ======================================================================== */
+  
 
   const verifyOtp =
     async () => {
@@ -1304,9 +1200,7 @@ export default function ApplyPage() {
       }
     };
 
-  /* ========================================================================
-     RESEND OTP
-  ======================================================================== */
+  
 
   const resendOtp =
     async () => {
@@ -1419,9 +1313,7 @@ export default function ApplyPage() {
       }
     };
 
-  /* ========================================================================
-     RESET
-  ======================================================================== */
+  
 
   const resetApplication =
     () => {
@@ -1456,9 +1348,7 @@ export default function ApplyPage() {
       );
     };
 
-  /* ========================================================================
-     OTP SCREEN
-  ======================================================================== */
+  
 
   if (otpMode) {
     return (
@@ -1635,9 +1525,7 @@ export default function ApplyPage() {
     );
   }
 
-  /* ========================================================================
-     SUCCESS SCREEN
-  ======================================================================== */
+  
 
   if (submitted) {
     return (
@@ -1742,17 +1630,13 @@ export default function ApplyPage() {
     );
   }
 
-  /* ========================================================================
-     MAIN APPLICATION PAGE
-  ======================================================================== */
+  
 
   return (
     <main className="min-h-[100dvh] overflow-x-clip bg-slate-50 text-slate-950">
       <Header />
 
-      {/* ====================================================================
-          HERO
-      ===================================================================== */}
+      
 
       <section className="border-b border-slate-200 bg-white">
         <div className="mx-auto w-full max-w-5xl px-4 py-8 text-center sm:px-6 sm:py-12 lg:px-8 lg:py-14">
@@ -1805,16 +1689,12 @@ export default function ApplyPage() {
         </div>
       </section>
 
-      {/* ====================================================================
-          CONTENT
-      ===================================================================== */}
+      
 
       <section className="px-3 py-5 sm:px-6 sm:py-10 lg:px-8">
         <div className="mx-auto w-full max-w-5xl">
           <div className="rounded-3xl border border-slate-200 bg-white p-3 shadow-[0_25px_80px_-45px_rgba(15,23,42,0.35)] sm:rounded-[2rem] sm:p-6 md:p-7 lg:p-9">
-            {/* ================================================================
-                AVAILABILITY
-            ================================================================= */}
+            
 
             <div className="mb-5 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:mb-6 sm:rounded-3xl sm:p-6">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -1883,9 +1763,7 @@ export default function ApplyPage() {
                 )}
             </div>
 
-            {/* ================================================================
-                FORM
-            ================================================================= */}
+            
 
             <form
               onSubmit={
@@ -1894,9 +1772,7 @@ export default function ApplyPage() {
               noValidate
               className="space-y-4 sm:space-y-6"
             >
-              {/* ==========================================================
-                  PERSONAL
-              =========================================================== */}
+              
 
               <FormSection
                 number="01"
@@ -1973,9 +1849,7 @@ export default function ApplyPage() {
                 </div>
               </FormSection>
 
-              {/* ==========================================================
-                  EDUCATION
-              =========================================================== */}
+              
 
               <FormSection
                 number="02"
@@ -2061,9 +1935,7 @@ export default function ApplyPage() {
                 </div>
               </FormSection>
 
-              {/* ==========================================================
-                  DOMAIN
-              =========================================================== */}
+              
 
               <FormSection
                 number="03"
@@ -2269,9 +2141,7 @@ export default function ApplyPage() {
 
               
 
-              {/* ==========================================================
-                  CONSENT
-              =========================================================== */}
+              
 
               <section className="rounded-3xl border border-slate-200 bg-slate-50 p-4 sm:p-6">
                 <div className="mb-5">
@@ -2355,9 +2225,7 @@ export default function ApplyPage() {
                 )}
               </section>
 
-              {/* ==========================================================
-                  SUBMIT
-              =========================================================== */}
+              
 
               <button
                 type="submit"
@@ -2399,7 +2267,7 @@ export default function ApplyPage() {
             </form>
           </div>
 
-          {/* Bottom navigation */}
+          
           <div className="mt-6 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs font-bold text-slate-500">
             <Link
               href="/internships"
@@ -2433,9 +2301,7 @@ export default function ApplyPage() {
         </div>
       </section>
 
-      {/* ====================================================================
-          FOOTER
-      ===================================================================== */}
+      
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="mx-auto flex max-w-6xl flex-col items-center gap-3 px-4 py-7 text-center">
@@ -2470,10 +2336,6 @@ export default function ApplyPage() {
     </main>
   );
 }
-
-/* ============================================================================
-   HEADER
-============================================================================ */
 
 function Header() {
   return (
@@ -2510,10 +2372,6 @@ function Header() {
     </header>
   );
 }
-
-/* ============================================================================
-   FORM SECTION
-============================================================================ */
 
 function FormSection({
   number,
@@ -2558,10 +2416,6 @@ function FormSection({
     </section>
   );
 }
-
-/* ============================================================================
-   TEXT FIELD
-============================================================================ */
 
 function TextField({
   label,
@@ -2654,10 +2508,6 @@ function TextField({
   );
 }
 
-/* ============================================================================
-   SELECT FIELD
-============================================================================ */
-
 function SelectField({
   label,
   name,
@@ -2734,10 +2584,6 @@ function SelectField({
     </label>
   );
 }
-
-/* ============================================================================
-   CONSENT
-============================================================================ */
 
 function Consent({
   checked,

@@ -141,6 +141,26 @@ function isMainConnected(): boolean {
   );
 }
 
+let mainListenersAttached = false;
+
+function attachMainConnectionListeners(): void {
+  if (mainListenersAttached) return;
+
+  mainListenersAttached = true;
+
+  mongoose.connection.on("error", (error: unknown) => {
+    logConnectionFailure("Main runtime", error);
+  });
+
+  mongoose.connection.on("disconnected", () => {
+    console.error("[MongoDB:Main] Connection disconnected.");
+  });
+
+  mongoose.connection.on("reconnected", () => {
+    console.info("[MongoDB:Main] Connection restored.");
+  });
+}
+
 function getMongoErrorDetails(
   error: unknown,
 ): MongoErrorDetails {
@@ -248,6 +268,8 @@ function isRetryableConnectionError(
     code === "enotfound" ||
     code === "etimedout" ||
     code === "eai_again" ||
+    code === "cert_has_expired" ||
+    code === "err_tls_cert_altname_invalid" ||
     message.includes("server selection") ||
     message.includes("timed out") ||
     message.includes("connection closed") ||
@@ -396,6 +418,8 @@ async function connectMainWithRetry(): Promise<typeof mongoose> {
 }
 
 export async function connectDB(): Promise<typeof mongoose> {
+  attachMainConnectionListeners();
+
   if (isMainConnected()) {
     mainCache.conn = mongoose;
     return mongoose;

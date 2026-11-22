@@ -7,6 +7,7 @@ import Internship, {
   INTERNSHIP_MODES,
   INTERNSHIP_PLAN_CODES,
 } from "@/models/Internship";
+import Application from "@/models/Application";
 import {
   ADMIN_AUTH_COOKIE_NAME,
   verifyAuthToken,
@@ -655,7 +656,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           ? { title: 1, _id: 1 }
           : { createdAt: -1, _id: -1 };
 
-    const [total, statusRows, domainRows, totalsRows] = await Promise.all([
+    const [total, statusRows, domainRows, applicationStatusRows] = await Promise.all([
       Internship.countDocuments(filter).exec(),
       Internship.aggregate([
         { $group: { _id: "$status", count: { $sum: 1 } } },
@@ -665,13 +666,20 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         { $sort: { count: -1, _id: 1 } },
         { $limit: 50 },
       ]).exec(),
-      Internship.aggregate([
+      Application.aggregate([
         {
           $group: {
-            _id: null,
-            totalApplications: { $sum: { $ifNull: ["$applications", 0] } },
-            totalApplicants: { $sum: { $ifNull: ["$applicants", 0] } },
-            totalEnrolled: { $sum: { $ifNull: ["$enrolledStudents", 0] } },
+            _id: { $toLower: { $ifNull: ["$status", "pending"] } },
+            count: { $sum: 1 },
+            enrolled: {
+              $sum: {
+                $cond: [
+                  { $eq: [{ $toLower: { $ifNull: ["$paymentStatus", ""] } }, "paid"] },
+                  1,
+                  0,
+                ],
+              },
+            },
           },
         },
       ]).exec(),
@@ -687,8 +695,232 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       .lean()
       .exec();
 
+    const applicationMatchBranches: RecordValue[] = [];
+    for (const document of documents) {
+      const documentId = String(document._id);
+      const domainValue = text(document.domain);
+      const planCodeValue = text(document.planCode).toUpperCase();
+      const durationValue = text(document.duration) as Duration;
+      const canonicalPlan = (INTERNSHIP_PLAN_CODES as readonly string[]).includes(planCodeValue)
+        ? planCodeValue
+        : PLAN_BY_DURATION[durationValue];
+
+      applicationMatchBranches.push({ internshipId: new mongoose.Types.ObjectId(documentId) });
+
+      if (domainValue && canonicalPlan) {
+        const domainRegex = { $regex: `^${escapeRegex(domainValue)}$`, $options: "i" };
+        applicationMatchBranches.push({
+          $and: [
+            { internshipId: { $in: [null, ""] } },
+            {
+              $or: [
+                { internshipDomain: domainRegex },
+                { internshipTrack: domainRegex },
+              ],
+            },
+            {
+              $or: [
+                { planCode: canonicalPlan },
+                {
+                  $and: [
+                    { planCode: { $in: [null, ""] } },
+                    { selectedDuration: PLAN_CONFIG[canonicalPlan as PlanCode].duration },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+      }
+    }
+
+    const applicationRows = applicationMatchBranches.length
+      ? await Application.aggregate([
+          { $match: { $or: applicationMatchBranches } },
+          {
+            $addFields: {
+              __internshipCountKey: {
+                $cond: [
+                  {
+                    $and: [
+                      { $ne: [{ $ifNull: ["$internshipId", null] }, null] },
+                      { $ne: ["$internshipId", ""] },
+                    ],
+                  },
+                  { $toString: "$internshipId" },
+                  {
+                    $concat: [
+                      {
+                        $toLower: {
+                          $trim: {
+                            input: {
+                              $ifNull: ["$internshipDomain", "$internshipTrack"],
+                            },
+                          },
+                        },
+                      },
+                      "|",
+                      {
+                        $cond: [
+                          { $in: [{ $ifNull: ["$planCode", ""] }, ["", null]] },
+                          {
+                            $switch: {
+                              branches: [
+                                {
+                                  case: {
+                                    $eq: [
+                                      { $toLower: { $ifNull: ["$selectedDuration", ""] } },
+                                      "1 month",
+                                    ],
+                                  },
+                                  then: "ONE_MONTH",
+                                },
+                                {
+                                  case: {
+                                    $eq: [
+                                      { $toLower: { $ifNull: ["$selectedDuration", ""] } },
+                                      "3 months",
+                                    ],
+                                  },
+                                  then: "THREE_MONTHS",
+                                },
+                                {
+                                  case: {
+                                    $eq: [
+                                      { $toLower: { $ifNull: ["$selectedDuration", ""] } },
+                                      "6 months",
+                                    ],
+                                  },
+                                  then: "SIX_MONTHS",
+                                },
+                              ],
+                              default: "",
+                            },
+                          },
+                          { $toUpper: "$planCode" },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+          {
+            $group: {
+              _id: "$__internshipCountKey",
+              applications: { $sum: 1 },
+              pending: {
+                $sum: {
+                  $cond: [
+                    { $eq: [{ $toLower: { $ifNull: ["$status", "pending"] } }, "pending"] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              underReview: {
+                $sum: {
+                  $cond: [
+                    { $in: [{ $toLower: { $ifNull: ["$status", ""] } }, ["under_review", "under review"]] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              approved: {
+                $sum: {
+                  $cond: [
+                    { $eq: [{ $toLower: { $ifNull: ["$status", ""] } }, "approved"] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              rejected: {
+                $sum: {
+                  $cond: [
+                    { $eq: [{ $toLower: { $ifNull: ["$status", ""] } }, "rejected"] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              enrolled: {
+                $sum: {
+                  $cond: [
+                    { $eq: [{ $toLower: { $ifNull: ["$paymentStatus", ""] } }, "paid"] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              applicantEmails: { $addToSet: { $toLower: { $ifNull: ["$email", ""] } } },
+            },
+          },
+          {
+            $project: {
+              applications: 1,
+              pending: 1,
+              underReview: 1,
+              approved: 1,
+              rejected: 1,
+              enrolled: 1,
+              applicants: {
+                $size: {
+                  $filter: {
+                    input: "$applicantEmails",
+                    as: "email",
+                    cond: { $ne: ["$$email", ""] },
+                  },
+                },
+              },
+            },
+          },
+        ]).exec()
+      : [];
+
+    const applicationCounts = new Map<string, RecordValue>();
+    for (const row of applicationRows as Array<RecordValue>) {
+      applicationCounts.set(text(row._id), row);
+    }
+
     const internships = documents
-      .map(serialize)
+      .map((document) => {
+        const item = serialize(document);
+        if (!item) return null;
+        const documentId = String(document._id);
+        const domainKey = text(document.domain).toLowerCase();
+        const rawPlan = text(document.planCode).toUpperCase();
+        const durationKey = text(document.duration) as Duration;
+        const planKey = (INTERNSHIP_PLAN_CODES as readonly string[]).includes(rawPlan)
+          ? rawPlan
+          : PLAN_BY_DURATION[durationKey];
+        const counts =
+          applicationCounts.get(documentId) ??
+          applicationCounts.get(`${domainKey}|${planKey}`) ??
+          {};
+        item.applications = numberValue(counts.applications);
+        item.applicants = numberValue(counts.applicants);
+        item.pendingApplications = numberValue(counts.pending);
+        item.underReviewApplications = numberValue(counts.underReview);
+        item.approvedApplications = numberValue(counts.approved);
+        item.rejectedApplications = numberValue(counts.rejected);
+        item.enrolledStudents = Math.max(
+          numberValue(document.enrolledStudents),
+          numberValue(counts.enrolled),
+        );
+        item.activity = {
+          applications: item.applications,
+          applicants: item.applicants,
+          pending: item.pendingApplications,
+          underReview: item.underReviewApplications,
+          approved: item.approvedApplications,
+          rejected: item.rejectedApplications,
+          enrolled: item.enrolledStudents,
+        };
+        return item;
+      })
       .filter((item): item is RecordValue => item !== null);
 
     const statusCounts: Record<InternshipStatus, number> = {
@@ -705,7 +937,22 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       }
     }
 
-    const totals = (totalsRows as Array<RecordValue>)[0] ?? {};
+    const applicationTotals = (applicationStatusRows as Array<RecordValue>).reduce(
+      (totals: RecordValue, row: RecordValue) => {
+        const status = text(row._id).toLowerCase();
+        const count = numberValue(row.count);
+        totals.total = numberValue(totals.total) + count;
+        if (status === "pending") totals.pending = numberValue(totals.pending) + count;
+        if (status === "under_review" || status === "under review") {
+          totals.underReview = numberValue(totals.underReview) + count;
+        }
+        if (status === "approved") totals.approved = numberValue(totals.approved) + count;
+        if (status === "rejected") totals.rejected = numberValue(totals.rejected) + count;
+        totals.enrolled = numberValue(totals.enrolled) + numberValue(row.enrolled);
+        return totals;
+      },
+      { total: 0, pending: 0, underReview: 0, approved: 0, rejected: 0, enrolled: 0 },
+    );
     const domains = (
       domainRows as Array<{ _id?: unknown; count?: unknown }>
     )
@@ -730,9 +977,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       inactive: statusCounts.inactive,
       draft: statusCounts.draft,
       closed: statusCounts.closed,
-      applications: numberValue(totals.totalApplications),
-      applicants: numberValue(totals.totalApplicants),
-      enrolled: numberValue(totals.totalEnrolled),
+      applications: numberValue(applicationTotals.total),
+      applicants: numberValue(applicationTotals.total),
+      pendingApplications: numberValue(applicationTotals.pending),
+      underReviewApplications: numberValue(applicationTotals.underReview),
+      approvedApplications: numberValue(applicationTotals.approved),
+      rejectedApplications: numberValue(applicationTotals.rejected),
+      enrolled: numberValue(applicationTotals.enrolled),
     };
 
     return success("Internships fetched successfully.", {
@@ -1153,7 +1404,53 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
       return failure("Internship not found.", "INTERNSHIP_NOT_FOUND", 404);
     }
 
+    const activityRows = await Application.aggregate([
+      {
+        $match: {
+          $or: [
+            { internshipId: internship._id },
+            {
+              internshipId: { $in: [null, ""] },
+              $and: [
+                {
+                  $or: [
+                    {
+                      internshipDomain: {
+                        $regex: `^${escapeRegex(text(internship.domain))}$`,
+                        $options: "i",
+                      },
+                    },
+                    {
+                      internshipTrack: {
+                        $regex: `^${escapeRegex(text(internship.domain))}$`,
+                        $options: "i",
+                      },
+                    },
+                  ],
+                },
+                {
+                  $or: [
+                    { planCode: text(internship.planCode).toUpperCase() },
+                    {
+                      $and: [
+                        { planCode: { $in: [null, ""] } },
+                        { selectedDuration: text(internship.duration) },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      { $count: "total" },
+    ]).exec();
+
+    const applicationActivity = Number(activityRows[0]?.total ?? 0);
+
     const hasActivity =
+      applicationActivity > 0 ||
       numberValue(internship.applications) > 0 ||
       numberValue(internship.applicants) > 0 ||
       numberValue(internship.enrolledStudents) > 0;

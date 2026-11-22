@@ -8,16 +8,18 @@ import {
   type LoginResult,
 } from "@/services/auth.service";
 import {
-  AUTH_COOKIE_NAME,
-  AUTH_COOKIE_OPTIONS,
   ADMIN_AUTH_COOKIE_NAME,
   ADMIN_AUTH_COOKIE_OPTIONS,
+  AUTH_COOKIE_NAME,
+  AUTH_COOKIE_OPTIONS,
   STUDENT_ADMIN_AUTH_COOKIE_NAME,
   STUDENT_ADMIN_AUTH_COOKIE_OPTIONS,
   STUDENT_AUTH_COOKIE_NAME,
   STUDENT_AUTH_COOKIE_OPTIONS,
   STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
   STUDENT_DASHBOARD_AUTH_COOKIE_OPTIONS,
+  verifyAccessToken,
+  type AuthSessionType,
 } from "@/lib/auth";
 
 export const runtime = "nodejs";
@@ -36,6 +38,7 @@ const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 } as const;
 
 const LOGIN_MODES = [
@@ -49,7 +52,6 @@ const LOGIN_MODES = [
 type LoginMode = (typeof LOGIN_MODES)[number];
 type Portal = Exclude<LoginMode, "auto">;
 type JsonRecord = Record<string, unknown>;
-
 type CookieOptions =
   | typeof AUTH_COOKIE_OPTIONS
   | typeof ADMIN_AUTH_COOKIE_OPTIONS
@@ -79,22 +81,47 @@ function jsonResponse(
   });
 }
 
-function logLoginApiFailure(requestId: string, error: unknown): void {
+function getErrorDetails(error: unknown): {
+  name: string;
+  code?: string;
+  message: string;
+} {
   const details =
     error !== null && typeof error === "object"
-      ? (error as { name?: unknown; code?: unknown })
+      ? (error as { name?: unknown; code?: unknown; message?: unknown })
       : {};
-  const errorName =
-    typeof details.name === "string" ? details.name.slice(0, 80) : "UnknownError";
-  const errorCode =
-    typeof details.code === "string" || typeof details.code === "number"
-      ? String(details.code).slice(0, 40)
-      : undefined;
+
+  return {
+    name: typeof details.name === "string" ? details.name.slice(0, 80) : "UnknownError",
+    ...(typeof details.code === "string" || typeof details.code === "number"
+      ? { code: String(details.code).slice(0, 40) }
+      : {}),
+    message: typeof details.message === "string" ? details.message.slice(0, 500) : "",
+  };
+}
+
+function isDatabaseConnectionError(error: unknown): boolean {
+  const details = getErrorDetails(error);
+  const text = `${details.name} ${details.code ?? ""} ${details.message}`.toLowerCase();
+
+  return (
+    details.name === "MongooseServerSelectionError" ||
+    details.name === "MongoServerSelectionError" ||
+    details.name === "MongoNetworkError" ||
+    details.name === "MongoNetworkTimeoutError" ||
+    text.includes("server selection") ||
+    text.includes("connection timed out") ||
+    text.includes("failed to connect to")
+  );
+}
+
+function logLoginApiFailure(requestId: string, error: unknown): void {
+  const details = getErrorDetails(error);
 
   console.error("[CyberNet Careers] Login API failed.", {
     requestId,
-    errorName,
-    ...(errorCode ? { errorCode } : {}),
+    errorName: details.name,
+    ...(details.code ? { errorCode: details.code } : {}),
   });
 }
 
@@ -110,52 +137,76 @@ function getLoginMode(value: unknown): LoginMode | null {
 }
 
 function normalize(value: unknown): string {
-  return String(value ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-");
+  return typeof value === "string"
+    ? value.trim().toLowerCase().replace(/[\s_]+/g, "-")
+    : "";
 }
 
-function detectPortal(user: AuthUser): Portal | null {
-  const record = user as unknown as JsonRecord;
-  const userType = normalize(record.userType ?? record.type);
-  const role = normalize(record.role);
-  const adminRole = normalize(record.adminRole);
-  const authenticationMode = normalize(record.authenticationMode);
-
-  if (authenticationMode === "student-dashboard") {
-    return "student-dashboard";
+function getPortalFromSessionType(
+  sessionType: AuthSessionType,
+): Portal | null {
+  switch (sessionType) {
+    case "admin":
+      return "admin";
+    case "student-admin":
+      return "student-admin";
+    case "student":
+      return "student";
+    case "student-dashboard":
+      return "student-dashboard";
+    case "legacy":
+    default:
+      return null;
   }
+}
 
-  if (authenticationMode === "student-admin") {
-    return "student-admin";
-  }
-
-  if (authenticationMode === "student") {
-    return "student";
-  }
-
-  if (authenticationMode === "admin") {
-    return "admin";
-  }
+function detectPortal(user: AuthUser, token: string): Portal | null {
+  const payload = verifyAccessToken(token);
 
   if (
-    ["student-admin", "student-operations-admin", "studentadmin"].includes(role) ||
-    ["student-admin", "student-operations-admin", "studentadmin"].includes(adminRole)
+    !payload ||
+    payload.sub !== user.id ||
+    payload.identifier !== user.identifier
   ) {
-    return "student-admin";
+    return null;
   }
 
-  if (userType === "admin" || ["admin", "super-admin"].includes(role) || Boolean(adminRole)) {
-    return "admin";
+  const portal = getPortalFromSessionType(payload.sessionType);
+  if (!portal) return null;
+
+  const record = user as unknown as JsonRecord;
+  const userType = normalize(record.userType ?? record.type);
+  const authenticationMode = normalize(record.authenticationMode);
+  const userRole = normalize(record.role);
+
+  if (portal === "admin") {
+    if (
+      payload.role !== "admin" ||
+      payload.adminRole === "Student Operations Admin" ||
+      userType !== "admin" ||
+      !payload.adminRole ||
+      userRole !== normalize(payload.adminRole)
+    ) {
+      return null;
+    }
+  } else if (portal === "student-admin") {
+    if (
+      payload.role !== "admin" ||
+      payload.adminRole !== "Student Operations Admin" ||
+      userType !== "admin" ||
+      userRole !== "student-operations-admin"
+    ) {
+      return null;
+    }
+  } else if (payload.role !== "student" || userType !== "student") {
+    return null;
   }
 
-  if (userType === "student" || role === "student") {
-    return "student";
-  }
+  if (authenticationMode !== portal) return null;
 
-  return null;
+  return portal;
 }
+
 function isModeAllowed(portal: Portal, mode: LoginMode): boolean {
   return mode === "auto" || portal === mode;
 }
@@ -219,16 +270,25 @@ function serializePublicUser(user: AuthUser): JsonRecord {
     "resultStatus",
     "internshipStatus",
     "internshipPlan",
+    "internshipPlanCode",
+    "internshipPlanDurationDays",
+    "internshipDurationDays",
     "internshipTrack",
     "paymentStatus",
     "paymentAmount",
     "paymentCurrency",
+    "paymentCompletedAt",
     "adminApprovalStatus",
     "studentOpsApprovalStatus",
     "studentOpsStatus",
     "dashboardStatus",
     "dashboardLoginEnabled",
     "dashboardCredentialsGenerated",
+    "credentialsGenerated",
+    "credentialsExpiresAt",
+    "dashboardCredentialsExpiresAt",
+    "operationsSyncStatus",
+    "registrationStatus",
     "permissions",
   ] as const;
 
@@ -237,7 +297,11 @@ function serializePublicUser(user: AuthUser): JsonRecord {
   for (const key of allowedKeys) {
     const value = source[key];
 
-    if (value !== undefined && value !== null) {
+    if (
+      value !== undefined &&
+      value !== null &&
+      typeof value !== "function"
+    ) {
       output[key] = value;
     }
   }
@@ -262,51 +326,52 @@ function getNextStep(user: AuthUser, portal: Portal): string {
 
   if (
     status("studentOpsApprovalStatus") === "pending" ||
-    status("studentOpsStatus") === "pending-review"
+    ["pending-review", "pending"].includes(status("studentOpsStatus"))
   ) {
     return "student-admin-review";
   }
 
   if (
-    status("paymentStatus") === "paid" &&
-    (status("studentOpsApprovalStatus") !== "approved" ||
-      !["active", "completed"].includes(status("studentOpsStatus")))
+    status("paymentStatus") === "paid" ||
+    status("paymentStatus") === "captured"
   ) {
     return "student-admin-review";
   }
 
   if (
-    status("assessmentStatus") !== "passed" &&
+    status("applicationStatus") !== "approved" ||
+    status("adminApprovalStatus") !== "approved"
+  ) {
+    return "application-status";
+  }
+
+  if (
+    status("assessmentStatus") !== "passed" ||
     status("resultStatus") !== "passed"
   ) {
     return "assessment";
   }
 
   if (
-    status("applicationStatus") !== "approved" &&
-    status("adminApprovalStatus") !== "approved"
+    [
+      "available",
+      "locked",
+      "not-selected",
+      "selection-pending",
+    ].includes(status("internshipStatus")) ||
+    !status("internshipStatus")
   ) {
-    return "assessment";
-  }
-
-  if (["available", "locked"].includes(status("internshipStatus"))) {
     return "internships";
   }
 
   if (
-    status("internshipStatus") === "payment-pending" ||
-    ["pending", "failed", "unpaid"].includes(status("paymentStatus"))
+    ["pending", "failed", "unpaid"].includes(status("paymentStatus")) ||
+    ["selected", "approved"].includes(status("internshipStatus"))
   ) {
     return "payment";
   }
 
-  if (["selected", "approved"].includes(status("internshipStatus"))) {
-    return status("paymentStatus") === "paid"
-      ? "student-admin-review"
-      : "payment";
-  }
-
-  return "assessment";
+  return "internships";
 }
 
 function clearAuthenticationCookies(response: NextResponse): void {
@@ -348,23 +413,33 @@ function setSessionCookie(
 function isSameOriginRequest(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
 
-  if (!origin) {
-    return request.headers.get("sec-fetch-site") !== "cross-site";
+  if (origin) {
+    try {
+      return new URL(origin).origin === request.nextUrl.origin;
+    } catch {
+      return false;
+    }
   }
 
-  try {
-    return new URL(origin).origin === request.nextUrl.origin;
-  } catch {
-    return false;
+  const referer = request.headers.get("referer");
+
+  if (referer) {
+    try {
+      return new URL(referer).origin === request.nextUrl.origin;
+    } catch {
+      return false;
+    }
   }
+
+  return request.headers.get("sec-fetch-site") !== "cross-site";
 }
 
 async function readRequestBody(
   request: NextRequest,
-): Promise<{ body: string } | { tooLarge: true }> {
+): Promise<{ body: string } | { tooLarge: true } | { invalidEncoding: true }> {
   const declaredLengthHeader = request.headers.get("content-length");
   const declaredLength =
-    declaredLengthHeader && /^\\d+$/.test(declaredLengthHeader)
+    declaredLengthHeader && /^\d+$/.test(declaredLengthHeader)
       ? Number(declaredLengthHeader)
       : 0;
 
@@ -410,9 +485,11 @@ async function readRequestBody(
   }
 
   try {
-    return { body: new TextDecoder("utf-8", { fatal: true }).decode(combined) };
+    return {
+      body: new TextDecoder("utf-8", { fatal: true }).decode(combined),
+    };
   } catch {
-    return { body: "" };
+    return { invalidEncoding: true };
   }
 }
 
@@ -437,13 +514,16 @@ function statusForError(code: string): number {
     return 400;
   }
 
+  if (code === "INVALID_ORIGIN") return 403;
+  if (code === "DATABASE_UNAVAILABLE") return 503;
+
   if (
     [
-      "INVALID_ORIGIN",
       "AUTH_MODE_MISMATCH",
       "ACCOUNT_ROLE_NOT_CONFIGURED",
       "REGISTRATION_NOT_ACTIVE",
       "ACCOUNT_NOT_ACTIVE",
+      "ACCOUNT_DISABLED",
       "EMAIL_NOT_VERIFIED",
       "APPLICATION_PENDING",
       "APPLICATION_REJECTED",
@@ -459,7 +539,6 @@ function statusForError(code: string): number {
       "DASHBOARD_NOT_ACTIVE",
       "DASHBOARD_CREDENTIALS_NOT_GENERATED",
       "DASHBOARD_CREDENTIALS_EXPIRED",
-      "ACCOUNT_DISABLED",
       "DASHBOARD_LOGIN_NOT_ENABLED",
     ].includes(code)
   ) {
@@ -516,18 +595,32 @@ function failureResponse(
   return response;
 }
 
+function invalidRequest(
+  message: string,
+  code: string,
+  status: number,
+  requestId: string,
+): NextResponse {
+  return jsonResponse(
+    {
+      success: false,
+      message,
+      code,
+      requestId,
+    },
+    status,
+    requestId,
+  );
+}
+
 export async function POST(request: NextRequest): Promise<NextResponse> {
   const requestId = createRequestId(request);
 
   try {
     if (!isSameOriginRequest(request)) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Cross-origin login requests are not allowed.",
-          code: "INVALID_ORIGIN",
-          requestId,
-        },
+      return invalidRequest(
+        "Cross-origin login requests are not allowed.",
+        "INVALID_ORIGIN",
         403,
         requestId,
       );
@@ -539,13 +632,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       .toLowerCase();
 
     if (contentType !== "application/json") {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Request must use application/json.",
-          code: "INVALID_CONTENT_TYPE",
-          requestId,
-        },
+      return invalidRequest(
+        "Request must use application/json.",
+        "INVALID_CONTENT_TYPE",
         415,
         requestId,
       );
@@ -554,26 +643,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const bodyResult = await readRequestBody(request);
 
     if ("tooLarge" in bodyResult) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Request body is too large.",
-          code: "REQUEST_TOO_LARGE",
-          requestId,
-        },
+      return invalidRequest(
+        "Request body is too large.",
+        "REQUEST_TOO_LARGE",
         413,
         requestId,
       );
     }
 
-    if (!bodyResult.body.trim()) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid JSON request body.",
-          code: "INVALID_JSON",
-          requestId,
-        },
+    if ("invalidEncoding" in bodyResult || !bodyResult.body.trim()) {
+      return invalidRequest(
+        "Invalid JSON request body.",
+        "INVALID_JSON",
         400,
         requestId,
       );
@@ -584,26 +665,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     try {
       body = JSON.parse(bodyResult.body);
     } catch {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid JSON request body.",
-          code: "INVALID_JSON",
-          requestId,
-        },
+      return invalidRequest(
+        "Invalid JSON request body.",
+        "INVALID_JSON",
         400,
         requestId,
       );
     }
 
     if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid login request.",
-          code: "INVALID_REQUEST",
-          requestId,
-        },
+      return invalidRequest(
+        "Invalid login request.",
+        "INVALID_REQUEST",
         400,
         requestId,
       );
@@ -611,31 +684,25 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     const data = body as JsonRecord;
     const allowedBodyKeys = new Set(["identifier", "password", "mode"]);
+
     if (Object.keys(data).some((key) => !allowedBodyKeys.has(key))) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Login request contains unsupported fields.",
-          code: "INVALID_REQUEST",
-          requestId,
-        },
+      return invalidRequest(
+        "Login request contains unsupported fields.",
+        "INVALID_REQUEST",
         400,
         requestId,
       );
     }
+
     const identifier =
       typeof data.identifier === "string" ? data.identifier.trim() : "";
     const password = typeof data.password === "string" ? data.password : "";
     const mode = getLoginMode(data.mode);
 
     if (!identifier) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Email, Student ID, or Admin ID is required.",
-          code: "IDENTIFIER_REQUIRED",
-          requestId,
-        },
+      return invalidRequest(
+        "Email, Student ID, or Admin ID is required.",
+        "IDENTIFIER_REQUIRED",
         400,
         requestId,
       );
@@ -645,26 +712,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       identifier.length > MAX_IDENTIFIER_LENGTH ||
       /[\u0000-\u001f\u007f]/.test(identifier)
     ) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid login identifier.",
-          code: "INVALID_IDENTIFIER",
-          requestId,
-        },
+      return invalidRequest(
+        "Invalid login identifier.",
+        "INVALID_IDENTIFIER",
         400,
         requestId,
       );
     }
 
     if (!password) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Password is required.",
-          code: "PASSWORD_REQUIRED",
-          requestId,
-        },
+      return invalidRequest(
+        "Password is required.",
+        "PASSWORD_REQUIRED",
         400,
         requestId,
       );
@@ -675,26 +734,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       password.length > MAX_PASSWORD_LENGTH ||
       password.includes("\u0000")
     ) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid password length.",
-          code: "INVALID_PASSWORD",
-          requestId,
-        },
+      return invalidRequest(
+        "Invalid password length.",
+        "INVALID_PASSWORD",
         400,
         requestId,
       );
     }
 
     if (!mode) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid authentication mode.",
-          code: "INVALID_AUTH_MODE",
-          requestId,
-        },
+      return invalidRequest(
+        "Invalid authentication mode.",
+        "INVALID_AUTH_MODE",
         400,
         requestId,
       );
@@ -710,35 +761,24 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return failureResponse(result, requestId);
     }
 
-    const portal = detectPortal(result.user);
+    const portal = detectPortal(result.user, result.token);
 
     if (!portal) {
-      const response = jsonResponse(
-        {
-          success: false,
-          message:
-            "Account role is not configured. Please contact the administrator.",
-          code: "ACCOUNT_ROLE_NOT_CONFIGURED",
-          requestId,
-        },
+      return invalidRequest(
+        "Account role or session is not configured correctly. Please contact the administrator.",
+        "ACCOUNT_ROLE_NOT_CONFIGURED",
         403,
         requestId,
       );
-      return response;
     }
 
     if (!isModeAllowed(portal, mode)) {
-      const response = jsonResponse(
-        {
-          success: false,
-          message: "This account cannot sign in through the selected portal.",
-          code: "AUTH_MODE_MISMATCH",
-          requestId,
-        },
+      return invalidRequest(
+        "This account cannot sign in through the selected portal.",
+        "AUTH_MODE_MISMATCH",
         403,
         requestId,
       );
-      return response;
     }
 
     const cookie = getCookieConfig(portal);
@@ -781,7 +821,20 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   } catch (error) {
     logLoginApiFailure(requestId, error);
 
-    const response = jsonResponse(
+    if (isDatabaseConnectionError(error)) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "The authentication database is temporarily unavailable. Please try again shortly.",
+          code: "DATABASE_UNAVAILABLE",
+          requestId,
+        },
+        503,
+        requestId,
+      );
+    }
+
+    return jsonResponse(
       {
         success: false,
         message: "Unable to process login right now. Please try again later.",
@@ -791,7 +844,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       500,
       requestId,
     );
-    return response;
   }
 }
 

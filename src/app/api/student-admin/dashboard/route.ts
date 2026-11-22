@@ -58,14 +58,14 @@ const INTERNSHIP_PLANS: Record<
 function normalizePlanCode(value: unknown): InternshipPlanCode | null {
   const normalized = cleanString(value, 80)
     .toUpperCase()
-    .replace(/[\\s-]+/g, "_");
+    .replace(/[\s-]+/g, "_");
 
-  if (["ONE_MONTH", "1_MONTH", "1M", "ONE", "MONTHLY"].includes(normalized)) {
+  if (["ONE_MONTH", "1_MONTH", "1M", "ONE", "MONTHLY", "1 MONTH"].includes(normalized)) {
     return "ONE_MONTH";
   }
 
   if (
-    ["THREE_MONTHS", "3_MONTHS", "3M", "THREE_MONTH", "QUARTERLY"].includes(
+    ["THREE_MONTHS", "3_MONTHS", "3M", "THREE_MONTH", "QUARTERLY", "3 MONTHS"].includes(
       normalized,
     )
   ) {
@@ -73,7 +73,7 @@ function normalizePlanCode(value: unknown): InternshipPlanCode | null {
   }
 
   if (
-    ["SIX_MONTHS", "6_MONTHS", "6M", "SIX_MONTH", "HALF_YEARLY"].includes(
+    ["SIX_MONTHS", "6_MONTHS", "6M", "SIX_MONTH", "HALF_YEARLY", "6 MONTHS"].includes(
       normalized,
     )
   ) {
@@ -262,7 +262,7 @@ async function authenticateStudentAdmin(
   } catch (error) {
     console.error(
       "[StudentAdminDashboard] Authentication verification failed.",
-      { requestId, error },
+      { requestId, errorName: error instanceof Error ? error.name : "UnknownError" },
     );
 
     return {
@@ -311,6 +311,7 @@ function parseQuery(request: NextRequest): StudentOperationsDashboardQuery & {
       queryValue(request, "studentOpsApprovalStatus") || undefined,
     studentOpsStatus: queryValue(request, "studentOpsStatus") || undefined,
     dashboardStatus: queryValue(request, "dashboardStatus") || undefined,
+    internshipPlanCode: normalizePlanCode(queryValue(request, "internshipPlanCode", 80)) || undefined,
     page: positiveInteger(queryValue(request, "page", 16), 1, 10000),
     limit: positiveInteger(
       queryValue(request, "limit", 16),
@@ -390,6 +391,7 @@ function normalizeStudent(
     internshipPlanCode: planCode,
     internshipPlanName: plan?.name || cleanString(record.internshipPlanName, 150),
     internshipDurationDays: plan?.durationDays || safeCount(record.internshipDurationDays),
+    internshipDurationMonths: safeCount(record.internshipDurationMonths) || (planCode === "ONE_MONTH" ? 1 : planCode === "THREE_MONTHS" ? 3 : planCode === "SIX_MONTHS" ? 6 : 0),
     internshipPlanAmount: plan?.amountRupees || safeNumber(record.internshipPlanAmount),
     internshipPlanAmountPaise: plan?.amountPaise || safeCount(record.internshipPlanAmountPaise),
     internshipTrack: cleanString(student.internshipTrack, 150),
@@ -397,6 +399,8 @@ function normalizeStudent(
     razorpayCheckoutExpiresAt: safeDate(record.razorpayCheckoutExpiresAt),
     paymentExpiredAt: safeDate(record.paymentExpiredAt),
     paymentVerificationSource: cleanString(record.paymentVerificationSource, 40),
+    paymentCompletedAt: safeDate(record.paymentCompletedAt),
+    paymentVerifiedAt: safeDate(record.paymentVerifiedAt),
     status: studentOpsStatus || studentOpsApprovalStatus || "pending",
     studentOpsApprovalStatus,
     studentOpsStatus,
@@ -540,8 +544,21 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
 
     const query = parseQuery(request);
+    const serviceQuery: StudentOperationsDashboardQuery = {
+      search: query.search,
+      applicationStatus: query.applicationStatus,
+      assessmentStatus: query.assessmentStatus,
+      internshipStatus: query.internshipStatus,
+      paymentStatus: query.paymentStatus,
+      studentOpsApprovalStatus: query.studentOpsApprovalStatus,
+      studentOpsStatus: query.studentOpsStatus,
+      dashboardStatus: query.dashboardStatus,
+      page: query.page,
+      limit: query.limit,
+    };
+
     const [studentsResult, stats] = await Promise.all([
-      listStudentOperationsDashboardRecords(query),
+      listStudentOperationsDashboardRecords(serviceQuery),
       loadStats(),
     ]);
 
@@ -592,10 +609,18 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           code,
           name: plan.name,
           durationDays: plan.durationDays,
+          durationMonths: plan.durationDays / 30,
           amountRupees: plan.amountRupees,
           amountPaise: plan.amountPaise,
           currency: "INR",
         })),
+        workflow: {
+          source: "STUDENT_OPERATIONS_DATABASE",
+          mainAdminApprovalAuthority: "MAIN_ADMIN",
+          operationsApprovalAuthority: "STUDENT_OPERATIONS_ADMIN",
+          dashboardAccessRequiresVerifiedPayment: true,
+          dashboardAccessRequiresOperationsApproval: true,
+        },
         recentStudents: students,
         generatedAt: new Date().toISOString(),
         statistics: {
@@ -619,7 +644,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   } catch (error) {
     console.error(
       "[GET /api/student-admin/dashboard] Unexpected error.",
-      { requestId, error },
+      { requestId, errorName: error instanceof Error ? error.name : "UnknownError" },
     );
 
     return fail(

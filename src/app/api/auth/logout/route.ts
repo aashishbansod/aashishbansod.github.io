@@ -17,7 +17,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const MAX_BODY_BYTES = 2_048;
+const MAX_BODY_BYTES = 2048;
 const ALLOWED_METHODS = "POST, OPTIONS";
 const LOGOUT_SCOPES = [
   "admin",
@@ -35,8 +35,6 @@ type CookieOptions =
   | typeof STUDENT_AUTH_COOKIE_OPTIONS
   | typeof STUDENT_DASHBOARD_AUTH_COOKIE_OPTIONS;
 
-type JsonRecord = Record<string, unknown>;
-
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store, no-cache, must-revalidate",
   Pragma: "no-cache",
@@ -52,7 +50,6 @@ const SECURITY_HEADERS = {
 
 function getRequestId(request: NextRequest): string {
   const supplied = request.headers.get("x-request-id")?.trim();
-
   return supplied && /^[a-zA-Z0-9._:-]{8,128}$/.test(supplied)
     ? supplied
     : randomUUID();
@@ -69,14 +66,14 @@ function applySecurityHeaders(
   response.headers.set("X-Request-ID", requestId);
 
   if (process.env.NODE_ENV === "production") {
-    response.headers.set("Strict-Transport-Security", "max-age=31536000");
+    response.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   }
 
   return response;
 }
 
 function jsonResponse(
-  body: JsonRecord,
+  body: Record<string, unknown>,
   status: number,
   requestId: string,
 ): NextResponse {
@@ -101,13 +98,21 @@ function isSameOriginRequest(request: NextRequest): boolean {
     }
   }
 
+  const referer = request.headers.get("referer");
+
+  if (referer) {
+    try {
+      return new URL(referer).origin === request.nextUrl.origin;
+    } catch {
+      return false;
+    }
+  }
+
   const fetchSite = request.headers.get("sec-fetch-site")?.toLowerCase();
   return fetchSite === "same-origin" || fetchSite === "same-site";
 }
 
-async function readBody(
-  request: NextRequest,
-): Promise<{ kind: "empty" } | { kind: "body"; value: string } | { kind: "too-large" } | { kind: "invalid-encoding" }> {
+async function readBody(request: NextRequest): Promise<string | null> {
   const lengthHeader = request.headers.get("content-length");
   const declaredLength =
     lengthHeader && /^\d+$/.test(lengthHeader) ? Number(lengthHeader) : 0;
@@ -116,10 +121,10 @@ async function readBody(
     Number.isSafeInteger(declaredLength) &&
     declaredLength > MAX_BODY_BYTES
   ) {
-    return { kind: "too-large" };
+    throw new Error("REQUEST_TOO_LARGE");
   }
 
-  if (!request.body) return { kind: "empty" };
+  if (!request.body) return null;
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -135,7 +140,7 @@ async function readBody(
 
       if (total > MAX_BODY_BYTES) {
         await reader.cancel();
-        return { kind: "too-large" };
+        throw new Error("REQUEST_TOO_LARGE");
       }
 
       chunks.push(value);
@@ -144,7 +149,7 @@ async function readBody(
     reader.releaseLock();
   }
 
-  if (total === 0) return { kind: "empty" };
+  if (total === 0) return null;
 
   const bytes = new Uint8Array(total);
   let offset = 0;
@@ -155,12 +160,9 @@ async function readBody(
   }
 
   try {
-    return {
-      kind: "body",
-      value: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    };
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    return { kind: "invalid-encoding" };
+    throw new Error("INVALID_ENCODING");
   }
 }
 
@@ -192,10 +194,6 @@ function expireCookie(
   });
 }
 
-function expireLegacyCookie(response: NextResponse): void {
-  expireCookie(response, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS);
-}
-
 function applyLogoutScope(
   response: NextResponse,
   scope: LogoutScope,
@@ -210,6 +208,7 @@ function applyLogoutScope(
       STUDENT_ADMIN_AUTH_COOKIE_NAME,
       STUDENT_ADMIN_AUTH_COOKIE_OPTIONS,
     );
+    expireCookie(response, ADMIN_AUTH_COOKIE_NAME, ADMIN_AUTH_COOKIE_OPTIONS);
   }
 
   if (scope === "student" || scope === "all") {
@@ -224,7 +223,7 @@ function applyLogoutScope(
     );
   }
 
-  expireLegacyCookie(response);
+  expireCookie(response, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS);
 }
 
 function methodNotAllowed(request: NextRequest): NextResponse {
@@ -260,17 +259,16 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
-  const contentType = request.headers.get("content-type");
-  const hasBody = request.body !== null;
+  const contentType = (request.headers.get("content-type") ?? "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
 
-  if (
-    (contentType && contentType.split(";", 1)[0].trim().toLowerCase() !== "application/json") ||
-    (hasBody && !contentType)
-  ) {
+  if (contentType && contentType !== "application/json") {
     return jsonResponse(
       {
         success: false,
-        message: "Request must use application/json.",
+        message: "Unsupported logout request content type.",
         code: "INVALID_CONTENT_TYPE",
         requestId,
       },
@@ -280,111 +278,85 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   try {
-    const bodyResult = await readBody(request);
-
-    if (bodyResult.kind === "too-large") {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Logout request body is too large.",
-          code: "REQUEST_TOO_LARGE",
-          requestId,
-        },
-        413,
-        requestId,
-      );
-    }
-
-    if (bodyResult.kind === "invalid-encoding") {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid request encoding.",
-          code: "INVALID_REQUEST",
-          requestId,
-        },
-        400,
-        requestId,
-      );
-    }
-
     let scope: LogoutScope = "all";
 
-    if (bodyResult.kind === "body") {
-      let parsed: unknown;
+    if (contentType === "application/json") {
+      const rawBody = await readBody(request);
 
-      try {
-        parsed = JSON.parse(bodyResult.value);
-      } catch {
-        return jsonResponse(
-          {
-            success: false,
-            message: "Invalid JSON request body.",
-            code: "INVALID_JSON",
+      if (rawBody) {
+        let parsed: unknown;
+
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          return jsonResponse(
+            {
+              success: false,
+              message: "Invalid JSON request body.",
+              code: "INVALID_JSON",
+              requestId,
+            },
+            400,
             requestId,
-          },
-          400,
-          requestId,
-        );
-      }
+          );
+        }
 
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        Array.isArray(parsed)
-      ) {
-        return jsonResponse(
-          {
-            success: false,
-            message: "Invalid logout request.",
-            code: "INVALID_REQUEST",
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed)
+        ) {
+          return jsonResponse(
+            {
+              success: false,
+              message: "Invalid logout request.",
+              code: "INVALID_REQUEST",
+              requestId,
+            },
+            400,
             requestId,
-          },
-          400,
-          requestId,
-        );
-      }
+          );
+        }
 
-      const data = parsed as JsonRecord;
-      const unknownKeys = Object.keys(data).filter((key) => key !== "scope");
+        const data = parsed as Record<string, unknown>;
+        const unknownKeys = Object.keys(data).filter((key) => key !== "scope");
 
-      if (unknownKeys.length > 0) {
-        return jsonResponse(
-          {
-            success: false,
-            message: "Logout request contains unsupported fields.",
-            code: "INVALID_REQUEST_FIELDS",
+        if (unknownKeys.length > 0) {
+          return jsonResponse(
+            {
+              success: false,
+              message: "Logout request contains unsupported fields.",
+              code: "INVALID_REQUEST_FIELDS",
+              requestId,
+            },
+            400,
             requestId,
-          },
-          400,
-          requestId,
-        );
-      }
+          );
+        }
 
-      scope = normalizeScope(data.scope) ?? "all";
+        const normalizedScope = normalizeScope(data.scope);
 
-      if (!normalizeScope(data.scope)) {
-        return jsonResponse(
-          {
-            success: false,
-            message:
-              "Invalid logout scope. Use admin, student-admin, student, student-dashboard or all.",
-            code: "INVALID_LOGOUT_SCOPE",
+        if (!normalizedScope) {
+          return jsonResponse(
+            {
+              success: false,
+              message: "Invalid logout scope.",
+              code: "INVALID_LOGOUT_SCOPE",
+              requestId,
+            },
+            400,
             requestId,
-          },
-          400,
-          requestId,
-        );
+          );
+        }
+
+        scope = normalizedScope;
       }
     }
 
     const response = jsonResponse(
       {
         success: true,
-        message:
-          scope === "all"
-            ? "You have been logged out successfully."
-            : "The selected session has been logged out successfully.",
+        message: "You have been logged out successfully.",
         code: "LOGOUT_SUCCESS",
         scope,
         requestId,
@@ -396,21 +368,38 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     applyLogoutScope(response, scope);
     return response;
   } catch (error) {
-    const details =
-      error !== null && typeof error === "object"
-        ? (error as { name?: unknown; code?: unknown })
-        : {};
+    const code = error instanceof Error ? error.message : "LOGOUT_ERROR";
+
+    if (code === "REQUEST_TOO_LARGE") {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Logout request body is too large.",
+          code,
+          requestId,
+        },
+        413,
+        requestId,
+      );
+    }
+
+    if (code === "INVALID_ENCODING") {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid request encoding.",
+          code,
+          requestId,
+        },
+        400,
+        requestId,
+      );
+    }
 
     console.error("[CyberNet Careers] Logout API failed.", {
       requestId,
       errorName:
-        typeof details.name === "string"
-          ? details.name.slice(0, 80)
-          : "UnknownError",
-      ...(typeof details.code === "string" ||
-      typeof details.code === "number"
-        ? { errorCode: String(details.code).slice(0, 40) }
-        : {}),
+        error instanceof Error ? error.name.slice(0, 80) : "UnknownError",
     });
 
     return jsonResponse(

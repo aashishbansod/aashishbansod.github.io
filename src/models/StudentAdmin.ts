@@ -336,9 +336,7 @@ export type StudentAdminDocument = InferSchemaType<
   typeof StudentAdminSchema
 >;
 
-function assertStudentOperationsConnection(
-  connection: Connection,
-): void {
+function assertStudentOperationsConnection(connection: Connection): void {
   if (
     connection.readyState !== CONNECTED_STATE ||
     connection.db == null

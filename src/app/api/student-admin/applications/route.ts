@@ -385,12 +385,22 @@ function serviceStatus(code?: string): number {
     case "INVALID_TRANSITION":
     case "INVALID_PLAN":
     case "ASSESSMENT_NOT_PASSED":
+    case "MAIN_ADMIN_APPROVAL_REQUIRED":
+    case "APPLICATION_NOT_APPROVED":
+    case "STUDENT_NOT_ELIGIBLE":
+    case "INTERNSHIP_DURATION_MISMATCH":
+    case "INVALID_INTERNSHIP_DURATION":
       return 422;
     case "DUPLICATE_RECORD":
     case "ALREADY_APPROVED":
+    case "ALREADY_REJECTED":
+    case "DASHBOARD_CREDENTIALS_ALREADY_GENERATED":
       return 409;
     case "INTERNAL_SERVER_ERROR":
     case "DATABASE_UNAVAILABLE":
+    case "STUDENT_OPERATIONS_SYNC_FAILED":
+    case "DASHBOARD_ID_GENERATION_FAILED":
+    case "DASHBOARD_CREDENTIAL_GENERATION_FAILED":
       return 500;
     default:
       return 400;
@@ -409,7 +419,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       return failure(requestId, 400, "INVALID_QUERY", query.error);
     }
 
-    const result = await listStudents(query);
+    const result = await listStudents({
+      ...query,
+      page: query.page,
+      limit: query.limit,
+      paymentStatus: "paid",
+      internshipStatus: "approved",
+    });
     if (!result.success) {
       return failure(
         requestId,
@@ -491,14 +507,16 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
 
     const emailFailed = result.code === "DASHBOARD_CREDENTIAL_EMAIL_FAILED";
+    const responseData = isObject(result.data) ? result.data : {};
     return json(
       {
         ...result,
+        data: responseData,
         requestId,
         ...(emailFailed
           ? {
               warning:
-                "Student Operations approval was saved, but credential email delivery failed. Dashboard access remains locked until credentials are securely resent.",
+                "Student Operations review was saved, but credential email delivery failed. Confirm the backend email retry flow before enabling student access.",
               credentialsSent: false,
             }
           : {}),

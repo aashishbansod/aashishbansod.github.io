@@ -178,8 +178,13 @@ function planDuration(student: StudentRecord): string {
   return clean(student.internshipPlan, "Plan not recorded");
 }
 
+function isMainAdminApproved(student: StudentRecord): boolean {
+  return ["approved", "accepted"].includes(normalized(student.adminApprovalStatus));
+}
+
 function canApproveStudent(student: StudentRecord): boolean {
-  return isPaymentVerified(student) &&
+  return isMainAdminApproved(student) &&
+    isPaymentVerified(student) &&
     isAssessmentPassed(student) &&
     Boolean(clean(student.internshipTrack || student.internshipPlan, "")) &&
     Boolean(student.email?.trim());
@@ -369,7 +374,7 @@ export default function StudentAdminApplicationsPage() {
     }
 
     if (action === "approve" && !canApproveStudent(selectedStudent)) {
-      setError("Approval is blocked: Main Admin approval, passed assessment, captured payment, selected internship plan/domain and student email must be confirmed by the server. Refresh the record and verify it in Payments before approval.");
+      setError("Approval is blocked: Main Admin approval, passed assessment, captured payment, selected internship plan/domain and student email must all be confirmed. Refresh the record and verify it with the Main Admin and Payments records before approval.");
       return;
     }
 
@@ -736,8 +741,7 @@ export default function StudentAdminApplicationsPage() {
                         <td className="px-5 py-4">
                           <p className="text-sm font-semibold text-slate-800">{clean(student.internshipTrack || student.internshipPlan)}</p>
                           <p className="mt-1 text-xs font-semibold text-blue-700">{planDuration(student)}</p>
-                         <p className="mt-1 text-[10px] font-bold tracking-wide text-slate-500">CNTS-{domainCode(student.internshipTrack || student.internshipPlan)}-YEAR-RANDOM</p>
-                          <p className="mt-1 text-[11px] font-bold tracking-wide text-slate-500">ID PREFIX: CNTS-{domainCode(student.internshipTrack || student.internshipPlan)}-YEAR-RANDOM</p>
+                         <p className="mt-1 text-[10px] font-bold tracking-wide text-slate-500">ID format: CNT-{domainCode(student.internshipTrack || student.internshipPlan)}-{new Date().getFullYear()}-XXXX</p>
                           <p className="mt-1 text-xs text-slate-500">{clean(student.internshipStatus, "Not set")}</p>
                         </td>
                         <td className="px-5 py-4">
@@ -795,7 +799,7 @@ export default function StudentAdminApplicationsPage() {
                         <p className="text-xs text-slate-400">Internship</p>
                         <p className="mt-1 font-semibold text-slate-700">{clean(student.internshipTrack || student.internshipPlan)}</p>
                          <p className="mt-1 text-xs font-semibold text-blue-700">{planDuration(student)}</p>
-                         <p className="mt-1 text-[10px] font-bold tracking-wide text-slate-500">CNTS-{domainCode(student.internshipTrack || student.internshipPlan)}-YEAR-RANDOM</p>
+                         <p className="mt-1 text-[10px] font-bold tracking-wide text-slate-500">ID format: CNT-{domainCode(student.internshipTrack || student.internshipPlan)}-{new Date().getFullYear()}-XXXX</p>
                       </div>
                       <div>
                         <p className="text-xs text-slate-400">Payment</p>
@@ -806,7 +810,7 @@ export default function StudentAdminApplicationsPage() {
                       <button type="button" onClick={() => openDetails(student)} className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700">Review details</button>
                       {activeTab === "pending" && (
                         <>
-                          <button type="button" onClick={() => { setSelectedStudent(student); setModalMode("approve"); }} className="h-9 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white">Approve</button>
+                          <button type="button" onClick={() => { setSelectedStudent(student); setModalMode("approve"); }} disabled={!canApproveStudent(student)} className="h-9 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">Approve</button>
                           <button type="button" onClick={() => { setSelectedStudent(student); setModalMode("reject"); }} className="h-9 rounded-lg border border-rose-200 px-3 text-xs font-semibold text-rose-700">Reject</button>
                         </>
                       )}
@@ -892,6 +896,7 @@ export default function StudentAdminApplicationsPage() {
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><UserRound size={14} /> Student contact</div>
                   <p className="mt-2 break-all text-sm font-bold text-slate-900">{clean(selectedStudent.email)}</p>
                   <p className="mt-1 text-sm text-slate-600">{clean(selectedStudent.phone)}</p>
+                  <p className="mt-1 text-xs text-slate-500">Date of birth: {selectedStudent.dateOfBirth ? formatDate(selectedStudent.dateOfBirth) : "Not provided"}</p>
                 </div>
 
                 <div className="rounded-xl border border-slate-200 p-4">
@@ -903,7 +908,8 @@ export default function StudentAdminApplicationsPage() {
                 <div className="rounded-xl border border-slate-200 p-4">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><GraduationCap size={14} /> Assessment</div>
                   <div className="mt-2"><StatusPill value={selectedStudent.assessmentStatus || selectedStudent.resultStatus} /></div>
-                  <p className="mt-2 text-xs text-slate-500">Main application: {clean(selectedStudent.applicationStatus)}</p>
+                  <p className="mt-2 text-xs text-slate-500">Main Admin approval: {clean(selectedStudent.adminApprovalStatus)}</p>
+                  <p className="mt-1 text-xs text-slate-500">Main application: {clean(selectedStudent.applicationStatus)}</p>
                 </div>
 
                 <div className="rounded-xl border border-slate-200 p-4">
@@ -947,7 +953,13 @@ export default function StudentAdminApplicationsPage() {
                     <div>
                       <p className="text-sm font-bold text-emerald-900">Dashboard credential workflow</p>
                       <p className="mt-1 text-sm leading-6 text-emerald-800">
-                        The server must re-check verified payment, assessment eligibility, domain and paid duration, then issue a unique Internship ID and send the student dashboard login details to the registered email. No password or date of birth is displayed in this panel.
+                        The server must independently verify Main Admin approval, passed assessment, captured payment, selected domain and paid plan. It must then generate a unique ID in the format CNT-JD-2026-1234, create a cryptographically random temporary password, require a password change at first login and send credentials to the verified student email. Date of birth must never be used as the account password because it is predictable.
+                      </p>
+                      <p className="mt-3 rounded-lg border border-emerald-200 bg-white/80 px-3 py-2 font-mono text-xs font-bold text-emerald-900">
+                        ID format preview: CNT-{domainCode(selectedStudent.internshipTrack || selectedStudent.internshipPlan)}-{new Date().getFullYear()}-1234
+                      </p>
+                      <p className="mt-1 text-[11px] text-emerald-800">
+                        Preview only. The unique four-digit number must be allocated by the server with a database uniqueness check.
                       </p>
                     </div>
                   </div>

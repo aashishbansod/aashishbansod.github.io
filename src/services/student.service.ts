@@ -25,8 +25,6 @@ const ApplicationModel: any = ApplicationModelSource;
 
 const STUDENT_ID_PREFIX = "CN";
 
-const DASHBOARD_ID_PREFIX = "CND";
-
 const CERTIFICATE_ID_PREFIX = "CN-CERT";
 
 const MAIN_PASSWORD_LENGTH = 14;
@@ -832,14 +830,35 @@ function generateStudentId(): string {
 }
 
 
-function generateDashboardStudentId(): string {
-  const year =
-    new Date().getFullYear();
+function getInternshipDomainCode(value: unknown): string {
+  const normalized = cleanString(value)
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9]+/g, " ")
+    .trim();
 
-  return `${DASHBOARD_ID_PREFIX}-${year}-${crypto.randomInt(
-    100000,
-    1000000,
-  )}`;
+  if (!normalized) {
+    throw new StudentServiceError(
+      "INTERNSHIP_DOMAIN_REQUIRED",
+      "A valid internship domain is required before generating dashboard credentials.",
+      409,
+    );
+  }
+
+  const words = normalized.split(/\s+/).filter(Boolean);
+  const code = words.length >= 2
+    ? `${words[0][0]}${words[1][0]}`
+    : words[0].slice(0, 2);
+
+  return code.toUpperCase().padEnd(2, "X").slice(0, 2);
+}
+
+function generateDashboardStudentId(internshipTrack: unknown): string {
+  const year = new Date().getFullYear();
+  const domainCode = getInternshipDomainCode(internshipTrack);
+  const randomNumber = crypto.randomInt(1000, 10000);
+
+  return `CNT-${domainCode}-${year}-${randomNumber}`;
 }
 
 
@@ -890,29 +909,31 @@ async function generateUniqueStudentId(
 }
 
 
-async function generateUniqueDashboardStudentId(): Promise<string> {
-  for (
-    let attempt = 0;
-    attempt < MAX_ID_ATTEMPTS;
-    attempt++
-  ) {
-    const candidate =
-      generateDashboardStudentId();
+async function generateUniqueDashboardStudentId(
+  internshipTrack: unknown,
+): Promise<string> {
+  const OperationsModel = await getStudentOperationsModel();
 
-    const exists =
-      await StudentModel.exists({
-        dashboardStudentId:
-          candidate,
-      });
+  for (let attempt = 0; attempt < MAX_ID_ATTEMPTS; attempt++) {
+    const candidate = generateDashboardStudentId(internshipTrack);
+    const [mainExists, operationsExists] = await Promise.all([
+      StudentModel.exists({ dashboardStudentId: candidate }),
+      OperationsModel.exists({
+        $or: [
+          { dashboardStudentId: candidate },
+          { dashboardStudentIdNormalized: candidate },
+        ],
+      }),
+    ]);
 
-    if (!exists) {
+    if (!mainExists && !operationsExists) {
       return candidate;
     }
   }
 
   throw new StudentServiceError(
     "DASHBOARD_ID_GENERATION_FAILED",
-    "Unable to generate a unique dashboard Student ID.",
+    "Unable to allocate a unique internship dashboard ID. Please retry the approval.",
     500,
   );
 }
@@ -3767,12 +3788,23 @@ export async function approveStudentOperations(
           "[StudentService] Student Operations mirror sync failed after rejection:",
           syncError,
         );
+        return {
+          success: false,
+          message: "The rejection was saved in the Main database, but Student Operations synchronization failed. Keep dashboard access locked and retry synchronization.",
+          code: "STUDENT_OPERATIONS_SYNC_FAILED",
+          data: {
+            studentId: student.studentId,
+            studentOpsApprovalStatus: student.studentOpsApprovalStatus,
+            dashboardStatus: student.dashboardStatus,
+            dashboardLoginEnabled: false,
+          },
+        };
       }
 
       return {
         success: true,
         message:
-          "Student Operations approval rejected.",
+          "Student Operations approval rejected and synchronized.",
         code:
           "STUDENT_OPS_REJECTED",
         data: {
@@ -3816,7 +3848,9 @@ export async function approveStudentOperations(
 
     const dashboardStudentId =
       student.dashboardStudentId ||
-      await generateUniqueDashboardStudentId();
+      await generateUniqueDashboardStudentId(
+        student.internshipTrack || student.internshipPlan,
+      );
 
     const temporaryPassword =
       generateSecurePassword(
@@ -4158,7 +4192,9 @@ export async function generateDashboardCredentials(
 
     const dashboardStudentId =
       student.dashboardStudentId ||
-      await generateUniqueDashboardStudentId();
+      await generateUniqueDashboardStudentId(
+        student.internshipTrack || student.internshipPlan,
+      );
 
     const temporaryPassword =
       generateSecurePassword(

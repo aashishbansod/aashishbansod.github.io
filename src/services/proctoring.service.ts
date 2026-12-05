@@ -24,25 +24,27 @@ async function studentIdentity(token: string) {
   if (!student || !canStudentAccessInitialPortal(student) || student.isActive !== true || student.email?.toLowerCase() !== user.identifier.toLowerCase() && student.studentId?.toLowerCase() !== user.identifier.toLowerCase()) fail("FORBIDDEN", 403, "Student access unavailable.");
   return id(user.id);
 }
-function requireMonitoringConfiguration() {
-  const secret = process.env.PROCTORING_TURN_SECRET;
-  const urls = [...new Set((process.env.PROCTORING_TURN_URLS ?? "").split(",").map(value => value.trim()).filter(Boolean))];
-  if (!secret || Buffer.byteLength(secret, "utf8") < 32 || !urls.length || urls.length > 8 || urls.some(url => !/^turns?:[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url))) fail("TURN_UNAVAILABLE", 503, "Secure monitoring configuration is unavailable.");
-  for (const url of urls) {
-    const match = /^(turns?):([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(?:\?transport=(udp|tcp))?$/.exec(url);
-    if (!match || (match[3] && (Number(match[3]) < 1 || Number(match[3]) > 65535)) || (match[1] === "turns" && match[4] === "udp")) fail("TURN_UNAVAILABLE", 503, "Invalid secure relay endpoint.");
+async function requireMonitoringConfiguration(verifyProvider = false) {
+  try {
+    const { validateProctoringTurnConfiguration, checkProctoringTurnReadiness } = await import("@/lib/webrtc");
+    validateProctoringTurnConfiguration();
+    if (verifyProvider) await checkProctoringTurnReadiness();
+  } catch {
+    fail("TURN_UNAVAILABLE", 503, "Secure monitoring configuration or provider is unavailable.");
   }
 }
 
 export async function checkProctoringReadiness(token: string, input: { consent: boolean; consentVersion: string }) {
   const studentId = await studentIdentity(token);
   if (input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
-  requireMonitoringConfiguration();
+  await requireMonitoringConfiguration(true);
   const Model = await getProctoringSessionModel();
-  await Model.findOne({ studentId }).select("_id").lean().exec();
   const Attempt = await getAssessmentAttemptModel();
-  await Attempt.findOne({ studentId }).select("_id").lean().exec();
-  return { configurationReady: true, databaseReady: true, connectivityVerified: false, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION };
+  await Promise.all([
+    Model.findOne({ studentId }).select("_id").lean().exec(),
+    Attempt.findOne({ studentId }).select("_id").lean().exec(),
+  ]);
+  return { configurationReady: true, databaseReady: true, providerReady: true, connectivityVerified: false, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION };
 }
 
 async function adminIdentity(token: string) {
@@ -87,7 +89,7 @@ async function requireActive(s: Session) {
 export async function startProctoringSession(token: string, input: { attemptId: string; consent: boolean; consentVersion: string }) {
   const studentId = await studentIdentity(token);
   if (input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
-  requireMonitoringConfiguration();
+  await requireMonitoringConfiguration();
   const attemptId = id(input.attemptId);
   const attempt = await activeAttempt(studentId, attemptId);
   const Model = await getProctoringSessionModel();
@@ -107,7 +109,6 @@ async function heartbeatProctoringSessionOnce(token: string, sessionId: string, 
   if (!PROCTORING_MEDIA_STATUSES.includes(input.cameraStatus) || !PROCTORING_CONNECTION_STATUSES.includes(input.connectionStatus)) fail("INVALID_MEDIA_STATE", 400, "Invalid monitoring state.");
   const now = new Date();
   if (now.getTime() - s.lastHeartbeatAt.getTime() < 2000 && s.cameraStatus === input.cameraStatus && s.connectionStatus === (input.cameraStatus === "granted" ? input.connectionStatus : "disconnected")) return serialize(s);
-  if (now.getTime() - s.lastHeartbeatAt.getTime() < 2000 && input.cameraStatus === "granted" && s.cameraStatus === "granted") return serialize(s);
   s.lastHeartbeatAt = now; s.cameraStatus = input.cameraStatus; s.connectionStatus = input.cameraStatus === "granted" ? input.connectionStatus : "disconnected";
   if (s.cameraStatus !== "granted" || (s.viewerLeaseExpiresAt && s.viewerLeaseExpiresAt <= now)) { s.viewerAdminId = null; s.viewerLeaseExpiresAt = null; }
   return save(s);

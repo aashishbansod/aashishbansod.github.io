@@ -15,6 +15,8 @@ const MAX_BODY_BYTES = 4096;
 const HEADERS = {
   "Cache-Control": "private, no-store, max-age=0",
   "CDN-Cache-Control": "no-store",
+  "Vercel-CDN-Cache-Control": "no-store",
+  "Surrogate-Control": "no-store",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Robots-Tag": "noindex, nofollow",
@@ -35,18 +37,20 @@ function requireOrigin(request: NextRequest) {
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
   const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
-  try {
-    for (const value of [process.env.PROCTORING_APP_ORIGIN, process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
-      if (!value) continue;
-      const url = new URL(value);
-      if (url.protocol !== "https:" && !(process.env.NODE_ENV !== "production" && url.protocol === "http:")) throw new Error("Invalid origin configuration");
-      allowed.add(url.origin);
+  const development = process.env.NODE_ENV !== "production";
+  const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+  for (const value of [process.env.PROCTORING_APP_ORIGIN, process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+    if (!value?.trim()) continue;
+    try {
+      const url = new URL(value.trim());
+      if (url.username || url.password) continue;
+      if (url.protocol === "https:" || (development && url.protocol === "http:" && localHosts.has(url.hostname))) allowed.add(url.origin);
+    } catch {
+      continue;
     }
-    if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) allowed.add(request.nextUrl.origin);
-  } catch {
-    fail("CONFIGURATION_ERROR", 503, "Monitoring configuration unavailable.");
   }
-  if (!origin || !allowed.has(origin) || (site && site !== "same-origin") || (!site && origin !== request.nextUrl.origin)) {
+  if (development && localHosts.has(request.nextUrl.hostname)) allowed.add(request.nextUrl.origin);
+  if (!origin || !allowed.has(origin) || (site !== null && site !== "same-origin") || (site === null && origin !== request.nextUrl.origin)) {
     fail("INVALID_ORIGIN", 403, "Request origin rejected.");
   }
 }
@@ -96,7 +100,7 @@ async function readPayload(request: NextRequest): Promise<Payload> {
 }
 
 function exactFields(payload: Payload, fields: readonly string[]) {
-  if (Object.keys(payload).some(key => !fields.includes(key))) fail("INVALID_FIELDS", 400, "Unexpected request fields.");
+  if (Object.keys(payload).some(key => !fields.includes(key)) || fields.some(key => !Object.prototype.hasOwnProperty.call(payload, key))) fail("INVALID_FIELDS", 400, "Unexpected request fields.");
 }
 
 function reference(value: unknown): string {
@@ -110,18 +114,6 @@ function enumValue<T extends string>(value: unknown, allowed: readonly T[]): T {
   return match;
 }
 
-function requireTurnConfiguration() {
-  const secret = process.env.PROCTORING_TURN_SECRET;
-  const urls = [...new Set((process.env.PROCTORING_TURN_URLS ?? "").split(",").map(value => value.trim()).filter(Boolean))];
-  if (!secret || Buffer.byteLength(secret, "utf8") < 32 || !urls.length || urls.length > 8 || urls.some(url => !/^turns?:[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url))) {
-    fail("TURN_UNAVAILABLE", 503, "Secure monitoring configuration is unavailable. Contact support before starting.");
-  }
-  for (const url of urls) {
-    const match = /^(turns?):([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(?:\?transport=(udp|tcp))?$/.exec(url);
-    if (!match || (match[3] && (Number(match[3]) < 1 || Number(match[3]) > 65535)) || (match[1] === "turns" && match[4] === "udp")) fail("TURN_UNAVAILABLE", 503, "Invalid secure relay configuration.");
-  }
-}
-
 export async function POST(request: NextRequest) {
   try {
     requireOrigin(request);
@@ -131,13 +123,11 @@ export async function POST(request: NextRequest) {
       case "preflight": {
         exactFields(payload, ["action", "consent", "consentVersion"]);
         if (payload.consent !== true || payload.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
-        requireTurnConfiguration();
         return reply({ success: true, data: await checkProctoringReadiness(token, { consent: true, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION }) });
       }
       case "start": {
         exactFields(payload, ["action", "attemptId", "consent", "consentVersion"]);
         if (payload.consent !== true || payload.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
-        requireTurnConfiguration();
         const session = await startProctoringSession(token, { attemptId: reference(payload.attemptId), consent: true, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION });
         return reply({ success: true, data: { session } });
       }
@@ -157,13 +147,12 @@ export async function POST(request: NextRequest) {
       case "ice": {
         exactFields(payload, ["action", "sessionId"]);
         const sessionId = reference(payload.sessionId);
-        requireTurnConfiguration();
         try {
           const iceConfiguration = await getStudentProctoringIceConfiguration(token, sessionId);
           return reply({ success: true, data: { iceConfiguration } });
         } catch (error) {
           if (error instanceof ProctoringError) throw error;
-          fail("ICE_UNAVAILABLE", 409, "Secure camera connection unavailable. Check your monitoring session and try again.");
+          fail("ICE_UNAVAILABLE", 503, "Secure camera connection unavailable. Check your monitoring session and try again.");
         }
       }
       default:

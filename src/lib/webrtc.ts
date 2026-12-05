@@ -1,6 +1,5 @@
 import "server-only";
 
-import { createHmac, randomUUID } from "node:crypto";
 import StudentModel, { canStudentAccessInitialPortal } from "@/models/Student";
 import { connectDB } from "@/lib/db";
 import { authorizeProctoringViewer } from "@/services/proctoring.service";
@@ -68,33 +67,86 @@ export function parseProctoringSignal(value: unknown, sender: SignalRole): Proct
   return { type: "candidate", candidate, sdpMid, sdpMLineIndex: index, usernameFragment };
 }
 
-function turnSettings() {
-  const secret = process.env.PROCTORING_TURN_SECRET;
-  const raw = process.env.PROCTORING_TURN_URLS;
-  if (!secret || Buffer.byteLength(secret, "utf8") < 32 || !raw) throw new Error("TURN configuration unavailable.");
-  const urls = [...new Set(raw.split(",").map(value => value.trim()).filter(Boolean))];
-  if (!urls.length || urls.length > 8 || urls.some(url => !/^turns?:[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url))) throw new Error("Invalid TURN configuration.");
-  for (const url of urls) {
-    const match = /^(turns?):([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(?:\?transport=(udp|tcp))?$/.exec(url);
-    if (!match || (match[3] && (Number(match[3]) < 1 || Number(match[3]) > 65535)) || (match[1] === "turns" && match[4] === "udp")) throw new Error("Invalid TURN endpoint.");
-  }
-  return { secret, urls };
+function meteredSettings() {
+  const provider = process.env.PROCTORING_TURN_PROVIDER?.trim();
+  const domain = process.env.METERED_APP_DOMAIN?.trim().toLowerCase();
+  const apiKey = process.env.METERED_TURN_API_KEY?.trim();
+  if (provider !== "metered" || !domain || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.metered\.live$/.test(domain) || !apiKey || !/^[A-Za-z0-9_-]{16,256}$/.test(apiKey) || /^(YOUR_|PASTE_)/i.test(apiKey)) throw new Error("TURN configuration unavailable.");
+  return { domain, apiKey };
 }
 
-function issueIceConfiguration(sessionId: string, role: SignalRole, deadline: string): ProctoringIceConfiguration {
+export function validateProctoringTurnConfiguration(): void {
+  meteredSettings();
+}
+
+type IceServer = ProctoringIceConfiguration["iceServers"][number];
+
+async function fetchMeteredIceServers(): Promise<IceServer[]> {
+  const { domain, apiKey } = meteredSettings();
+  const endpoint = new URL(`https://${domain}/api/v1/turn/credentials`);
+  endpoint.searchParams.set("apiKey", apiKey);
+  try {
+    const response = await fetch(endpoint, { method: "GET", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(8000), headers: { Accept: "application/json" } });
+    if (!response.ok || !response.body) throw new Error("Invalid provider response.");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let size = 0;
+    let body = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 32768) { await reader.cancel(); throw new Error("Provider response too large."); }
+        body += decoder.decode(value, { stream: true });
+      }
+      body += decoder.decode();
+    } finally { reader.releaseLock(); }
+    const data: unknown = JSON.parse(body);
+    if (!Array.isArray(data) || data.length < 1 || data.length > 16) throw new Error("Invalid provider response.");
+    const servers: IceServer[] = [];
+    for (const item of data) {
+      const entry = record(item);
+      const rawUrls = typeof entry.urls === "string" ? [entry.urls] : entry.urls;
+      if (!Array.isArray(rawUrls) || rawUrls.length > 8) throw new Error("Invalid relay endpoints.");
+      const urls: string[] = [];
+      for (const raw of rawUrls) {
+        if (typeof raw !== "string") throw new Error("Invalid relay endpoint.");
+        if (raw.startsWith("stun:")) continue;
+        const match = /^(turns?):([a-z0-9.-]+):([0-9]{1,5})(?:\?transport=(udp|tcp))?$/i.exec(raw);
+        if (!match || !match[2].toLowerCase().endsWith(".relay.metered.ca") || Number(match[3]) < 1 || Number(match[3]) > 65535 || (match[1] === "turns" && match[4] === "udp")) throw new Error("Invalid relay endpoint.");
+        urls.push(raw);
+      }
+      if (!urls.length) continue;
+      const username = bounded(entry.username, 512);
+      const credential = bounded(entry.credential, 1024);
+      servers.push({ urls: [...new Set(urls)], username, credential });
+    }
+    if (!servers.some(server => server.urls.some(url => url.startsWith("turns:")))) throw new Error("Secure relay unavailable.");
+    return servers;
+  } catch {
+    throw new Error("Metered TURN service unavailable.");
+  }
+}
+
+export async function checkProctoringTurnReadiness(): Promise<void> {
+  await fetchMeteredIceServers();
+}
+
+async function issueIceConfiguration(sessionId: string, deadline: string): Promise<ProctoringIceConfiguration> {
   if (!/^[a-fA-F0-9]{24}$/.test(sessionId)) throw new Error("Invalid session reference.");
-  const now = Math.floor(Date.now() / 1000);
-  const expiry = Math.min(now + WEBRTC_LIMITS.TURN_TTL_SECONDS, Math.floor(Date.parse(deadline) / 1000));
-  if (!Number.isSafeInteger(expiry) || expiry <= now) throw new Error("Monitoring session expired.");
-  const { secret, urls } = turnSettings();
-  const username = `${expiry}:${sessionId}:${role}:${randomUUID()}`;
-  const credential = createHmac("sha1", secret).update(username).digest("base64");
-  return { iceServers: [{ urls, username, credential }], iceTransportPolicy: "relay", bundlePolicy: "max-bundle", expiresAt: new Date(expiry * 1000).toISOString() };
+  const expiry = Math.min(Date.now() + WEBRTC_LIMITS.TURN_TTL_SECONDS * 1000, Date.parse(deadline));
+  if (!Number.isFinite(expiry) || expiry <= Date.now()) throw new Error("Monitoring session expired.");
+  const iceServers = await fetchMeteredIceServers();
+  if (expiry <= Date.now()) throw new Error("Monitoring session expired.");
+  return { iceServers, iceTransportPolicy: "relay", bundlePolicy: "max-bundle", expiresAt: new Date(expiry).toISOString() };
 }
 
 export async function getAdminProctoringIceConfiguration(token: string, sessionId: string): Promise<ProctoringIceConfiguration> {
   const session = await authorizeProctoringViewer(token, sessionId);
-  return issueIceConfiguration(session.id, "admin", session.expiresAt);
+  const configuration = await issueIceConfiguration(session.id, session.expiresAt);
+  await authorizeProctoringViewer(token, sessionId);
+  return configuration;
 }
 
 export async function getStudentProctoringIceConfiguration(token: string, sessionId: string): Promise<ProctoringIceConfiguration> {
@@ -114,5 +166,8 @@ export async function getStudentProctoringIceConfiguration(token: string, sessio
   if (!attempt) throw new Error("Active assessment required.");
   const current = await Model.findOne({ _id: sessionId, studentId: user.id, status: "active", cameraStatus: "granted", expiresAt: { $gt: new Date() }, viewerLeaseExpiresAt: { $gt: new Date() }, viewerAdminId: session.viewerAdminId }).exec();
   if (!current || !isProctoringSessionLive(current)) throw new Error("Active monitoring session required.");
-  return issueIceConfiguration(sessionId, "student", current.expiresAt.toISOString());
+  const configuration = await issueIceConfiguration(sessionId, current.expiresAt.toISOString());
+  const valid = await Model.exists({ _id: sessionId, studentId: user.id, status: "active", cameraStatus: "granted", expiresAt: { $gt: new Date() }, viewerLeaseExpiresAt: { $gt: new Date() }, viewerAdminId: current.viewerAdminId });
+  if (!valid) throw new Error("Active monitoring session required.");
+  return configuration;
 }

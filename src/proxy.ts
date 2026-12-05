@@ -604,28 +604,35 @@ function invalidPathResponse(
     },
   );
 }
-function isCrossOriginMutation(
-  request: NextRequest,
-): boolean {
-  const method =
-    request.method.toUpperCase();
-  if (
-    isReadMethod(method) ||
-    method === "OPTIONS"
-  ) {
-    return false;
+function isTrustedOrigin(request: NextRequest, origin: string): boolean {
+  const development = process.env.NODE_ENV !== "production";
+  const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+  const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
+  for (const value of [process.env.PROCTORING_APP_ORIGIN, process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+    if (!value?.trim()) continue;
+    try {
+      const url = new URL(value.trim());
+      if (url.username || url.password) continue;
+      if (url.protocol === "https:" || (development && url.protocol === "http:" && localHosts.has(url.hostname))) allowed.add(url.origin);
+    } catch {
+      continue;
+    }
   }
-  const fetchSite =
-    request.headers
-      .get("sec-fetch-site")
-      ?.trim()
-      .toLowerCase();
-  if (fetchSite === "cross-site" || fetchSite === "same-site") return true;
+  if (development && localHosts.has(request.nextUrl.hostname)) allowed.add(request.nextUrl.origin);
+  if (!allowed.has(origin)) return false;
+  const site = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  return origin === request.nextUrl.origin || site === "same-origin";
+}
+function isCrossOriginMutation(request: NextRequest): boolean {
+  const method = request.method.toUpperCase();
+  if (isReadMethod(method) || method === "OPTIONS") return false;
+  const site = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (site === "cross-site" || site === "same-site") return true;
   const origin = request.headers.get("origin");
-  if (origin !== null && origin !== request.nextUrl.origin) return true;
+  if (origin !== null) return !isTrustedOrigin(request, origin);
   const referer = request.headers.get("referer");
-  if (origin === null && referer) {
-    try { return new URL(referer).origin !== request.nextUrl.origin; } catch { return true; }
+  if (referer) {
+    try { return !isTrustedOrigin(request, new URL(referer).origin); } catch { return true; }
   }
   return false;
 }
@@ -934,10 +941,10 @@ export function proxy(
   const monitoring = within(pathname, "/api/proctoring") || within(pathname, "/api/admin/proctoring");
   if (monitoring && !isReadMethod(method) && method !== "OPTIONS") {
     const origin = request.headers.get("origin");
-    if (!origin || origin !== request.nextUrl.origin) return invalidOriginResponse(request, requestId);
+    if (!origin || !isTrustedOrigin(request, origin) || (request.headers.has("sec-fetch-site") && request.headers.get("sec-fetch-site") !== "same-origin")) return invalidOriginResponse(request, requestId);
   }
   const response = forward(request, requestId, true);
-  if (within(pathname, "/student") || within(pathname, "/api/student")) {
+  if (within(pathname, "/student/assessment")) {
     response.headers.set("Permissions-Policy", "camera=(self), microphone=(self), display-capture=()");
   }
   else {

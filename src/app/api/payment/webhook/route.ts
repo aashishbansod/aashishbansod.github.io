@@ -1018,8 +1018,7 @@ function makePaymentAttempt(
       payment.captured_at,
     ) ||
     (
-      webhook.event ===
-        "payment.captured"
+      ["payment.captured", "order.paid"].includes(webhook.event)
         ? webhook.eventCreatedAt
         : null
     );
@@ -1355,6 +1354,7 @@ function isSameStudentPayment(
     statusOf(
       context.student.paymentStatus,
     ) === "paid" &&
+    validDate(context.student.paymentVerifiedAt) !== null &&
     validOrderId(
       context.student.razorpayOrderId,
     ) ===
@@ -2338,6 +2338,7 @@ async function handleCapturedPayment(
   const storedAttempts = Array.isArray(context.ledger.paymentAttempts) ? context.ledger.paymentAttempts : [];
   const previousCapture = storedAttempts.map(asObject).find(item => item?.paymentId === context.paymentId && item.status === "captured");
   if (previousCapture) context.attempt.capturedAt = validDate(previousCapture.capturedAt) || context.attempt.capturedAt;
+  if (!context.attempt.capturedAt && validPaymentId(context.ledger.paymentId) === context.paymentId) context.attempt.capturedAt = validDate(context.ledger.gatewayPaymentCapturedAt);
   if (!context.attempt.capturedAt) throw new WebhookError("CAPTURE_TIMESTAMP_UNAVAILABLE", 503);
   await persistAttempt(context);
   await refreshContext(context);
@@ -2431,15 +2432,22 @@ async function handleCapturedPayment(
     );
   }
 
-  const officialModel = await getAssessmentAttemptModel();
-  const officialAttempt = await officialModel.findOne({ studentId: context.studentObjectId }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
-  const officialEligibility = officialAttempt ? getAssessmentPlanEligibility(officialAttempt) : null;
-  const storedDeadline = validDate(context.ledger.selectionWindowExpiresAt);
-  if (!officialAttempt || !officialEligibility?.selectionDeadline || !storedDeadline ||
-      officialAttempt.totalScore !== numeric(context.student.assessmentScore) ||
-      context.attempt.createdAt.getTime() >= Math.min(storedDeadline.getTime(), officialEligibility.selectionDeadline.getTime()) ||
-      (!isSameStudentPayment(context) && (!context.attempt.capturedAt || context.attempt.capturedAt.getTime() >= officialEligibility.selectionDeadline.getTime()))) {
-    return reconciliationResponse(context, "OFFICIAL_ASSESSMENT_EVIDENCE_CONFLICT");
+  const alreadyVerified = isSameStudentPayment(context) && hasVerifiedLedger(context);
+  if (!alreadyVerified) {
+    const officialModel = await getAssessmentAttemptModel();
+    const officialAttempt = await officialModel.findOne({ studentId: context.studentObjectId }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
+    const officialEligibility = officialAttempt ? getAssessmentPlanEligibility(officialAttempt, context.attempt.createdAt) : null;
+    const storedDeadline = validDate(context.ledger.selectionWindowExpiresAt);
+    const normalizeDomain = (value: unknown) => text(value, 200).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+    const domain = normalizeDomain(context.student.assessmentDomain || context.student.selectedInternshipDomain || context.student.internshipDomain || context.student.selectedDomain || context.student.internshipTrack);
+    const selectedDomain = normalizeDomain(context.student.internshipTrack || context.student.selectedInternship);
+    if (!officialAttempt || !officialEligibility?.eligible || !officialEligibility.selectionDeadline || !storedDeadline ||
+        officialAttempt.totalScore !== numeric(context.student.assessmentScore) ||
+        storedDeadline.getTime() !== officialEligibility.selectionDeadline.getTime() ||
+        !domain || normalizeDomain(officialAttempt.domain) !== domain || selectedDomain !== domain ||
+        !context.attempt.capturedAt || context.attempt.capturedAt.getTime() >= storedDeadline.getTime()) {
+      return reconciliationResponse(context, "OFFICIAL_ASSESSMENT_EVIDENCE_CONFLICT");
+    }
   }
   const eligibilityConflict =
     getEligibilityConflict(
@@ -2525,10 +2533,7 @@ async function handleCapturedPayment(
           context,
         )
       ) {
-        return reconciliationResponse(
-          context,
-          "STUDENT_PAYMENT_COMMIT_REQUIRES_REVIEW",
-        );
+        throw new WebhookError("STUDENT_PAYMENT_COMMIT_RETRY_REQUIRED", 503);
       }
     }
   }
@@ -2641,10 +2646,7 @@ async function handleNonCapturedPayment(
     );
 
   if (conflict) {
-    return reconciliationResponse(
-      context,
-      conflict,
-    );
+    throw new WebhookError(conflict, 503);
   }
 
   await persistAttempt(

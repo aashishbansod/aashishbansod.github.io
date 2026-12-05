@@ -366,6 +366,10 @@ const STUDENT_PROJECTION = [
   "email",
   "isEmailVerified",
   "isActive",
+  "accountLocked",
+  "loginEnabled",
+  "paymentReconciliationRequired",
+  "paymentGatewayPaymentStatus",
   "assessmentDomain",
   "selectedInternshipDomain",
   "internshipDomain",
@@ -1124,6 +1128,8 @@ function isApplicationApproved(
 ): boolean {
   return (
     record.isActive !== false &&
+    record.accountLocked !== true &&
+    record.loginEnabled === true &&
     Boolean(record.applicationId) &&
     Boolean(adminReference(record.adminApprovedBy)) &&
     Boolean(validPastDate(record.adminApprovedAt, new Date())) &&
@@ -1159,16 +1165,25 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   const Attempt = await getAssessmentAttemptModel();
   const attempt = await Attempt.findOne({ studentId: String(record._id) }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
   const eligibility = attempt ? getAssessmentPlanEligibility(attempt, now) : null;
-  const declared = validPastDate(record.resultDeclaredAt, now);
+  const officialDeclared = validPastDate(attempt?.resultDeclaredAt, now);
+  const officialDeadline = eligibility?.selectionDeadline;
+  const declared = safeDate(record.resultDeclaredAt);
   const deadline = safeDate(record.internshipSelectionDeadlineAt);
-  record[officialAssessment] = Boolean(attempt && eligibility?.selectionDeadline && declared && deadline && attempt.totalScore === numberValue(record.assessmentScore, -1) && declared.getTime() === attempt.resultDeclaredAt?.getTime() && deadline.getTime() === eligibility.selectionDeadline.getTime() && assignedDomain(record) && assignedDomain(record) === normalizeDomain(attempt.domain));
+  const started = safeDate(record.internshipSelectionWindowStartedAt);
+  const matches = Boolean(attempt && officialDeclared && officialDeadline &&
+    attempt.totalScore === numberValue(record.assessmentScore, -1) &&
+    assignedDomain(record) && assignedDomain(record) === normalizeDomain(attempt.domain) &&
+    normalizeStatus(record.assessmentStatus) === "passed" && normalizeStatus(record.resultStatus) === "passed");
+  record[officialAssessment] = matches && Boolean(officialDeclared && officialDeadline &&
+    declared?.getTime() === officialDeclared.getTime() && deadline?.getTime() === officialDeadline.getTime() &&
+    (!started || started.getTime() === officialDeclared.getTime()));
   const payments = await Payment.find({ $or: [{ studentId: String(record._id) }, { studentId: String(record.studentId) }] }).limit(101).maxTimeMS(8000).exec();
   const order = cleanString(record.razorpayOrderId, 200);
   const paymentId = cleanString(record.razorpayPaymentId, 200);
   const plan = resolveSelectedPlan(record);
   let verifiedCount = 0;
   let pendingCount = 0;
-  let blocked = payments.length > 100;
+  let blocked = payments.length > 100 || record.paymentReconciliationRequired === true;
   for (const payment of payments) {
     const row = asRecord(payment.toObject());
     const state = normalizeStatus(row.status);
@@ -1180,6 +1195,39 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   }
   record[blockedLedger] = blocked || pendingCount > 1 || verifiedCount > 1 || (Boolean(order) && verifiedCount + pendingCount !== 1);
   record[verifiedLedger] = verifiedCount === 1 && pendingCount === 0 && !record[blockedLedger];
+  if (!record[officialAssessment] && matches && officialDeclared && officialDeadline && eligibility?.eligible &&
+      isApplicationApproved(record) && record.internshipApplicationAllowed === true &&
+      record.journeyExpired !== true && record.internshipSelectionWindowExpired !== true &&
+      !record[blockedLedger] && !hasRazorpayOrder(record) && !hasRazorpayPayment(record) &&
+      !record.paymentCompletedAt && !record.paymentVerifiedAt && !record.paymentRefundedAt &&
+      !["captured", "authorized"].includes(normalizeStatus(record.paymentGatewayPaymentStatus)) &&
+      VALID_SELECTION_PAYMENT_STATUSES.has(normalizeStatus(record.paymentStatus) || "unpaid") &&
+      VALID_SELECTION_INTERNSHIP_STATUSES.has(normalizeStatus(record.internshipStatus)) &&
+      normalizeStatus(record.studentOpsApprovalStatus) === "pending" &&
+      !TERMINAL_OPERATIONS_STATUSES.has(normalizeStatus(record.studentOpsStatus)) &&
+      !["active", "completed", "suspended"].includes(normalizeStatus(record.dashboardStatus)) &&
+      record.dashboardLoginEnabled !== true && record.dashboardCredentialsGenerated !== true && !record.dashboardDeactivatedAt &&
+      (record.resultDeclaredAt == null || declared && Math.abs(declared.getTime() - officialDeclared.getTime()) <= 1000) &&
+      (record.internshipSelectionWindowStartedAt == null || started && Math.abs(started.getTime() - officialDeclared.getTime()) <= 1000) &&
+      (record.internshipSelectionDeadlineAt == null || deadline && deadline >= officialDeadline)) {
+    const updatedAt = safeDate(record.updatedAt);
+    if (!updatedAt || officialDeadline.getTime() <= Date.now()) return;
+    const canonical = { resultDeclaredAt: officialDeclared, internshipSelectionWindowStartedAt: officialDeclared, internshipSelectionDeadlineAt: officialDeadline };
+    const refreshed = await StudentModel.findOneAndUpdate({
+      _id: record._id, updatedAt, applicationStatus: "approved", adminApprovalStatus: "approved",
+      assessmentStatus: "passed", resultStatus: "passed", assessmentScore: attempt?.totalScore,
+      internshipApplicationAllowed: true, isActive: { $ne: false }, accountLocked: { $ne: true }, loginEnabled: true,
+      journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true },
+      paymentStatus: { $in: Array.from(VALID_SELECTION_PAYMENT_STATUSES) }, paymentReconciliationRequired: { $ne: true },
+      paymentCompletedAt: null, paymentVerifiedAt: null, paymentRefundedAt: null,
+      razorpayOrderId: { $in: [null, ""] }, razorpayPaymentId: { $in: [null, ""] },
+      studentOpsApprovalStatus: "pending", dashboardLoginEnabled: { $ne: true }, dashboardCredentialsGenerated: { $ne: true },
+    } as unknown as Parameters<typeof StudentModel.findOneAndUpdate>[0], { $set: canonical }, { new: true, runValidators: true, upsert: false }).select(STUDENT_PROJECTION).lean().exec();
+    if (!refreshed) throw new InternshipServiceError("ASSESSMENT_SYNC_CONFLICT", "Your profile changed. Refresh and try again.", 409);
+    Object.assign(record, refreshed);
+    record[officialAssessment] = true;
+  }
+
 }
 
 function hasRazorpayOrder(
@@ -2026,7 +2074,7 @@ function buildEligibility(
 
     reason =
       "Internship selection has not been enabled.";
-  } else if ((record as VerifiedRecord)[blockedLedger]) {
+  } else if ((record as VerifiedRecord)[blockedLedger] || ["captured", "authorized"].includes(normalizeStatus(record.paymentGatewayPaymentStatus))) {
     eligible = false;
     reasonCode = "PAYMENT_RECONCILIATION_REQUIRED";
     reason = "Existing payment activity requires administrative review.";
@@ -2068,6 +2116,8 @@ function buildEligibility(
   } else if (
     dashboardStatus === "active" ||
     dashboardStatus === "completed" ||
+    dashboardStatus === "suspended" ||
+    Boolean(record.dashboardDeactivatedAt) ||
     record.dashboardLoginEnabled ===
       true ||
     record.dashboardCredentialsGenerated ===
@@ -2569,6 +2619,12 @@ export async function selectInternship(
       unknown
     > = {
       _id: student._id,
+      isActive: { $ne: false },
+      accountLocked: { $ne: true },
+      loginEnabled: true,
+      paymentReconciliationRequired: { $ne: true },
+      paymentCompletedAt: null,
+      paymentRefundedAt: null,
       applicationStatus:
         "approved",
       adminApprovalStatus:
@@ -3026,7 +3082,8 @@ function buildPaymentReadiness(
 
   if (
     !plan ||
-    !status.internshipTrack
+    !status.internshipTrack ||
+    !assignedDomain(record) || assignedDomain(record) !== normalizeDomain(status.internshipTrack)
   ) {
     return {
       ...base,
@@ -3161,6 +3218,8 @@ function buildPaymentReadiness(
       status.studentOpsStatus,
     ) ||
     status.dashboardLoginEnabled ||
+    ["active", "completed", "suspended"].includes(status.dashboardStatus) ||
+    Boolean(record.dashboardDeactivatedAt) ||
     status.dashboardCredentialsGenerated
   ) {
     return {

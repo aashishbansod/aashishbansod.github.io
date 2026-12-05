@@ -101,6 +101,7 @@ const STUDENT_PROJECTION = [
   "_id",
   "studentId",
   "applicationId",
+  "isActive",
   "emailVerified",
   "isEmailVerified",
   "emailVerifiedAt",
@@ -471,9 +472,12 @@ function getTrustedOrigins(
 ): Set<string> {
   const origins = new Set<string>();
 
-  origins.add(
-    new URL(request.url).origin,
-  );
+  origins.add("https://www.cncareers.me");
+  origins.add("https://cncareers.me");
+  if (process.env.NODE_ENV !== "production") {
+    const local = new URL(request.url);
+    if (["localhost", "127.0.0.1", "[::1]"].includes(local.hostname)) origins.add(local.origin);
+  }
 
   const configuredOrigins = [
     process.env.APP_URL,
@@ -935,6 +939,10 @@ function validateSelectionBody(
 async function authenticateMainStudent(
   request: NextRequest,
 ): Promise<AuthenticatedStudent> {
+  if (request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME).length > 1 ||
+      request.cookies.getAll(AUTH_COOKIE_NAME).length > 1) {
+    throw new InternshipSelectionApiError("INVALID_STUDENT_SESSION", "Please log in again.", 401);
+  }
   const studentToken =
     request.cookies.get(
       STUDENT_AUTH_COOKIE_NAME,
@@ -1107,7 +1115,7 @@ function assertStudentAccountAvailable(
     );
   }
 
-  if (student.loginEnabled !== true) {
+  if (student.isActive === false || student.loginEnabled !== true) {
     throw new InternshipSelectionApiError(
       "STUDENT_LOGIN_DISABLED",
       "Your student login is currently disabled.",
@@ -1223,15 +1231,58 @@ async function assertAssessmentPassed(
     .sort({ createdAt: -1, _id: -1 })
     .select("status passed totalScore resultDeclaredAt domain")
     .maxTimeMS(8000).exec();
-  const eligibility = attempt ? getAssessmentPlanEligibility(attempt) : null;
+  const now = new Date();
+  const eligibility = attempt ? getAssessmentPlanEligibility(attempt, now) : null;
+  const officialDeclaredAt = safeDate(attempt?.resultDeclaredAt);
+  const officialDeadline = eligibility?.selectionDeadline;
   const declaredAt = safeDate(student.resultDeclaredAt);
   const deadline = safeDate(student.internshipSelectionDeadlineAt);
-  if (!attempt || !eligibility?.selectionDeadline || attempt.totalScore !== score ||
-      !declaredAt || declaredAt.getTime() !== attempt.resultDeclaredAt?.getTime() ||
-      !deadline || deadline.getTime() !== eligibility.selectionDeadline.getTime() ||
-      !normalizeDomain(attempt.domain) || normalizeDomain(attempt.domain) !== normalizeDomain(getAssignedStudentDomain(student))) {
-    throw new InternshipSelectionApiError("ASSESSMENT_RECORD_CONFLICT", "Your official assessment result or selection deadline requires administrative review.", 409);
+  const startedAt = safeDate(student.internshipSelectionWindowStartedAt);
+  if (!attempt || !officialDeadline || !officialDeclaredAt || officialDeclaredAt > now ||
+      attempt.totalScore !== score || !normalizeDomain(attempt.domain) ||
+      normalizeDomain(attempt.domain) !== normalizeDomain(getAssignedStudentDomain(student))) {
+    throw new InternshipSelectionApiError("ASSESSMENT_RECORD_CONFLICT", "The official assessment evidence does not match your profile. Contact support.", 409);
   }
+  if (declaredAt?.getTime() === officialDeclaredAt.getTime() &&
+      deadline?.getTime() === officialDeadline.getTime() &&
+      (!startedAt || startedAt.getTime() === officialDeclaredAt.getTime())) return;
+  if (!eligibility?.eligible || student.journeyExpired === true || student.internshipSelectionWindowExpired === true ||
+      (deadline && deadline < officialDeadline) ||
+      (declaredAt && Math.abs(declaredAt.getTime() - officialDeclaredAt.getTime()) > 1000) ||
+      (startedAt && Math.abs(startedAt.getTime() - officialDeclaredAt.getTime()) > 1000) ||
+      (student.resultDeclaredAt != null && !declaredAt) ||
+      (student.internshipSelectionDeadlineAt != null && !deadline) ||
+      (student.internshipSelectionWindowStartedAt != null && !startedAt) ||
+      cleanString(student.razorpayOrderId, 200)) {
+    throw new InternshipSelectionApiError("ASSESSMENT_RECORD_CONFLICT", "The assessment selection window cannot be synchronized safely. Contact support.", 409);
+  }
+  assertStudentLifecycleAvailable(student);
+  assertNoCapturedPayment(student);
+  await assertPaymentLedgerAvailable(student);
+  const updatedAt = safeDate(student.updatedAt);
+  if (!updatedAt) throw new InternshipSelectionApiError("STUDENT_VERSION_UNAVAILABLE", "Refresh your profile and try again.", 409);
+  const canonical = {
+    resultDeclaredAt: officialDeclaredAt,
+    internshipSelectionWindowStartedAt: officialDeclaredAt,
+    internshipSelectionDeadlineAt: officialDeadline,
+  };
+  const updated = await StudentModel.updateOne({
+    _id: student._id, updatedAt, assessmentStatus: "passed", resultStatus: "passed",
+    assessmentScore: score, internshipApplicationAllowed: true,
+    accountLocked: { $ne: true }, loginEnabled: true, isActive: { $ne: false },
+    journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true },
+    paymentStatus: { $nin: ["paid", "refunded"] },
+    paymentReconciliationRequired: { $ne: true },
+    paymentVerifiedAt: null, paymentCompletedAt: null,
+    razorpayOrderId: { $in: [null, ""] }, razorpayPaymentId: { $in: [null, ""] },
+  }, { $set: canonical }, { runValidators: true }).exec();
+  if (updated.matchedCount !== 1) throw new InternshipSelectionApiError("ASSESSMENT_SYNC_CONFLICT", "Your profile changed. Refresh and try again.", 409);
+  const refreshed = await findMainStudent(String(student._id));
+  if (safeDate(refreshed.resultDeclaredAt)?.getTime() !== officialDeclaredAt.getTime() ||
+      safeDate(refreshed.internshipSelectionDeadlineAt)?.getTime() !== officialDeadline.getTime()) {
+    throw new InternshipSelectionApiError("ASSESSMENT_SYNC_CONFLICT", "Your profile changed. Refresh and try again.", 409);
+  }
+  Object.assign(student, refreshed);
 }
 
 async function assertPaymentLedgerAvailable(student: StudentRecord): Promise<void> {
@@ -1961,7 +2012,9 @@ function buildSelectionResponse(
         ? "resume-existing-order"
         : "continue",
     studentOpsApprovalStatus: "pending",
-    operationsApprovalRequired: true,
+    operationsApprovalRequired: false,
+    operationsApprovalRequiredAfterPayment: true,
+    administrativeReviewRequired: false,
     dashboardStatus: "locked",
     dashboardLoginEnabled: false,
     dashboardActivationAllowed: false,

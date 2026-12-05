@@ -254,33 +254,26 @@ function handleError(
   );
 }
 
-function trustedOrigin(
-  request: NextRequest,
-): boolean {
-  const fetchSite = request.headers
-    .get("sec-fetch-site")
-    ?.toLowerCase();
-
-  if (fetchSite === "cross-site" || fetchSite === "same-site") {
+function trustedOrigin(request: NextRequest): boolean {
+  const origin = text(request.headers.get("origin"));
+  const site = text(request.headers.get("sec-fetch-site")).toLowerCase();
+  if (!origin || (site && site !== "same-origin")) {
     return false;
   }
-
-  const origin = request.headers.get("origin");
-
-  if (!origin) {
+  const trusted = new Set(["https://www.cncareers.me", "https://cncareers.me"]);
+  for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL, process.env.NEXT_PUBLIC_SITE_URL]) {
+    if (!value) continue;
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" && !url.username && !url.password) trusted.add(url.origin);
+    } catch { continue; }
+  }
+  const local = new URL(request.url);
+  if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(local.hostname)) trusted.add(local.origin);
+  if (!trusted.has(origin) || (!site && origin !== local.origin && !trusted.has(local.origin))) {
     return false;
   }
-
-  try {
-    const suppliedOrigin = new URL(origin).origin;
-    const requestOrigin = new URL(
-      request.url,
-    ).origin;
-
-    return suppliedOrigin === requestOrigin;
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 function validateRequest(
@@ -307,6 +300,9 @@ function validateRequest(
     415,
   );
 
+  const encoding = (request.headers.get("content-encoding") || "identity").trim().toLowerCase();
+  ensure(encoding === "identity", "UNSUPPORTED_CONTENT_ENCODING", "Compressed request bodies are not supported.", 415);
+
   const contentLength = request.headers.get(
     "content-length",
   );
@@ -330,6 +326,7 @@ function validateRequest(
 async function authenticate(
   request: NextRequest,
 ): Promise<AuthenticatedStudent> {
+  ensure(request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME).length <= 1 && request.cookies.getAll(AUTH_COOKIE_NAME).length <= 1, "INVALID_SESSION", "Conflicting session cookies. Please log in again.", 401);
   const studentToken = request.cookies.get(
     STUDENT_AUTH_COOKIE_NAME,
   )?.value;
@@ -369,9 +366,7 @@ async function authenticate(
   );
 
   const userId = objectId(
-    claims.userId ??
-      claims.id ??
-      claims.identifier,
+    claims.userId,
   );
 
   const role = statusOf(claims.role);
@@ -438,6 +433,9 @@ async function parseRequest(
 
       chunks.push(result.value);
     }
+  } catch (error) {
+    if (error instanceof PaymentVerificationError) throw error;
+    throw new PaymentVerificationError("INVALID_BODY", "Unable to read payment verification data.", 400);
   } finally {
     reader.releaseLock();
   }
@@ -562,7 +560,7 @@ async function parseRequest(
 }
 
 function domain(value: unknown): string {
-  return text(value, 200).toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return text(value, 200).normalize("NFKC").toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]+/g, "");
 }
 
 async function loadStudent(userId: string): Promise<UnknownRecord> {
@@ -574,12 +572,6 @@ async function loadStudent(userId: string): Promise<UnknownRecord> {
 function assertAccount(student: UnknownRecord): void {
   ensure(student.isActive !== false && student.loginEnabled === true && student.emailVerified === true && student.credentialsGenerated === true, "STUDENT_ACCOUNT_DISABLED", "A valid student account is required.", 403);
   ensure(student.accountLocked !== true || (validDate(student.lockedUntil)?.getTime() ?? Infinity) <= Date.now(), "STUDENT_ACCOUNT_LOCKED", "Your student account is locked.", 423);
-}
-
-function assertEligibility(student: UnknownRecord): void {
-  const approvedAt = validDate(student.adminApprovedAt);
-  ensure(statusOf(student.applicationStatus) === "approved" && statusOf(student.adminApprovalStatus) === "approved" && objectId(String(student.adminApprovedBy ?? "")) && approvedAt && approvedAt.getTime() <= Date.now(), "MAIN_ADMIN_APPROVAL_REQUIRED", "Main Admin approval requires review.", 409);
-  ensure(statusOf(student.assessmentStatus) === "passed" && statusOf(student.resultStatus) === "passed" && typeof student.assessmentScore === "number" && Number.isInteger(student.assessmentScore) && student.assessmentScore >= 36 && student.assessmentScore <= 90 && student.assessmentPassingScore === 36, "ASSESSMENT_ELIGIBILITY_INVALID", "Assessment eligibility requires review.", 409);
 }
 
 async function loadLedger(orderId: string): Promise<UnknownRecord> {
@@ -595,8 +587,9 @@ function assertBinding(student: UnknownRecord, ledger: UnknownRecord, input: Ver
   ensure(normalizePlan(student.internshipPlanCode) === input.planCode && normalizePlan(ledger.planCode) === input.planCode && ledger.amount === plan.amount && ledger.planDurationDays === plan.durationDays && ledger.currency === "INR" && student.paymentAmount === plan.amount && student.paymentCurrency === "INR", "PLAN_MISMATCH", "Payment plan requires reconciliation. Do not pay again.", 409);
   ensure(!ledger.archivedAt && statusOf(ledger.status) !== "refunded" && statusOf(student.paymentStatus) !== "refunded", "PAYMENT_REVIEW_REQUIRED", "Payment requires administrative review.", 409);
   ensure(!text(ledger.paymentId) || text(ledger.paymentId) === input.razorpayPaymentId, "PAYMENT_ID_MISMATCH", "Payment requires administrative reconciliation. Do not pay again.", 409);
-  const registeredId = text(ledger.internshipId) || String(student.internshipId ?? "");
-  ensure(!registeredId || registeredId === input.internshipId, "INTERNSHIP_MISMATCH", "Internship reference does not match the payment.", 409);
+  const ledgerId = String(ledger.internshipId ?? "");
+  const selectedId = String(student.internshipId ?? "");
+  ensure((!ledgerId || ledgerId === input.internshipId) && (!selectedId || selectedId === input.internshipId), "INTERNSHIP_MISMATCH", "Internship reference does not match the payment.", 409);
 }
 
 async function assertCatalog(student: UnknownRecord, ledger: UnknownRecord, input: VerificationInput): Promise<void> {
@@ -613,21 +606,19 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const auth = await authenticate(request);
     const input = await parseRequest(request);
     await connectDB();
-    const student = await loadStudent(auth.userId);
+    const [student, ledger] = await Promise.all([loadStudent(auth.userId), loadLedger(input.razorpayOrderId)]);
     assertAccount(student);
-    const ledger = await loadLedger(input.razorpayOrderId);
     assertBinding(student, ledger, input);
     await assertCatalog(student, ledger, input);
     const result = await verifyPayment({ studentId: text(student.studentId), razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, razorpaySignature: input.razorpaySignature });
     if (!result.success) {
       const processing = ["PAYMENT_NOT_CAPTURED", "RAZORPAY_ORDER_SETTLEMENT_PENDING"].includes(result.code);
       const status = processing ? 202 : Number.isInteger(result.status) && result.status >= 400 && result.status <= 599 ? result.status : 503;
-      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired: !processing && result.code !== "INVALID_PAYMENT_SIGNATURE", retryable: false }, status);
+      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired: !processing && /RECONCILIATION|COMMIT_CONFIRMATION|REFUND/.test(result.code), retryable: processing || status >= 500 }, status);
     }
     const [current, confirmed] = await Promise.all([loadStudent(auth.userId), loadLedger(input.razorpayOrderId)]);
     assertBinding(current, confirmed, input);
-    assertEligibility(current);
-    ensure(hasVerifiedPaymentEvidence(confirmed as unknown as IPayment) && current.paymentStatus === "paid" && current.razorpayPaymentId === input.razorpayPaymentId && validDate(current.paymentVerifiedAt), "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
+    ensure(hasVerifiedPaymentEvidence(confirmed as unknown as IPayment) && statusOf(current.paymentStatus) === "paid" && current.razorpayPaymentId === input.razorpayPaymentId && confirmed.paymentId === input.razorpayPaymentId && validDate(current.paymentVerifiedAt), "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
     const approval = statusOf(current.studentOpsApprovalStatus) || "pending";
     const dashboardActive = approval === "approved" && current.dashboardStatus === "active" && current.dashboardLoginEnabled === true && current.dashboardCredentialsGenerated === true;
     const plan = PAYMENT_PLAN_CONFIG[input.planCode];
@@ -671,7 +662,8 @@ export async function HEAD(): Promise<NextResponse> {
   });
 }
 
-export async function OPTIONS(): Promise<NextResponse> {
+export async function OPTIONS(request: NextRequest): Promise<NextResponse> {
+  if (request.headers.has("origin") && !trustedOrigin(request)) return fail(randomUUID(), "UNTRUSTED_ORIGIN", "Cross-origin payment verification is not allowed.", 403);
   return new NextResponse(null, {
     status: 204,
     headers: responseHeaders(

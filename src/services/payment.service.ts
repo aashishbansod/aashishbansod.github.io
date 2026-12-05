@@ -1065,21 +1065,27 @@ function assertAssessmentPassed(
   }
 }
 
+function normalizeDomain(value: unknown): string {
+  return cleanString(value, 180).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+}
+
 async function assertOfficialAssessment(student: StudentRecord): Promise<void> {
   assertMainAdminApproval(student);
   assertAssessmentPassed(student);
+  const now = new Date();
   const Attempt = await getAssessmentAttemptModel();
   const attempt = await Attempt.findOne({ studentId: objectIdString(student._id) })
     .sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
-  const eligibility = attempt ? getAssessmentPlanEligibility(attempt) : null;
+  const eligibility = attempt ? getAssessmentPlanEligibility(attempt, now) : null;
   const deadline = getSelectionDeadline(student);
-  const domain = cleanString(student.assignedDomain || student.assessmentDomain || student.domain || student.internshipTrack).toLowerCase();
-  if (!attempt || !eligibility?.selectionDeadline || !deadline ||
+  const declared = toDate(attempt?.resultDeclaredAt);
+  const domain = normalizeDomain(student.assessmentDomain || student.selectedInternshipDomain || student.internshipDomain || student.selectedDomain || student.internshipTrack);
+  if (!attempt || !eligibility?.selectionDeadline || !deadline || !declared || declared > now ||
       attempt.totalScore !== toNumber(student.assessmentScore) ||
       deadline.getTime() !== eligibility.selectionDeadline.getTime() ||
-      !domain || cleanString(attempt.domain).toLowerCase() !== domain ||
-      getStudentInternship(student).toLowerCase() !== domain) {
-    fail("ASSESSMENT_RECORD_CONFLICT", "Official assessment or internship selection requires Main Admin review.", 409);
+      !domain || normalizeDomain(attempt.domain) !== domain ||
+      normalizeDomain(getStudentInternship(student)) !== domain) {
+    fail("ASSESSMENT_RECORD_CONFLICT", "Your assessment or selected plan could not be validated. Refresh your internship selection before continuing.", 409);
   }
 }
 
@@ -2129,7 +2135,7 @@ export async function createPaymentOrder(
   try {
     const plan = getPlan(input.plan);
 
-    const student = await requireStudent(studentId);
+    let student = await requireStudent(studentId);
 
     assertStudentEligibleForPayment(
       student,
@@ -2139,15 +2145,11 @@ export async function createPaymentOrder(
     await assertOfficialAssessment(student);
     const selectedTrack = getStudentInternship(student);
 
-    const requestedTrack = cleanString(
-      input.track,
-      200,
-    );
+    const requestedTrack = cleanString(input.track, 200);
 
     if (
       requestedTrack &&
-      requestedTrack.toLowerCase() !==
-        selectedTrack.toLowerCase()
+      normalizeDomain(requestedTrack) !== normalizeDomain(selectedTrack)
     ) {
       fail(
         "INTERNSHIP_TRACK_MISMATCH",
@@ -2182,6 +2184,9 @@ export async function createPaymentOrder(
     assertStudentEligibleForPayment(reservedStudent, plan);
     await assertOfficialAssessment(reservedStudent);
     if (cleanString(reservedStudent.razorpayOrderId)) fail("PAYMENT_ORDER_CONFLICT", "Refresh your existing payment order.", 409);
+    const reservedPrior = await Payment.exists({ studentId, $or: [{ status: { $in: ["pending", "success", "refunded"] } }, { reconciliationRequired: true }] });
+    if (reservedPrior) fail("PAYMENT_RECONCILIATION_REQUIRED", "Existing payment activity must be resolved before checkout.", 409);
+    student = reservedStudent;
     const receipt = createReceipt(
       studentId,
       plan.code,
@@ -2744,7 +2749,15 @@ export async function verifyPayment(
     if (!confirmedLedger || !hasVerifiedPaymentEvidence(confirmedLedger as unknown as IPayment)) {
       fail("CAPTURED_PAYMENT_RECONCILIATION_REQUIRED", "Payment recorded. Main Admin reconciliation is required. Do not pay again.", 409);
     }
-    await assertOfficialAssessment(student);
+    if (statusString(student.paymentStatus) !== "paid") {
+      try {
+        await assertOfficialAssessment(student);
+      } catch (error) {
+        if (!(error instanceof PaymentServiceError)) throw error;
+        await Payment.updateOne({ orderId: storedOrder, studentId, paymentId: payment, status: "success" }, { $set: { reconciliationRequired: true, reconciliationStatus: "pending", reconciliationReason: "Captured payment requires assessment evidence reconciliation." } }, { runValidators: true }).exec();
+        fail("CAPTURED_PAYMENT_RECONCILIATION_REQUIRED", "Payment captured. Do not pay again. Contact support for reconciliation.", 409);
+      }
+    }
     const commit = await commitCapturedPayment({
       student,
       studentId,
@@ -2755,6 +2768,7 @@ export async function verifyPayment(
     });
 
     if (commit.reconciliationRequired) {
+      await Payment.updateOne({ orderId: storedOrder, studentId, paymentId: payment, status: "success" }, { $set: { reconciliationRequired: true, reconciliationStatus: "pending", reconciliationReason: "Student payment synchronization requires reconciliation." } }, { runValidators: true }).exec();
       fail(
         "CAPTURED_PAYMENT_RECONCILIATION_REQUIRED",
         "Your payment has been captured and recorded. Main Admin reconciliation is required. Do not pay again.",
@@ -2874,7 +2888,7 @@ export async function getPaymentStatus(
 
     const ledger = plan && ORDER_ID_PATTERN.test(cleanString(student.razorpayOrderId)) ? await getPaymentLedger(cleanString(student.razorpayOrderId)) : null;
     const paymentVerified = Boolean(
-      ledger && hasVerifiedPaymentEvidence(ledger as unknown as IPayment) &&
+      ledger && !ledger.archivedAt && !["pending", "processing", "failed"].includes(statusString(ledger.reconciliationStatus)) && hasVerifiedPaymentEvidence(ledger as unknown as IPayment) &&
       cleanString(ledger.studentId) === studentId && cleanString(ledger.applicationId) === cleanString(student.applicationId) &&
       cleanString(ledger.email).toLowerCase() === getStudentEmail(student) && cleanString(ledger.paymentId) === cleanString(student.razorpayPaymentId) &&
       plan &&
@@ -2928,9 +2942,7 @@ export async function getPaymentStatus(
         internshipStatus: cleanString(
           student.internshipStatus,
         ),
-        studentOpsStatus: cleanString(
-          student.studentOpsStatus,
-        ),
+        studentOpsStatus: cleanString(student.studentOpsStatus),
         receiptEmailSent:
           student.receiptEmailSent === true,
         checkoutExpiresAt:

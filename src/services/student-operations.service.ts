@@ -1165,7 +1165,7 @@ export function assertStudentOperationsPlanSelection(
   }
   const plan = getStudentOperationsPlan(student.internshipPlanCode);
   const startedAt = student.internshipSelectionWindowStartedAt;
-  if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || deadline.getTime() - startedAt.getTime() > STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000 || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
+  if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || deadline.getTime() - startedAt.getTime() !== STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000 || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
     throw new StudentOperationsServiceError("INVALID_PLAN_SELECTION", "The selected plan or selection window is invalid.", 409);
   }
   return plan;
@@ -1455,7 +1455,6 @@ function requireStudentIdentifier(value: unknown): string {
   }
   return value;
 }
-
 async function loadOperationsRecord(studentId: string) {
   const id = requireStudentIdentifier(studentId);
   const model = await getStudentOperationsModel();
@@ -1466,13 +1465,12 @@ async function loadOperationsRecord(studentId: string) {
   const record = records[0];
   return { ...record, mainStudentId: requireStudentIdentifier(record.mainStudentId) };
 }
-
 async function requireAuthoritativeEnrollment(mainStudentId: string) {
   if (!/^[a-f0-9]{24}$/i.test(mainStudentId)) {
     throw new StudentOperationsServiceError("INVALID_STUDENT_REFERENCE", "The synchronized student reference is invalid.", 409);
   }
   await connectDB();
-  const student = await StudentModel.findById(mainStudentId).exec();
+  const student = await StudentModel.findById(mainStudentId).maxTimeMS(8000).exec();
   if (!student) throw new StudentOperationsServiceError("STUDENT_NOT_FOUND", "The main student account was not found.", 404);
   const snapshot = student.toObject() as unknown as StudentOperationsPaymentRecord & { email?: string; updatedAt?: Date; resultDeclaredAt?: Date };
   assertStudentOperationsAssessmentPassed(snapshot);
@@ -1485,12 +1483,13 @@ async function requireAuthoritativeEnrollment(mainStudentId: string) {
   }
   const deadline = snapshot.internshipSelectionDeadlineAt;
   const startedAt = snapshot.internshipSelectionWindowStartedAt;
-  if (!isValidDate(deadline) || !isValidDate(startedAt) || deadline.getTime() > eligibility.selectionDeadline.getTime() || startedAt.getTime() < attempt.resultDeclaredAt.getTime()) {
+  if (!isValidDate(deadline) || !isValidDate(startedAt) || deadline.getTime() !== eligibility.selectionDeadline.getTime() || startedAt.getTime() !== attempt.resultDeclaredAt.getTime()) {
     throw new StudentOperationsServiceError("SELECTION_WINDOW_MISMATCH", "The selection window requires Main Admin review.", 409);
   }
   const orderId = snapshot.razorpayOrderId;
   const paymentId = snapshot.razorpayPaymentId;
   if (!orderId || !paymentId) throw new StudentOperationsServiceError("PAYMENT_NOT_VERIFIED", "Verified payment is required.", 409);
+  if (!snapshot.applicationId || !snapshot.studentId) throw new StudentOperationsServiceError("PAYMENT_OWNERSHIP_MISMATCH", "Student application ownership is required.", 409);
   const payments = await Payment.find({ $or: [{ orderId }, { paymentId }, { applicationId: snapshot.applicationId, status: "success" }] }).limit(2).maxTimeMS(8000).exec();
   const payment = payments[0];
   if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || clean(payment.internship, 150).toLowerCase() !== clean(snapshot.internshipTrack, 150).toLowerCase()) {
@@ -1501,19 +1500,17 @@ async function requireAuthoritativeEnrollment(mainStudentId: string) {
   if (!capture || !isValidDate(capture.capturedAt) || capture.capturedAt < selectedAt || (payment.verificationSource !== "admin_reconciliation" && capture.capturedAt >= deadline)) {
     throw new StudentOperationsServiceError("PAYMENT_WINDOW_MISMATCH", "Payment timing requires Main Admin reconciliation.", 409);
   }
-  const current = await StudentModel.findById(student._id).select("updatedAt").lean().exec();
+  const current = await StudentModel.findById(student._id).select("updatedAt").maxTimeMS(8000).lean().exec();
   if (!current || !isValidDate((current as { updatedAt?: Date }).updatedAt) || !isValidDate(snapshot.updatedAt) || (current as { updatedAt: Date }).updatedAt.getTime() !== snapshot.updatedAt.getTime()) {
     throw new StudentOperationsServiceError("ENROLLMENT_CHANGED", "The enrollment changed. Refresh and retry.", 409);
   }
   return { student, snapshot, payment };
 }
-
 export interface StudentOperationsTrainingSession {
   mainStudentId: string;
   sessionVersion: number;
   issuedAt: Date;
 }
-
 export async function requireStudentOperationsTrainingAccess(
   session: StudentOperationsTrainingSession,
   module: StudentOperationsTrainingModule,
@@ -1537,7 +1534,6 @@ export async function requireStudentOperationsTrainingAccess(
   }
   return { mainStudentId: record.mainStudentId, studentId: record.studentId, applicationId: record.applicationId, plan: getStudentOperationsPlan(enrollment.snapshot.internshipPlanCode), internshipEndsAt: enrollment.snapshot.internshipEndsAt };
 }
-
 async function resolveOperationsActor(actor: StudentOperationsActor, permission: StudentAdminPermission) {
   const authorized = await requireStudentOperationsPermission(actor, permission);
   const model = await getStudentAdminModel();
@@ -1548,7 +1544,7 @@ async function resolveOperationsActor(actor: StudentOperationsActor, permission:
 }
 export async function getEligibleStudents(actor: StudentOperationsActor, query: StudentOperationsDashboardQuery = {}) {
   await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
-  return listStudentOperationsDashboardRecords({ ...query, paymentStatus: "paid", studentOpsApprovalStatus: "pending" });
+  return listStudentOperationsDashboardRecords({ ...query, paymentStatus: "paid", studentOpsApprovalStatus: "pending", studentOpsStatus: "pending-review" });
 }
 export async function approveStudentInternship(actor: StudentOperationsActor, studentId: string) {
   await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");

@@ -1055,8 +1055,11 @@ function ensureInternshipSelectionDeadline(student: StudentDocument): Date {
     dateOrNull(student.internshipSelectionWindowStartedAt) ||
     dateOrNull(student.assessmentEvaluatedAt) ||
     dateOrNull(student.resultDeclaredAt) ||
-    dateOrNull(student.assessmentSubmittedAt) ||
-    new Date();
+    dateOrNull(student.assessmentSubmittedAt);
+
+  if (!startedAt || startedAt.getTime() > Date.now()) {
+    throw new StudentServiceError("ASSESSMENT_RECORD_CONFLICT", "The official assessment result date is unavailable.", 409);
+  }
 
   const deadline = createHoursExpiryDate(
     INTERNSHIP_SELECTION_WINDOW_HOURS,
@@ -3233,7 +3236,7 @@ export async function markPaymentPending(
           internshipPlanCode: getInternshipPlanCode(selectedPlan),
           paymentCurrency: officialPlan.currency,
           paymentAttemptGroupId: cleanString(student.paymentAttemptGroupId) || crypto.randomUUID(),
-          razorpayCheckoutExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+          razorpayCheckoutExpiresAt: dateOrNull(student.razorpayCheckoutExpiresAt) || new Date(Math.min(Date.now() + 10 * 60 * 1000, ensureInternshipSelectionDeadline(student).getTime())),
           paymentExpiredAt: null,
           paymentStatus: "pending",
           paymentAmount: officialPlan.amount,
@@ -3417,6 +3420,10 @@ export async function recordVerifiedPayment(
       student.razorpayPaymentId ===
         paymentId
     ) {
+      await assertOperationsPaymentEvidence(student);
+      if (student.operationsSyncStatus !== "synced") {
+        await syncStudentOperationsRecord(student.toObject());
+      }
       return {
         success: true,
         message:
@@ -3471,9 +3478,16 @@ export async function recordVerifiedPayment(
     }
 
     const selectionDeadline = ensureInternshipSelectionDeadline(student);
+    const ledgerRecords = await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).lean().exec();
+    const ledger = ledgerRecords[0];
+    const capture = ledger?.paymentAttempts?.find(attempt => attempt.paymentId === paymentId && attempt.status === "captured");
+    const capturedAt = dateOrNull(capture?.capturedAt);
+    const ledgerDeadline = dateOrNull(ledger?.selectionWindowExpiresAt);
     if (
-      student.internshipSelectionWindowExpired === true ||
-      selectionDeadline.getTime() <= Date.now()
+      ledgerRecords.length !== 1 || !ledger || !hasVerifiedPaymentEvidence(ledger) ||
+      !capturedAt || !ledgerDeadline || ledgerDeadline.getTime() !== selectionDeadline.getTime() ||
+      capturedAt.getTime() >= selectionDeadline.getTime() ||
+      student.internshipSelectionWindowExpired === true
     ) {
       return {
         success: false,
@@ -3499,7 +3513,8 @@ export async function recordVerifiedPayment(
       journeyExpired: false,
       paymentCompletedAt: verifiedAt,
       paymentVerifiedAt: verifiedAt,
-      paymentVerificationSource: input.razorpaySignature ? "razorpay_checkout" : "razorpay_webhook",
+      paymentVerificationSource: ledger.verificationSource,
+      operationsSyncStatus: "pending",
       razorpayCheckoutExpiresAt: null,
       paymentExpiredAt: null,
       internshipPlanCode: getInternshipPlanCode(selectedPlan),

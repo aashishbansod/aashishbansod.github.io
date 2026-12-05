@@ -1,34 +1,45 @@
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
+
 import { randomUUID } from "node:crypto";
+
 import mongoose from "mongoose";
 
 import connectDB from "@/lib/db";
+
 import Student from "@/models/Student";
+
 import Internship from "@/models/Internship";
+
 import { createPaymentOrder, PAYMENT_PLANS } from "@/services/payment.service";
 
 import {
   AUTH_COOKIE_NAME,
   STUDENT_AUTH_COOKIE_NAME,
   verifyAccessToken,
+
 } from "@/lib/auth";
 
 export const runtime = "nodejs";
+
 export const dynamic = "force-dynamic";
+
 export const revalidate = 0;
 
 export const fetchCache = "force-no-store";
 
 const MAX_BODY_BYTES = 16_384;
+
 const CHECKOUT_DURATION_MS = 600_000;
+
 const SELECTION_DURATION_MS = 259_200_000;
 
 const PLAN_CONFIG = {
   ONE_MONTH: { ...PAYMENT_PLANS.ONE_MONTH, duration: "1 Month", price: PAYMENT_PLANS.ONE_MONTH.amount, priceInPaise: PAYMENT_PLANS.ONE_MONTH.amountInPaise, studentPlan: "1 month" },
   THREE_MONTHS: { ...PAYMENT_PLANS.THREE_MONTHS, duration: "3 Months", price: PAYMENT_PLANS.THREE_MONTHS.amount, priceInPaise: PAYMENT_PLANS.THREE_MONTHS.amountInPaise, studentPlan: "3 months" },
   SIX_MONTHS: { ...PAYMENT_PLANS.SIX_MONTHS, duration: "6 Months", price: PAYMENT_PLANS.SIX_MONTHS.amount, priceInPaise: PAYMENT_PLANS.SIX_MONTHS.amountInPaise, studentPlan: "6 months" },
+
 } as const;
 
 type PlanCode = keyof typeof PLAN_CONFIG;
@@ -39,24 +50,29 @@ type PlainRecord = Record<string, unknown>;
 
 type StudentRecord = PlainRecord & {
   _id: mongoose.Types.ObjectId;
+
 };
 
 type InternshipRecord = PlainRecord & {
   _id: mongoose.Types.ObjectId;
+
 };
 
 type CreateOrderInput = {
   internshipId: string;
   planCode: PlanCode;
+
 };
 
 type AuthenticatedStudent = {
   userId: string;
+
 };
 
 type SelectionWindow = {
   startedAt: Date;
   deadlineAt: Date;
+
 };
 
 type OrderContext = {
@@ -69,13 +85,13 @@ type OrderContext = {
   internshipId: string;
   email: string;
   selection: SelectionWindow;
+
 };
 
 class PaymentOrderError extends Error {
   readonly code: string;
   readonly statusCode: number;
   readonly details: PlainRecord;
-
   constructor(
     code: string,
     message: string,
@@ -88,6 +104,7 @@ class PaymentOrderError extends Error {
     this.statusCode = statusCode;
     this.details = details;
   }
+
 }
 
 function fail(
@@ -95,6 +112,7 @@ function fail(
   message: string,
   statusCode = 400,
   details: PlainRecord = {},
+
 ): never {
   throw new PaymentOrderError(
     code,
@@ -102,22 +120,26 @@ function fail(
     statusCode,
     details,
   );
+
 }
 
 function cleanString(value: unknown): string {
   return typeof value === "string"
     ? value.trim()
     : "";
+
 }
 
 function normalizeStatus(value: unknown): string {
   return cleanString(value)
     .toLowerCase()
     .replace(/[\s_]+/g, "-");
+
 }
 
 function normalizeEmail(value: unknown): string {
   return cleanString(value).toLowerCase();
+
 }
 
 function normalizeDomain(value: unknown): string {
@@ -126,6 +148,7 @@ function normalizeDomain(value: unknown): string {
     .toLowerCase()
     .replace(/&/g, "and")
     .replace(/[^a-z0-9]+/g, "");
+
 }
 
 function asRecord(value: unknown): PlainRecord | null {
@@ -136,27 +159,25 @@ function asRecord(value: unknown): PlainRecord | null {
   ) {
     return null;
   }
-
   return value as PlainRecord;
+
 }
 
 function toNumber(value: unknown): number | null {
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : null;
   }
-
   if (
     typeof value === "string" &&
     value.trim() !== ""
   ) {
     const parsed = Number(value);
-
     return Number.isFinite(parsed)
       ? parsed
       : null;
   }
-
   return null;
+
 }
 
 function toDate(value: unknown): Date | null {
@@ -167,7 +188,6 @@ function toDate(value: unknown): Date | null {
   ) {
     return null;
   }
-
   if (
     !(value instanceof Date) &&
     typeof value !== "string" &&
@@ -175,94 +195,99 @@ function toDate(value: unknown): Date | null {
   ) {
     return null;
   }
-
   const date =
     value instanceof Date
       ? new Date(value.getTime())
       : new Date(value);
-
   return Number.isFinite(date.getTime())
     ? date
     : null;
+
 }
 
 function isHistoricalDate(
   value: unknown,
   now = Date.now(),
+
 ): boolean {
   const date = toDate(value);
-
   return Boolean(
     date &&
       date.getTime() > 0 &&
       date.getTime() <= now,
   );
+
 }
 
 function isObjectId(value: string): boolean {
   return /^[a-f\d]{24}$/i.test(value);
+
 }
 
 function isOrderId(value: string): boolean {
   return /^order_[A-Za-z0-9]{1,100}$/.test(value);
+
 }
 
 function isEmail(value: string): boolean {
   return (
     value.length <= 254 &&
-    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+    /^[^\s@]+@[^^\s@]+\.[^\s@]+$/.test(value)
   );
+
 }
 
 function parsePlanCode(value: unknown): PlanCode | null {
   const normalized = cleanString(value)
     .toUpperCase()
     .replace(/[\s-]+/g, "_");
-
   switch (normalized) {
     case "ONE_MONTH":
     case "1_MONTH":
     case "1_MONTHS":
     case "1M":
       return "ONE_MONTH";
-
     case "THREE_MONTHS":
     case "3_MONTH":
     case "3_MONTHS":
     case "3M":
       return "THREE_MONTHS";
-
     case "SIX_MONTHS":
     case "6_MONTH":
     case "6_MONTHS":
     case "6M":
       return "SIX_MONTHS";
-
     default:
       return null;
   }
+
 }
 
 function getInternshipTitle(
   internship: InternshipRecord,
+
 ): string {
   return (
     cleanString(internship.title) ||
     cleanString(internship.name) ||
     "Internship Program"
   );
+
 }
 
 function getStudentModel(): mongoose.Model<StudentRecord> {
   return Student as unknown as mongoose.Model<StudentRecord>;
+
 }
 
 function getInternshipModel(): mongoose.Model<InternshipRecord> {
   return Internship as unknown as mongoose.Model<InternshipRecord>;
+
 }
 
 function responseHeaders(
   requestId: string,
+
 ): Record<string, string> {
   return {
     "Cache-Control":
@@ -278,12 +303,14 @@ function responseHeaders(
     "X-Request-Id": requestId,
     Vary: "Cookie, Origin",
   };
+
 }
 
 function jsonResponse(
   body: PlainRecord,
   status: number,
   requestId: string,
+
 ): NextResponse {
   return NextResponse.json(
     {
@@ -295,11 +322,13 @@ function jsonResponse(
       headers: responseHeaders(requestId),
     },
   );
+
 }
 
 function errorResponse(
   error: unknown,
   requestId: string,
+
 ): NextResponse {
   if (error instanceof PaymentOrderError) {
     return jsonResponse(
@@ -313,7 +342,6 @@ function errorResponse(
       requestId,
     );
   }
-
   console.error("[PAYMENT_CREATE_ORDER]", {
     requestId,
     errorName:
@@ -321,7 +349,6 @@ function errorResponse(
         ? error.name
         : "UnknownError",
   });
-
   return jsonResponse(
     {
       success: false,
@@ -332,72 +359,48 @@ function errorResponse(
     500,
     requestId,
   );
+
 }
 
-function assertTrustedOrigin(
-  request: NextRequest,
-): void {
-  const origin = cleanString(
-    request.headers.get("origin"),
-  );
-
-  const fetchSite = cleanString(
-    request.headers.get("sec-fetch-site"),
-  ).toLowerCase();
-
-  if (fetchSite === "cross-site" || fetchSite === "same-site") {
-    fail(
-      "UNTRUSTED_ORIGIN",
-      "Cross-origin payment requests are not allowed.",
-      403,
-    );
+function assertTrustedOrigin(request: NextRequest): void {
+  const origin = cleanString(request.headers.get("origin"));
+  const site = cleanString(request.headers.get("sec-fetch-site")).toLowerCase();
+  if (!origin || (site && site !== "same-origin")) {
+    fail("UNTRUSTED_ORIGIN", "A same-origin payment request is required.", 403);
   }
-
-  if (!origin) {
-    fail("UNTRUSTED_ORIGIN", "A trusted request origin is required.", 403);
+  const trusted = new Set(["https://www.cncareers.me", "https://cncareers.me"]);
+  for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL, process.env.NEXT_PUBLIC_SITE_URL]) {
+    if (!value) continue;
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" && !url.username && !url.password) trusted.add(url.origin);
+    } catch { continue; }
   }
-
-  try {
-    const requestOrigin = new URL(request.url).origin;
-    const suppliedOrigin = new URL(origin).origin;
-
-    if (requestOrigin !== suppliedOrigin) {
-      fail(
-        "UNTRUSTED_ORIGIN",
-        "Cross-origin payment requests are not allowed.",
-        403,
-      );
-    }
-  } catch (error) {
-    if (error instanceof PaymentOrderError) {
-      throw error;
-    }
-
-    fail(
-      "INVALID_ORIGIN",
-      "Invalid request origin.",
-      403,
-    );
+  const local = new URL(request.url);
+  if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(local.hostname)) trusted.add(local.origin);
+  if (!trusted.has(origin) || (!site && origin !== local.origin && !trusted.has(local.origin))) {
+    fail("UNTRUSTED_ORIGIN", "Request origin could not be verified.", 403);
   }
 }
 
 async function authenticateStudent(
   request: NextRequest,
+
 ): Promise<AuthenticatedStudent> {
+  if (request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME).length > 1 || request.cookies.getAll(AUTH_COOKIE_NAME).length > 1) {
+    fail("INVALID_SESSION", "Conflicting session cookies. Please log in again.", 401);
+  }
   const studentToken = cleanString(
     request.cookies.get(
       STUDENT_AUTH_COOKIE_NAME,
     )?.value,
   );
-
   const fallbackToken = cleanString(
     request.cookies.get(
       AUTH_COOKIE_NAME,
     )?.value,
   );
-
   const token = studentToken || fallbackToken;
-
   if (!token || token.length > 8192) {
     fail(
       "UNAUTHORIZED",
@@ -405,10 +408,8 @@ async function authenticateStudent(
       401,
     );
   }
-
   try {
     const payload = await verifyAccessToken(token);
-
     if (!payload) {
       fail(
         "INVALID_SESSION",
@@ -416,13 +417,11 @@ async function authenticateStudent(
         401,
       );
     }
-
     const userId = cleanString(payload.userId);
     const role = normalizeStatus(payload.role);
     const sessionType = normalizeStatus(
       payload.sessionType,
     );
-
     if (
       !isObjectId(userId) ||
       role !== "student" ||
@@ -436,23 +435,23 @@ async function authenticateStudent(
         401,
       );
     }
-
     return { userId };
   } catch (error) {
     if (error instanceof PaymentOrderError) {
       throw error;
     }
-
     fail(
       "INVALID_SESSION",
       "Your session is invalid or expired.",
       401,
     );
   }
+
 }
 
 async function readRequestBody(
   request: NextRequest,
+
 ): Promise<CreateOrderInput> {
   const contentType = cleanString(
     request.headers.get("content-type"),
@@ -460,7 +459,6 @@ async function readRequestBody(
     .split(";")[0]
     .trim()
     .toLowerCase();
-
   if (contentType !== "application/json") {
     fail(
       "UNSUPPORTED_CONTENT_TYPE",
@@ -468,11 +466,9 @@ async function readRequestBody(
       415,
     );
   }
-
   const contentEncoding = cleanString(
     request.headers.get("content-encoding"),
   ).toLowerCase();
-
   if (
     contentEncoding &&
     contentEncoding !== "identity"
@@ -483,14 +479,12 @@ async function readRequestBody(
       415,
     );
   }
-
   const declaredLength = request.headers.get(
     "content-length",
   );
-
   if (declaredLength !== null) {
+    if (!/^\d+$/.test(declaredLength)) fail("INVALID_CONTENT_LENGTH", "Invalid request content length.", 400);
     const length = Number(declaredLength);
-
     if (
       !Number.isSafeInteger(length) ||
       length < 0
@@ -501,7 +495,6 @@ async function readRequestBody(
         400,
       );
     }
-
     if (length > MAX_BODY_BYTES) {
       fail(
         "REQUEST_TOO_LARGE",
@@ -510,7 +503,6 @@ async function readRequestBody(
       );
     }
   }
-
   if (!request.body) {
     fail(
       "INVALID_REQUEST_BODY",
@@ -518,50 +510,39 @@ async function readRequestBody(
       400,
     );
   }
-
   const reader = request.body.getReader();
   const decoder = new TextDecoder("utf-8", {
     fatal: true,
   });
-
   let totalBytes = 0;
   let bodyText = "";
-
   try {
     while (true) {
       const result = await reader.read();
-
       if (result.done) {
         break;
       }
-
       if (!result.value) {
         continue;
       }
-
       totalBytes += result.value.byteLength;
-
       if (totalBytes > MAX_BODY_BYTES) {
         await reader.cancel().catch(() => undefined);
-
         fail(
           "REQUEST_TOO_LARGE",
           "Request body is too large.",
           413,
         );
       }
-
       bodyText += decoder.decode(result.value, {
         stream: true,
       });
     }
-
     bodyText += decoder.decode();
   } catch (error) {
     if (error instanceof PaymentOrderError) {
       throw error;
     }
-
     fail(
       "INVALID_REQUEST_BODY",
       "Unable to read the request body.",
@@ -570,9 +551,7 @@ async function readRequestBody(
   } finally {
     reader.releaseLock();
   }
-
   let parsed: unknown;
-
   try {
     parsed = JSON.parse(bodyText);
   } catch {
@@ -582,9 +561,7 @@ async function readRequestBody(
       400,
     );
   }
-
   const record = asRecord(parsed);
-
   if (!record) {
     fail(
       "INVALID_REQUEST_BODY",
@@ -592,12 +569,10 @@ async function readRequestBody(
       400,
     );
   }
-
   const allowedFields = new Set([
     "internshipId",
     "planCode",
   ]);
-
   if (
     Object.keys(record).some(
       (key) => !allowedFields.has(key),
@@ -609,13 +584,10 @@ async function readRequestBody(
       400,
     );
   }
-
   const internshipId = cleanString(
     record.internshipId,
   ).toLowerCase();
-
   const planCode = parsePlanCode(record.planCode);
-
   if (!isObjectId(internshipId)) {
     fail(
       "INVALID_INTERNSHIP_ID",
@@ -623,7 +595,6 @@ async function readRequestBody(
       400,
     );
   }
-
   if (!planCode) {
     fail(
       "INVALID_PLAN",
@@ -631,16 +602,17 @@ async function readRequestBody(
       400,
     );
   }
-
   return {
     internshipId,
     planCode,
   };
+
 }
 
 function assertStudentAccount(
   student: StudentRecord,
   now = Date.now(),
+
 ): void {
   if (student.loginEnabled !== true || student.isActive === false || student.credentialsGenerated !== true || student.journeyExpired === true || (toDate(student.credentialsExpiresAt)?.getTime() ?? 0) <= now || (student.journeyExpiresAt && (toDate(student.journeyExpiresAt)?.getTime() ?? 0) <= now)) {
     fail(
@@ -649,12 +621,10 @@ function assertStudentAccount(
       403,
     );
   }
-
   if (student.accountLocked === true) {
     const lockedUntil = toDate(
       student.lockedUntil,
     );
-
     if (
       !lockedUntil ||
       lockedUntil.getTime() > now
@@ -666,7 +636,6 @@ function assertStudentAccount(
       );
     }
   }
-
   if (student.emailVerified !== true) {
     fail(
       "EMAIL_NOT_VERIFIED",
@@ -674,7 +643,6 @@ function assertStudentAccount(
       403,
     );
   }
-
   if (!isEmail(normalizeEmail(student.email))) {
     fail(
       "INVALID_STUDENT_EMAIL",
@@ -682,7 +650,6 @@ function assertStudentAccount(
       409,
     );
   }
-
   if (
     !cleanString(student.studentId) ||
     !cleanString(student.applicationId) ||
@@ -694,20 +661,20 @@ function assertStudentAccount(
       409,
     );
   }
+
 }
 
 function assertMainAdminApproval(
   student: StudentRecord,
   now = Date.now(),
+
 ): void {
   const approval = normalizeStatus(
     student.adminApprovalStatus,
   );
-
   const applicationStatus = normalizeStatus(
     student.applicationStatus,
   );
-
   if (
     approval !== "approved" ||
     applicationStatus !== "approved" ||
@@ -732,19 +699,19 @@ function assertMainAdminApproval(
       403,
     );
   }
+
 }
 
 function assertAssessmentPassed(
   student: StudentRecord,
+
 ): void {
   const assessmentStatus = normalizeStatus(
     student.assessmentStatus,
   );
-
   const resultStatus = normalizeStatus(
     student.resultStatus,
   );
-
   if (
     assessmentStatus !== "passed" ||
     resultStatus !== "passed"
@@ -755,12 +722,9 @@ function assertAssessmentPassed(
       403,
     );
   }
-
   const score = toNumber(student.assessmentScore);
-
   const passingScore =
     toNumber(student.assessmentPassingScore) ?? 36;
-
   if (
     score === null ||
     score < 0 ||
@@ -775,7 +739,6 @@ function assertAssessmentPassed(
       403,
     );
   }
-
   if (
     student.internshipApplicationAllowed !== true
   ) {
@@ -785,15 +748,16 @@ function assertAssessmentPassed(
       403,
     );
   }
+
 }
 
 function assertPaymentEligibility(
   student: StudentRecord,
+
 ): void {
   const paymentStatus = normalizeStatus(
     student.paymentStatus,
   );
-
   if (
     [
       "paid",
@@ -808,7 +772,6 @@ function assertPaymentEligibility(
       409,
     );
   }
-
   if (paymentStatus === "refunded") {
     fail(
       "PAYMENT_REFUNDED",
@@ -816,7 +779,6 @@ function assertPaymentEligibility(
       409,
     );
   }
-
   if (
     student.paymentReconciliationRequired === true ||
     student.reconciliationRequired === true ||
@@ -834,7 +796,6 @@ function assertPaymentEligibility(
       },
     );
   }
-
   if (
     ![
       "unpaid",
@@ -850,10 +811,8 @@ function assertPaymentEligibility(
       409,
     );
   }
-
   if (
-    normalizeStatus(student.internshipStatus) !==
-    "payment-pending"
+    !["selected", "payment-pending"].includes(normalizeStatus(student.internshipStatus))
   ) {
     fail(
       "PAYMENT_NOT_READY",
@@ -861,19 +820,15 @@ function assertPaymentEligibility(
       409,
     );
   }
-
   const operationsApproval = normalizeStatus(
     student.studentOpsApprovalStatus,
   );
-
   const operationsStatus = normalizeStatus(
     student.studentOpsStatus,
   );
-
   const dashboardStatus = normalizeStatus(
     student.dashboardStatus,
   );
-
   if (
     ["approved", "rejected"].includes(
       operationsApproval,
@@ -899,20 +854,20 @@ function assertPaymentEligibility(
       409,
     );
   }
+
 }
 
 function getSelectionWindow(
   student: StudentRecord,
   now = Date.now(),
+
 ): SelectionWindow {
   const startedAt = toDate(
     student.internshipSelectionWindowStartedAt,
   );
-
   const deadlineAt = toDate(
     student.internshipSelectionDeadlineAt,
   );
-
   if (
     !startedAt ||
     !deadlineAt ||
@@ -927,7 +882,6 @@ function getSelectionWindow(
       409,
     );
   }
-
   if (
     student.internshipSelectionWindowExpired === true ||
     toDate(student.internshipSelectionExpiredAt) ||
@@ -944,25 +898,24 @@ function getSelectionWindow(
       },
     );
   }
-
   return {
     startedAt,
     deadlineAt,
   };
+
 }
 
 function assertSelectedPlan(
   student: StudentRecord,
   plan: PlanConfig,
+
 ): void {
   const canonicalPlan = parsePlanCode(
     student.internshipPlanCode,
   );
-
   const legacyPlan = parsePlanCode(
     student.internshipPlan,
   );
-
   if (
     canonicalPlan !== plan.code ||
     legacyPlan !== plan.code
@@ -973,7 +926,6 @@ function assertSelectedPlan(
       409,
     );
   }
-
   if (
     toNumber(student.internshipDurationMonths) !==
       plan.durationMonths ||
@@ -986,7 +938,6 @@ function assertSelectedPlan(
       409,
     );
   }
-
   if (
     toNumber(student.paymentAmount) !== plan.price ||
     cleanString(student.paymentCurrency).toUpperCase() !==
@@ -1001,6 +952,7 @@ function assertSelectedPlan(
       },
     );
   }
+
 }
 
 function assertInternshipConfiguration(
@@ -1008,6 +960,7 @@ function assertInternshipConfiguration(
   internship: InternshipRecord,
   plan: PlanConfig,
   now = Date.now(),
+
 ): void {
   if (
     normalizeStatus(internship.status) !== "active" ||
@@ -1020,10 +973,8 @@ function assertInternshipConfiguration(
       409,
     );
   }
-
   if (internship.endDate) {
     const endDate = toDate(internship.endDate);
-
     if (!endDate) {
       fail(
         "INVALID_INTERNSHIP_END_DATE",
@@ -1031,7 +982,6 @@ function assertInternshipConfiguration(
         503,
       );
     }
-
     if (endDate.getTime() <= now) {
       fail(
         "INTERNSHIP_ENDED",
@@ -1040,7 +990,6 @@ function assertInternshipConfiguration(
       );
     }
   }
-
   if (
     parsePlanCode(internship.planCode) !== plan.code
   ) {
@@ -1050,7 +999,6 @@ function assertInternshipConfiguration(
       409,
     );
   }
-
   if (
     parsePlanCode(internship.duration) !== plan.code ||
     toNumber(internship.durationMonths) !==
@@ -1062,11 +1010,9 @@ function assertInternshipConfiguration(
       503,
     );
   }
-
   const configuredDays = toNumber(
     internship.durationDays,
   );
-
   if (
     configuredDays !== null &&
     configuredDays !== plan.durationDays
@@ -1077,15 +1023,12 @@ function assertInternshipConfiguration(
       503,
     );
   }
-
   const studentDomain = normalizeDomain(
     student.internshipTrack,
   );
-
   const internshipDomain = normalizeDomain(
     internship.domain || internship.assessmentDomain,
   );
-
   if (
     !studentDomain ||
     !internshipDomain ||
@@ -1097,15 +1040,13 @@ function assertInternshipConfiguration(
       403,
     );
   }
-
   const storedInternshipId = cleanString(
     student.internshipId
       ? String(student.internshipId)
       : "",
   );
-
   if (
-    storedInternshipId &&
+    !storedInternshipId ||
     storedInternshipId !== String(internship._id)
   ) {
     fail(
@@ -1114,7 +1055,6 @@ function assertInternshipConfiguration(
       409,
     );
   }
-
   if (
     toNumber(internship.price) !== plan.price ||
     toNumber(internship.priceInPaise) !==
@@ -1126,7 +1066,6 @@ function assertInternshipConfiguration(
       503,
     );
   }
-
   if (
     cleanString(internship.currency).toUpperCase() !==
     "INR"
@@ -1137,15 +1076,12 @@ function assertInternshipConfiguration(
       503,
     );
   }
-
   const maximum = toNumber(
     internship.maxStudents,
   ) ?? 0;
-
   const enrolled = toNumber(
     internship.enrolledStudents,
   ) ?? 0;
-
   if (
     !Number.isSafeInteger(maximum) ||
     !Number.isSafeInteger(enrolled) ||
@@ -1158,7 +1094,6 @@ function assertInternshipConfiguration(
       503,
     );
   }
-
   if (
     !cleanString(student.razorpayOrderId) &&
     maximum > 0 &&
@@ -1170,16 +1105,17 @@ function assertInternshipConfiguration(
       409,
     );
   }
+
 }
 
 async function loadStudent(
   userId: string,
+
 ): Promise<StudentRecord> {
   const student = await getStudentModel()
     .findById(userId)
     .lean()
     .exec();
-
   if (!student) {
     fail(
       "STUDENT_NOT_FOUND",
@@ -1187,12 +1123,13 @@ async function loadStudent(
       404,
     );
   }
-
   return student as unknown as StudentRecord;
+
 }
 
 async function loadInternship(
   internshipId: string,
+
 ): Promise<InternshipRecord> {
   const internship = await getInternshipModel()
     .findById(internshipId)
@@ -1218,7 +1155,6 @@ async function loadInternship(
     })
     .lean()
     .exec();
-
   if (!internship) {
     fail(
       "INTERNSHIP_NOT_FOUND",
@@ -1226,35 +1162,31 @@ async function loadInternship(
       404,
     );
   }
-
   return internship as unknown as InternshipRecord;
+
 }
 
 async function buildOrderContext(
   userId: string,
   input: CreateOrderInput,
+
 ): Promise<OrderContext> {
   const student = await loadStudent(userId);
   const plan = PLAN_CONFIG[input.planCode];
-
   assertStudentAccount(student);
   assertMainAdminApproval(student);
   assertAssessmentPassed(student);
   assertPaymentEligibility(student);
   assertSelectedPlan(student, plan);
-
   const selection = getSelectionWindow(student);
-
   const internship = await loadInternship(
     input.internshipId,
   );
-
   assertInternshipConfiguration(
     student,
     internship,
     plan,
   );
-
   return {
     student,
     internship,
@@ -1268,24 +1200,22 @@ async function buildOrderContext(
     email: normalizeEmail(student.email),
     selection,
   };
+
 }
 
 export async function POST(
   request: NextRequest,
+
 ): Promise<NextResponse> {
   const requestId = randomUUID();
-
   try {
     assertTrustedOrigin(request);
-
     const auth = await authenticateStudent(
       request,
     );
-
     const input = await readRequestBody(
       request,
     );
-
     await connectDB();
     const context = await buildOrderContext(auth.userId, input);
     const result = await createPaymentOrder({
@@ -1295,7 +1225,7 @@ export async function POST(
     });
     if (!result.success) {
       const status = Number.isInteger(result.status) && result.status >= 400 && result.status <= 599 ? result.status : 503;
-      return jsonResponse({ success: false, code: result.code, message: result.message, reconciliationRequired: true, retryable: false }, status, requestId);
+      return jsonResponse({ success: false, code: result.code, message: result.message, reconciliationRequired: /RECONCILIATION|CONFLICT|REFUND|MISMATCH/.test(result.code), retryable: result.code === "PAYMENT_ORDER_CREATION_IN_PROGRESS" }, status, requestId);
     }
     const data = result.data;
     const current = await loadStudent(auth.userId);
@@ -1309,7 +1239,7 @@ export async function POST(
     const expires = toDate(data.checkoutExpiresAt);
     const storedExpiry = toDate(current.razorpayCheckoutExpiresAt);
     const now = Date.now();
-    if (!started || !expires || !storedExpiry || started.getTime() > now || expires.getTime() <= now || expires.getTime() > storedExpiry.getTime() || expires.getTime() > selection.deadlineAt.getTime() || expires.getTime() - started.getTime() > CHECKOUT_DURATION_MS || !isOrderId(data.orderId) || data.orderId !== cleanString(current.razorpayOrderId) || data.studentId !== context.studentId || data.plan.code !== context.plan.code || data.plan.amountInPaise !== context.plan.priceInPaise || data.plan.currency !== "INR" || !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(data.keyId)) {
+    if (cleanString(current.studentId) !== context.studentId || cleanString(current.applicationId) !== context.applicationId || !started || !expires || !storedExpiry || started.getTime() > now || expires.getTime() <= now || expires.getTime() > storedExpiry.getTime() || expires.getTime() > selection.deadlineAt.getTime() || expires.getTime() - started.getTime() > CHECKOUT_DURATION_MS || !isOrderId(data.orderId) || data.orderId !== cleanString(current.razorpayOrderId) || data.studentId !== context.studentId || data.plan.code !== context.plan.code || data.plan.amountInPaise !== context.plan.priceInPaise || data.plan.currency !== "INR" || !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(data.keyId)) {
       fail("PAYMENT_STATE_CHANGED", "Checkout could not be confirmed. Refresh payment status or contact support.", 409, { reconciliationRequired: true });
     }
     assertInternshipConfiguration(current, await loadInternship(input.internshipId), context.plan);
@@ -1329,7 +1259,7 @@ export async function POST(
       checkoutSessionStartedAt: started.toISOString(), checkoutSessionExpiresAt: expires.toISOString(), gatewayOrderExpires: false,
       selectionWindowExpired: false, selectionWindowExpiresAt: selection.deadlineAt.toISOString(),
       selectionWindowRemainingSeconds: Math.max(0, Math.ceil((selection.deadlineAt.getTime() - Date.now()) / 1000)),
-      internshipStatus: "payment-pending", studentOpsApprovalStatus: "pending", studentOpsStatus: "not-ready",
+      internshipStatus: "payment-pending", studentOpsApprovalStatus: normalizeStatus(current.studentOpsApprovalStatus) || "pending", studentOpsStatus: "not-ready",
       dashboardStatus: "locked", dashboardLoginEnabled: false, dashboardAccessAllowed: false, serverTime: new Date().toISOString(),
     } }, 200, requestId);
   } catch (error) {
@@ -1338,11 +1268,11 @@ export async function POST(
       requestId,
     );
   }
+
 }
 
 function methodNotAllowed(): NextResponse {
   const requestId = randomUUID();
-
   const response = jsonResponse(
     {
       success: false,
@@ -1352,29 +1282,32 @@ function methodNotAllowed(): NextResponse {
     405,
     requestId,
   );
-
   response.headers.set(
     "Allow",
     "POST, OPTIONS",
   );
-
   return response;
+
 }
 
 export async function GET(): Promise<NextResponse> {
   return methodNotAllowed();
+
 }
 
 export async function PUT(): Promise<NextResponse> {
   return methodNotAllowed();
+
 }
 
 export async function PATCH(): Promise<NextResponse> {
   return methodNotAllowed();
+
 }
 
 export async function DELETE(): Promise<NextResponse> {
   return methodNotAllowed();
+
 }
 
 export async function HEAD(): Promise<NextResponse> {
@@ -1385,16 +1318,16 @@ export async function HEAD(): Promise<NextResponse> {
       Allow: "POST, OPTIONS",
     },
   });
+
 }
 
 export async function OPTIONS(
   request: NextRequest,
+
 ): Promise<NextResponse> {
   const requestId = randomUUID();
-
   try {
     if (request.headers.has("origin")) assertTrustedOrigin(request);
-
     return new NextResponse(null, {
       status: 204,
       headers: {
@@ -1408,4 +1341,5 @@ export async function OPTIONS(
       requestId,
     );
   }
+
 }

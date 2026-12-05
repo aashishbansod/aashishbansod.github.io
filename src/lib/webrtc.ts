@@ -2,7 +2,7 @@ import "server-only";
 
 import StudentModel, { canStudentAccessInitialPortal } from "@/models/Student";
 import { connectDB } from "@/lib/db";
-import { authorizeProctoringViewer } from "@/services/proctoring.service";
+import { createHash } from "node:crypto";
 
 export const WEBRTC_LIMITS = Object.freeze({
   MAX_SDP_BYTES: 65536,
@@ -81,13 +81,24 @@ export function validateProctoringTurnConfiguration(): void {
 
 type IceServer = ProctoringIceConfiguration["iceServers"][number];
 
-async function fetchMeteredIceServers(): Promise<IceServer[]> {
-  const { domain, apiKey } = meteredSettings();
+const METERED_CACHE_TTL_MS = 60000;
+const METERED_REQUEST_TIMEOUT_MS = 18000;
+let cachedIce: { key: string; expiresAt: number; servers: IceServer[] } | undefined;
+let pendingIce: { key: string; promise: Promise<IceServer[]> } | undefined;
+
+function cloneIceServers(servers: IceServer[]): IceServer[] {
+  return servers.map(server => ({ ...server, urls: [...server.urls] }));
+}
+
+async function requestMeteredIceServers({ domain, apiKey }: ReturnType<typeof meteredSettings>): Promise<IceServer[]> {
   const endpoint = new URL(`https://${domain}/api/v1/turn/credentials`);
   endpoint.searchParams.set("apiKey", apiKey);
   try {
-    const response = await fetch(endpoint, { method: "GET", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(8000), headers: { Accept: "application/json" } });
-    if (!response.ok || !response.body) throw new Error("Invalid provider response.");
+    const response = await fetch(endpoint, { method: "GET", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(METERED_REQUEST_TIMEOUT_MS), headers: { Accept: "application/json" } });
+    if (!response.ok || !response.body) {
+      if (response.body) await response.body.cancel().catch(() => undefined);
+      throw new Error("Invalid provider response.");
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let size = 0;
@@ -129,6 +140,23 @@ async function fetchMeteredIceServers(): Promise<IceServer[]> {
   }
 }
 
+async function fetchMeteredIceServers(): Promise<IceServer[]> {
+  const settings = meteredSettings();
+  const key = createHash("sha256").update(settings.domain).update("\0").update(settings.apiKey).digest("hex");
+  if (cachedIce?.key === key && cachedIce.expiresAt > Date.now()) return cloneIceServers(cachedIce.servers);
+  if (cachedIce) cachedIce = undefined;
+  if (pendingIce?.key === key) return cloneIceServers(await pendingIce.promise);
+  const promise = requestMeteredIceServers(settings);
+  pendingIce = { key, promise };
+  try {
+    const servers = await promise;
+    if (pendingIce?.promise === promise) cachedIce = { key, expiresAt: Date.now() + METERED_CACHE_TTL_MS, servers };
+    return cloneIceServers(servers);
+  } finally {
+    if (pendingIce?.promise === promise) pendingIce = undefined;
+  }
+}
+
 export async function checkProctoringTurnReadiness(): Promise<void> {
   await fetchMeteredIceServers();
 }
@@ -143,6 +171,7 @@ async function issueIceConfiguration(sessionId: string, deadline: string): Promi
 }
 
 export async function getAdminProctoringIceConfiguration(token: string, sessionId: string): Promise<ProctoringIceConfiguration> {
+  const { authorizeProctoringViewer } = await import("@/services/proctoring.service");
   const session = await authorizeProctoringViewer(token, sessionId);
   const configuration = await issueIceConfiguration(session.id, session.expiresAt);
   await authorizeProctoringViewer(token, sessionId);
@@ -169,5 +198,7 @@ export async function getStudentProctoringIceConfiguration(token: string, sessio
   const configuration = await issueIceConfiguration(sessionId, current.expiresAt.toISOString());
   const valid = await Model.exists({ _id: sessionId, studentId: user.id, status: "active", cameraStatus: "granted", expiresAt: { $gt: new Date() }, viewerLeaseExpiresAt: { $gt: new Date() }, viewerAdminId: current.viewerAdminId });
   if (!valid) throw new Error("Active monitoring session required.");
+  const activeAttempt = await Attempt.exists({ _id: current.attemptId, studentId: user.id, status: "in-progress", currentPhase: "mcq", finalDeadline: { $gt: new Date() } });
+  if (!activeAttempt) throw new Error("Active assessment required.");
   return configuration;
 }

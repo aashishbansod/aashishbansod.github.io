@@ -34,16 +34,26 @@ async function requireMonitoringConfiguration(verifyProvider = false) {
   }
 }
 
+function requireConsent(input: { consent: boolean; consentVersion: string }) {
+  if (!input || input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
+}
+
+async function checkMonitoringDatabase(studentId: Types.ObjectId): Promise<void> {
+  try {
+    const [Model, Attempt] = await Promise.all([getProctoringSessionModel(), getAssessmentAttemptModel()]);
+    await Promise.all([
+      Model.exists({ studentId }).maxTimeMS(5000).exec(),
+      Attempt.exists({ studentId }).maxTimeMS(5000).exec(),
+    ]);
+  } catch {
+    fail("DATABASE_UNAVAILABLE", 503, "Monitoring database is temporarily unavailable.");
+  }
+}
+
 export async function checkProctoringReadiness(token: string, input: { consent: boolean; consentVersion: string }) {
+  requireConsent(input);
   const studentId = await studentIdentity(token);
-  if (input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
-  await requireMonitoringConfiguration(true);
-  const Model = await getProctoringSessionModel();
-  const Attempt = await getAssessmentAttemptModel();
-  await Promise.all([
-    Model.findOne({ studentId }).select("_id").lean().exec(),
-    Attempt.findOne({ studentId }).select("_id").lean().exec(),
-  ]);
+  await Promise.all([requireMonitoringConfiguration(true), checkMonitoringDatabase(studentId)]);
   return { configurationReady: true, databaseReady: true, providerReady: true, connectivityVerified: false, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION };
 }
 
@@ -87,14 +97,14 @@ async function requireActive(s: Session) {
   if (attempt.finalDeadline.getTime() !== s.expiresAt.getTime()) fail("SESSION_CONFLICT", 409, "Assessment deadline changed.");
 }
 export async function startProctoringSession(token: string, input: { attemptId: string; consent: boolean; consentVersion: string }) {
+  requireConsent(input);
   const studentId = await studentIdentity(token);
-  if (input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
   await requireMonitoringConfiguration();
   const attemptId = id(input.attemptId);
   const attempt = await activeAttempt(studentId, attemptId);
   const Model = await getProctoringSessionModel();
   const existing = await Model.findOne({ attemptId, studentId }).exec();
-  if (existing) { await requireActive(existing); return serialize(existing); }
+  if (existing) { if (existing.status !== "active") fail("SESSION_CLOSED", 409, "Monitoring session is closed."); if (existing.expiresAt <= new Date()) { await terminate(existing, "expired", "Assessment deadline reached"); fail("SESSION_EXPIRED", 409, "Monitoring session expired."); } if (existing.expiresAt.getTime() !== attempt.finalDeadline.getTime()) fail("SESSION_CONFLICT", 409, "Assessment deadline changed."); return serialize(existing); }
   const now = new Date();
   const old = await Model.findOne({ studentId, status: "active" }).exec();
   if (old) { if (old.expiresAt > now) fail("SESSION_EXISTS", 409, "Another monitoring session is active."); await terminate(old, "expired", "Assessment deadline reached"); }

@@ -486,7 +486,7 @@ export default function StudentAssessmentPage() {
         method,
         credentials: "include",
         cache: "no-store",
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(body?.action === "start" ? 45000 : 20000),
         headers: {
           Accept: "application/json",
           ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
@@ -516,8 +516,13 @@ export default function StudentAssessmentPage() {
   const cameraRef = useRef<MediaStream | null>(null);
   const previewRef = useRef<HTMLVideoElement>(null);
   const cameraGeneration = useRef(0);
+  const cameraCheckLock = useRef(false);
+  const preflightController = useRef<AbortController | null>(null);
   const stopMedia = useCallback(() => {
     cameraGeneration.current += 1;
+    preflightController.current?.abort();
+    preflightController.current = null;
+    cameraCheckLock.current = false;
     cameraRef.current?.getTracks().forEach(track => track.stop());
     cameraRef.current = null;
     setCameraStream(null);
@@ -528,13 +533,16 @@ export default function StudentAssessmentPage() {
     if (previewRef.current) previewRef.current.srcObject = cameraStream;
   }, [cameraStream, screen]);
   useEffect(() => {
-    const release = () => { cameraGeneration.current += 1; cameraRef.current?.getTracks().forEach(track => track.stop()); cameraRef.current = null; };
+    const release = () => { cameraGeneration.current += 1; preflightController.current?.abort(); preflightController.current = null; cameraCheckLock.current = false; cameraRef.current?.getTracks().forEach(track => track.stop()); cameraRef.current = null; };
     window.addEventListener("pagehide", release);
     return () => { window.removeEventListener("pagehide", release); release(); };
   }, []);
   useEffect(() => {
     if (screen !== "result" && screen !== "error") return;
     cameraGeneration.current += 1;
+    preflightController.current?.abort();
+    preflightController.current = null;
+    cameraCheckLock.current = false;
     cameraRef.current?.getTracks().forEach(track => track.stop());
     cameraRef.current = null;
   }, [screen]);
@@ -542,11 +550,14 @@ export default function StudentAssessmentPage() {
   const [microphoneChecked, setMicrophoneChecked] = useState(false);
   const [preflightReady, setPreflightReady] = useState(false);
   const prepareCamera = async () => {
-    if (cameraBusy || busy || startLockRef.current) return;
+    if (cameraCheckLock.current || busy || startLockRef.current || !navigator.onLine) return;
     stopMedia();
+    cameraCheckLock.current = true;
     setMicrophoneChecked(false);
     setPreflightReady(false);
     const generation = ++cameraGeneration.current;
+    const controller = new AbortController();
+    preflightController.current = controller;
     setCameraBusy(true);
     setError("");
     try {
@@ -554,27 +565,57 @@ export default function StudentAssessmentPage() {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } } });
       if (generation !== cameraGeneration.current) { stream.getTracks().forEach(track => track.stop()); return; }
       cameraRef.current = stream;
-      if (!stream.getAudioTracks().some(track => track.readyState === "live" && track.enabled)) throw new Error("Microphone access is required.");
+      const microphoneAvailable = stream.getAudioTracks().some(track => track.readyState === "live" && track.enabled);
       stream.getAudioTracks().forEach(track => track.stop());
-      const response = await fetch("/api/proctoring/session", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(15000), headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "preflight", consent: true, consentVersion: "live-proctoring-v1" }) });
-      const readiness = await parseResponse(response);
-      if (generation !== cameraGeneration.current) return;
-      if (!response.ok || readiness.success !== true || readiness.data?.configurationReady !== true || readiness.data?.databaseReady !== true) throw new Error(getErrorMessage(readiness, "Monitoring service unavailable. Contact support before starting."));
-      setMicrophoneChecked(true);
-      setPreflightReady(true);
-      if (!stream.getVideoTracks().some(track => track.readyState === "live" && track.enabled)) throw new Error("No active camera was detected.");
+      if (!microphoneAvailable) throw new Error("Microphone access is required.");
+      const hasVideo = () => stream.getVideoTracks().some(track => track.readyState === "live" && track.enabled);
+      if (!hasVideo()) throw new Error("No active camera was detected.");
       for (const track of stream.getVideoTracks()) track.addEventListener("ended", () => {
         if (cameraRef.current !== stream) return;
         stopMedia();
+        setMicrophoneChecked(false);
+        setPreflightReady(false);
+        setMonitorStatus("error");
         setError("Camera disconnected. Restore camera access to continue.");
       }, { once: true });
       setCameraStream(stream);
+      setMicrophoneChecked(true);
+      for (let index = 0; index < 2; index += 1) {
+        if (controller.signal.aborted || generation !== cameraGeneration.current) return;
+        const timeout = AbortSignal.timeout(30000);
+        try {
+          const response = await fetch("/api/proctoring/session", {
+            method: "POST", credentials: "same-origin", cache: "no-store",
+            signal: AbortSignal.any([controller.signal, timeout]),
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ action: "preflight", consent: true, consentVersion: "live-proctoring-v1" }),
+          });
+          const readiness = await parseResponse(response);
+          if (controller.signal.aborted || generation !== cameraGeneration.current) return;
+          if (index === 0 && [502, 503, 504].includes(response.status)) continue;
+          if (!response.ok || readiness.success !== true || readiness.data?.configurationReady !== true || readiness.data?.databaseReady !== true) throw new Error(getErrorMessage(readiness, "Monitoring service unavailable. Please retry device checks."));
+          if (!hasVideo()) throw new Error("Camera access was lost during monitoring checks.");
+          setPreflightReady(true);
+          return;
+        } catch (cause) {
+          if (controller.signal.aborted || generation !== cameraGeneration.current) return;
+          if (index === 0 && (timeout.aborted || cause instanceof TypeError)) continue;
+          if (timeout.aborted) throw new Error("Monitoring service took too long to respond. Please retry device checks.");
+          throw cause;
+        }
+      }
     } catch (cause) {
       if (generation !== cameraGeneration.current) return;
       stopMedia();
+      setMicrophoneChecked(false);
+      setPreflightReady(false);
       setError(cause instanceof Error ? cause.message : "Camera access unavailable.");
     } finally {
-      if (generation === cameraGeneration.current) setCameraBusy(false);
+      if (generation === cameraGeneration.current) {
+        preflightController.current = null;
+        cameraCheckLock.current = false;
+        setCameraBusy(false);
+      }
     }
   };
   useEffect(() => {
@@ -842,7 +883,7 @@ export default function StudentAssessmentPage() {
   }, [answers, attempt, screen, saveAnswers]);
 
   const startAssessment = async () => {
-    if (busy || submittingRef.current || startLockRef.current || !online) return;
+    if (busy || cameraCheckLock.current || submittingRef.current || startLockRef.current || !online) return;
     if (!monitorConsent || !microphoneChecked || !preflightReady || !cameraReady || !cameraRef.current?.getVideoTracks().some(track => track.readyState === "live" && track.enabled)) return;
     setMonitorStatus("idle");
     startLockRef.current = true;
@@ -1187,8 +1228,8 @@ export default function StudentAssessmentPage() {
               <p className="mt-2 text-sm leading-6 text-slate-600">Authorized assessment reviewers may view your live video during the assessment. Camera and microphone permissions are required before starting. Microphone access is checked and immediately released; audio is not transmitted or recorded. You can stop sharing at any time; answering will be unavailable until monitoring resumes. The official timer continues running. Camera access ends when you submit or leave this page.</p>
               <label className="mt-4 flex items-start gap-3 text-sm font-medium"><input type="checkbox" checked={monitorConsent} disabled={busy} onChange={event => { setMonitorConsent(event.target.checked); if (!event.target.checked) { stopMedia(); setMicrophoneChecked(false); setPreflightReady(false); } else void prepareCamera(); }} />I understand the monitoring requirements and wish to proceed.</label>
               <video ref={previewRef} autoPlay muted playsInline className="mt-4 aspect-video w-full max-w-sm rounded-xl bg-slate-950 object-contain" />
-              <p role="status" className="mt-3 text-sm font-medium">{cameraReady ? "Camera and microphone checks complete" : cameraBusy ? "Checking device permissions and monitoring…" : "Camera and microphone permissions required before starting"}</p>
-              <button type="button" disabled={!monitorConsent || cameraBusy || busy} onClick={() => cameraReady ? stopMedia() : void prepareCamera()} className="mt-3 rounded-xl bg-slate-900 px-4 py-3 text-sm font-bold text-white disabled:opacity-50">{cameraReady ? "Stop camera" : "Check camera and microphone"}</button>
+              <p role="status" className="mt-3 text-sm font-medium">{cameraBusy ? (cameraReady ? "Devices ready. Checking monitoring service…" : "Checking device permissions…") : cameraReady && preflightReady ? "Camera and microphone checks complete" : "Camera and microphone permissions required before starting"}</p>
+              <button type="button" disabled={!monitorConsent || busy || (cameraBusy && !cameraReady)} onClick={() => { if (cameraReady) { stopMedia(); setMicrophoneChecked(false); setPreflightReady(false); } else void prepareCamera(); }} className="mt-3 rounded-xl bg-slate-900 px-4 py-3 text-sm font-bold text-white disabled:opacity-50">{cameraReady ? "Stop camera" : "Check camera and microphone"}</button>
               <p className="mt-3 text-xs text-slate-600">{resumeAttempt ? "Your existing assessment deadline continues running." : "Your assessment timer will not start during camera permission checks."} Live reviewer connectivity is established after the attempt is created.</p>
             </div>
 

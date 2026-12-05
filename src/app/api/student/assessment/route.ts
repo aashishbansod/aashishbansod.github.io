@@ -19,6 +19,7 @@ import getAssessmentAttemptModel, {
   type MCQAnswer,
 } from "@/models/AssessmentAttempt";
 
+import { checkProctoringReadiness, ProctoringError } from "@/services/proctoring.service";
 import { finalizeAssessmentAttempt } from "@/services/assessment.service";
 
 export const runtime = "nodejs";
@@ -223,6 +224,7 @@ function serializeAttempt(attempt: AnyRecord): AnyRecord {
 
   return {
     attemptId: text(attempt.attemptId, 100),
+    monitoringAttemptId: text(attempt._id, 100),
     status: text(attempt.status, 40),
     questions,
     answers,
@@ -297,7 +299,7 @@ async function getStudentContext(request: NextRequest): Promise<
 
   const student = await StudentModel.findById(user.id)
     .select(
-      "_id fullName email studentId loginEnabled accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus assessmentStatus assessmentScore assessmentStartedAt assessmentSubmittedAt assessmentEvaluatedAt resultDeclaredAt resultVisibleAt resultStatus internshipApplicationAllowed internshipTrack internshipSelectionDeadlineAt internshipSelectionWindowExpired internshipSelectionAt internshipPlanCode paymentStatus internshipStatus",
+      "_id fullName email studentId isActive loginEnabled accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus assessmentStatus assessmentScore assessmentStartedAt assessmentSubmittedAt assessmentEvaluatedAt resultDeclaredAt resultVisibleAt resultStatus internshipApplicationAllowed internshipTrack internshipSelectionDeadlineAt internshipSelectionWindowExpired internshipSelectionAt internshipPlanCode paymentStatus internshipStatus",
     )
     .lean()
     .exec() as unknown as AnyRecord | null;
@@ -313,7 +315,7 @@ async function getStudentContext(request: NextRequest): Promise<
   const credentialExpiry = safeDate(student.credentialsExpiresAt);
   const journeyExpiry = safeDate(student.journeyExpiresAt);
 
-  if (student.loginEnabled !== true) {
+  if (student.isActive !== true || student.loginEnabled !== true) {
     return {
       valid: false,
       response: failure("Your student account is not enabled. Contact the administration team.", "STUDENT_LOGIN_DISABLED", 403),
@@ -745,7 +747,7 @@ async function finalizeAttempt(
         lastActivityAt: now,
       },
     },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   )
     .lean()
     .exec();
@@ -823,36 +825,11 @@ async function readRequestBody(request: NextRequest): Promise<
   | { valid: false; response: NextResponse }
 > {
   const origin = request.headers.get("origin");
-  const referer = request.headers.get("referer");
-
-  if (origin) {
-    try {
-      if (new URL(origin).origin !== request.nextUrl.origin) {
-        return {
-          valid: false,
-          response: failure("Cross-origin requests are not allowed.", "CROSS_ORIGIN_REQUEST", 403),
-        };
-      }
-    } catch {
-      return {
-        valid: false,
-        response: failure("Request origin is invalid.", "INVALID_ORIGIN", 403),
-      };
-    }
-  } else if (referer) {
-    try {
-      if (new URL(referer).origin !== request.nextUrl.origin) {
-        return {
-          valid: false,
-          response: failure("Cross-origin requests are not allowed.", "CROSS_ORIGIN_REQUEST", 403),
-        };
-      }
-    } catch {
-      return {
-        valid: false,
-        response: failure("Request referrer is invalid.", "INVALID_REFERER", 403),
-      };
-    }
+  const site = request.headers.get("sec-fetch-site");
+  const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
+  if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) allowed.add(request.nextUrl.origin);
+  if (!origin || !allowed.has(origin) || (site && site !== "same-origin") || (!site && origin !== request.nextUrl.origin)) {
+    return { valid: false, response: failure("Request origin rejected.", "INVALID_ORIGIN", 403) };
   }
 
   const contentType = request.headers.get("content-type") ?? "";
@@ -1110,7 +1087,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const action = text(body.action, 20).toLowerCase();
 
     const allowedBodyKeys = action === "start"
-      ? new Set(["action"])
+      ? new Set(["action", "consent", "consentVersion"])
       : action === "save"
         ? new Set(["action", "attemptId", "answers"])
         : action === "submit"
@@ -1205,6 +1182,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       }
 
       try {
+        const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value;
+        if (!token) return failure("Student login is required.", "UNAUTHORIZED", 401);
+        if (body.consent !== true || typeof body.consentVersion !== "string") return failure("Monitoring consent is required before starting.", "CONSENT_REQUIRED", 400);
+        const readiness = await checkProctoringReadiness(token, { consent: true, consentVersion: body.consentVersion });
+        if (!readiness.configurationReady || !readiness.databaseReady) return failure("Monitoring is unavailable.", "MONITORING_UNAVAILABLE", 503);
         const created = await createAttempt(student, assessment, request);
         return success(
           {
@@ -1335,7 +1317,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           lastActivityAt: new Date(),
         },
       },
-      { new: true, runValidators: true },
+      { returnDocument: "after", runValidators: true },
     )
       .lean()
       .exec();
@@ -1352,6 +1334,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       "Answers saved successfully.",
     );
   } catch (error) {
+    if (error instanceof ProctoringError) return failure(error.message, error.code, error.status);
     console.error("[STUDENT ASSESSMENT POST]", {
       name: error instanceof Error ? error.name : "UnknownError",
       code: isRecord(error) ? text(error.code, 40) : "",

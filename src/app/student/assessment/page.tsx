@@ -61,6 +61,7 @@ type AssessmentInfo = {
 
 type Attempt = {
   attemptId: string;
+  monitoringAttemptId: string;
   status: string;
   questions: Question[];
   answers: AnswerMap;
@@ -271,6 +272,7 @@ function normalizeAttempt(value: unknown): Attempt | null {
 
   return {
     attemptId: asString(raw.attemptId ?? raw.id),
+    monitoringAttemptId: asString(raw.monitoringAttemptId),
     status: asString(raw.status, "in-progress").toLowerCase(),
     questions,
     answers: normalizeAnswers(raw.answers ?? raw.mcqAnswers),
@@ -509,7 +511,60 @@ export default function StudentAssessmentPage() {
 
   const [monitorStatus, setMonitorStatus] = useState<"idle" | "monitoring" | "stopped" | "error">("idle");
   const [monitorConsent, setMonitorConsent] = useState(false);
-  const stopMedia = useCallback(() => setMonitorStatus("idle"), []);
+  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [cameraBusy, setCameraBusy] = useState(false);
+  const cameraRef = useRef<MediaStream | null>(null);
+  const previewRef = useRef<HTMLVideoElement>(null);
+  const cameraGeneration = useRef(0);
+  const stopMedia = useCallback(() => {
+    cameraGeneration.current += 1;
+    cameraRef.current?.getTracks().forEach(track => track.stop());
+    cameraRef.current = null;
+    setCameraStream(null);
+    setCameraBusy(false);
+    setMonitorStatus("idle");
+  }, []);
+  useEffect(() => {
+    if (previewRef.current) previewRef.current.srcObject = cameraStream;
+  }, [cameraStream, screen]);
+  useEffect(() => {
+    const release = () => { cameraGeneration.current += 1; cameraRef.current?.getTracks().forEach(track => track.stop()); cameraRef.current = null; };
+    window.addEventListener("pagehide", release);
+    return () => { window.removeEventListener("pagehide", release); release(); };
+  }, []);
+  useEffect(() => {
+    if (screen !== "result" && screen !== "error") return;
+    cameraGeneration.current += 1;
+    cameraRef.current?.getTracks().forEach(track => track.stop());
+    cameraRef.current = null;
+  }, [screen]);
+  const cameraReady = Boolean(cameraStream?.getVideoTracks().some(track => track.readyState === "live" && track.enabled));
+  const prepareCamera = async () => {
+    if (!monitorConsent || cameraBusy || busy || startLockRef.current) return;
+    stopMedia();
+    const generation = ++cameraGeneration.current;
+    setCameraBusy(true);
+    setError("");
+    try {
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection || !document.fullscreenEnabled) throw new Error("Use a supported secure browser with camera and full-screen access.");
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } } });
+      if (generation !== cameraGeneration.current) { stream.getTracks().forEach(track => track.stop()); return; }
+      cameraRef.current = stream;
+      if (!stream.getVideoTracks().some(track => track.readyState === "live" && track.enabled)) throw new Error("No active camera was detected.");
+      for (const track of stream.getVideoTracks()) track.addEventListener("ended", () => {
+        if (cameraRef.current !== stream) return;
+        stopMedia();
+        setError("Camera disconnected. Restore camera access to continue.");
+      }, { once: true });
+      setCameraStream(stream);
+    } catch (cause) {
+      if (generation !== cameraGeneration.current) return;
+      stopMedia();
+      setError(cause instanceof Error ? cause.message : "Camera access unavailable.");
+    } finally {
+      if (generation === cameraGeneration.current) setCameraBusy(false);
+    }
+  };
   useEffect(() => {
     const update = () => setOnline(navigator.onLine);
     update();
@@ -590,7 +645,7 @@ export default function StudentAssessmentPage() {
 
 
   const loadAssessment = useCallback(async () => {
-    setMonitorStatus("idle");
+    stopMedia();
     setMonitorConsent(false);
     setResumeAttempt(false);
     attemptRef.current = null;
@@ -686,7 +741,7 @@ export default function StudentAssessmentPage() {
       );
       setScreen("error");
     }
-  }, [requestApi]);
+  }, [requestApi, stopMedia]);
 
   useEffect(() => {
     let cancelled = false;
@@ -776,7 +831,7 @@ export default function StudentAssessmentPage() {
 
   const startAssessment = async () => {
     if (busy || submittingRef.current || startLockRef.current || !online) return;
-    if (!monitorConsent) return;
+    if (!monitorConsent || !cameraReady || !cameraRef.current?.getVideoTracks().some(track => track.readyState === "live" && track.enabled)) return;
     setMonitorStatus("idle");
     startLockRef.current = true;
     if (document.documentElement.requestFullscreen) {
@@ -787,6 +842,11 @@ export default function StudentAssessmentPage() {
         startLockRef.current = false;
         return;
       }
+    }
+    if (!cameraRef.current?.getVideoTracks().some(track => track.readyState === "live" && track.enabled)) {
+      startLockRef.current = false;
+      setError("Camera access was lost before starting.");
+      return;
     }
     if (resumeAttempt && attemptRef.current) {
       startLockRef.current = false;
@@ -802,6 +862,8 @@ export default function StudentAssessmentPage() {
     try {
       const payload = await requestApi("POST", {
         action: "start",
+        consent: true,
+        consentVersion: "live-proctoring-v1",
       });
 
       const root = asRecord(payload);
@@ -981,7 +1043,7 @@ export default function StudentAssessmentPage() {
   );
 
   useEffect(() => {
-    if (screen !== "assessment" || !attempt?.deadline) return;
+    if ((screen !== "assessment" && !(screen === "instructions" && resumeAttempt)) || !attempt?.deadline) return;
 
     const updateTimer = () => {
       const remaining = getRemainingSeconds(attempt.deadline);
@@ -997,7 +1059,7 @@ export default function StudentAssessmentPage() {
     const interval = window.setInterval(updateTimer, 1000);
 
     return () => window.clearInterval(interval);
-  }, [screen, attempt, submitAssessment]);
+  }, [screen, attempt, resumeAttempt, submitAssessment]);
 
   const changeSection = (section: Difficulty) => {
     const requestedIndex = sectionOrder.indexOf(section);
@@ -1110,7 +1172,11 @@ export default function StudentAssessmentPage() {
             <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-5">
               <h2 className="font-bold text-slate-900">Live assessment monitoring</h2>
               <p className="mt-2 text-sm leading-6 text-slate-600">Authorized assessment reviewers may view your live video during the assessment. Microphone access is not required. You can stop sharing at any time; answering will be unavailable until monitoring resumes. The official timer continues running. Camera access ends when you submit or leave this page.</p>
-              <label className="mt-4 flex items-start gap-3 text-sm font-medium"><input type="checkbox" checked={monitorConsent} onChange={event => setMonitorConsent(event.target.checked)} />I understand the monitoring requirements and wish to proceed.</label>
+              <label className="mt-4 flex items-start gap-3 text-sm font-medium"><input type="checkbox" checked={monitorConsent} disabled={busy} onChange={event => { setMonitorConsent(event.target.checked); if (!event.target.checked) stopMedia(); }} />I understand the monitoring requirements and wish to proceed.</label>
+              <video ref={previewRef} autoPlay muted playsInline className="mt-4 aspect-video w-full max-w-sm rounded-xl bg-slate-950 object-contain" />
+              <p role="status" className="mt-3 text-sm font-medium">{cameraReady ? "Camera ready · Local preview only" : cameraBusy ? "Waiting for camera permission…" : "Camera permission required before starting"}</p>
+              <button type="button" disabled={!monitorConsent || cameraBusy || busy} onClick={() => cameraReady ? stopMedia() : void prepareCamera()} className="mt-3 rounded-xl bg-slate-900 px-4 py-3 text-sm font-bold text-white disabled:opacity-50">{cameraReady ? "Stop camera" : "Allow camera"}</button>
+              <p className="mt-3 text-xs text-slate-600">{resumeAttempt ? "Your existing assessment deadline continues running." : "Your assessment timer will not start during camera permission checks."} Live reviewer connectivity is established after the attempt is created.</p>
             </div>
 
             {error && (
@@ -1121,7 +1187,7 @@ export default function StudentAssessmentPage() {
 
             <button
               type="button"
-              disabled={busy || !monitorConsent || !online}
+              disabled={busy || cameraBusy || !monitorConsent || !cameraReady || !online}
               onClick={() => void startAssessment()}
               className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-700 to-indigo-700 px-5 py-4 text-sm font-bold text-white shadow-lg shadow-blue-700/20 transition hover:-translate-y-0.5 hover:from-blue-800 hover:to-indigo-800 hover:shadow-xl disabled:cursor-not-allowed disabled:opacity-60"
             >
@@ -1367,8 +1433,8 @@ export default function StudentAssessmentPage() {
             <strong className={saveState === "saved" ? "text-emerald-700" : saveState === "saving" ? "text-blue-700" : "text-red-600"}>{saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving..." : "Not saved"}</strong>
           </div>
           <div className="mt-3">
-            <StudentCamera key={attempt.attemptId} attemptId={attempt.attemptId} active={timeLeft > 0} onStatusChange={setMonitorStatus} />
-            {monitorStatus !== "monitoring" && <p role="status" className="mt-2 text-xs text-amber-700">Enable live monitoring above to unlock answers. Your timer continues.</p>}
+            <StudentCamera key={attempt.attemptId} attemptId={attempt.monitoringAttemptId} active={timeLeft > 0} preparedStream={cameraStream} preauthorized={monitorConsent} onStatusChange={setMonitorStatus} />
+            {monitorStatus !== "monitoring" && <p role="status" className="mt-2 text-xs text-amber-700">Monitoring must be active to unlock answers. Your timer continues.</p>}
           </div>
           {integrityError && <p role="alert" className="mt-2 text-xs text-amber-700">Activity sync interrupted.</p>}
           {!online && <p role="alert" className="mt-2 text-xs text-red-700">Offline. Reconnect to save answers.</p>}

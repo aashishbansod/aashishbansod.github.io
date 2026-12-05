@@ -20,9 +20,26 @@ async function studentIdentity(token: string) {
   if (!user || user.role !== "student" || user.sessionType !== "student") fail("UNAUTHORIZED", 401, "Student authentication required.");
   await connectDB();
   const student = await StudentModel.findById(id(user.id)).lean().exec();
-  if (!student || !canStudentAccessInitialPortal(student) || student.isActive !== true || student.email.toLowerCase() !== user.identifier.toLowerCase() && student.studentId?.toLowerCase() !== user.identifier.toLowerCase()) fail("FORBIDDEN", 403, "Student access unavailable.");
+  if (!student || !canStudentAccessInitialPortal(student) || student.isActive !== true || student.email?.toLowerCase() !== user.identifier.toLowerCase() && student.studentId?.toLowerCase() !== user.identifier.toLowerCase()) fail("FORBIDDEN", 403, "Student access unavailable.");
   return id(user.id);
 }
+function requireMonitoringConfiguration() {
+  const secret = process.env.PROCTORING_TURN_SECRET;
+  const urls = [...new Set((process.env.PROCTORING_TURN_URLS ?? "").split(",").map(value => value.trim()).filter(Boolean))];
+  if (!secret || Buffer.byteLength(secret, "utf8") < 32 || !urls.length || urls.length > 8 || urls.some(url => !/^turns?:[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url))) fail("TURN_UNAVAILABLE", 503, "Secure monitoring configuration is unavailable.");
+}
+
+export async function checkProctoringReadiness(token: string, input: { consent: boolean; consentVersion: string }) {
+  const studentId = await studentIdentity(token);
+  if (input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
+  requireMonitoringConfiguration();
+  const Model = await getProctoringSessionModel();
+  await Model.findOne({ studentId }).select("_id").lean().exec();
+  const Attempt = await getAssessmentAttemptModel();
+  await Attempt.findOne({ studentId }).select("_id").lean().exec();
+  return { configurationReady: true, databaseReady: true, connectivityVerified: false, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION };
+}
+
 async function adminIdentity(token: string) {
   const admin = await getVerifiedAdminFromToken(token);
   if (!admin || admin.sessionType !== "admin") fail("UNAUTHORIZED", 401, "Main Admin authentication required.");
@@ -63,6 +80,7 @@ async function requireActive(s: Session) {
 export async function startProctoringSession(token: string, input: { attemptId: string; consent: boolean; consentVersion: string }) {
   const studentId = await studentIdentity(token);
   if (input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
+  requireMonitoringConfiguration();
   const attemptId = id(input.attemptId);
   const attempt = await activeAttempt(studentId, attemptId);
   const Model = await getProctoringSessionModel();
@@ -74,7 +92,7 @@ export async function startProctoringSession(token: string, input: { attemptId: 
   try {
     const s = await Model.create({ studentId, attemptId, assessmentId: attempt.assessmentId, consentVersion: input.consentVersion, consentedAt: now, startedAt: now, expiresAt: attempt.finalDeadline, purgeAt: new Date(attempt.finalDeadline.getTime() + PROCTORING_LIMITS.RETENTION_DAYS * 86400000), lastHeartbeatAt: now });
     return serialize(s);
-  } catch (error) { if ((error as { code?: number } | null)?.code === 11000) fail("SESSION_CONFLICT", 409, "Monitoring session already exists. Retry."); throw error; }
+  } catch (error) { if ((error as { code?: number } | null)?.code === 11000) { const concurrent = await Model.findOne({ attemptId, studentId }).exec(); if (concurrent) { await requireActive(concurrent); return serialize(concurrent); } fail("SESSION_CONFLICT", 409, "Monitoring session already exists. Retry."); } throw error; }
 }
 export async function heartbeatProctoringSession(token: string, sessionId: string, input: { cameraStatus: ProctoringMediaStatus; connectionStatus: ProctoringConnectionStatus }) {
   const s = await requireSession(sessionId, await studentIdentity(token));
@@ -102,7 +120,7 @@ export async function releaseProctoringViewer(token: string, sessionId: string) 
 }
 export async function authorizeProctoringViewer(token: string, sessionId: string) {
   const adminId = await adminIdentity(token); const s = await requireSession(sessionId); await requireActive(s);
-  if (!hasProctoringViewerLease(s, adminId) || s.cameraStatus !== "granted") fail("VIEWER_LEASE_REQUIRED", 403, "Active viewer lease required.");
+  if (!isProctoringSessionLive(s) || !hasProctoringViewerLease(s, adminId) || s.cameraStatus !== "granted") fail("VIEWER_LEASE_REQUIRED", 403, "Active viewer lease required.");
   return { ...serialize(s), viewerAdminId: String(adminId) };
 }
 export async function revokeProctoringSession(token: string, sessionId: string) { const adminId = await adminIdentity(token); return terminate(await requireSession(sessionId), "revoked", "Monitoring revoked by authorized admin", adminId); }

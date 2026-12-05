@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-type Props = { attemptId: string; active: boolean; onStatusChange?: (status: "idle" | "monitoring" | "stopped" | "error") => void };
+type Props = { attemptId: string; active: boolean; preparedStream?: MediaStream | null; preauthorized?: boolean; onStatusChange?: (status: "idle" | "monitoring" | "stopped" | "error") => void };
 type Session = { id: string; attemptId: string; status: string; expiresAt: string; viewerAssigned: boolean };
 type Signal = { type: "answer"; sdp: string } | ({ type: "candidate" } & RTCIceCandidateInit);
 type Poll = { generation: string | null; expiresAt: string | null; signals: { id: string; signal: Signal }[] };
@@ -24,9 +24,18 @@ const SESSION = "/api/proctoring/session";
 const SIGNAL = "/api/proctoring/signal";
 function validSession(s: Session, attemptId: string) { return s && /^[a-f0-9]{24}$/i.test(s.id) && s.attemptId === attemptId && s.status === "active" && Date.parse(s.expiresAt) > Date.now(); }
 
-function StudentCameraInstance({ attemptId, active, onStatusChange }: Props) {
-  const [consent, setConsent] = useState(false);
-  const [enabled, setEnabled] = useState(false);
+export default function StudentCamera({ attemptId, active, preparedStream, preauthorized = false, onStatusChange }: Props) {
+  const [cameraState, setCameraState] = useState<{ attemptId: string; active: boolean; preauthorized: boolean; preparedStream?: MediaStream | null; enabled: boolean; consent: boolean } | null>(null);
+  const stateMatchesProps = cameraState?.attemptId === attemptId && cameraState.active === active && cameraState.preauthorized === preauthorized && cameraState.preparedStream === preparedStream;
+  const consent = stateMatchesProps ? cameraState.consent : preauthorized;
+  const enabled = stateMatchesProps ? cameraState.enabled : active && preauthorized && Boolean(preparedStream);
+  const updateCameraState = useCallback((update: { enabled?: boolean; consent?: boolean }) => {
+    setCameraState(previous => {
+      const matches = previous?.attemptId === attemptId && previous.active === active && previous.preauthorized === preauthorized && previous.preparedStream === preparedStream;
+      const base = matches ? previous : { attemptId, active, preauthorized, preparedStream, enabled: active && preauthorized && Boolean(preparedStream), consent: preauthorized };
+      return { ...base, ...update };
+    });
+  }, [attemptId, active, preauthorized, preparedStream]);
   const [status, setStatus] = useState("Camera off");
   const [error, setError] = useState("");
   const video = useRef<HTMLVideoElement>(null);
@@ -57,7 +66,7 @@ function StudentCameraInstance({ attemptId, active, onStatusChange }: Props) {
       stream?.getTracks().forEach(track => track.stop());
       if (video.current) video.current.srcObject = null;
       if (session) void post(SESSION, { action: "end", sessionId: session.id }).catch(() => undefined);
-      setStatus(message); setEnabled(false); if (failed) setError(message);
+      setStatus(message); updateCameraState({ enabled: false }); if (failed) setError(message);
       callback.current?.(failed ? "error" : "stopped");
     };
     stopRef.current = stop;
@@ -120,7 +129,7 @@ function StudentCameraInstance({ attemptId, active, onStatusChange }: Props) {
       try {
         if (!/^[a-f0-9]{24}$/i.test(attemptId) || !window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) throw new Error("Camera requires a supported secure browser and active assessment.");
         setError(""); setStatus("Requesting camera permission");
-        const media = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 }, facingMode: "user" } });
+        const media = preparedStream?.getVideoTracks().some(t => t.readyState === "live" && t.enabled) ? preparedStream : await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 }, facingMode: "user" } });
         if (stopped) { media.getTracks().forEach(t => t.stop()); return; }
         stream = media;
         stream.getVideoTracks().forEach(t => t.addEventListener("ended", () => stop("Camera permission or device lost", true), { once: true }));
@@ -135,20 +144,16 @@ function StudentCameraInstance({ attemptId, active, onStatusChange }: Props) {
     };
     const leave = () => stop();
     window.addEventListener("pagehide", leave);
-    void start();
+    queueMicrotask(() => { if (!stopped) void start(); });
     return () => { window.removeEventListener("pagehide", leave); stop(); stopRef.current = null; };
-  }, [enabled, active, consent, attemptId]);
+  }, [enabled, active, consent, attemptId, preparedStream, updateCameraState]);
   return <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm" aria-label="Assessment camera monitoring">
     <h2 className="font-semibold text-slate-900">Assessment camera</h2>
     <p className="mt-1 text-sm text-slate-600">Video only. Authorized assessment reviewers may view your live camera during this assessment. You can stop sharing at any time. No recording is performed by this component.</p>
     <video ref={video} autoPlay muted playsInline className="mt-3 aspect-video w-full rounded-xl bg-slate-950 object-contain" />
     <p role="status" className="mt-2 text-sm font-medium">{status}</p>
     {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
-    <label className="mt-3 flex items-start gap-2 text-sm"><input type="checkbox" checked={consent} disabled={enabled || !active} onChange={e => setConsent(e.target.checked)} />I consent to live video monitoring for this assessment.</label>
-    <button type="button" disabled={!enabled && (!consent || !active)} onClick={() => enabled ? stopRef.current?.() : setEnabled(true)} className="mt-3 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{enabled ? "Stop camera" : "Enable camera"}</button>
+    <label className="mt-3 flex items-start gap-2 text-sm"><input type="checkbox" checked={consent} disabled={enabled || !active} onChange={e => updateCameraState({ consent: e.target.checked })} />I consent to live video monitoring for this assessment.</label>
+    <button type="button" disabled={!enabled && (!consent || !active)} onClick={() => enabled ? stopRef.current?.() : updateCameraState({ enabled: true })} className="mt-3 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{enabled ? "Stop camera" : "Enable camera"}</button>
   </section>;
-}
-
-export default function StudentCamera(props: Props) {
-  return <StudentCameraInstance key={`${props.attemptId}:${props.active}`} {...props} />;
 }

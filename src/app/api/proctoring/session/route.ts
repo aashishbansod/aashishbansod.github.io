@@ -1,8 +1,10 @@
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
-import { AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_NAME } from "@/lib/auth";
-import { PROCTORING_LIMITS, PROCTORING_MEDIA_STATUSES, PROCTORING_CONNECTION_STATUSES } from "@/models/ProctoringSession";
+import { AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_NAME, verifyAuthToken } from "@/lib/auth";
+import { connectDB } from "@/lib/db";
+import StudentModel, { canStudentAccessInitialPortal } from "@/models/Student";
+import { getProctoringSessionModel, PROCTORING_LIMITS, PROCTORING_MEDIA_STATUSES, PROCTORING_CONNECTION_STATUSES } from "@/models/ProctoringSession";
 import { ProctoringError, startProctoringSession, heartbeatProctoringSession, endProctoringSession } from "@/services/proctoring.service";
 import { getStudentProctoringIceConfiguration } from "@/lib/webrtc";
 
@@ -32,14 +34,19 @@ function reply(data: unknown, status = 200) {
 function requireOrigin(request: NextRequest) {
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
-  const configured = process.env.PROCTORING_APP_ORIGIN;
-  let expected: string;
+  const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
   try {
-    expected = configured ? new URL(configured).origin : request.nextUrl.origin;
+    for (const value of [process.env.PROCTORING_APP_ORIGIN, process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+      if (!value) continue;
+      const url = new URL(value);
+      if (url.protocol !== "https:" && !(process.env.NODE_ENV !== "production" && url.protocol === "http:")) throw new Error("Invalid origin configuration");
+      allowed.add(url.origin);
+    }
+    if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) allowed.add(request.nextUrl.origin);
   } catch {
     fail("CONFIGURATION_ERROR", 503, "Monitoring configuration unavailable.");
   }
-  if (!origin || origin !== expected || (site && site !== "same-origin")) {
+  if (!origin || !allowed.has(origin) || (site && site !== "same-origin") || (!site && origin !== request.nextUrl.origin)) {
     fail("INVALID_ORIGIN", 403, "Request origin rejected.");
   }
 }
@@ -101,15 +108,41 @@ function enumValue<T extends string>(value: unknown, allowed: readonly T[]): T {
   return match;
 }
 
+function requireTurnConfiguration() {
+  const secret = process.env.PROCTORING_TURN_SECRET;
+  const urls = [...new Set((process.env.PROCTORING_TURN_URLS ?? "").split(",").map(value => value.trim()).filter(Boolean))];
+  if (!secret || Buffer.byteLength(secret, "utf8") < 32 || !urls.length || urls.length > 8 || urls.some(url => !/^turns?:[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url))) {
+    fail("TURN_UNAVAILABLE", 503, "Secure monitoring configuration is unavailable. Contact support before starting.");
+  }
+}
+
+async function preflight(token: string) {
+  const user = await verifyAuthToken(token);
+  if (!user || user.role !== "student" || user.sessionType !== "student" || !/^[a-f0-9]{24}$/i.test(user.id)) fail("UNAUTHORIZED", 401, "Student authentication required.");
+  await connectDB();
+  const student = await StudentModel.findById(user.id).lean().exec();
+  if (!student || student.isActive !== true || !canStudentAccessInitialPortal(student) || (student.email.toLowerCase() !== user.identifier.toLowerCase() && student.studentId?.toLowerCase() !== user.identifier.toLowerCase())) fail("FORBIDDEN", 403, "Student access unavailable.");
+  requireTurnConfiguration();
+  const Model = await getProctoringSessionModel();
+  await Model.findOne({ studentId: user.id }).select("_id").lean().exec();
+  return { configurationReady: true, databaseReady: true, connectivityVerified: false, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION };
+}
+
 export async function POST(request: NextRequest) {
   try {
     requireOrigin(request);
     const token = requireToken(request);
     const payload = await readPayload(request);
     switch (payload.action) {
+      case "preflight": {
+        exactFields(payload, ["action", "consent", "consentVersion"]);
+        if (payload.consent !== true || payload.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
+        return reply({ success: true, data: await preflight(token) });
+      }
       case "start": {
         exactFields(payload, ["action", "attemptId", "consent", "consentVersion"]);
         if (payload.consent !== true || payload.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
+        requireTurnConfiguration();
         const session = await startProctoringSession(token, { attemptId: reference(payload.attemptId), consent: true, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION });
         return reply({ success: true, data: { session } });
       }

@@ -415,38 +415,48 @@ function setSessionCookie(
 
 function isSameOriginRequest(request: NextRequest): boolean {
   const site = request.headers.get("sec-fetch-site");
-  if (site === "cross-site" || site === "same-site") return false;
+  if (site !== null && site !== "same-origin" && site !== "none") return false;
 
-  const allowed = new Set<string>();
+  const allowed = new Set<string>([
+    "https://cncareers.me",
+    "https://www.cncareers.me",
+  ]);
+
   for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
-    if (!value) continue;
+    if (!value?.trim()) continue;
     try {
-      const url = new URL(value);
+      const url = new URL(value.trim());
+      if (url.username || url.password) continue;
       if (url.protocol === "https:" || (
         process.env.NODE_ENV !== "production" &&
         url.protocol === "http:" &&
-        ["localhost", "127.0.0.1"].includes(url.hostname)
+        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
       )) allowed.add(url.origin);
     } catch {
       continue;
     }
   }
 
+  const target = request.nextUrl.origin;
   if (process.env.NODE_ENV !== "production" &&
-      ["localhost", "127.0.0.1"].includes(request.nextUrl.hostname)) {
-    allowed.add(request.nextUrl.origin);
+      request.nextUrl.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) {
+    allowed.add(target);
   }
+
+  if (!allowed.has(target)) return false;
 
   const origin = request.headers.get("origin");
-  if (origin !== null) return allowed.has(origin);
-
   const referer = request.headers.get("referer");
-  if (!referer) return false;
-  try {
-    return allowed.has(new URL(referer).origin);
-  } catch {
-    return false;
+  if (origin !== null && origin !== target) return false;
+  if (referer !== null) {
+    try {
+      if (new URL(referer).origin !== target) return false;
+    } catch {
+      return false;
+    }
   }
+  return origin === target || referer !== null;
 }
 
 async function readRequestBody(

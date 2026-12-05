@@ -1,1960 +1,4197 @@
+import "server-only";
+
 import StudentModel from "@/models/Student";
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
+import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
 import connectDB from "@/lib/db";
+
 import {
-INTERNSHIP_PLANS,
-type InternshipPlan,
-type ServiceResult,
+  INTERNSHIP_PLANS,
+  type InternshipPlan,
+  type ServiceResult,
 } from "@/services/student.service";
-export type {
-InternshipPlan,
-};
+
+export type { InternshipPlan };
+
+export type InternshipPlanCode =
+  | "ONE_MONTH"
+  | "THREE_MONTHS"
+  | "SIX_MONTHS";
+
+export const INTERNSHIP_FLOW_LIMITS = Object.freeze({
+  PLAN_SELECTION_HOURS: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
+  CHECKOUT_MINUTES: 10,
+  INITIAL_CREDENTIALS_DAYS: 3,
+  CURRENCY: "INR",
+});
+
+export const INTERNSHIP_PLAN_CONFIGURATION = Object.freeze({
+  ONE_MONTH: Object.freeze({
+    name: "1 Month",
+    legacyCode: "1 month",
+    durationMonths: 1,
+    durationDays: 30,
+    amount: INTERNSHIP_PLAN_PRICES.ONE_MONTH,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.ONE_MONTH,
+    currency: "INR",
+  }),
+  THREE_MONTHS: Object.freeze({
+    name: "3 Months",
+    legacyCode: "3 months",
+    durationMonths: 3,
+    durationDays: 90,
+    amount: INTERNSHIP_PLAN_PRICES.THREE_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.THREE_MONTHS,
+    currency: "INR",
+  }),
+  SIX_MONTHS: Object.freeze({
+    name: "6 Months",
+    legacyCode: "6 months",
+    durationMonths: 6,
+    durationDays: 180,
+    amount: INTERNSHIP_PLAN_PRICES.SIX_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.SIX_MONTHS,
+    currency: "INR",
+  }),
+});
+
 export interface InternshipPlanDetails {
-code: InternshipPlan;
-planCode: "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS";
-name: string;
-durationMonths: number;
-durationDays: number;
-amount: number;
-currency: string;
-amountInPaise: number;
-}
-export interface InternshipEligibility {
-eligible: boolean;
-applicationApproved: boolean;
-assessmentPassed: boolean;
-internshipApplicationAllowed: boolean;
-internshipStatus: string;
-selectedPlan: string;
-selectedTrack: string;
-paymentStatus: string;
-paymentAmount: number;
-paymentCurrency: string;
-studentOpsApprovalStatus: string;
-studentOpsStatus: string;
-dashboardStatus: string;
-dashboardLoginEnabled: boolean;
-reasonCode: string;
-reason: string;
-}
-export interface InternshipStatus {
-studentId: string;
-applicationId: string;
-fullName: string;
-email: string;
-internshipTrack: string;
-internshipPlan: string;
-internshipPlanName: string;
-durationMonths: number;
-durationDays: number;
-internshipStatus: string;
-startPreference: string;
-internshipSelectionAt: Date | null;
-paymentStatus: string;
-paymentAmount: number;
-paymentCurrency: string;
-paymentCompletedAt: Date | null;
-studentOpsApprovalStatus: string;
-studentOpsStatus: string;
-dashboardStatus: string;
-dashboardLoginEnabled: boolean;
-internshipStartDate: Date | null;
-internshipEndDate: Date | null;
-}
-export interface SelectInternshipServiceInput {
-studentId: string;
-plan: InternshipPlan;
-track: string;
-startPreference?: string;
-}
-const MAX_STUDENT_ID_LENGTH = 100;
-const MAX_TRACK_LENGTH = 150;
-const MAX_START_PREFERENCE_LENGTH = 100;
-const MAX_APPLICATION_ID_LENGTH = 150;
-const MAX_NAME_LENGTH = 150;
-const MAX_EMAIL_LENGTH = 254;
-const DEFAULT_CURRENCY = "INR";
-const VALID_PAYMENT_STATUSES = new Set([
-"unpaid",
-"pending",
-"paid",
-"failed",
-"refunded",
-]);
-const PAYMENT_PENDING_INTERNSHIP_STATUSES =
-new Set([
-"payment-pending",
-]);
-const TERMINAL_INTERNSHIP_STATUSES =
-new Set([
-"completed",
-"expired",
-"rejected",
-]);
-const DASHBOARD_ACTIVE_STATUSES =
-new Set([
-"active",
-"completed",
-]);
-function cleanString(
-value: unknown,
-maxLength = 500,
-): string {
-if (typeof value !== "string") {
-return "";
-}
-return value
-.replace(/\u0000/g, "")
-.trim()
-.slice(0, maxLength);
-}
-function normalizeId(
-value: unknown,
-): string {
-return cleanString(
-value,
-MAX_STUDENT_ID_LENGTH,
-).toUpperCase();
-}
-function normalizeTrack(
-value: unknown,
-): string {
-return cleanString(
-value,
-MAX_TRACK_LENGTH,
-);
-}
-function normalizeStartPreference(
-value: unknown,
-): string {
-return cleanString(
-value,
-MAX_START_PREFERENCE_LENGTH,
-);
-}
-function normalizeCurrency(
-value: unknown,
-): string {
-return (
-cleanString(
-value,
-10,
-).toUpperCase() ||
-DEFAULT_CURRENCY
-);
-}
-function normalizeStatus(
-value: unknown,
-): string {
-return cleanString(
-value,
-80,
-).toLowerCase();
-}
-function numberValue(
-value: unknown,
-fallback = 0,
-): number {
-const result = Number(value);
-return Number.isFinite(result)
-? result
-: fallback;
-}
-function booleanValue(
-value: unknown,
-): boolean {
-return value === true;
-}
-function safeDate(
-value: unknown,
-): Date | null {
-if (
-value instanceof Date &&
-!Number.isNaN(
-value.getTime(),
-)
-) {
-return value;
-}
-if (
-typeof value === "string" ||
-typeof value === "number"
-) {
-const date = new Date(value);
-if (
-!Number.isNaN(
-date.getTime(),
-)
-) {
-return date;
-}
-}
-return null;
-}
-function asRecord(
-value: unknown,
-): Record<string, unknown> {
-if (
-value === null ||
-typeof value !== "object"
-) {
-return {};
-}
-return value as Record<
-string,
-unknown
->;
-}
-function normalizePlanCode(
-value: unknown,
-): string {
-const normalized = cleanString(value, 50)
-.toLowerCase()
-.replace(/[_-]+/g, " ")
-.replace(/\s+/g, " ");
-const aliases: Record<string, string> = {
-"1 month": "1 month",
-"1month": "1 month",
-"one month": "1 month",
-"onemonth": "1 month",
-"3 months": "3 months",
-"3 month": "3 months",
-"3months": "3 months",
-"three months": "3 months",
-"threemonths": "3 months",
-"6 months": "6 months",
-"6 month": "6 months",
-"6months": "6 months",
-"six months": "6 months",
-"sixmonths": "6 months",
-};
-return aliases[normalized] ?? normalized;
-}
-function canonicalPlanCode(value: unknown): "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS" | null {
-  const normalized = normalizePlanCode(value);
-  if (normalized === "1 month") return "ONE_MONTH";
-  if (normalized === "3 months") return "THREE_MONTHS";
-  if (normalized === "6 months") return "SIX_MONTHS";
-  return null;
+  code: InternshipPlan;
+  planCode: InternshipPlanCode;
+  name: string;
+  durationMonths: number;
+  durationDays: number;
+  amount: number;
+  currency: string;
+  amountInPaise: number;
 }
 
-function getSelectionDeadline(record: Record<string, unknown>): Date | null {
-  const explicit = safeDate(record.internshipSelectionDeadlineAt);
-  if (explicit) return explicit;
-  const started =
-    safeDate(record.internshipSelectionWindowStartedAt) ||
-    safeDate(record.assessmentEvaluatedAt) ||
-    safeDate(record.resultDeclaredAt) ||
-    safeDate(record.assessmentSubmittedAt);
-  return started ? new Date(started.getTime() + 72 * 60 * 60 * 1000) : null;
+export interface InternshipEligibility {
+  eligible: boolean;
+  applicationApproved: boolean;
+  assessmentPassed: boolean;
+  internshipApplicationAllowed: boolean;
+  internshipStatus: string;
+  selectedPlan: string;
+  selectedTrack: string;
+  paymentStatus: string;
+  paymentAmount: number;
+  paymentCurrency: string;
+  studentOpsApprovalStatus: string;
+  studentOpsStatus: string;
+  dashboardStatus: string;
+  dashboardLoginEnabled: boolean;
+  reasonCode: string;
+  reason: string;
+  planCode?: InternshipPlanCode | "";
+  selectionWindowStartedAt?: Date | null;
+  selectionDeadlineAt?: Date | null;
+  selectionWindowExpired?: boolean;
+  selectionRemainingSeconds?: number;
+  checkoutExpiresAt?: Date | null;
+  checkoutExpired?: boolean;
+  checkoutRemainingSeconds?: number;
+  paymentVerified?: boolean;
+  mainAdminApproved?: boolean;
+}
+
+export interface InternshipStatus {
+  studentId: string;
+  applicationId: string;
+  fullName: string;
+  email: string;
+  internshipTrack: string;
+  internshipPlan: string;
+  internshipPlanName: string;
+  durationMonths: number;
+  durationDays: number;
+  internshipStatus: string;
+  startPreference: string;
+  internshipSelectionAt: Date | null;
+  paymentStatus: string;
+  paymentAmount: number;
+  paymentCurrency: string;
+  paymentCompletedAt: Date | null;
+  studentOpsApprovalStatus: string;
+  studentOpsStatus: string;
+  dashboardStatus: string;
+  dashboardLoginEnabled: boolean;
+  internshipStartDate: Date | null;
+  internshipEndDate: Date | null;
+  internshipPlanCode?: InternshipPlanCode | "";
+  mainAdminApproved?: boolean;
+  assessmentPassed?: boolean;
+  paymentVerified?: boolean;
+  paymentVerifiedAt?: Date | null;
+  selectionWindowStartedAt?: Date | null;
+  selectionDeadlineAt?: Date | null;
+  selectionWindowExpired?: boolean;
+  selectionRemainingSeconds?: number;
+  checkoutExpiresAt?: Date | null;
+  checkoutExpired?: boolean;
+  checkoutRemainingSeconds?: number;
+  internshipRemainingDays?: number;
+  internshipExpired?: boolean;
+  dashboardCredentialsGenerated?: boolean;
+  dashboardCredentialsExpiresAt?: Date | null;
+  dashboardAccountLocked?: boolean;
+}
+
+export interface SelectInternshipServiceInput {
+  studentId: string;
+  plan: InternshipPlan | InternshipPlanCode;
+  track: string;
+  startPreference?: string;
+}
+
+export interface InternshipPaymentReadiness {
+  ready: boolean;
+  reasonCode: string;
+  reason: string;
+  studentId: string;
+  planCode: string;
+  planName: string;
+  amount: number;
+  amountInPaise: number;
+  currency: string;
+  paymentStatus: string;
+  internshipStatus: string;
+  pricingAuthoritative: true;
+  canonicalPlanCode?: InternshipPlanCode | "";
+  selectionDeadlineAt?: Date | null;
+  selectionRemainingSeconds?: number;
+  checkoutExpiresAt?: Date | null;
+  checkoutRemainingSeconds?: number;
+  existingOrder?: boolean;
+  canResumeCheckout?: boolean;
+  reconciliationRequired?: boolean;
+}
+
+export interface InternshipOperationsStatus {
+  studentId: string;
+  paymentCompleted: boolean;
+  paymentStatus: string;
+  internshipStatus: string;
+  studentOpsApprovalStatus: string;
+  studentOpsStatus: string;
+  readyForOperationsReview: boolean;
+  dashboardStatus: string;
+  dashboardLoginEnabled: boolean;
+  dashboardActivationAllowed: boolean;
+  reasonCode: string;
+  reason: string;
+  mainAdminApproved?: boolean;
+  assessmentPassed?: boolean;
+  paymentVerified?: boolean;
+  credentialsGenerated?: boolean;
+  credentialsExpired?: boolean;
+}
+
+export interface InternshipDashboardState {
+  studentId: string;
+  paymentCompleted: boolean;
+  operationsApproved: boolean;
+  dashboardStatus: string;
+  dashboardLoginEnabled: boolean;
+  internshipActive: boolean;
+  allowed: boolean;
+  reasonCode: string;
+  reason: string;
+  mainAdminApproved?: boolean;
+  assessmentPassed?: boolean;
+  paymentVerified?: boolean;
+  internshipExpired?: boolean;
+  internshipRemainingDays?: number;
+  accountLocked?: boolean;
+  credentialsExpired?: boolean;
+}
+
+export interface InternshipSummary {
+  status: InternshipStatus;
+  eligibility: InternshipEligibility;
+  plans: InternshipPlanDetails[];
+}
+
+export interface InternshipWindow {
+  startedAt: Date | null;
+  deadlineAt: Date | null;
+  expired: boolean;
+  remainingSeconds: number;
+  valid: boolean;
+}
+
+export interface InternshipCheckoutWindow {
+  createdAt: Date | null;
+  expiresAt: Date | null;
+  expired: boolean;
+  remainingSeconds: number;
+  valid: boolean;
+  hasOrder: boolean;
+}
+
+export interface InternshipPricingValidation {
+  valid: boolean;
+  plan: InternshipPlanDetails | null;
+  reasonCode: string;
+  reason: string;
+}
+
+export interface InternshipAmountVerification {
+  valid: boolean;
+  plan: InternshipPlanDetails | null;
+  expectedAmount: number;
+  receivedAmount: number;
+  expectedCurrency: string;
+  receivedCurrency: string;
+  reasonCode: string;
+  reason: string;
+}
+
+type StudentRecord = Record<string, unknown>;
+
+type InternshipLifecycleInput = Pick<
+  InternshipStatus,
+  | "internshipStatus"
+  | "paymentStatus"
+  | "studentOpsApprovalStatus"
+  | "studentOpsStatus"
+  | "dashboardStatus"
+  | "dashboardLoginEnabled"
+> &
+  Partial<
+    Pick<
+      InternshipStatus,
+      | "paymentVerified"
+      | "mainAdminApproved"
+      | "assessmentPassed"
+      | "internshipExpired"
+      | "dashboardAccountLocked"
+      | "dashboardCredentialsGenerated"
+      | "dashboardCredentialsExpiresAt"
+      | "internshipStartDate"
+      | "internshipEndDate"
+    >
+  >;
+
+const SECOND_MS = 1000;
+const MINUTE_MS = 60 * SECOND_MS;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+const SELECTION_WINDOW_MS =
+  INTERNSHIP_FLOW_LIMITS.PLAN_SELECTION_HOURS *
+  HOUR_MS;
+
+const CHECKOUT_WINDOW_MS =
+  INTERNSHIP_FLOW_LIMITS.CHECKOUT_MINUTES *
+  MINUTE_MS;
+
+const CREDENTIALS_WINDOW_MS =
+  INTERNSHIP_FLOW_LIMITS.INITIAL_CREDENTIALS_DAYS *
+  DAY_MS;
+
+const DEFAULT_CURRENCY =
+  INTERNSHIP_FLOW_LIMITS.CURRENCY;
+
+const MAX_STUDENT_ID_LENGTH = 100;
+const MAX_APPLICATION_ID_LENGTH = 150;
+const MAX_TRACK_LENGTH = 150;
+const MAX_START_PREFERENCE_LENGTH = 100;
+const MAX_NAME_LENGTH = 150;
+const MAX_EMAIL_LENGTH = 254;
+
+const VALID_SELECTION_PAYMENT_STATUSES =
+  new Set([
+    "unpaid",
+    "pending",
+    "failed",
+    "expired",
+  ]);
+
+const VALID_CHECKOUT_PAYMENT_STATUSES =
+  new Set([
+    "pending",
+    "failed",
+    "expired",
+  ]);
+
+const VALID_SELECTION_INTERNSHIP_STATUSES =
+  new Set([
+    "",
+    "locked",
+    "available",
+    "not-started",
+    "selected",
+    "payment-pending",
+  ]);
+
+const TERMINAL_INTERNSHIP_STATUSES =
+  new Set([
+    "completed",
+    "expired",
+    "rejected",
+    "cancelled",
+    "suspended",
+  ]);
+
+const TERMINAL_OPERATIONS_STATUSES =
+  new Set([
+    "completed",
+    "expired",
+    "rejected",
+    "suspended",
+    "cancelled",
+  ]);
+
+const VERIFIED_PAYMENT_SOURCES =
+  new Set([
+    "razorpay_checkout",
+    "razorpay_webhook",
+    "admin_reconciliation",
+  ]);
+
+const PLAN_CODES: InternshipPlanCode[] = [
+  "ONE_MONTH",
+  "THREE_MONTHS",
+  "SIX_MONTHS",
+];
+
+const STUDENT_PROJECTION = [
+  "_id",
+  "studentId",
+  "applicationId",
+  "dashboardStudentId",
+  "fullName",
+  "email",
+  "isEmailVerified",
+  "isActive",
+  "assessmentDomain",
+  "selectedInternshipDomain",
+  "internshipDomain",
+  "selectedDomain",
+  "applicationStatus",
+  "adminApprovalStatus",
+  "adminApprovedAt",
+  "adminApprovedBy",
+  "assessmentStatus",
+  "assessmentScore",
+  "assessmentPassingScore",
+  "assessmentEvaluatedAt",
+  "assessmentSubmittedAt",
+  "resultStatus",
+  "resultDeclaredAt",
+  "internshipApplicationAllowed",
+  "internshipTrack",
+  "internshipPlan",
+  "internshipPlanCode",
+  "internshipDurationMonths",
+  "internshipDurationDays",
+  "internshipStatus",
+  "internshipSelectionAt",
+  "internshipSelectionWindowStartedAt",
+  "internshipSelectionDeadlineAt",
+  "internshipSelectionWindowExpired",
+  "internshipSelectionExpiredAt",
+  "internshipStartDate",
+  "internshipEndDate",
+  "internshipStartedAt",
+  "internshipEndsAt",
+  "startPreference",
+  "journeyExpired",
+  "paymentStatus",
+  "paymentAmount",
+  "paymentCurrency",
+  "paymentCompletedAt",
+  "paymentVerifiedAt",
+  "paymentVerificationSource",
+  "paymentExpiredAt",
+  "paymentRefundedAt",
+  "razorpayOrderId",
+  "razorpayPaymentId",
+  "razorpayCheckoutCreatedAt",
+  "razorpayCheckoutExpiresAt",
+  "paymentAttemptGroupId",
+  "studentOpsApprovalStatus",
+  "studentOpsApprovedAt",
+  "studentOpsApprovedBy",
+  "studentOpsStatus",
+  "dashboardStatus",
+  "dashboardLoginEnabled",
+  "dashboardCredentialsGenerated",
+  "dashboardCredentialsGeneratedAt",
+  "dashboardCredentialsExpiresAt",
+  "dashboardPasswordChangedAt",
+  "dashboardMustChangePassword",
+  "dashboardAccountLocked",
+  "dashboardLockedUntil",
+  "dashboardDeactivatedAt",
+  "updatedAt",
+].join(" ");
+
+export class InternshipServiceError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+
+  constructor(
+    code: string,
+    message: string,
+    statusCode = 400,
+  ) {
+    super(message);
+
+    this.name = "InternshipServiceError";
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+function cleanString(
+  value: unknown,
+  maxLength = 500,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length > maxLength * 4 ||
+    /[\u0000-\u001F\u007F]/.test(value)
+  ) {
+    return "";
+  }
+
+  const normalized = value
+    .normalize("NFKC")
+    .trim();
+
+  return normalized.length <= maxLength
+    ? normalized
+    : "";
+}
+
+function normalizeId(
+  value: unknown,
+): string {
+  const id = cleanString(
+    value,
+    MAX_STUDENT_ID_LENGTH,
+  ).toUpperCase();
+
+  if (
+    !id ||
+    !/^[A-Z0-9][A-Z0-9_-]*$/.test(id)
+  ) {
+    return "";
+  }
+
+  return id;
+}
+
+function normalizeTrack(
+  value: unknown,
+): string {
+  return cleanString(
+    value,
+    MAX_TRACK_LENGTH,
+  );
+}
+
+function normalizeStartPreference(
+  value: unknown,
+): string {
+  return cleanString(
+    value,
+    MAX_START_PREFERENCE_LENGTH,
+  );
+}
+
+function normalizeCurrency(
+  value: unknown,
+): string {
+  return cleanString(
+    value,
+    3,
+  ).toUpperCase();
+}
+
+function normalizeStatus(
+  value: unknown,
+): string {
+  return cleanString(
+    value,
+    80,
+  ).toLowerCase();
 }
 
 function normalizeEmail(
-value: unknown,
+  value: unknown,
 ): string {
-return cleanString(
-value,
-MAX_EMAIL_LENGTH,
-).toLowerCase();
+  return cleanString(
+    value,
+    MAX_EMAIL_LENGTH,
+  ).toLowerCase();
 }
-function isValidAmount(
-amount: number,
-): boolean {
-return (
-Number.isFinite(amount) &&
-amount >= 0
-);
-}
-async function ensureDatabase(): Promise<void> {
-await connectDB();
-}
-export function getInternshipPlans(): InternshipPlanDetails[] {
-return (
-Object.entries(
-INTERNSHIP_PLANS,
-) as [
-InternshipPlan,
-(typeof INTERNSHIP_PLANS)[InternshipPlan],
-][]
-).map(
-([code, plan]) => {
-const amount =
-numberValue(
-plan.amount,
-0,
-);
-const currency =
-normalizeCurrency(
-plan.currency,
-);
-return {
-code,
-planCode: canonicalPlanCode(code) as "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS",
-name:
-cleanString(
-plan.name,
-100,
-),
-durationMonths:
-Math.max(
-0,
-Math.floor(
-numberValue(
-plan.durationMonths,
-0,
-),
-),
-),
-durationDays:
-Math.max(
-0,
-Math.floor(
-numberValue(
-plan.durationDays,
-0,
-),
-),
-),
-amount,
-currency,
-amountInPaise:
-Math.round(
-amount * 100,
-),
-};
-},
-);
-}
-export function getInternshipPlan(
-planCode: string,
-): InternshipPlanDetails | null {
-const code =
-normalizePlanCode(
-planCode,
-) as InternshipPlan;
-if (
-!Object.prototype.hasOwnProperty.call(
-INTERNSHIP_PLANS,
-code,
-)
-) {
-return null;
-}
-const plan =
-INTERNSHIP_PLANS[code];
-if (!plan) {
-return null;
-}
-const amount =
-numberValue(
-plan.amount,
-0,
-);
-return {
-code,
-planCode: canonicalPlanCode(code) as "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS",
-name:
-cleanString(
-plan.name,
-100,
-),
-durationMonths:
-Math.max(
-0,
-Math.floor(
-numberValue(
-plan.durationMonths,
-0,
-),
-),
-),
-durationDays:
-Math.max(
-0,
-Math.floor(
-numberValue(
-plan.durationDays,
-0,
-),
-),
-),
-amount,
-currency:
-normalizeCurrency(
-plan.currency,
-),
-amountInPaise:
-Math.round(
-amount * 100,
-),
-};
-}
-export function isValidInternshipPlan(
-planCode: unknown,
-): planCode is InternshipPlan {
-const plan =
-normalizePlanCode(
-planCode,
-);
-return (
-plan.length > 0 &&
-Object.prototype.hasOwnProperty.call(
-INTERNSHIP_PLANS,
-plan,
-)
-);
-}
-export function validateInternshipPlanPricing(
-planCode: unknown,
-expectedAmount?: unknown,
-expectedCurrency?: unknown,
-): {
-valid: boolean;
-plan: InternshipPlanDetails | null;
-reasonCode: string;
-reason: string;
-} {
-if (
-!isValidInternshipPlan(
-planCode,
-)
-) {
-return {
-valid: false,
-plan: null,
-reasonCode:
-"INVALID_INTERNSHIP_PLAN",
-reason:
-"The selected internship plan is not valid.",
-};
-}
-const plan =
-getInternshipPlan(
-String(planCode),
-);
-if (!plan) {
-return {
-valid: false,
-plan: null,
-reasonCode:
-"PLAN_NOT_FOUND",
-reason:
-"The selected internship plan was not found.",
-};
-}
-if (
-expectedAmount !== undefined
-) {
-const suppliedAmount =
-numberValue(
-expectedAmount,
--1,
-);
-if (
-!isValidAmount(
-suppliedAmount,
-) ||
-suppliedAmount !==
-plan.amount
-) {
-return {
-valid: false,
-plan,
-reasonCode:
-"PRICE_MISMATCH",
-reason:
-"The supplied internship price does not match the official server price.",
-};
-}
-}
-if (
-expectedCurrency !== undefined
-) {
-const suppliedCurrency =
-normalizeCurrency(
-expectedCurrency,
-);
-if (
-suppliedCurrency !==
-plan.currency
-) {
-return {
-valid: false,
-plan,
-reasonCode:
-"CURRENCY_MISMATCH",
-reason:
-"The supplied currency does not match the official server currency.",
-};
-}
-}
-return {
-valid: true,
-plan,
-reasonCode:
-"PRICING_VALID",
-reason:
-"Internship plan pricing is valid.",
-};
-}
-async function findStudent(
-studentId: string,
-): Promise<Record<string, unknown> | null> {
-const id =
-normalizeId(
-studentId,
-);
-if (!id) {
-return null;
-}
-const student =
-await StudentModel
-.findOne({
-$or: [
-{
-studentId: id,
-},
-{
-dashboardStudentId: id,
-},
-],
-})
-.lean()
-.exec();
-if (!student) {
-return null;
-}
-return asRecord(
-student,
-);
-}
-function isApplicationApproved(
-record: Record<string, unknown>,
-): boolean {
-const applicationStatus =
-normalizeStatus(
-record.applicationStatus,
-);
-const adminApprovalStatus =
-normalizeStatus(
-record.adminApprovalStatus,
-);
-return (
-applicationStatus ===
-"approved" ||
-adminApprovalStatus ===
-"approved"
-);
-}
-function isAssessmentPassed(
-record: Record<string, unknown>,
-): boolean {
-const assessmentStatus =
-normalizeStatus(
-record.assessmentStatus,
-);
-const resultStatus =
-normalizeStatus(
-record.resultStatus,
-);
-return (
-assessmentStatus ===
-"passed" &&
-resultStatus ===
-"passed"
-);
-}
-async function reconcileInternshipEligibility(
-  record: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
-  const id = record._id;
-  if (!id || !isApplicationApproved(record) || !isAssessmentPassed(record)) {
-    return record;
-  }
 
-  const paymentStatus = normalizeStatus(record.paymentStatus) || "unpaid";
-  const internshipStatus = normalizeStatus(record.internshipStatus);
-  const hasOrder = Boolean(cleanString(record.razorpayOrderId, 200));
-  const now = new Date();
-  const deadline = getSelectionDeadline(record);
-  const expired =
-    record.internshipSelectionWindowExpired === true ||
-    record.journeyExpired === true ||
-    (deadline !== null && deadline.getTime() <= now.getTime());
+function numberValue(
+  value: unknown,
+  fallback = 0,
+): number {
+  if (
+    typeof value !== "number" &&
+    typeof value !== "string"
+  ) {
+    return fallback;
+  }
 
   if (
-    paymentStatus === "paid" ||
-    paymentStatus === "refunded" ||
-    hasOrder ||
-    expired ||
-    TERMINAL_INTERNSHIP_STATUSES.has(internshipStatus)
+    typeof value === "string" &&
+    !/^\d+(?:\.\d+)?$/.test(
+      value.trim(),
+    )
   ) {
-    return record;
+    return fallback;
   }
 
-  const startedAt =
-    safeDate(record.internshipSelectionWindowStartedAt) ||
-    safeDate(record.assessmentEvaluatedAt) ||
-    safeDate(record.resultDeclaredAt) ||
-    safeDate(record.assessmentSubmittedAt) ||
-    now;
-  const selectionDeadline =
-    deadline || new Date(startedAt.getTime() + 72 * 60 * 60 * 1000);
+  const result = Number(value);
 
-  const updated = await StudentModel.findOneAndUpdate(
-    {
-      _id: id,
-      paymentStatus: { $nin: ["paid", "refunded"] },
-      internshipSelectionWindowExpired: { $ne: true },
-      journeyExpired: { $ne: true },
-      $and: [
-        { $or: [{ applicationStatus: "approved" }, { adminApprovalStatus: "approved" }] },
-        { assessmentStatus: "passed", resultStatus: "passed" },
-        { $or: [{ razorpayOrderId: { $exists: false } }, { razorpayOrderId: null }, { razorpayOrderId: "" }] },
+  return Number.isFinite(result)
+    ? result
+    : fallback;
+}
+
+function nonNegativeNumber(
+  value: unknown,
+  fallback = 0,
+): number {
+  const result = numberValue(
+    value,
+    fallback,
+  );
+
+  return result >= 0
+    ? result
+    : fallback;
+}
+
+function nonNegativeInteger(
+  value: unknown,
+  fallback = 0,
+): number {
+  const result = numberValue(
+    value,
+    fallback,
+  );
+
+  return Number.isSafeInteger(result) &&
+    result >= 0
+    ? result
+    : fallback;
+}
+
+function booleanValue(
+  value: unknown,
+): boolean {
+  return value === true;
+}
+
+function safeDate(
+  value: unknown,
+): Date | null {
+  if (value instanceof Date) {
+    return Number.isFinite(
+      value.getTime(),
+    )
+      ? new Date(value.getTime())
+      : null;
+  }
+
+  if (
+    typeof value !== "string" &&
+    typeof value !== "number"
+  ) {
+    return null;
+  }
+
+  if (
+    typeof value === "string" &&
+    !value.trim()
+  ) {
+    return null;
+  }
+
+  const date = new Date(value);
+
+  return Number.isFinite(
+    date.getTime(),
+  )
+    ? date
+    : null;
+}
+
+function asRecord(
+  value: unknown,
+): StudentRecord {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value)
+  ) {
+    return {};
+  }
+
+  return value as StudentRecord;
+}
+
+function remainingSeconds(
+  deadline: Date | null,
+  now: Date,
+): number {
+  if (!deadline) {
+    return 0;
+  }
+
+  return Math.max(
+    0,
+    Math.ceil(
+      (
+        deadline.getTime() -
+        now.getTime()
+      ) / SECOND_MS,
+    ),
+  );
+}
+
+function validPastDate(
+  value: unknown,
+  now: Date,
+): Date | null {
+  const date = safeDate(value);
+
+  if (
+    !date ||
+    date.getTime() > now.getTime()
+  ) {
+    return null;
+  }
+
+  return date;
+}
+
+function success<T>(
+  data: T,
+  message: string,
+  code: string,
+): ServiceResult<T> {
+  return {
+    success: true,
+    message,
+    code,
+    data,
+  };
+}
+
+function failure<T = unknown>(
+  message: string,
+  code: string,
+): ServiceResult<T> {
+  return {
+    success: false,
+    message,
+    code,
+  };
+}
+
+function handleInternshipError<
+  T = unknown,
+>(
+  context: string,
+  error: unknown,
+): ServiceResult<T> {
+  if (
+    error instanceof InternshipServiceError
+  ) {
+    return failure<T>(
+      error.message,
+      error.code,
+    );
+  }
+
+  const errorName =
+    error instanceof Error
+      ? error.name
+      : "UnknownError";
+
+  console.error(
+    "[InternshipService]",
+    context,
+    errorName,
+  );
+
+  return failure<T>(
+    "Unable to process internship request right now. Please try again later.",
+    "INTERNAL_SERVER_ERROR",
+  );
+}
+
+export function normalizeInternshipPlanCode(
+  value: unknown,
+): InternshipPlanCode | "" {
+  const normalized = cleanString(
+    value,
+    50,
+  )
+    .toUpperCase()
+    .replace(/[\s_-]+/g, "");
+
+  switch (normalized) {
+    case "1MONTH":
+    case "1MONTHS":
+    case "ONEMONTH":
+    case "ONEMONTHS":
+    case "1M":
+      return "ONE_MONTH";
+
+    case "3MONTH":
+    case "3MONTHS":
+    case "THREEMONTH":
+    case "THREEMONTHS":
+    case "3M":
+      return "THREE_MONTHS";
+
+    case "6MONTH":
+    case "6MONTHS":
+    case "SIXMONTH":
+    case "SIXMONTHS":
+    case "6M":
+      return "SIX_MONTHS";
+
+    default:
+      return "";
+  }
+}
+
+function normalizePlanCode(
+  value: unknown,
+): string {
+  const code =
+    normalizeInternshipPlanCode(value);
+
+  return code
+    ? INTERNSHIP_PLAN_CONFIGURATION[
+        code
+      ].legacyCode
+    : "";
+}
+
+function resolveServicePlanKey(
+  code: InternshipPlanCode,
+): InternshipPlan | null {
+  const keys = Object.keys(
+    INTERNSHIP_PLANS,
+  ) as InternshipPlan[];
+
+  return (
+    keys.find(
+      (key) =>
+        normalizeInternshipPlanCode(
+          key,
+        ) === code,
+    ) ?? null
+  );
+}
+
+function createPlanDetails(
+  code: InternshipPlanCode,
+): InternshipPlanDetails {
+  const config =
+    INTERNSHIP_PLAN_CONFIGURATION[code];
+
+  const serviceKey =
+    resolveServicePlanKey(code);
+
+  if (!serviceKey) {
+    throw new InternshipServiceError(
+      "PLAN_CONFIGURATION_MISSING",
+      "Internship plan configuration is unavailable.",
+      500,
+    );
+  }
+
+  const servicePlan =
+    INTERNSHIP_PLANS[serviceKey];
+
+  if (
+    !servicePlan ||
+    numberValue(
+      servicePlan.amount,
+      -1,
+    ) !== config.amount ||
+    numberValue(
+      servicePlan.durationMonths,
+      -1,
+    ) !== config.durationMonths ||
+    numberValue(
+      servicePlan.durationDays,
+      -1,
+    ) !== config.durationDays ||
+    normalizeCurrency(
+      servicePlan.currency,
+    ) !== config.currency
+  ) {
+    throw new InternshipServiceError(
+      "PLAN_CONFIGURATION_MISMATCH",
+      "Internship pricing configuration is inconsistent.",
+      500,
+    );
+  }
+
+  return {
+    code: serviceKey,
+    planCode: code,
+    name: config.name,
+    durationMonths:
+      config.durationMonths,
+    durationDays:
+      config.durationDays,
+    amount: config.amount,
+    amountInPaise:
+      config.amountInPaise,
+    currency: config.currency,
+  };
+}
+
+export function getInternshipPlans():
+  InternshipPlanDetails[] {
+  return PLAN_CODES.map(
+    createPlanDetails,
+  );
+}
+
+export function getInternshipPlan(
+  planCode: string,
+): InternshipPlanDetails | null {
+  const code =
+    normalizeInternshipPlanCode(
+      planCode,
+    );
+
+  if (!code) {
+    return null;
+  }
+
+  return createPlanDetails(code);
+}
+
+export function isValidInternshipPlan(
+  planCode: unknown,
+): planCode is InternshipPlan {
+  return (
+    typeof planCode === "string" &&
+    Object.prototype.hasOwnProperty.call(
+      INTERNSHIP_PLANS,
+      planCode,
+    ) &&
+    Boolean(
+      normalizeInternshipPlanCode(
+        planCode,
+      ),
+    )
+  );
+}
+
+export function isSupportedInternshipPlan(
+  planCode: unknown,
+): boolean {
+  return Boolean(
+    normalizeInternshipPlanCode(
+      planCode,
+    ),
+  );
+}
+
+export function validateInternshipPlanPricing(
+  planCode: unknown,
+  expectedAmount?: unknown,
+  expectedCurrency?: unknown,
+): InternshipPricingValidation {
+  const code =
+    normalizeInternshipPlanCode(
+      planCode,
+    );
+
+  if (!code) {
+    return {
+      valid: false,
+      plan: null,
+      reasonCode:
+        "INVALID_INTERNSHIP_PLAN",
+      reason:
+        "The selected internship plan is not valid.",
+    };
+  }
+
+  const plan =
+    createPlanDetails(code);
+
+  if (
+    expectedAmount !== undefined &&
+    numberValue(
+      expectedAmount,
+      -1,
+    ) !== plan.amount
+  ) {
+    return {
+      valid: false,
+      plan,
+      reasonCode:
+        "PRICE_MISMATCH",
+      reason:
+        "The supplied amount does not match the official internship price.",
+    };
+  }
+
+  if (
+    expectedCurrency !== undefined &&
+    normalizeCurrency(
+      expectedCurrency,
+    ) !== plan.currency
+  ) {
+    return {
+      valid: false,
+      plan,
+      reasonCode:
+        "CURRENCY_MISMATCH",
+      reason:
+        "The supplied currency does not match the official internship currency.",
+    };
+  }
+
+  return {
+    valid: true,
+    plan,
+    reasonCode:
+      "PRICING_VALID",
+    reason:
+      "Internship plan pricing is valid.",
+  };
+}
+
+export function verifySelectedPlanAmount(
+  planCode: unknown,
+  amount: unknown,
+  currency: unknown,
+): InternshipAmountVerification {
+  const receivedAmount =
+    numberValue(amount, -1);
+
+  const receivedCurrency =
+    normalizeCurrency(currency);
+
+  const code =
+    normalizeInternshipPlanCode(
+      planCode,
+    );
+
+  const plan = code
+    ? createPlanDetails(code)
+    : null;
+
+  const base = {
+    plan,
+    expectedAmount:
+      plan?.amount ?? 0,
+    receivedAmount,
+    expectedCurrency:
+      plan?.currency ??
+      DEFAULT_CURRENCY,
+    receivedCurrency,
+  };
+
+  if (!plan) {
+    return {
+      ...base,
+      valid: false,
+      reasonCode:
+        "INVALID_INTERNSHIP_PLAN",
+      reason:
+        "The selected internship plan is invalid.",
+    };
+  }
+
+  if (
+    receivedAmount !== plan.amount
+  ) {
+    return {
+      ...base,
+      valid: false,
+      reasonCode:
+        "PRICE_MISMATCH",
+      reason:
+        "Payment amount does not match the official internship plan price.",
+    };
+  }
+
+  if (
+    receivedCurrency !==
+    plan.currency
+  ) {
+    return {
+      ...base,
+      valid: false,
+      reasonCode:
+        "CURRENCY_MISMATCH",
+      reason:
+        "Payment currency does not match the official internship plan currency.",
+    };
+  }
+
+  return {
+    ...base,
+    valid: true,
+    reasonCode:
+      "PAYMENT_AMOUNT_VALID",
+    reason:
+      "Payment amount and currency match the official internship plan.",
+  };
+}
+
+export function getPublicInternshipPlans(): {
+  plans: InternshipPlanDetails[];
+  currency: string;
+  pricingAuthoritative: true;
+} {
+  return {
+    plans: getInternshipPlans(),
+    currency: DEFAULT_CURRENCY,
+    pricingAuthoritative: true,
+  };
+}
+
+function resolveSelectedPlan(
+  record: StudentRecord,
+): InternshipPlanDetails | null {
+  const canonical =
+    normalizeInternshipPlanCode(
+      record.internshipPlanCode,
+    );
+
+  const legacy =
+    normalizeInternshipPlanCode(
+      record.internshipPlan,
+    );
+
+  if (
+    cleanString(
+      record.internshipPlanCode,
+      50,
+    ) &&
+    !canonical
+  ) {
+    return null;
+  }
+
+  if (
+    cleanString(
+      record.internshipPlan,
+      50,
+    ) &&
+    !legacy
+  ) {
+    return null;
+  }
+
+  if (
+    canonical &&
+    legacy &&
+    canonical !== legacy
+  ) {
+    return null;
+  }
+
+  const code =
+    canonical || legacy;
+
+  return code
+    ? createPlanDetails(code)
+    : null;
+}
+
+function adminReference(value: unknown): string {
+  const id = typeof value === "string" ? value : value && typeof value === "object" ? String(value) : "";
+  return /^[a-f0-9]{24}$/i.test(id) ? id : "";
+}
+
+function isApplicationApproved(
+  record: StudentRecord,
+): boolean {
+  return (
+    record.isActive !== false &&
+    Boolean(record.applicationId) &&
+    Boolean(adminReference(record.adminApprovedBy)) &&
+    Boolean(validPastDate(record.adminApprovedAt, new Date())) &&
+    normalizeStatus(
+      record.applicationStatus,
+    ) === "approved" &&
+    normalizeStatus(
+      record.adminApprovalStatus,
+    ) === "approved"
+  );
+}
+
+const officialAssessment = Symbol("officialAssessment");
+const verifiedLedger = Symbol("verifiedLedger");
+const blockedLedger = Symbol("blockedLedger");
+type VerifiedRecord = StudentRecord & { [officialAssessment]?: boolean; [verifiedLedger]?: boolean; [blockedLedger]?: boolean };
+
+function normalizeDomain(value: unknown): string {
+  return cleanString(value, 180).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+}
+
+function assignedDomain(record: StudentRecord): string {
+  return normalizeDomain(record.assessmentDomain || record.selectedInternshipDomain || record.internshipDomain || record.selectedDomain || record.internshipTrack);
+}
+
+function isAssessmentPassed(record: VerifiedRecord): boolean {
+  const score = numberValue(record.assessmentScore, -1);
+  return record[officialAssessment] === true && normalizeStatus(record.assessmentStatus) === "passed" && normalizeStatus(record.resultStatus) === "passed" && Number.isInteger(score) && score >= ASSESSMENT_CONSTANTS.PASSING_MARKS && score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS;
+}
+
+async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
+  const now = new Date();
+  const Attempt = await getAssessmentAttemptModel();
+  const attempt = await Attempt.findOne({ studentId: String(record._id) }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
+  const eligibility = attempt ? getAssessmentPlanEligibility(attempt, now) : null;
+  const declared = validPastDate(record.resultDeclaredAt, now);
+  const deadline = safeDate(record.internshipSelectionDeadlineAt);
+  record[officialAssessment] = Boolean(attempt && eligibility?.selectionDeadline && declared && deadline && attempt.totalScore === numberValue(record.assessmentScore, -1) && declared.getTime() === attempt.resultDeclaredAt?.getTime() && deadline.getTime() === eligibility.selectionDeadline.getTime() && assignedDomain(record) && assignedDomain(record) === normalizeDomain(attempt.domain));
+  const payments = await Payment.find({ $or: [{ studentId: String(record._id) }, { studentId: String(record.studentId) }] }).limit(101).maxTimeMS(8000).exec();
+  const order = cleanString(record.razorpayOrderId, 200);
+  const paymentId = cleanString(record.razorpayPaymentId, 200);
+  const plan = resolveSelectedPlan(record);
+  let verifiedCount = 0;
+  let pendingCount = 0;
+  let blocked = payments.length > 100;
+  for (const payment of payments) {
+    const row = asRecord(payment.toObject());
+    const state = normalizeStatus(row.status);
+    const conflict = row.reconciliationRequired === true || ["pending", "processing", "failed"].includes(normalizeStatus(row.reconciliationStatus));
+    if (conflict) { blocked = true; continue; }
+    if (plan && order && paymentId && row.orderId === order && row.paymentId === paymentId && state === "success" && !row.archivedAt && (!row.applicationId || String(row.applicationId) === String(record.applicationId)) && normalizeEmail(row.email) === normalizeEmail(record.email) && normalizeEmail(record.email) && normalizeInternshipPlanCode(row.planCode) === plan.planCode && numberValue(row.planDurationDays, -1) === plan.durationDays && numberValue(row.amount, -1) === plan.amount && row.currency === plan.currency && numberValue(row.totalRefundedAmount, 0) === 0 && numberValue(row.totalRefundedAmountInPaise, 0) === 0 && validPastDate(row.verifiedAt, now) && hasVerifiedPaymentEvidence(payment)) { verifiedCount++; continue; }
+    if (order && row.orderId === order && state === "pending" && !row.paymentId && !row.archivedAt) { pendingCount++; continue; }
+    if (row.paymentId || !["failed", "cancelled", "canceled", "expired"].includes(state)) blocked = true;
+  }
+  record[blockedLedger] = blocked || pendingCount > 1 || verifiedCount > 1 || (Boolean(order) && verifiedCount + pendingCount !== 1);
+  record[verifiedLedger] = verifiedCount === 1 && pendingCount === 0 && !record[blockedLedger];
+}
+
+function hasRazorpayOrder(
+  record: StudentRecord,
+): boolean {
+  return Boolean(
+    cleanString(
+      record.razorpayOrderId,
+      200,
+    ),
+  );
+}
+
+function hasRazorpayPayment(
+  record: StudentRecord,
+): boolean {
+  return Boolean(
+    cleanString(
+      record.razorpayPaymentId,
+      200,
+    ),
+  );
+}
+
+function hasVerifiedStudentPayment(
+  record: StudentRecord,
+  now = new Date(),
+): boolean {
+  if (
+    (record as VerifiedRecord)[verifiedLedger] !== true ||
+    !isApplicationApproved(record) ||
+    !isAssessmentPassed(record) ||
+    normalizeStatus(
+      record.paymentStatus,
+    ) !== "paid"
+  ) {
+    return false;
+  }
+
+  const plan =
+    resolveSelectedPlan(record);
+
+  if (!plan) {
+    return false;
+  }
+
+  if (
+    !normalizeTrack(
+      record.internshipTrack,
+    ) ||
+    numberValue(
+      record.paymentAmount,
+      -1,
+    ) !== plan.amount ||
+    normalizeCurrency(
+      record.paymentCurrency,
+    ) !== plan.currency ||
+    nonNegativeInteger(
+      record.internshipDurationDays,
+    ) !== plan.durationDays ||
+    nonNegativeInteger(
+      record.internshipDurationMonths,
+    ) !== plan.durationMonths
+  ) {
+    return false;
+  }
+
+  if (
+    !hasRazorpayOrder(record) ||
+    !hasRazorpayPayment(record)
+  ) {
+    return false;
+  }
+
+  const completedAt =
+    validPastDate(
+      record.paymentCompletedAt,
+      now,
+    );
+
+  const verifiedAt =
+    validPastDate(
+      record.paymentVerifiedAt,
+      now,
+    );
+
+  if (
+    !completedAt ||
+    !verifiedAt ||
+    verifiedAt.getTime() <
+      completedAt.getTime()
+  ) {
+    return false;
+  }
+
+  if (
+    !VERIFIED_PAYMENT_SOURCES.has(
+      normalizeStatus(
+        record.paymentVerificationSource,
+      ),
+    )
+  ) {
+    return false;
+  }
+
+  if (
+    safeDate(
+      record.paymentRefundedAt,
+    )
+  ) {
+    return false;
+  }
+
+  const selectedAt =
+    validPastDate(
+      record.internshipSelectionAt,
+      now,
+    );
+
+  const selectionWindow =
+    getInternshipSelectionWindow(
+      record,
+      now,
+    );
+
+  if (
+    !selectedAt ||
+    !selectionWindow.valid ||
+    !selectionWindow.startedAt ||
+    !selectionWindow.deadlineAt ||
+    selectedAt.getTime() <
+      selectionWindow.startedAt.getTime() ||
+    selectedAt.getTime() >=
+      selectionWindow.deadlineAt.getTime() ||
+    completedAt.getTime() <
+      selectedAt.getTime()
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+export function calculateInternshipSelectionDeadline(
+  startedAt: Date,
+): Date {
+  const date =
+    safeDate(startedAt);
+
+  if (!date) {
+    throw new InternshipServiceError(
+      "INVALID_SELECTION_START",
+      "A valid internship selection start date is required.",
+    );
+  }
+
+  return new Date(
+    date.getTime() +
+      SELECTION_WINDOW_MS,
+  );
+}
+
+export function calculateInternshipCheckoutExpiry(
+  createdAt: Date,
+  selectionDeadlineAt: Date,
+): Date {
+  const created =
+    safeDate(createdAt);
+
+  const deadline =
+    safeDate(selectionDeadlineAt);
+
+  if (
+    !created ||
+    !deadline ||
+    created.getTime() >=
+      deadline.getTime()
+  ) {
+    throw new InternshipServiceError(
+      "INVALID_CHECKOUT_WINDOW",
+      "The internship selection window is invalid or expired.",
+      409,
+    );
+  }
+
+  return new Date(
+    Math.min(
+      created.getTime() +
+        CHECKOUT_WINDOW_MS,
+      deadline.getTime(),
+    ),
+  );
+}
+
+export function calculateInternshipEndDate(
+  planCode: unknown,
+  startDate: Date,
+): Date {
+  const code =
+    normalizeInternshipPlanCode(
+      planCode,
+    );
+
+  const startedAt =
+    safeDate(startDate);
+
+  if (
+    !code ||
+    !startedAt
+  ) {
+    throw new InternshipServiceError(
+      "INVALID_INTERNSHIP_PERIOD",
+      "A valid internship plan and start date are required.",
+    );
+  }
+
+  return new Date(
+    startedAt.getTime() +
+      INTERNSHIP_PLAN_CONFIGURATION[
+        code
+      ].durationDays *
+        DAY_MS,
+  );
+}
+
+export function calculateInitialCredentialsExpiry(
+  generatedAt: Date,
+): Date {
+  const date =
+    safeDate(generatedAt);
+
+  if (!date) {
+    throw new InternshipServiceError(
+      "INVALID_CREDENTIALS_DATE",
+      "A valid credentials generation date is required.",
+    );
+  }
+
+  return new Date(
+    date.getTime() +
+      CREDENTIALS_WINDOW_MS,
+  );
+}
+
+export function getInternshipSelectionWindow(
+  record: StudentRecord,
+  now = new Date(),
+): InternshipWindow {
+  const explicitStart =
+    safeDate(
+      record.internshipSelectionWindowStartedAt,
+    );
+
+  const resultDeclaredAt =
+    safeDate(
+      record.resultDeclaredAt,
+    );
+
+  const explicitDeadline =
+    safeDate(
+      record.internshipSelectionDeadlineAt,
+    );
+
+  const startedAt =
+    resultDeclaredAt;
+
+  if (
+    !startedAt ||
+    !explicitDeadline ||
+    (explicitStart !== null && Math.abs(explicitStart.getTime() - startedAt.getTime()) > 1000) ||
+    startedAt.getTime() >
+      now.getTime()
+  ) {
+    return {
+      startedAt,
+      deadlineAt:
+        explicitDeadline,
+      expired: true,
+      remainingSeconds: 0,
+      valid: false,
+    };
+  }
+
+  const maximumDeadline =
+    calculateInternshipSelectionDeadline(
+      startedAt,
+    );
+
+  const deadlineAt =
+    explicitDeadline
+      ? new Date(
+          Math.min(
+            explicitDeadline.getTime(),
+            maximumDeadline.getTime(),
+          ),
+        )
+      : maximumDeadline;
+
+  const valid =
+    explicitDeadline.getTime() === maximumDeadline.getTime() &&
+    deadlineAt.getTime() > startedAt.getTime();
+
+  const expired =
+    !valid ||
+    record.journeyExpired === true ||
+    record.internshipSelectionWindowExpired ===
+      true ||
+    deadlineAt.getTime() <=
+      now.getTime();
+
+  return {
+    startedAt,
+    deadlineAt,
+    expired,
+    remainingSeconds: expired
+      ? 0
+      : remainingSeconds(
+          deadlineAt,
+          now,
+        ),
+    valid,
+  };
+}
+
+export function getInternshipCheckoutWindow(
+  record: StudentRecord,
+  now = new Date(),
+): InternshipCheckoutWindow {
+  const hasOrder =
+    hasRazorpayOrder(record);
+
+  const createdAt =
+    safeDate(
+      record.razorpayCheckoutCreatedAt,
+    );
+
+  const storedExpiry =
+    safeDate(
+      record.razorpayCheckoutExpiresAt,
+    );
+
+  if (
+    !hasOrder ||
+    !createdAt ||
+    !storedExpiry ||
+    createdAt.getTime() >
+      now.getTime()
+  ) {
+    return {
+      createdAt,
+      expiresAt:
+        storedExpiry,
+      expired: hasOrder,
+      remainingSeconds: 0,
+      valid: false,
+      hasOrder,
+    };
+  }
+
+  const selection =
+    getInternshipSelectionWindow(
+      record,
+      now,
+    );
+
+  if (
+    !selection.valid ||
+    !selection.deadlineAt ||
+    !selection.startedAt ||
+    createdAt.getTime() <
+      selection.startedAt.getTime() ||
+    createdAt.getTime() >=
+      selection.deadlineAt.getTime()
+  ) {
+    return {
+      createdAt,
+      expiresAt:
+        storedExpiry,
+      expired: true,
+      remainingSeconds: 0,
+      valid: false,
+      hasOrder,
+    };
+  }
+
+  const maximumExpiry =
+    calculateInternshipCheckoutExpiry(
+      createdAt,
+      selection.deadlineAt,
+    );
+
+  const expiresAt =
+    new Date(
+      Math.min(
+        storedExpiry.getTime(),
+        maximumExpiry.getTime(),
+      ),
+    );
+
+  const valid =
+    expiresAt.getTime() >
+    createdAt.getTime();
+
+  const expired =
+    !valid ||
+    selection.expired ||
+    normalizeStatus(
+      record.paymentStatus,
+    ) === "expired" ||
+    expiresAt.getTime() <=
+      now.getTime();
+
+  return {
+    createdAt,
+    expiresAt,
+    expired,
+    remainingSeconds: expired
+      ? 0
+      : remainingSeconds(
+          expiresAt,
+          now,
+        ),
+    valid,
+    hasOrder,
+  };
+}
+
+function getInternshipPeriod(
+  record: StudentRecord,
+  now = new Date(),
+) {
+  const startedAt =
+    safeDate(
+      record.internshipStartDate,
+    ) ||
+    safeDate(
+      record.internshipStartedAt,
+    );
+
+  const endsAt =
+    safeDate(
+      record.internshipEndDate,
+    ) ||
+    safeDate(
+      record.internshipEndsAt,
+    );
+
+  const plan =
+    resolveSelectedPlan(record);
+
+  const valid = Boolean(
+    startedAt &&
+    endsAt &&
+    plan &&
+    endsAt.getTime() -
+      startedAt.getTime() ===
+      plan.durationDays * DAY_MS,
+  );
+
+  const expired = Boolean(
+    endsAt &&
+    endsAt.getTime() <=
+      now.getTime(),
+  );
+
+  const active = Boolean(
+    valid &&
+    startedAt &&
+    endsAt &&
+    startedAt.getTime() <=
+      now.getTime() &&
+    endsAt.getTime() >
+      now.getTime(),
+  );
+
+  const remainingDays =
+    endsAt
+      ? Math.max(
+          0,
+          Math.ceil(
+            (
+              endsAt.getTime() -
+              now.getTime()
+            ) / DAY_MS,
+          ),
+        )
+      : 0;
+
+  return {
+    startedAt,
+    endsAt,
+    valid,
+    expired,
+    active,
+    remainingDays,
+  };
+}
+
+function getDashboardCredentialsState(
+  record: StudentRecord,
+  now = new Date(),
+) {
+  const generated =
+    record.dashboardCredentialsGenerated ===
+    true;
+
+  const generatedAt =
+    validPastDate(
+      record.dashboardCredentialsGeneratedAt,
+      now,
+    );
+
+  const storedExpiry =
+    safeDate(
+      record.dashboardCredentialsExpiresAt,
+    );
+
+  const passwordChangedAt =
+    validPastDate(
+      record.dashboardPasswordChangedAt,
+      now,
+    );
+
+  const passwordChanged =
+    Boolean(
+      passwordChangedAt &&
+      generatedAt &&
+      passwordChangedAt.getTime() >=
+        generatedAt.getTime() &&
+      record.dashboardMustChangePassword ===
+        false,
+    );
+
+  const expiresAt =
+    generatedAt &&
+    storedExpiry
+      ? new Date(
+          Math.min(
+            storedExpiry.getTime(),
+            generatedAt.getTime() +
+              CREDENTIALS_WINDOW_MS,
+          ),
+        )
+      : null;
+
+  const validInitialCredentials =
+    Boolean(
+      generated &&
+      generatedAt &&
+      expiresAt &&
+      expiresAt.getTime() >
+        generatedAt.getTime() &&
+      expiresAt.getTime() >
+        now.getTime(),
+    );
+
+  const expired =
+    generated &&
+    !passwordChanged &&
+    !validInitialCredentials;
+
+  const accountLocked =
+    record.dashboardAccountLocked ===
+      true ||
+    Boolean(
+      safeDate(
+        record.dashboardLockedUntil,
+      ) &&
+      (
+        safeDate(
+          record.dashboardLockedUntil,
+        ) as Date
+      ).getTime() >
+        now.getTime(),
+    );
+
+  const deactivated =
+    Boolean(
+      safeDate(
+        record.dashboardDeactivatedAt,
+      ),
+    );
+
+  const dashboardStudentId =
+    cleanString(
+      record.dashboardStudentId,
+      100,
+    );
+
+  const valid =
+    generated &&
+    Boolean(dashboardStudentId) &&
+    !accountLocked &&
+    !deactivated &&
+    (
+      passwordChanged ||
+      validInitialCredentials
+    );
+
+  return {
+    generated,
+    generatedAt,
+    expiresAt,
+    expired,
+    accountLocked,
+    deactivated,
+    passwordChanged,
+    valid,
+  };
+}
+
+async function ensureDatabase():
+  Promise<void> {
+  await connectDB();
+}
+
+async function findStudent(
+  studentId: string,
+): Promise<StudentRecord | null> {
+  const id =
+    normalizeId(studentId);
+
+  if (!id) {
+    return null;
+  }
+
+  const records =
+    await StudentModel.find({
+      $or: [
         {
-          $or: [
-            { internshipSelectionDeadlineAt: { $gt: now } },
-            { internshipSelectionDeadlineAt: null },
-            { internshipSelectionDeadlineAt: { $exists: false } },
-          ],
+          studentId: id,
+        },
+        {
+          dashboardStudentId: id,
         },
       ],
-    },
-    {
-      $set: {
-        internshipApplicationAllowed: true,
-        internshipSelectionWindowStartedAt: startedAt,
-        internshipSelectionDeadlineAt: selectionDeadline,
-        internshipSelectionWindowExpired: false,
-        internshipSelectionExpiredAt: null,
-        ...(internshipStatus === "" || internshipStatus === "locked"
-          ? { internshipStatus: "available" }
-          : {}),
-      },
-    },
-    { new: true, runValidators: true, context: "query" },
-  )
-    .lean()
-    .exec();
+    })
+      .select(STUDENT_PROJECTION)
+      .limit(2)
+      .maxTimeMS(8000)
+      .lean()
+      .exec();
 
-  return updated ? asRecord(updated) : record;
+  if (
+    records.length > 1
+  ) {
+    throw new InternshipServiceError(
+      "STUDENT_ID_CONFLICT",
+      "The student identity could not be uniquely resolved.",
+      409,
+    );
+  }
+
+  return records[0]
+    ? asRecord(records[0])
+    : null;
+}
+
+async function requireStudent(
+  studentId: string,
+): Promise<StudentRecord> {
+  const id =
+    normalizeId(studentId);
+
+  if (!id) {
+    throw new InternshipServiceError(
+      "INVALID_STUDENT_ID",
+      "A valid Student ID is required.",
+    );
+  }
+
+  await ensureDatabase();
+
+  const student =
+    await findStudent(id);
+
+  if (
+    !student ||
+    !student._id
+  ) {
+    throw new InternshipServiceError(
+      "STUDENT_NOT_FOUND",
+      "Student account was not found.",
+      404,
+    );
+  }
+
+  await verifyStudentEvidence(student);
+  return student;
+}
+
+function buildEligibility(
+  record: StudentRecord,
+  now = new Date(),
+): InternshipEligibility {
+  const applicationApproved =
+    isApplicationApproved(record);
+
+  const assessmentPassed =
+    isAssessmentPassed(record);
+
+  const internshipAllowed =
+    booleanValue(
+      record.internshipApplicationAllowed,
+    );
+
+  const internshipStatus =
+    normalizeStatus(
+      record.internshipStatus,
+    ) || "locked";
+
+  const paymentStatus =
+    normalizeStatus(
+      record.paymentStatus,
+    ) || "unpaid";
+
+  const studentOpsApprovalStatus =
+    normalizeStatus(
+      record.studentOpsApprovalStatus,
+    ) || "pending";
+
+  const studentOpsStatus =
+    normalizeStatus(
+      record.studentOpsStatus,
+    ) || "not-ready";
+
+  const dashboardStatus =
+    normalizeStatus(
+      record.dashboardStatus,
+    ) || "locked";
+
+  const plan =
+    resolveSelectedPlan(record);
+
+  const selection =
+    getInternshipSelectionWindow(
+      record,
+      now,
+    );
+
+  const checkout =
+    getInternshipCheckoutWindow(
+      record,
+      now,
+    );
+
+  let eligible = true;
+
+  let reasonCode =
+    "ELIGIBLE";
+
+  let reason =
+    "Student is eligible to select an internship.";
+
+  if (!applicationApproved) {
+    eligible = false;
+
+    reasonCode =
+      "APPLICATION_NOT_APPROVED";
+
+    reason =
+      "Main Admin application approval is required before internship selection.";
+  } else if (!assessmentPassed) {
+    eligible = false;
+
+    reasonCode =
+      "ASSESSMENT_NOT_PASSED";
+
+    reason =
+      "Student must pass the assessment before internship selection.";
+  } else if (
+    paymentStatus === "paid"
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "PAYMENT_ALREADY_COMPLETED";
+
+    reason =
+      "Payment has already been completed for this internship.";
+  } else if (
+    paymentStatus === "refunded"
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "PAYMENT_REFUNDED";
+
+    reason =
+      "A refunded internship requires authorized administrative review.";
+  } else if (
+    TERMINAL_INTERNSHIP_STATUSES.has(
+      internshipStatus,
+    ) ||
+    TERMINAL_OPERATIONS_STATUSES.has(
+      studentOpsStatus,
+    )
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "INTERNSHIP_TERMINAL_STATE";
+
+    reason =
+      "The current internship lifecycle does not permit another selection.";
+  } else if (
+    studentOpsApprovalStatus !==
+    "pending"
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "OPERATIONS_REVIEW_CONFLICT";
+
+    reason =
+      "The internship has already entered an Operations approval state.";
+  } else if (
+    !selection.valid
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "SELECTION_WINDOW_UNAVAILABLE";
+
+    reason =
+      "A valid assessment result and internship selection window are required.";
+  } else if (
+    selection.expired
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "INTERNSHIP_SELECTION_WINDOW_EXPIRED";
+
+    reason =
+      "The 72-hour internship selection window has expired.";
+  } else if (
+    !internshipAllowed
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "INTERNSHIP_NOT_AVAILABLE";
+
+    reason =
+      "Internship selection has not been enabled.";
+  } else if ((record as VerifiedRecord)[blockedLedger]) {
+    eligible = false;
+    reasonCode = "PAYMENT_RECONCILIATION_REQUIRED";
+    reason = "Existing payment activity requires administrative review.";
+  } else if (
+    hasRazorpayOrder(record) ||
+    hasRazorpayPayment(record)
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "PAYMENT_ORDER_ALREADY_CREATED";
+
+    reason =
+      "An existing payment must be completed or reconciled before changing plans.";
+  } else if (
+    !VALID_SELECTION_PAYMENT_STATUSES.has(
+      paymentStatus,
+    )
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "INVALID_PAYMENT_STATE";
+
+    reason =
+      "The current payment state does not allow internship selection.";
+  } else if (
+    !VALID_SELECTION_INTERNSHIP_STATUSES.has(
+      internshipStatus,
+    )
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "INVALID_INTERNSHIP_STATE";
+
+    reason =
+      "The current internship state does not allow plan selection.";
+  } else if (
+    dashboardStatus === "active" ||
+    dashboardStatus === "completed" ||
+    record.dashboardLoginEnabled ===
+      true ||
+    record.dashboardCredentialsGenerated ===
+      true
+  ) {
+    eligible = false;
+
+    reasonCode =
+      "DASHBOARD_ALREADY_CONFIGURED";
+
+    reason =
+      "An existing dashboard account prevents a new internship selection.";
+  }
+
+  return {
+    eligible,
+    applicationApproved,
+    assessmentPassed,
+    internshipApplicationAllowed:
+      internshipAllowed,
+    internshipStatus,
+    selectedPlan:
+      plan
+        ? normalizePlanCode(
+            plan.planCode,
+          )
+        : "",
+    selectedTrack:
+      normalizeTrack(
+        record.internshipTrack,
+      ),
+    paymentStatus,
+    paymentAmount:
+      nonNegativeNumber(
+        record.paymentAmount,
+      ),
+    paymentCurrency:
+      normalizeCurrency(
+        record.paymentCurrency,
+      ) || DEFAULT_CURRENCY,
+    studentOpsApprovalStatus,
+    studentOpsStatus,
+    dashboardStatus,
+    dashboardLoginEnabled:
+      booleanValue(
+        record.dashboardLoginEnabled,
+      ),
+    reasonCode,
+    reason,
+    planCode:
+      plan?.planCode ?? "",
+    mainAdminApproved:
+      applicationApproved,
+    selectionWindowStartedAt:
+      selection.startedAt,
+    selectionDeadlineAt:
+      selection.deadlineAt,
+    selectionWindowExpired:
+      selection.expired,
+    selectionRemainingSeconds:
+      selection.remainingSeconds,
+    checkoutExpiresAt:
+      checkout.expiresAt,
+    checkoutExpired:
+      checkout.expired,
+    checkoutRemainingSeconds:
+      checkout.remainingSeconds,
+    paymentVerified:
+      hasVerifiedStudentPayment(
+        record,
+        now,
+      ),
+  };
+}
+
+function buildInternshipStatus(
+  record: StudentRecord,
+  now = new Date(),
+): InternshipStatus {
+  const plan =
+    resolveSelectedPlan(record);
+
+  const selection =
+    getInternshipSelectionWindow(
+      record,
+      now,
+    );
+
+  const checkout =
+    getInternshipCheckoutWindow(
+      record,
+      now,
+    );
+
+  const period =
+    getInternshipPeriod(
+      record,
+      now,
+    );
+
+  const credentials =
+    getDashboardCredentialsState(
+      record,
+      now,
+    );
+
+  return {
+    studentId:
+      cleanString(
+        record.studentId,
+        MAX_STUDENT_ID_LENGTH,
+      ),
+    applicationId:
+      cleanString(
+        record.applicationId,
+        MAX_APPLICATION_ID_LENGTH,
+      ),
+    fullName:
+      cleanString(
+        record.fullName,
+        MAX_NAME_LENGTH,
+      ),
+    email:
+      normalizeEmail(
+        record.email,
+      ),
+    internshipTrack:
+      normalizeTrack(
+        record.internshipTrack,
+      ),
+    internshipPlan:
+      plan
+        ? normalizePlanCode(
+            plan.planCode,
+          )
+        : "",
+    internshipPlanName:
+      plan?.name ?? "",
+    durationMonths:
+      plan?.durationMonths ??
+      nonNegativeInteger(
+        record.internshipDurationMonths,
+      ),
+    durationDays:
+      plan?.durationDays ??
+      nonNegativeInteger(
+        record.internshipDurationDays,
+      ),
+    internshipStatus:
+      normalizeStatus(
+        record.internshipStatus,
+      ) || "locked",
+    startPreference:
+      normalizeStartPreference(
+        record.startPreference,
+      ),
+    internshipSelectionAt:
+      safeDate(
+        record.internshipSelectionAt,
+      ),
+    paymentStatus:
+      normalizeStatus(
+        record.paymentStatus,
+      ) || "unpaid",
+    paymentAmount:
+      nonNegativeNumber(
+        record.paymentAmount,
+      ),
+    paymentCurrency:
+      normalizeCurrency(
+        record.paymentCurrency,
+      ) || DEFAULT_CURRENCY,
+    paymentCompletedAt:
+      safeDate(
+        record.paymentCompletedAt,
+      ),
+    studentOpsApprovalStatus:
+      normalizeStatus(
+        record.studentOpsApprovalStatus,
+      ) || "pending",
+    studentOpsStatus:
+      normalizeStatus(
+        record.studentOpsStatus,
+      ) || "not-ready",
+    dashboardStatus:
+      normalizeStatus(
+        record.dashboardStatus,
+      ) || "locked",
+    dashboardLoginEnabled:
+      booleanValue(
+        record.dashboardLoginEnabled,
+      ),
+    internshipStartDate:
+      period.startedAt,
+    internshipEndDate:
+      period.endsAt,
+    internshipPlanCode:
+      plan?.planCode ?? "",
+    mainAdminApproved:
+      isApplicationApproved(record),
+    assessmentPassed:
+      isAssessmentPassed(record),
+    paymentVerified:
+      hasVerifiedStudentPayment(
+        record,
+        now,
+      ),
+    paymentVerifiedAt:
+      safeDate(
+        record.paymentVerifiedAt,
+      ),
+    selectionWindowStartedAt:
+      selection.startedAt,
+    selectionDeadlineAt:
+      selection.deadlineAt,
+    selectionWindowExpired:
+      selection.expired,
+    selectionRemainingSeconds:
+      selection.remainingSeconds,
+    checkoutExpiresAt:
+      checkout.expiresAt,
+    checkoutExpired:
+      checkout.expired,
+    checkoutRemainingSeconds:
+      checkout.remainingSeconds,
+    internshipRemainingDays:
+      period.remainingDays,
+    internshipExpired:
+      period.expired,
+    dashboardCredentialsGenerated:
+      credentials.generated,
+    dashboardCredentialsExpiresAt:
+      credentials.expiresAt,
+    dashboardAccountLocked:
+      credentials.accountLocked,
+  };
 }
 
 export async function getInternshipEligibility(
-studentId: string,
+  studentId: string,
 ): Promise<
-ServiceResult<InternshipEligibility>
+  ServiceResult<InternshipEligibility>
 > {
-try {
-await ensureDatabase();
-const id =
-normalizeId(
-studentId,
-);
-if (!id) {
-return {
-success: false,
-message:
-"Student ID is required.",
-code:
-"INVALID_STUDENT_ID",
-};
+  try {
+    const record =
+      await requireStudent(
+        studentId,
+      );
+
+    const eligibility =
+      buildEligibility(record);
+
+    return success(
+      eligibility,
+      eligibility.eligible
+        ? "Internship selection is available."
+        : eligibility.reason,
+      eligibility.reasonCode,
+    );
+  } catch (error) {
+    return handleInternshipError<
+      InternshipEligibility
+    >(
+      "getInternshipEligibility",
+      error,
+    );
+  }
 }
-let record =
-await findStudent(id);
-if (!record) {
-return {
-success: false,
-message:
-"Student account was not found.",
-code:
-"STUDENT_NOT_FOUND",
-};
-}
-record = await reconcileInternshipEligibility(record);
-const applicationApproved =
-isApplicationApproved(
-record,
-);
-const assessmentPassed =
-isAssessmentPassed(
-record,
-);
-const internshipAllowed =
-booleanValue(
-record.internshipApplicationAllowed,
-);
-const internshipStatus =
-normalizeStatus(
-record.internshipStatus,
-) || "locked";
-const paymentStatus =
-normalizeStatus(
-record.paymentStatus,
-) || "unpaid";
-const selectedPlan =
-normalizePlanCode(
-record.internshipPlan,
-);
-const selectedTrack =
-normalizeTrack(
-record.internshipTrack,
-);
-const paymentAmount =
-numberValue(
-record.paymentAmount,
-0,
-);
-const paymentCurrency =
-normalizeCurrency(
-record.paymentCurrency,
-);
-const studentOpsApprovalStatus =
-normalizeStatus(
-record.studentOpsApprovalStatus,
-) || "pending";
-const studentOpsStatus =
-normalizeStatus(
-record.studentOpsStatus,
-) || "not-ready";
-const dashboardStatus =
-normalizeStatus(
-record.dashboardStatus,
-) || "locked";
-const dashboardLoginEnabled =
-booleanValue(
-record.dashboardLoginEnabled,
-);
-let eligible = true;
-let reasonCode =
-"ELIGIBLE";
-let reason =
-"Student is eligible to select an internship.";
-if (!applicationApproved) {
-eligible = false;
-reasonCode =
-"APPLICATION_NOT_APPROVED";
-reason =
-"Application approval is required before internship selection.";
-} else if (!assessmentPassed) {
-eligible = false;
-reasonCode =
-"ASSESSMENT_NOT_PASSED";
-reason =
-"Student must pass the assessment before internship selection.";
-} else if (
-record.journeyExpired === true ||
-record.internshipSelectionWindowExpired === true
-) {
-eligible = false;
-reasonCode = "INTERNSHIP_SELECTION_WINDOW_EXPIRED";
-reason = "The 72-hour internship selection window has expired.";
-} else if (!internshipAllowed) {
-eligible = false;
-reasonCode =
-"INTERNSHIP_NOT_AVAILABLE";
-reason =
-"Internship selection is not currently available.";
-} else if (
-Boolean(getSelectionDeadline(record)) &&
-(getSelectionDeadline(record) as Date).getTime() <= Date.now()
-) {
-eligible = false;
-reasonCode = "INTERNSHIP_SELECTION_WINDOW_EXPIRED";
-reason = "The 72-hour internship selection window has expired.";
-} else if (
-(
-PAYMENT_PENDING_INTERNSHIP_STATUSES.has(internshipStatus) ||
-paymentStatus === "pending"
-) &&
-cleanString(record.razorpayOrderId, 200)
-) {
-eligible = false;
-reasonCode =
-"PAYMENT_ORDER_ALREADY_CREATED";
-reason =
-"A payment order already exists. Complete or resolve that payment before changing plans.";
-} else if (
-paymentStatus === "paid"
-) {
-eligible = false;
-reasonCode =
-"PAYMENT_ALREADY_COMPLETED";
-reason =
-"Payment has already been completed for this internship.";
-} else if (
-TERMINAL_INTERNSHIP_STATUSES.has(
-internshipStatus,
-)
-) {
-eligible = false;
-reasonCode =
-"INTERNSHIP_TERMINAL_STATE";
-reason =
-"The current internship lifecycle is already in a terminal state.";
-}
-return {
-success: true,
-message:
-eligible
-? "Internship selection is available."
-: reason,
-code:
-reasonCode,
-data: {
-eligible,
-applicationApproved,
-assessmentPassed,
-internshipApplicationAllowed:
-internshipAllowed,
-internshipStatus,
-selectedPlan,
-selectedTrack,
-paymentStatus,
-paymentAmount,
-paymentCurrency,
-studentOpsApprovalStatus,
-studentOpsStatus,
-dashboardStatus,
-dashboardLoginEnabled,
-reasonCode,
-reason,
-},
-};
-} catch (error) {
-return handleInternshipError(
-"[InternshipService] getInternshipEligibility",
-error,
-);
-}
-}
+
 export async function selectInternship(
   input: SelectInternshipServiceInput,
 ): Promise<ServiceResult> {
   try {
-    await ensureDatabase();
+    const studentId =
+      normalizeId(
+        input?.studentId,
+      );
 
-    const studentId = normalizeId(input?.studentId);
-    const planCode = normalizePlanCode(input?.plan);
-    const track = normalizeTrack(input?.track);
-    const startPreference = normalizeStartPreference(input?.startPreference);
+    const planCode =
+      normalizeInternshipPlanCode(
+        input?.plan,
+      );
+
+    const track =
+      normalizeTrack(
+        input?.track,
+      );
+
+    const startPreference =
+      normalizeStartPreference(
+        input?.startPreference,
+      );
 
     if (!studentId) {
-      return { success: false, message: "Student ID is required.", code: "INVALID_STUDENT_ID" };
+      return failure(
+        "A valid Student ID is required.",
+        "INVALID_STUDENT_ID",
+      );
     }
 
-    if (!isValidInternshipPlan(planCode)) {
-      return { success: false, message: "Invalid internship plan.", code: "INVALID_INTERNSHIP_PLAN" };
+    if (!planCode) {
+      return failure(
+        "Invalid internship plan.",
+        "INVALID_INTERNSHIP_PLAN",
+      );
     }
 
     if (!track) {
-      return { success: false, message: "Internship track is required.", code: "INTERNSHIP_TRACK_REQUIRED" };
+      return failure(
+        "A valid internship track is required.",
+        "INTERNSHIP_TRACK_REQUIRED",
+      );
     }
 
-    const pricing = validateInternshipPlanPricing(planCode);
-    if (!pricing.valid || !pricing.plan) {
-      return { success: false, message: pricing.reason, code: pricing.reasonCode };
+    if (
+      input.startPreference !==
+        undefined &&
+      typeof input.startPreference !==
+        "string"
+    ) {
+      return failure(
+        "Invalid internship start preference.",
+        "INVALID_START_PREFERENCE",
+      );
     }
 
-    const student = await findStudent(studentId);
-    if (!student || !student._id) {
-      return { success: false, message: "Student account was not found.", code: "STUDENT_NOT_FOUND" };
+    if (
+      typeof input.startPreference ===
+        "string" &&
+      input.startPreference.trim() &&
+      !startPreference
+    ) {
+      return failure(
+        "Invalid internship start preference.",
+        "INVALID_START_PREFERENCE",
+      );
     }
 
-    const eligibility = await getInternshipEligibility(studentId);
-    if (!eligibility.success) return eligibility;
-    if (!eligibility.data?.eligible) {
-      return {
-        success: false,
-        message: eligibility.data?.reason || "Internship selection is not available.",
-        code: eligibility.data?.reasonCode || "INTERNSHIP_NOT_AVAILABLE",
-      };
+    const pricing =
+      validateInternshipPlanPricing(
+        planCode,
+      );
+
+    if (
+      !pricing.valid ||
+      !pricing.plan
+    ) {
+      return failure(
+        pricing.reason,
+        pricing.reasonCode,
+      );
     }
 
-    const now = new Date();
-    const deadline = getSelectionDeadline(student);
-    if (student.internshipSelectionWindowExpired === true || (deadline && deadline.getTime() <= now.getTime())) {
-      return {
-        success: false,
-        message: "The 72-hour internship selection window has expired.",
-        code: "INTERNSHIP_SELECTION_WINDOW_EXPIRED",
-      };
+    const plan =
+      pricing.plan;
+
+    const student =
+      await requireStudent(
+        studentId,
+      );
+
+    if (!assignedDomain(student) || assignedDomain(student) !== normalizeDomain(track)) {
+      return failure("The selected track must match the assigned assessment domain.", "INTERNSHIP_DOMAIN_MISMATCH");
     }
 
-    const currentPaymentStatus = normalizeStatus(student.paymentStatus) || "unpaid";
-    const currentInternshipStatus = normalizeStatus(student.internshipStatus) || "available";
-    const existingOrderId = cleanString(student.razorpayOrderId, 200);
+    const now =
+      new Date();
 
-    if (currentPaymentStatus === "paid" || currentPaymentStatus === "refunded") {
-      return {
-        success: false,
-        message: "A completed or refunded payment cannot be replaced with a new selection.",
-        code: currentPaymentStatus === "paid" ? "PAYMENT_ALREADY_COMPLETED" : "PAYMENT_REFUNDED",
-      };
+    const eligibility =
+      buildEligibility(
+        student,
+        now,
+      );
+
+    if (
+      !eligibility.eligible
+    ) {
+      return failure(
+        eligibility.reason,
+        eligibility.reasonCode,
+      );
     }
 
-    if (existingOrderId) {
-      return {
-        success: false,
-        message: "A Razorpay order already exists. Reconcile or resume that payment before changing the selection.",
-        code: "PAYMENT_ORDER_ALREADY_CREATED",
-      };
+    const selection =
+      getInternshipSelectionWindow(
+        student,
+        now,
+      );
+
+    if (
+      !selection.valid ||
+      selection.expired ||
+      !selection.startedAt ||
+      !selection.deadlineAt
+    ) {
+      return failure(
+        "The internship selection window is invalid or expired.",
+        "INTERNSHIP_SELECTION_WINDOW_EXPIRED",
+      );
     }
 
-    const selectedAt = now;
-    const selectionStartedAt =
-      safeDate(student.internshipSelectionWindowStartedAt) ||
-      safeDate(student.assessmentEvaluatedAt) ||
-      safeDate(student.resultDeclaredAt) ||
-      safeDate(student.assessmentSubmittedAt) ||
-      selectedAt;
-    const selectionDeadline = deadline || new Date(selectionStartedAt.getTime() + 72 * 60 * 60 * 1000);
+    const currentPlan =
+      resolveSelectedPlan(
+        student,
+      );
 
-    const filter: Record<string, unknown> = {
+    const existingTrack =
+      normalizeTrack(
+        student.internshipTrack,
+      );
+
+    const currentSelectionAt =
+      safeDate(
+        student.internshipSelectionAt,
+      );
+
+    const sameSelection =
+      currentPlan?.planCode ===
+        plan.planCode &&
+      existingTrack === track &&
+      normalizeStartPreference(
+        student.startPreference,
+      ) === startPreference &&
+      normalizeStatus(
+        student.internshipStatus,
+      ) === "payment-pending" &&
+      normalizeStatus(
+        student.paymentStatus,
+      ) === "pending" &&
+      numberValue(
+        student.paymentAmount,
+        -1,
+      ) === plan.amount &&
+      normalizeCurrency(
+        student.paymentCurrency,
+      ) === plan.currency &&
+      nonNegativeInteger(
+        student.internshipDurationMonths,
+      ) === plan.durationMonths &&
+      nonNegativeInteger(
+        student.internshipDurationDays,
+      ) === plan.durationDays &&
+      Boolean(
+        currentSelectionAt &&
+        currentSelectionAt.getTime() >=
+          selection.startedAt.getTime() &&
+        currentSelectionAt.getTime() <
+          selection.deadlineAt.getTime(),
+      );
+
+    if (sameSelection) {
+      return success(
+        {
+          studentId:
+            cleanString(
+              student.studentId,
+              MAX_STUDENT_ID_LENGTH,
+            ),
+          planCode:
+            plan.planCode,
+          internshipPlan:
+            plan.name,
+          durationMonths:
+            plan.durationMonths,
+          durationDays:
+            plan.durationDays,
+          amount:
+            plan.amount,
+          amountInPaise:
+            plan.amountInPaise,
+          currency:
+            plan.currency,
+          internshipTrack:
+            track,
+          startPreference,
+          internshipStatus:
+            "payment-pending",
+          paymentStatus:
+            "pending",
+          dashboardActivation:
+            "NOT_ACTIVE",
+          dashboardLogin:
+            "LOCKED",
+          pricingAuthoritative:
+            true,
+          selectionDeadlineAt:
+            selection.deadlineAt,
+          selectionRemainingSeconds:
+            selection.remainingSeconds,
+          idempotent: true,
+        },
+        "The internship plan is already selected.",
+        "INTERNSHIP_ALREADY_SELECTED",
+      );
+    }
+
+    const filter: Record<
+      string,
+      unknown
+    > = {
       _id: student._id,
-      internshipApplicationAllowed: true,
-      paymentStatus: { $nin: ["paid", "refunded"] },
-      internshipSelectionWindowExpired: { $ne: true },
-      journeyExpired: { $ne: true },
+      applicationStatus:
+        "approved",
+      adminApprovalStatus:
+        "approved",
+      assessmentStatus:
+        "passed",
+      resultStatus:
+        "passed",
+      internshipApplicationAllowed:
+        true,
+      internshipSelectionWindowExpired: {
+        $ne: true,
+      },
+      journeyExpired: {
+        $ne: true,
+      },
+      paymentStatus: {
+        $in: Array.from(
+          VALID_SELECTION_PAYMENT_STATUSES,
+        ),
+      },
+      internshipStatus: {
+        $in: Array.from(
+          VALID_SELECTION_INTERNSHIP_STATUSES,
+        ),
+      },
+      studentOpsApprovalStatus:
+        "pending",
+      studentOpsStatus: {
+        $nin: Array.from(
+          TERMINAL_OPERATIONS_STATUSES,
+        ),
+      },
+      dashboardStatus: {
+        $nin: [
+          "active",
+          "completed",
+          "suspended",
+        ],
+      },
+      dashboardLoginEnabled: {
+        $ne: true,
+      },
+      dashboardCredentialsGenerated: {
+        $ne: true,
+      },
       $and: [
-        { $or: [{ applicationStatus: "approved" }, { adminApprovalStatus: "approved" }] },
-        { assessmentStatus: "passed", resultStatus: "passed" },
-        { $or: [{ razorpayOrderId: { $exists: false } }, { razorpayOrderId: null }, { razorpayOrderId: "" }] },
-        { $or: [{ internshipSelectionDeadlineAt: { $gt: now } }, { internshipSelectionDeadlineAt: null }, { internshipSelectionDeadlineAt: { $exists: false } }] },
+        {
+          $or: [
+            {
+              razorpayOrderId:
+                "",
+            },
+            {
+              razorpayOrderId:
+                null,
+            },
+            {
+              razorpayOrderId: {
+                $exists: false,
+              },
+            },
+          ],
+        },
+        {
+          $or: [
+            {
+              razorpayPaymentId:
+                "",
+            },
+            {
+              razorpayPaymentId:
+                null,
+            },
+            {
+              razorpayPaymentId: {
+                $exists: false,
+              },
+            },
+          ],
+        },
+        {
+          $or: [
+            {
+              internshipSelectionDeadlineAt: {
+                $gt: now,
+              },
+            },
+            {
+              internshipSelectionDeadlineAt:
+                null,
+            },
+            {
+              internshipSelectionDeadlineAt: {
+                $exists: false,
+              },
+            },
+          ],
+        },
+        {
+          $or: [
+            {
+              paymentVerifiedAt:
+                null,
+            },
+            {
+              paymentVerifiedAt: {
+                $exists: false,
+              },
+            },
+          ],
+        },
       ],
     };
 
-    const updatedStudent = await StudentModel.findOneAndUpdate(
-      filter,
-      {
-        $set: {
-          internshipTrack: track,
-          internshipPlan: planCode,
-          internshipDurationMonths: pricing.plan.durationMonths,
-          internshipDurationDays: pricing.plan.durationDays,
-          internshipSelectionAt: selectedAt,
-          internshipSelectionWindowStartedAt: selectionStartedAt,
-          internshipSelectionDeadlineAt: selectionDeadline,
-          internshipSelectionWindowExpired: false,
-          internshipSelectionExpiredAt: null,
-          internshipStatus: "payment-pending",
-          startPreference,
-          paymentStatus: "pending",
-          paymentAmount: pricing.plan.amount,
-          paymentCurrency: pricing.plan.currency,
-          studentOpsStatus: "not-ready",
-          studentOpsApprovalStatus: "pending",
-          dashboardStatus: "locked",
-          dashboardLoginEnabled: false,
-        },
-      },
-      { new: true, runValidators: true, context: "query" },
-    ).lean().exec();
+    const updatedAt =
+      safeDate(
+        student.updatedAt,
+      );
 
-    if (!updatedStudent) {
-      return {
-        success: false,
-        message: "The student record changed or the selection window is no longer valid. Refresh and try again.",
-        code: "INTERNSHIP_SELECTION_CONFLICT",
-      };
+    if (!updatedAt) {
+      return failure(
+        "The student record requires synchronization before selection.",
+        "STUDENT_VERSION_UNAVAILABLE",
+      );
     }
 
-    return {
-      success: true,
-      message: "Internship selected successfully. Payment is now pending.",
-      code: "INTERNSHIP_SELECTED",
-      data: {
-        studentId: cleanString(updatedStudent.studentId, MAX_STUDENT_ID_LENGTH),
-        planCode: pricing.plan.planCode,
-        internshipPlan: pricing.plan.name,
-        durationMonths: pricing.plan.durationMonths,
-        durationDays: pricing.plan.durationDays,
-        amount: pricing.plan.amount,
-        currency: pricing.plan.currency,
-        amountInPaise: pricing.plan.amountInPaise,
-        internshipTrack: track,
+    filter.updatedAt = updatedAt;
+    filter.internshipSelectionDeadlineAt = { $eq: selection.deadlineAt, $gt: new Date() };
+
+    if (
+      selection.deadlineAt.getTime() <=
+      Date.now()
+    ) {
+      return failure(
+        "The internship selection window has expired.",
+        "INTERNSHIP_SELECTION_WINDOW_EXPIRED",
+      );
+    }
+
+    const updatedStudent =
+      await StudentModel.findOneAndUpdate(
+        filter,
+        {
+          $set: {
+            internshipTrack:
+              track,
+            internshipPlan:
+              normalizePlanCode(
+                plan.planCode,
+              ),
+            internshipPlanCode:
+              plan.planCode,
+            internshipDurationMonths:
+              plan.durationMonths,
+            internshipDurationDays:
+              plan.durationDays,
+            internshipSelectionAt:
+              now,
+            internshipSelectionWindowStartedAt:
+              selection.startedAt,
+            internshipSelectionDeadlineAt:
+              selection.deadlineAt,
+            internshipSelectionWindowExpired:
+              false,
+            internshipSelectionExpiredAt:
+              null,
+            internshipStatus:
+              "payment-pending",
+            startPreference,
+            paymentStatus:
+              "pending",
+            paymentAmount:
+              plan.amount,
+            paymentCurrency:
+              plan.currency,
+            studentOpsStatus:
+              "not-ready",
+            studentOpsApprovalStatus:
+              "pending",
+            dashboardStatus:
+              "locked",
+            dashboardLoginEnabled:
+              false,
+          },
+        },
+        {
+          new: true,
+          runValidators: true,
+          context: "query",
+          upsert: false,
+        },
+      )
+        .select(STUDENT_PROJECTION)
+        .lean()
+        .exec();
+
+    if (!updatedStudent) {
+      return failure(
+        "The student record changed or the selection is no longer available. Refresh and try again.",
+        "INTERNSHIP_SELECTION_CONFLICT",
+      );
+    }
+
+    return success(
+      {
+        studentId:
+          cleanString(
+            updatedStudent.studentId,
+            MAX_STUDENT_ID_LENGTH,
+          ),
+        planCode:
+          plan.planCode,
+        internshipPlan:
+          plan.name,
+        durationMonths:
+          plan.durationMonths,
+        durationDays:
+          plan.durationDays,
+        amount:
+          plan.amount,
+        currency:
+          plan.currency,
+        amountInPaise:
+          plan.amountInPaise,
+        internshipTrack:
+          track,
         startPreference,
-        internshipStatus: "payment-pending",
-        paymentStatus: "pending",
-        dashboardActivation: "NOT_ACTIVE",
-        dashboardLogin: "LOCKED",
-        pricingAuthoritative: true,
-        selectionDeadlineAt: selectionDeadline,
+        internshipStatus:
+          "payment-pending",
+        paymentStatus:
+          "pending",
+        dashboardActivation:
+          "NOT_ACTIVE",
+        dashboardLogin:
+          "LOCKED",
+        pricingAuthoritative:
+          true,
+        selectionDeadlineAt:
+          selection.deadlineAt,
+        selectionRemainingSeconds:
+          remainingSeconds(
+            selection.deadlineAt,
+            new Date(),
+          ),
+        checkoutDurationMinutes:
+          INTERNSHIP_FLOW_LIMITS
+            .CHECKOUT_MINUTES,
+        idempotent:
+          false,
       },
-    };
+      "Internship selected successfully. Payment is now pending.",
+      "INTERNSHIP_SELECTED",
+    );
   } catch (error) {
-    return handleInternshipError("[InternshipService] selectInternship", error);
+    return handleInternshipError(
+      "selectInternship",
+      error,
+    );
   }
 }
 
 export async function getInternshipStatus(
-studentId: string,
+  studentId: string,
 ): Promise<
-ServiceResult<InternshipStatus>
+  ServiceResult<InternshipStatus>
 > {
-try {
-await ensureDatabase();
-const id =
-normalizeId(
-studentId,
-);
-if (!id) {
-return {
-success: false,
-message:
-"Student ID is required.",
-code:
-"INVALID_STUDENT_ID",
-};
+  try {
+    const student =
+      await requireStudent(
+        studentId,
+      );
+
+    return success(
+      buildInternshipStatus(
+        student,
+      ),
+      "Internship status loaded successfully.",
+      "INTERNSHIP_STATUS_LOADED",
+    );
+  } catch (error) {
+    return handleInternshipError<
+      InternshipStatus
+    >(
+      "getInternshipStatus",
+      error,
+    );
+  }
 }
-const record =
-await findStudent(id);
-if (!record) {
-return {
-success: false,
-message:
-"Student account was not found.",
-code:
-"STUDENT_NOT_FOUND",
-};
-}
-const planCode =
-normalizePlanCode(
-record.internshipPlan,
-) as InternshipPlan;
-const plan =
-getInternshipPlan(
-planCode,
-);
-const durationDays =
-plan?.durationDays ??
-Math.max(
-0,
-Math.floor(
-numberValue(
-record.internshipDurationDays,
-0,
-),
-),
-);
-const durationMonths =
-plan?.durationMonths ??
-(
-durationDays > 0
-? Math.max(
-1,
-Math.round(
-durationDays / 30,
-),
-)
-: 0
-);
-const status: InternshipStatus =
-{
-studentId:
-cleanString(
-record.studentId,
-MAX_STUDENT_ID_LENGTH,
-),
-applicationId:
-cleanString(
-record.applicationId,
-MAX_APPLICATION_ID_LENGTH,
-),
-fullName:
-cleanString(
-record.fullName,
-MAX_NAME_LENGTH,
-),
-email:
-normalizeEmail(
-record.email,
-),
-internshipTrack:
-normalizeTrack(
-record.internshipTrack,
-),
-internshipPlan:
-planCode,
-internshipPlanName:
-plan?.name || "",
-durationMonths,
-durationDays,
-internshipStatus:
-normalizeStatus(
-record.internshipStatus,
-) || "locked",
-startPreference:
-normalizeStartPreference(
-record.startPreference,
-),
-internshipSelectionAt:
-safeDate(
-record.internshipSelectionAt,
-),
-paymentStatus:
-normalizeStatus(
-record.paymentStatus,
-) || "unpaid",
-paymentAmount:
-numberValue(
-record.paymentAmount,
-0,
-),
-paymentCurrency:
-normalizeCurrency(
-record.paymentCurrency,
-),
-paymentCompletedAt:
-safeDate(
-record.paymentCompletedAt,
-),
-studentOpsApprovalStatus:
-normalizeStatus(
-record.studentOpsApprovalStatus,
-) || "pending",
-studentOpsStatus:
-normalizeStatus(
-record.studentOpsStatus,
-) || "not-ready",
-dashboardStatus:
-normalizeStatus(
-record.dashboardStatus,
-) || "locked",
-dashboardLoginEnabled:
-booleanValue(
-record.dashboardLoginEnabled,
-),
-internshipStartDate:
-safeDate(
-record.internshipStartDate,
-),
-internshipEndDate:
-safeDate(
-record.internshipEndDate,
-),
-};
-return {
-success: true,
-message:
-"Internship status loaded successfully.",
-code:
-"INTERNSHIP_STATUS_LOADED",
-data: status,
-};
-} catch (error) {
-return handleInternshipError<InternshipStatus>(
-"[InternshipService] getInternshipStatus",
-error,
-);
-}
-}
+
 export async function getInternshipSummary(
-studentId: string,
+  studentId: string,
 ): Promise<
-ServiceResult<{
-status: InternshipStatus;
-eligibility: InternshipEligibility;
-plans: InternshipPlanDetails[];
-}>
+  ServiceResult<InternshipSummary>
 > {
-try {
-const [
-statusResult,
-eligibilityResult,
-] = await Promise.all([
-getInternshipStatus(
-studentId,
-),
-getInternshipEligibility(
-studentId,
-),
-]);
-if (
-!statusResult.success
-) {
-return {
-success: false,
-message:
-statusResult.message,
-code:
-statusResult.code,
-};
+  try {
+    const student =
+      await requireStudent(
+        studentId,
+      );
+
+    const now =
+      new Date();
+
+    return success(
+      {
+        status:
+          buildInternshipStatus(
+            student,
+            now,
+          ),
+        eligibility:
+          buildEligibility(
+            student,
+            now,
+          ),
+        plans:
+          getInternshipPlans(),
+      },
+      "Internship summary loaded successfully.",
+      "INTERNSHIP_SUMMARY_LOADED",
+    );
+  } catch (error) {
+    return handleInternshipError<
+      InternshipSummary
+    >(
+      "getInternshipSummary",
+      error,
+    );
+  }
 }
-if (
-!eligibilityResult.success
-) {
-return {
-success: false,
-message:
-eligibilityResult.message,
-code:
-eligibilityResult.code,
-};
+
+function buildPaymentReadiness(
+  record: StudentRecord,
+  now = new Date(),
+): InternshipPaymentReadiness {
+  const status =
+    buildInternshipStatus(
+      record,
+      now,
+    );
+
+  const plan =
+    resolveSelectedPlan(record);
+
+  const selection =
+    getInternshipSelectionWindow(
+      record,
+      now,
+    );
+
+  const checkout =
+    getInternshipCheckoutWindow(
+      record,
+      now,
+    );
+
+  const base: InternshipPaymentReadiness =
+    {
+      ready: false,
+      reasonCode:
+        "PAYMENT_NOT_READY",
+      reason:
+        "Internship payment is not ready.",
+      studentId:
+        status.studentId,
+      planCode:
+        plan?.code ?? "",
+      canonicalPlanCode:
+        plan?.planCode ?? "",
+      planName:
+        plan?.name ?? "",
+      amount:
+        plan?.amount ?? 0,
+      amountInPaise:
+        plan?.amountInPaise ?? 0,
+      currency:
+        plan?.currency ??
+        DEFAULT_CURRENCY,
+      paymentStatus:
+        status.paymentStatus,
+      internshipStatus:
+        status.internshipStatus,
+      pricingAuthoritative:
+        true,
+      selectionDeadlineAt:
+        selection.deadlineAt,
+      selectionRemainingSeconds:
+        selection.remainingSeconds,
+      checkoutExpiresAt:
+        checkout.expiresAt,
+      checkoutRemainingSeconds:
+        checkout.remainingSeconds,
+      existingOrder:
+        checkout.hasOrder,
+      canResumeCheckout:
+        false,
+      reconciliationRequired:
+        false,
+    };
+
+  if (
+    !isApplicationApproved(record)
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "APPLICATION_NOT_APPROVED",
+      reason:
+        "Main Admin approval is required before payment.",
+    };
+  }
+
+  if (
+    !isAssessmentPassed(record)
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "ASSESSMENT_NOT_PASSED",
+      reason:
+        "Assessment must be passed before payment.",
+    };
+  }
+
+  if (
+    status.paymentStatus === "paid"
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "PAYMENT_ALREADY_COMPLETED",
+      reason:
+        "Payment has already been completed.",
+      reconciliationRequired:
+        !hasVerifiedStudentPayment(
+          record,
+          now,
+        ),
+    };
+  }
+
+  if (
+    status.paymentStatus ===
+    "refunded"
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "PAYMENT_REFUNDED",
+      reason:
+        "Refunded payments require administrative review.",
+    };
+  }
+
+  if (
+    !plan ||
+    !status.internshipTrack
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "PLAN_NOT_SELECTED",
+      reason:
+        "Select a valid internship plan and track before payment.",
+    };
+  }
+
+  if (
+    !selection.valid ||
+    selection.expired ||
+    !selection.startedAt ||
+    !selection.deadlineAt
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "INTERNSHIP_SELECTION_WINDOW_EXPIRED",
+      reason:
+        "The internship selection window is invalid or expired.",
+      reconciliationRequired:
+        checkout.hasOrder,
+    };
+  }
+
+  const selectedAt =
+    validPastDate(
+      record.internshipSelectionAt,
+      now,
+    );
+
+  if (
+    !selectedAt ||
+    selectedAt.getTime() <
+      selection.startedAt.getTime() ||
+    selectedAt.getTime() >=
+      selection.deadlineAt.getTime()
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "INVALID_PLAN_SELECTION",
+      reason:
+        "The internship plan was not selected within a valid selection window.",
+    };
+  }
+
+  if (
+    record.internshipApplicationAllowed !==
+    true
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "INTERNSHIP_NOT_AVAILABLE",
+      reason:
+        "Internship payment has not been enabled.",
+    };
+  }
+
+  if (
+    numberValue(
+      record.paymentAmount,
+      -1,
+    ) !== plan.amount
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "STORED_PRICE_MISMATCH",
+      reason:
+        "Stored payment amount does not match the official internship price.",
+      reconciliationRequired:
+        true,
+    };
+  }
+
+  if (
+    normalizeCurrency(
+      record.paymentCurrency,
+    ) !== plan.currency
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "STORED_CURRENCY_MISMATCH",
+      reason:
+        "Stored payment currency does not match the official internship currency.",
+      reconciliationRequired:
+        true,
+    };
+  }
+
+  if (
+    nonNegativeInteger(
+      record.internshipDurationMonths,
+    ) !== plan.durationMonths ||
+    nonNegativeInteger(
+      record.internshipDurationDays,
+    ) !== plan.durationDays
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "STORED_DURATION_MISMATCH",
+      reason:
+        "Stored internship duration does not match the selected plan.",
+      reconciliationRequired:
+        true,
+    };
+  }
+
+  if (
+    status.internshipStatus !==
+    "payment-pending"
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "INTERNSHIP_NOT_PAYMENT_PENDING",
+      reason:
+        "Internship must be selected before payment can be initiated.",
+    };
+  }
+
+  if (
+    status.studentOpsApprovalStatus !==
+      "pending" ||
+    TERMINAL_OPERATIONS_STATUSES.has(
+      status.studentOpsStatus,
+    ) ||
+    status.dashboardLoginEnabled ||
+    status.dashboardCredentialsGenerated
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "OPERATIONS_STATE_CONFLICT",
+      reason:
+        "The current Operations or dashboard state prevents payment creation.",
+    };
+  }
+
+  if (
+    hasRazorpayPayment(record) ||
+    safeDate(
+      record.paymentVerifiedAt,
+    )
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "PAYMENT_RECONCILIATION_REQUIRED",
+      reason:
+        "Existing payment evidence must be reconciled before another payment is initiated.",
+      reconciliationRequired:
+        true,
+    };
+  }
+
+  if (
+    !VALID_CHECKOUT_PAYMENT_STATUSES.has(
+      status.paymentStatus,
+    )
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "INVALID_PAYMENT_STATE",
+      reason:
+        "The current payment state does not permit checkout.",
+    };
+  }
+
+  if ((record as VerifiedRecord)[blockedLedger]) {
+    return { ...base, reasonCode: "PAYMENT_RECONCILIATION_REQUIRED", reason: "Existing payment activity requires administrative review.", reconciliationRequired: true };
+  }
+
+  if (
+    checkout.hasOrder
+  ) {
+    if (
+      checkout.valid &&
+      !checkout.expired &&
+      status.paymentStatus ===
+        "pending"
+    ) {
+      return {
+        ...base,
+        reasonCode:
+          "EXISTING_CHECKOUT_AVAILABLE",
+        reason:
+          "An existing Razorpay checkout is available.",
+        canResumeCheckout:
+          true,
+      };
+    }
+
+    return {
+      ...base,
+      reasonCode:
+        "PAYMENT_ORDER_REQUIRES_RECONCILIATION",
+      reason:
+        "The existing Razorpay order must be reconciled before another order can be created.",
+      reconciliationRequired:
+        true,
+    };
+  }
+
+  if (
+    status.paymentStatus !==
+    "pending"
+  ) {
+    return {
+      ...base,
+      reasonCode:
+        "PAYMENT_RETRY_REQUIRED",
+      reason:
+        "The payment must be safely reset by the payment service before retrying.",
+    };
+  }
+
+  return {
+    ...base,
+    ready:
+      true,
+    reasonCode:
+      "PAYMENT_READY",
+    reason:
+      "Selected internship plan is ready for server-side payment order creation.",
+  };
 }
-if (
-!statusResult.data ||
-!eligibilityResult.data
-) {
-return {
-success: false,
-message:
-"Internship summary could not be generated.",
-code:
-"INTERNSHIP_SUMMARY_UNAVAILABLE",
-};
-}
-return {
-success: true,
-message:
-"Internship summary loaded successfully.",
-code:
-"INTERNSHIP_SUMMARY_LOADED",
-data: {
-status:
-statusResult.data,
-eligibility:
-eligibilityResult.data,
-plans:
-getInternshipPlans(),
-},
-};
-} catch (error) {
-return handleInternshipError(
-"[InternshipService] getInternshipSummary",
-error,
-);
-}
-}
+
 export async function getInternshipPaymentReadiness(
-studentId: string,
+  studentId: string,
 ): Promise<
-ServiceResult<{
-ready: boolean;
-reasonCode: string;
-reason: string;
-studentId: string;
-planCode: string;
-planName: string;
-amount: number;
-amountInPaise: number;
-currency: string;
-paymentStatus: string;
-internshipStatus: string;
-pricingAuthoritative: true;
-}>
+  ServiceResult<InternshipPaymentReadiness>
 > {
-try {
-const statusResult =
-await getInternshipStatus(
-studentId,
-);
-if (
-!statusResult.success
-) {
-return {
-success: false,
-message:
-statusResult.message,
-code:
-statusResult.code,
-};
+  try {
+    const student =
+      await requireStudent(
+        studentId,
+      );
+
+    const readiness =
+      buildPaymentReadiness(
+        student,
+      );
+
+    return success(
+      readiness,
+      readiness.reason,
+      readiness.reasonCode,
+    );
+  } catch (error) {
+    return handleInternshipError<
+      InternshipPaymentReadiness
+    >(
+      "getInternshipPaymentReadiness",
+      error,
+    );
+  }
 }
-const status =
-statusResult.data;
-if (!status) {
-return {
-success: false,
-message:
-"Internship status is unavailable.",
-code:
-"INTERNSHIP_STATUS_UNAVAILABLE",
-};
+
+export async function assertInternshipPaymentReady(
+  studentId: string,
+): Promise<InternshipPaymentReadiness> {
+  const student =
+    await requireStudent(
+      studentId,
+    );
+
+  const readiness =
+    buildPaymentReadiness(
+      student,
+    );
+
+  if (!readiness.ready) {
+    throw new InternshipServiceError(
+      readiness.reasonCode,
+      readiness.reason,
+      409,
+    );
+  }
+
+  return readiness;
 }
-const plan =
-getInternshipPlan(
-status.internshipPlan,
-);
-if (!plan) {
-return {
-success: true,
-message:
-"Select an internship plan before payment.",
-code:
-"PAYMENT_NOT_READY",
-data: {
-ready: false,
-reasonCode:
-"PLAN_NOT_SELECTED",
-reason:
-"No valid internship plan has been selected.",
-studentId:
-status.studentId,
-planCode:
-"",
-planName:
-"",
-amount:
-0,
-amountInPaise:
-0,
-currency:
-DEFAULT_CURRENCY,
-paymentStatus:
-status.paymentStatus,
-internshipStatus:
-status.internshipStatus,
-pricingAuthoritative:
-true,
-},
-};
+
+function buildOperationsStatus(
+  record: StudentRecord,
+  now = new Date(),
+): InternshipOperationsStatus {
+  const status =
+    buildInternshipStatus(
+      record,
+      now,
+    );
+
+  const paymentCompleted =
+    status.paymentStatus ===
+    "paid";
+
+  const paymentVerified =
+    hasVerifiedStudentPayment(
+      record,
+      now,
+    );
+
+  const mainAdminApproved =
+    isApplicationApproved(record);
+
+  const assessmentPassed =
+    isAssessmentPassed(record);
+
+  const credentials =
+    getDashboardCredentialsState(
+      record,
+      now,
+    );
+
+  const period =
+    getInternshipPeriod(
+      record,
+      now,
+    );
+
+  const readyForOperationsReview =
+    mainAdminApproved &&
+    assessmentPassed &&
+    paymentVerified &&
+    status.studentOpsApprovalStatus ===
+      "pending" &&
+    status.studentOpsStatus ===
+      "pending-review" &&
+    !TERMINAL_INTERNSHIP_STATUSES.has(
+      status.internshipStatus,
+    ) &&
+    !status.dashboardLoginEnabled;
+
+  const approvedAt =
+    validPastDate(
+      record.studentOpsApprovedAt,
+      now,
+    );
+
+  const approvedBy =
+    adminReference(record.studentOpsApprovedBy);
+
+  const operationsApproved =
+    status.studentOpsApprovalStatus ===
+      "approved" &&
+    Boolean(
+      approvedAt &&
+      approvedBy,
+    );
+
+  const dashboardActivationAllowed =
+    mainAdminApproved &&
+    assessmentPassed &&
+    paymentVerified &&
+    operationsApproved &&
+    (
+      status.studentOpsStatus ===
+        "approved" ||
+      status.studentOpsStatus ===
+        "active"
+    ) &&
+    !TERMINAL_INTERNSHIP_STATUSES.has(
+      status.internshipStatus,
+    ) &&
+    credentials.valid &&
+    period.active &&
+    !status.dashboardLoginEnabled;
+
+  let reasonCode =
+    "OPERATIONS_STATUS";
+
+  let reason =
+    "Internship Operations status loaded.";
+
+  if (!mainAdminApproved) {
+    reasonCode =
+      "APPLICATION_NOT_APPROVED";
+
+    reason =
+      "Main Admin approval is required.";
+  } else if (
+    !assessmentPassed
+  ) {
+    reasonCode =
+      "ASSESSMENT_NOT_PASSED";
+
+    reason =
+      "Assessment must be passed.";
+  } else if (
+    !paymentVerified
+  ) {
+    reasonCode =
+      "PAYMENT_NOT_VERIFIED";
+
+    reason =
+      "Verified payment is required before Student Operations review.";
+  } else if (
+    status.studentOpsApprovalStatus ===
+    "rejected"
+  ) {
+    reasonCode =
+      "OPERATIONS_APPROVAL_REJECTED";
+
+    reason =
+      "Student Operations approval was rejected.";
+  } else if (
+    readyForOperationsReview
+  ) {
+    reasonCode =
+      "OPERATIONS_REVIEW_PENDING";
+
+    reason =
+      "Verified payment is waiting for Student Operations approval.";
+  } else if (
+    !operationsApproved
+  ) {
+    reasonCode =
+      "STUDENT_OPERATIONS_APPROVAL_REQUIRED";
+
+    reason =
+      "Student Operations approval is required.";
+  } else if (
+    credentials.accountLocked ||
+    credentials.deactivated
+  ) {
+    reasonCode =
+      "DASHBOARD_ACCOUNT_UNAVAILABLE";
+
+    reason =
+      "The dashboard account is locked or deactivated.";
+  } else if (
+    !credentials.generated
+  ) {
+    reasonCode =
+      "DASHBOARD_CREDENTIALS_REQUIRED";
+
+    reason =
+      "Dashboard credentials must be generated.";
+  } else if (
+    credentials.expired
+  ) {
+    reasonCode =
+      "DASHBOARD_CREDENTIALS_EXPIRED";
+
+    reason =
+      "Initial dashboard credentials have expired.";
+  } else if (
+    period.expired
+  ) {
+    reasonCode =
+      "INTERNSHIP_EXPIRED";
+
+    reason =
+      "The internship period has expired.";
+  } else if (
+    !period.active
+  ) {
+    reasonCode =
+      "INTERNSHIP_PERIOD_NOT_ACTIVE";
+
+    reason =
+      "A valid active internship period is required.";
+  } else if (
+    dashboardActivationAllowed
+  ) {
+    reasonCode =
+      "DASHBOARD_ACTIVATION_ALLOWED";
+
+    reason =
+      "Student Operations approval is complete and dashboard activation is allowed.";
+  } else if (
+    status.dashboardStatus ===
+      "active" &&
+    status.dashboardLoginEnabled &&
+    credentials.valid
+  ) {
+    reasonCode =
+      "DASHBOARD_ALREADY_ACTIVE";
+
+    reason =
+      "The student dashboard is already active.";
+  }
+
+  return {
+    studentId:
+      status.studentId,
+    paymentCompleted,
+    paymentStatus:
+      status.paymentStatus,
+    internshipStatus:
+      status.internshipStatus,
+    studentOpsApprovalStatus:
+      status.studentOpsApprovalStatus,
+    studentOpsStatus:
+      status.studentOpsStatus,
+    readyForOperationsReview,
+    dashboardStatus:
+      status.dashboardStatus,
+    dashboardLoginEnabled:
+      status.dashboardLoginEnabled,
+    dashboardActivationAllowed,
+    reasonCode,
+    reason,
+    mainAdminApproved,
+    assessmentPassed,
+    paymentVerified,
+    credentialsGenerated:
+      credentials.generated,
+    credentialsExpired:
+      credentials.expired,
+  };
 }
-if (
-status.paymentAmount > 0 &&
-status.paymentAmount !==
-plan.amount
-) {
-return {
-success: false,
-message:
-"Stored internship payment amount does not match the official plan price.",
-code:
-"STORED_PRICE_MISMATCH",
-};
-}
-if (
-status.paymentCurrency &&
-status.paymentCurrency !==
-plan.currency
-) {
-return {
-success: false,
-message:
-"Stored internship payment currency does not match the official plan currency.",
-code:
-"STORED_CURRENCY_MISMATCH",
-};
-}
-if (
-status.paymentStatus ===
-"paid"
-) {
-return {
-success: true,
-message:
-"Payment has already been completed.",
-code:
-"PAYMENT_ALREADY_COMPLETED",
-data: {
-ready: false,
-reasonCode:
-"PAYMENT_ALREADY_COMPLETED",
-reason:
-"Payment has already been completed for this internship.",
-studentId:
-status.studentId,
-planCode:
-plan.code,
-planName:
-plan.name,
-amount:
-plan.amount,
-amountInPaise:
-plan.amountInPaise,
-currency:
-plan.currency,
-paymentStatus:
-status.paymentStatus,
-internshipStatus:
-status.internshipStatus,
-pricingAuthoritative:
-true,
-},
-};
-}
-if (
-status.internshipStatus !==
-"payment-pending"
-) {
-return {
-success: true,
-message:
-"Internship is not currently ready for payment.",
-code:
-"PAYMENT_NOT_READY",
-data: {
-ready: false,
-reasonCode:
-"INTERNSHIP_NOT_PAYMENT_PENDING",
-reason:
-"Internship must be selected before payment can be initiated.",
-studentId:
-status.studentId,
-planCode:
-plan.code,
-planName:
-plan.name,
-amount:
-plan.amount,
-amountInPaise:
-plan.amountInPaise,
-currency:
-plan.currency,
-paymentStatus:
-status.paymentStatus,
-internshipStatus:
-status.internshipStatus,
-pricingAuthoritative:
-true,
-},
-};
-}
-if (
-status.paymentStatus !==
-"pending"
-) {
-return {
-success: true,
-message:
-"Internship payment state is not ready for payment creation.",
-code:
-"PAYMENT_STATE_INVALID",
-data: {
-ready: false,
-reasonCode:
-"INVALID_PAYMENT_STATE",
-reason:
-"Payment must be in pending state before a payment order can be created.",
-studentId:
-status.studentId,
-planCode:
-plan.code,
-planName:
-plan.name,
-amount:
-plan.amount,
-amountInPaise:
-plan.amountInPaise,
-currency:
-plan.currency,
-paymentStatus:
-status.paymentStatus,
-internshipStatus:
-status.internshipStatus,
-pricingAuthoritative:
-true,
-},
-};
-}
-if (cleanString((await findStudent(status.studentId))?.razorpayOrderId, 200)) {
-return {
-success: true,
-message: "An existing Razorpay order must be resumed or reconciled before creating another order.",
-code: "PAYMENT_ORDER_REQUIRES_RECONCILIATION",
-data: {
-ready: false,
-reasonCode: "PAYMENT_ORDER_REQUIRES_RECONCILIATION",
-reason: "An existing payment order is already associated with this selection.",
-studentId: status.studentId,
-planCode: plan.code,
-planName: plan.name,
-amount: plan.amount,
-amountInPaise: plan.amountInPaise,
-currency: plan.currency,
-paymentStatus: status.paymentStatus,
-internshipStatus: status.internshipStatus,
-pricingAuthoritative: true,
-},
-};
-}
-return {
-success: true,
-message:
-"Internship is ready for server-side payment order creation.",
-code:
-"PAYMENT_READY",
-data: {
-ready: true,
-reasonCode:
-"PAYMENT_READY",
-reason:
-"Selected internship plan is ready for payment.",
-studentId:
-status.studentId,
-planCode:
-plan.code,
-planName:
-plan.name,
-amount:
-plan.amount,
-amountInPaise:
-plan.amountInPaise,
-currency:
-plan.currency,
-paymentStatus:
-status.paymentStatus,
-internshipStatus:
-status.internshipStatus,
-pricingAuthoritative:
-true,
-},
-};
-} catch (error) {
-return handleInternshipError(
-"[InternshipService] getInternshipPaymentReadiness",
-error,
-);
-}
-}
+
 export async function getInternshipOperationsStatus(
-studentId: string,
+  studentId: string,
 ): Promise<
-ServiceResult<{
-studentId: string;
-paymentCompleted: boolean;
-paymentStatus: string;
-internshipStatus: string;
-studentOpsApprovalStatus: string;
-studentOpsStatus: string;
-readyForOperationsReview: boolean;
-dashboardStatus: string;
-dashboardLoginEnabled: boolean;
-dashboardActivationAllowed: boolean;
-reasonCode: string;
-reason: string;
-}>
+  ServiceResult<InternshipOperationsStatus>
 > {
-try {
-const statusResult =
-await getInternshipStatus(
-studentId,
-);
-if (
-!statusResult.success
-) {
-return {
-success: false,
-message:
-statusResult.message,
-code:
-statusResult.code,
-};
+  try {
+    const student =
+      await requireStudent(
+        studentId,
+      );
+
+    const status =
+      buildOperationsStatus(
+        student,
+      );
+
+    return success(
+      status,
+      status.reason,
+      status.reasonCode,
+    );
+  } catch (error) {
+    return handleInternshipError<
+      InternshipOperationsStatus
+    >(
+      "getInternshipOperationsStatus",
+      error,
+    );
+  }
 }
-const status =
-statusResult.data;
-if (!status) {
-return {
-success: false,
-message:
-"Internship status is unavailable.",
-code:
-"INTERNSHIP_STATUS_UNAVAILABLE",
-};
+
+function buildDashboardState(
+  record: StudentRecord,
+  now = new Date(),
+): InternshipDashboardState {
+  const status =
+    buildInternshipStatus(
+      record,
+      now,
+    );
+
+  const paymentCompleted =
+    status.paymentStatus ===
+    "paid";
+
+  const paymentVerified =
+    hasVerifiedStudentPayment(
+      record,
+      now,
+    );
+
+  const mainAdminApproved =
+    isApplicationApproved(record);
+
+  const assessmentPassed =
+    isAssessmentPassed(record);
+
+  const operationsApproved =
+    status.studentOpsApprovalStatus ===
+      "approved" &&
+    Boolean(
+      validPastDate(
+        record.studentOpsApprovedAt,
+        now,
+      ),
+    ) &&
+    Boolean(
+      adminReference(record.studentOpsApprovedBy),
+    );
+
+  const period =
+    getInternshipPeriod(
+      record,
+      now,
+    );
+
+  const credentials =
+    getDashboardCredentialsState(
+      record,
+      now,
+    );
+
+  const internshipActive =
+    status.internshipStatus ===
+      "active" &&
+    status.studentOpsStatus ===
+      "active" &&
+    period.active;
+
+  const dashboardActive =
+    status.dashboardStatus ===
+    "active";
+
+  const allowed =
+    mainAdminApproved &&
+    assessmentPassed &&
+    paymentVerified &&
+    operationsApproved &&
+    internshipActive &&
+    dashboardActive &&
+    status.dashboardLoginEnabled &&
+    credentials.valid;
+
+  let reasonCode =
+    "DASHBOARD_LOCKED";
+
+  let reason =
+    "Student dashboard is not active.";
+
+  if (!mainAdminApproved) {
+    reasonCode =
+      "APPLICATION_NOT_APPROVED";
+
+    reason =
+      "Main Admin approval is required.";
+  } else if (
+    !assessmentPassed
+  ) {
+    reasonCode =
+      "ASSESSMENT_NOT_PASSED";
+
+    reason =
+      "Assessment must be passed before dashboard access.";
+  } else if (
+    !paymentVerified
+  ) {
+    reasonCode =
+      "PAYMENT_NOT_VERIFIED";
+
+    reason =
+      "Verified payment is required before dashboard access.";
+  } else if (
+    !operationsApproved
+  ) {
+    reasonCode =
+      "STUDENT_OPERATIONS_APPROVAL_REQUIRED";
+
+    reason =
+      "Student Operations approval is required.";
+  } else if (
+    credentials.deactivated
+  ) {
+    reasonCode =
+      "DASHBOARD_DEACTIVATED";
+
+    reason =
+      "The dashboard account has been deactivated.";
+  } else if (
+    credentials.accountLocked
+  ) {
+    reasonCode =
+      "DASHBOARD_ACCOUNT_LOCKED";
+
+    reason =
+      "The dashboard account is locked.";
+  } else if (
+    period.expired
+  ) {
+    reasonCode =
+      "INTERNSHIP_EXPIRED";
+
+    reason =
+      "The internship period has expired.";
+  } else if (
+    !internshipActive
+  ) {
+    reasonCode =
+      "INTERNSHIP_NOT_ACTIVE";
+
+    reason =
+      "The internship is not currently active.";
+  } else if (
+    !credentials.generated
+  ) {
+    reasonCode =
+      "DASHBOARD_CREDENTIALS_REQUIRED";
+
+    reason =
+      "Dashboard credentials have not been generated.";
+  } else if (
+    credentials.expired
+  ) {
+    reasonCode =
+      "DASHBOARD_CREDENTIALS_EXPIRED";
+
+    reason =
+      "Initial dashboard credentials have expired.";
+  } else if (
+    !credentials.valid
+  ) {
+    reasonCode =
+      "DASHBOARD_CREDENTIALS_INVALID";
+
+    reason =
+      "Dashboard credentials are unavailable or invalid.";
+  } else if (
+    !dashboardActive
+  ) {
+    reasonCode =
+      "DASHBOARD_NOT_ACTIVE";
+
+    reason =
+      "Dashboard has not been activated.";
+  } else if (
+    !status.dashboardLoginEnabled
+  ) {
+    reasonCode =
+      "DASHBOARD_LOGIN_DISABLED";
+
+    reason =
+      "Dashboard login is currently disabled.";
+  } else if (allowed) {
+    reasonCode =
+      "DASHBOARD_ACTIVE";
+
+    reason =
+      "Student dashboard is active.";
+  }
+
+  return {
+    studentId:
+      status.studentId,
+    paymentCompleted,
+    operationsApproved,
+    dashboardStatus:
+      status.dashboardStatus,
+    dashboardLoginEnabled:
+      status.dashboardLoginEnabled,
+    internshipActive,
+    allowed,
+    reasonCode,
+    reason,
+    mainAdminApproved,
+    assessmentPassed,
+    paymentVerified,
+    internshipExpired:
+      period.expired,
+    internshipRemainingDays:
+      period.remainingDays,
+    accountLocked:
+      credentials.accountLocked,
+    credentialsExpired:
+      credentials.expired,
+  };
 }
-const paymentCompleted =
-status.paymentStatus ===
-"paid";
-const readyForOperationsReview =
-paymentCompleted &&
-(
-status.internshipStatus ===
-"approved" ||
-status.studentOpsStatus ===
-"pending-review"
-) &&
-(
-status.studentOpsApprovalStatus ===
-"pending"
-);
-const dashboardActivationAllowed =
-paymentCompleted &&
-status.studentOpsApprovalStatus ===
-"approved" &&
-(
-status.studentOpsStatus ===
-"approved" ||
-status.studentOpsStatus ===
-"active" ||
-status.studentOpsStatus ===
-"completed"
-);
-let reasonCode =
-"OPERATIONS_STATUS";
-let reason =
-"Internship Operations status loaded.";
-if (!paymentCompleted) {
-reasonCode =
-"PAYMENT_NOT_COMPLETED";
-reason =
-"Payment must be verified before Student Operations review.";
-} else if (
-status.studentOpsApprovalStatus ===
-"pending"
-) {
-reasonCode =
-"OPERATIONS_REVIEW_PENDING";
-reason =
-"Payment is completed and the internship is waiting for Student Operations approval.";
-} else if (
-dashboardActivationAllowed
-) {
-reasonCode =
-"DASHBOARD_ACTIVATION_ALLOWED";
-reason =
-"Student Operations approval is complete and dashboard activation is allowed.";
-}
-return {
-success: true,
-message:
-reason,
-code:
-reasonCode,
-data: {
-studentId:
-status.studentId,
-paymentCompleted,
-paymentStatus:
-status.paymentStatus,
-internshipStatus:
-status.internshipStatus,
-studentOpsApprovalStatus:
-status.studentOpsApprovalStatus,
-studentOpsStatus:
-status.studentOpsStatus,
-readyForOperationsReview,
-dashboardStatus:
-status.dashboardStatus,
-dashboardLoginEnabled:
-status.dashboardLoginEnabled,
-dashboardActivationAllowed,
-reasonCode,
-reason,
-},
-};
-} catch (error) {
-return handleInternshipError(
-"[InternshipService] getInternshipOperationsStatus",
-error,
-);
-}
-}
+
 export async function getInternshipDashboardState(
-studentId: string,
+  studentId: string,
 ): Promise<
-ServiceResult<{
-studentId: string;
-paymentCompleted: boolean;
-operationsApproved: boolean;
-dashboardStatus: string;
-dashboardLoginEnabled: boolean;
-internshipActive: boolean;
-allowed: boolean;
-reasonCode: string;
-reason: string;
-}>
+  ServiceResult<InternshipDashboardState>
 > {
-try {
-const statusResult =
-await getInternshipStatus(
-studentId,
-);
-if (
-!statusResult.success
-) {
-return {
-success: false,
-message:
-statusResult.message,
-code:
-statusResult.code,
-};
+  try {
+    const student =
+      await requireStudent(
+        studentId,
+      );
+
+    const dashboard =
+      buildDashboardState(
+        student,
+      );
+
+    return success(
+      dashboard,
+      dashboard.reason,
+      dashboard.reasonCode,
+    );
+  } catch (error) {
+    return handleInternshipError<
+      InternshipDashboardState
+    >(
+      "getInternshipDashboardState",
+      error,
+    );
+  }
 }
-const status =
-statusResult.data;
-if (!status) {
-return {
-success: false,
-message:
-"Internship status is unavailable.",
-code:
-"INTERNSHIP_STATUS_UNAVAILABLE",
-};
+
+export async function assertInternshipDashboardAccess(
+  studentId: string,
+): Promise<InternshipDashboardState> {
+  const student =
+    await requireStudent(
+      studentId,
+    );
+
+  const dashboard =
+    buildDashboardState(
+      student,
+    );
+
+  if (!dashboard.allowed) {
+    throw new InternshipServiceError(
+      dashboard.reasonCode,
+      dashboard.reason,
+      403,
+    );
+  }
+
+  return dashboard;
 }
-const paymentCompleted =
-status.paymentStatus ===
-"paid";
-const operationsApproved =
-status.studentOpsApprovalStatus ===
-"approved";
-const internshipActive =
-status.internshipStatus ===
-"active";
-const dashboardActive =
-status.dashboardStatus ===
-"active";
-const dashboardLoginEnabled =
-status.dashboardLoginEnabled;
-const allowed =
-paymentCompleted &&
-operationsApproved &&
-dashboardActive &&
-dashboardLoginEnabled;
-let reasonCode =
-"DASHBOARD_LOCKED";
-let reason =
-"Student dashboard is not active.";
-if (!paymentCompleted) {
-reasonCode =
-"PAYMENT_NOT_COMPLETED";
-reason =
-"Payment must be verified before dashboard activation.";
-} else if (
-!operationsApproved
-) {
-reasonCode =
-"STUDENT_OPERATIONS_APPROVAL_REQUIRED";
-reason =
-"Student Operations approval is required before dashboard activation.";
-} else if (
-!dashboardActive
-) {
-reasonCode =
-"DASHBOARD_NOT_ACTIVE";
-reason =
-"Dashboard has not been activated yet.";
-} else if (
-!dashboardLoginEnabled
-) {
-reasonCode =
-"DASHBOARD_LOGIN_DISABLED";
-reason =
-"Dashboard login is currently disabled.";
-} else {
-reasonCode =
-"DASHBOARD_ACTIVE";
-reason =
-"Student dashboard is active.";
+
+export async function assertInternshipOperationsReviewReady(
+  studentId: string,
+): Promise<InternshipOperationsStatus> {
+  const student =
+    await requireStudent(
+      studentId,
+    );
+
+  const operations =
+    buildOperationsStatus(
+      student,
+    );
+
+  if (
+    !operations.readyForOperationsReview
+  ) {
+    throw new InternshipServiceError(
+      operations.reasonCode,
+      operations.reason,
+      409,
+    );
+  }
+
+  return operations;
 }
-return {
-success: true,
-message:
-reason,
-code:
-reasonCode,
-data: {
-studentId:
-status.studentId,
-paymentCompleted,
-operationsApproved,
-dashboardStatus:
-status.dashboardStatus,
-dashboardLoginEnabled,
-internshipActive,
-allowed,
-reasonCode,
-reason,
-},
-};
-} catch (error) {
-return handleInternshipError(
-"[InternshipService] getInternshipDashboardState",
-error,
-);
+
+export async function assertInternshipDashboardActivationReady(
+  studentId: string,
+): Promise<InternshipOperationsStatus> {
+  const student =
+    await requireStudent(
+      studentId,
+    );
+
+  const operations =
+    buildOperationsStatus(
+      student,
+    );
+
+  if (
+    !operations.dashboardActivationAllowed
+  ) {
+    throw new InternshipServiceError(
+      operations.reasonCode,
+      operations.reason,
+      409,
+    );
+  }
+
+  return operations;
 }
-}
-export function getPublicInternshipPlans(): {
-plans: InternshipPlanDetails[];
-currency: string;
-pricingAuthoritative: true;
-} {
-return {
-plans:
-getInternshipPlans(),
-currency:
-DEFAULT_CURRENCY,
-pricingAuthoritative:
-true,
-};
-}
-export function verifySelectedPlanAmount(
-planCode: unknown,
-amount: unknown,
-currency: unknown,
-): {
-valid: boolean;
-plan: InternshipPlanDetails | null;
-expectedAmount: number;
-receivedAmount: number;
-expectedCurrency: string;
-receivedCurrency: string;
-reasonCode: string;
-reason: string;
-} {
-const plan =
-isValidInternshipPlan(
-planCode,
-)
-? getInternshipPlan(
-String(planCode),
-)
-: null;
-const receivedAmount =
-numberValue(
-amount,
--1,
-);
-const receivedCurrency =
-normalizeCurrency(
-currency,
-);
-if (!plan) {
-return {
-valid: false,
-plan: null,
-expectedAmount: 0,
-receivedAmount,
-expectedCurrency:
-DEFAULT_CURRENCY,
-receivedCurrency,
-reasonCode:
-"INVALID_INTERNSHIP_PLAN",
-reason:
-"The selected internship plan is invalid.",
-};
-}
-const amountMatches =
-receivedAmount ===
-plan.amount;
-const currencyMatches =
-receivedCurrency ===
-plan.currency;
-if (
-!amountMatches
-) {
-return {
-valid: false,
-plan,
-expectedAmount:
-plan.amount,
-receivedAmount,
-expectedCurrency:
-plan.currency,
-receivedCurrency,
-reasonCode:
-"PRICE_MISMATCH",
-reason:
-"Payment amount does not match the official internship plan price.",
-};
-}
-if (
-!currencyMatches
-) {
-return {
-valid: false,
-plan,
-expectedAmount:
-plan.amount,
-receivedAmount,
-expectedCurrency:
-plan.currency,
-receivedCurrency,
-reasonCode:
-"CURRENCY_MISMATCH",
-reason:
-"Payment currency does not match the official internship plan currency.",
-};
-}
-return {
-valid: true,
-plan,
-expectedAmount:
-plan.amount,
-receivedAmount,
-expectedCurrency:
-plan.currency,
-receivedCurrency,
-reasonCode:
-"PAYMENT_AMOUNT_VALID",
-reason:
-"Payment amount and currency match the official internship plan.",
-};
-}
+
 export function getInternshipLifecycleState(
-status: Pick<
-InternshipStatus,
-| "internshipStatus"
-| "paymentStatus"
-| "studentOpsApprovalStatus"
-| "studentOpsStatus"
-| "dashboardStatus"
-| "dashboardLoginEnabled"
->,
+  status: InternshipLifecycleInput,
 ): {
-paymentVerified: boolean;
-operationsPending: boolean;
-operationsApproved: boolean;
-dashboardActive: boolean;
-internshipActive: boolean;
+  paymentVerified: boolean;
+  operationsPending: boolean;
+  operationsApproved: boolean;
+  dashboardActive: boolean;
+  internshipActive: boolean;
 } {
-const paymentVerified =
-status.paymentStatus ===
-"paid";
-const operationsPending =
-paymentVerified &&
-status.studentOpsApprovalStatus ===
-"pending";
-const operationsApproved =
-paymentVerified &&
-status.studentOpsApprovalStatus ===
-"approved";
-const dashboardActive =
-operationsApproved &&
-DASHBOARD_ACTIVE_STATUSES.has(
-status.dashboardStatus,
-) &&
-status.dashboardLoginEnabled;
-const internshipActive =
-status.internshipStatus ===
-"active";
-return {
-paymentVerified,
-operationsPending,
-operationsApproved,
-dashboardActive,
-internshipActive,
-};
+  const mainAdminApproved =
+    status.mainAdminApproved ===
+    true;
+
+  const assessmentPassed =
+    status.assessmentPassed ===
+    true;
+
+  const paymentVerified =
+    status.paymentStatus ===
+      "paid" &&
+    status.paymentVerified ===
+      true &&
+    mainAdminApproved &&
+    assessmentPassed;
+
+  const operationsPending =
+    paymentVerified &&
+    status.studentOpsApprovalStatus ===
+      "pending" &&
+    status.studentOpsStatus ===
+      "pending-review";
+
+  const operationsApproved =
+    paymentVerified &&
+    status.studentOpsApprovalStatus ===
+      "approved";
+
+  const startedAt =
+    safeDate(
+      status.internshipStartDate,
+    );
+
+  const endsAt =
+    safeDate(
+      status.internshipEndDate,
+    );
+
+  const now =
+    Date.now();
+
+  const internshipActive =
+    operationsApproved &&
+    status.internshipStatus ===
+      "active" &&
+    status.studentOpsStatus ===
+      "active" &&
+    status.internshipExpired !==
+      true &&
+    Boolean(
+      startedAt &&
+      endsAt &&
+      startedAt.getTime() <= now &&
+      endsAt.getTime() > now,
+    );
+
+  const dashboardActive =
+    internshipActive &&
+    status.dashboardStatus ===
+      "active" &&
+    status.dashboardLoginEnabled &&
+    status.dashboardCredentialsGenerated === true &&
+    status.dashboardAccountLocked === false;
+
+  return {
+    paymentVerified,
+    operationsPending,
+    operationsApproved,
+    dashboardActive,
+    internshipActive,
+  };
 }
-function handleInternshipError<
-T = unknown,
->(
-context: string,
-error: unknown,
-): ServiceResult<T> {
-console.error(
-context,
-error,
-);
-return {
-success: false,
-message:
-"Unable to process internship request right now. Please try again later.",
-code:
-"INTERNAL_SERVER_ERROR",
-};
+
+export async function getInternshipFlowState(
+  studentId: string,
+): Promise<
+  ServiceResult<{
+    status: InternshipStatus;
+    eligibility: InternshipEligibility;
+    payment: InternshipPaymentReadiness;
+    operations: InternshipOperationsStatus;
+    dashboard: InternshipDashboardState;
+    plans: InternshipPlanDetails[];
+    nextAction: string;
+    generatedAt: Date;
+  }>
+> {
+  try {
+    const student =
+      await requireStudent(
+        studentId,
+      );
+
+    const now =
+      new Date();
+
+    const status =
+      buildInternshipStatus(
+        student,
+        now,
+      );
+
+    const eligibility =
+      buildEligibility(
+        student,
+        now,
+      );
+
+    const payment =
+      buildPaymentReadiness(
+        student,
+        now,
+      );
+
+    const operations =
+      buildOperationsStatus(
+        student,
+        now,
+      );
+
+    const dashboard =
+      buildDashboardState(
+        student,
+        now,
+      );
+
+    let nextAction =
+      "CONTACT_SUPPORT";
+
+    if (
+      !status.mainAdminApproved
+    ) {
+      nextAction =
+        "WAIT_FOR_MAIN_ADMIN_APPROVAL";
+    } else if (
+      !status.assessmentPassed
+    ) {
+      nextAction =
+        "COMPLETE_ASSESSMENT";
+    } else if (
+      status.paymentStatus ===
+      "refunded"
+    ) {
+      nextAction =
+        "REQUEST_ADMIN_REVIEW";
+    } else if (
+      status.paymentStatus ===
+        "paid" &&
+      !status.paymentVerified
+    ) {
+      nextAction =
+        "RECONCILE_PAYMENT";
+    } else if (
+      dashboard.allowed
+    ) {
+      nextAction =
+        "OPEN_STUDENT_DASHBOARD";
+    } else if (
+      status.internshipExpired ||
+      status.internshipStatus ===
+        "completed"
+    ) {
+      nextAction =
+        "REVIEW_INTERNSHIP_COMPLETION";
+    } else if (
+      operations.dashboardActivationAllowed
+    ) {
+      nextAction =
+        "ACTIVATE_DASHBOARD";
+    } else if (
+      operations.readyForOperationsReview
+    ) {
+      nextAction =
+        "WAIT_FOR_OPERATIONS_APPROVAL";
+    } else if (
+      status.paymentVerified &&
+      status.studentOpsApprovalStatus ===
+        "rejected"
+    ) {
+      nextAction =
+        "REQUEST_ADMIN_REVIEW";
+    } else if (
+      status.paymentVerified &&
+      status.studentOpsApprovalStatus ===
+        "approved" &&
+      !operations.credentialsGenerated
+    ) {
+      nextAction =
+        "GENERATE_DASHBOARD_CREDENTIALS";
+    } else if (
+      status.paymentVerified &&
+      operations.credentialsExpired
+    ) {
+      nextAction =
+        "RESET_DASHBOARD_CREDENTIALS";
+    } else if (
+      status.paymentVerified &&
+      status.studentOpsApprovalStatus ===
+        "pending"
+    ) {
+      nextAction =
+        "WAIT_FOR_OPERATIONS_APPROVAL";
+    } else if (
+      payment.reconciliationRequired
+    ) {
+      nextAction =
+        "RECONCILE_PAYMENT";
+    } else if (
+      payment.canResumeCheckout
+    ) {
+      nextAction =
+        "RESUME_PAYMENT_CHECKOUT";
+    } else if (
+      payment.ready
+    ) {
+      nextAction =
+        "CREATE_PAYMENT_ORDER";
+    } else if (
+      eligibility.eligible
+    ) {
+      nextAction =
+        "SELECT_INTERNSHIP_PLAN";
+    } else if (
+      eligibility.selectionWindowExpired &&
+      status.paymentStatus !== "paid"
+    ) {
+      nextAction =
+        "SELECTION_WINDOW_EXPIRED";
+    }
+
+    return success(
+      {
+        status,
+        eligibility,
+        payment,
+        operations,
+        dashboard,
+        plans:
+          getInternshipPlans(),
+        nextAction,
+        generatedAt:
+          now,
+      },
+      "Internship flow state loaded successfully.",
+      "INTERNSHIP_FLOW_STATE_LOADED",
+    );
+  } catch (error) {
+    return handleInternshipError(
+      "getInternshipFlowState",
+      error,
+    );
+  }
 }
+
 const internshipService = {
-getInternshipPlans,
-getPublicInternshipPlans,
-getInternshipPlan,
-isValidInternshipPlan,
-validateInternshipPlanPricing,
-verifySelectedPlanAmount,
-getInternshipEligibility,
-selectInternship,
-getInternshipStatus,
-getInternshipSummary,
-getInternshipPaymentReadiness,
-getInternshipOperationsStatus,
-getInternshipDashboardState,
-getInternshipLifecycleState,
+  getInternshipPlans,
+  getPublicInternshipPlans,
+  getInternshipPlan,
+  isValidInternshipPlan,
+  isSupportedInternshipPlan,
+  normalizeInternshipPlanCode,
+  validateInternshipPlanPricing,
+  verifySelectedPlanAmount,
+  calculateInternshipSelectionDeadline,
+  calculateInternshipCheckoutExpiry,
+  calculateInternshipEndDate,
+  calculateInitialCredentialsExpiry,
+  getInternshipSelectionWindow,
+  getInternshipCheckoutWindow,
+  getInternshipEligibility,
+  selectInternship,
+  getInternshipStatus,
+  getInternshipSummary,
+  getInternshipPaymentReadiness,
+  getInternshipOperationsStatus,
+  getInternshipDashboardState,
+  getInternshipLifecycleState,
+  getInternshipFlowState,
+  assertInternshipPaymentReady,
+  assertInternshipDashboardAccess,
+  assertInternshipOperationsReviewReady,
+  assertInternshipDashboardActivationReady,
 };
+
 export default internshipService;

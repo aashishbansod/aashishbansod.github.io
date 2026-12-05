@@ -17,7 +17,6 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
-  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -55,7 +54,7 @@ type Question = {
   difficulty: Difficulty;
   question: string;
   options: Option[];
-  correctOption: OptionId;
+  correctOption: OptionId | "";
   marks: number;
   negativeMarks?: number;
   status: QuestionStatus;
@@ -164,7 +163,7 @@ function normalizeAssessment(value: unknown): Assessment | null {
     assessmentId: typeof value.assessmentId === "string" ? value.assessmentId : undefined,
     title: typeof value.title === "string" ? value.title : "Untitled assessment",
     domain: typeof value.domain === "string" ? value.domain : undefined,
-    status: typeof value.status === "string" ? value.status.toLowerCase() : "draft",
+    status: typeof value.status === "string" ? value.status.toLowerCase() : "unknown",
   };
 }
 
@@ -211,7 +210,7 @@ function normalizeQuestion(value: unknown): Question | null {
     difficulty: rawSection as Difficulty,
     question: typeof value.question === "string" ? value.question : "",
     options,
-    correctOption: OPTION_IDS.includes(correct as OptionId) ? (correct as OptionId) : "A",
+    correctOption: OPTION_IDS.includes(correct as OptionId) ? (correct as OptionId) : "",
     marks: typeof value.marks === "number" ? value.marks : 1,
     negativeMarks: typeof value.negativeMarks === "number" ? value.negativeMarks : 0,
     status,
@@ -223,7 +222,7 @@ function normalizeQuestion(value: unknown): Question | null {
 }
 
 function isAssessmentLocked(assessment?: Assessment): boolean {
-  return assessment?.status === "published" || assessment?.status === "archived";
+  return assessment?.status !== "draft";
 }
 
 function formatDate(value?: string): string {
@@ -241,13 +240,16 @@ function isComplete(question: Question): boolean {
     question.question.trim().length >= 5 &&
     question.options.length === 4 &&
     question.options.every((option) => option.text.trim().length > 0) &&
-    OPTION_IDS.includes(question.correctOption) &&
-    question.marks === 1
+    OPTION_IDS.includes(question.correctOption as OptionId) &&
+    new Set(question.options.map((option) => option.optionId)).size === 4 &&
+    new Set(question.options.map((option) => option.text.normalize("NFKC").trim().toLowerCase())).size === 4 &&
+    question.negativeMarks === 0 && question.marks === 1
   );
 }
 
 async function requestJson(url: string, init?: RequestInit): Promise<unknown> {
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(25000),
     ...init,
     credentials: "include",
     cache: "no-store",
@@ -257,7 +259,8 @@ async function requestJson(url: string, init?: RequestInit): Promise<unknown> {
     },
   });
   const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
+  if (response.status === 401) window.location.assign("/admin/login");
+  if (!response.ok || !isRecord(payload) || payload.success !== true) {
     throw new Error(readError(payload, `Request failed with status ${response.status}.`));
   }
   return payload;
@@ -271,7 +274,6 @@ export default function AdminQuestionsPage() {
   const [loadingQuestions, setLoadingQuestions] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [deletingId, setDeletingId] = useState("");
   const [statusUpdatingId, setStatusUpdatingId] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | QuestionStatus>("all");
@@ -279,7 +281,8 @@ export default function AdminQuestionsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
   const [form, setForm] = useState<QuestionForm>(emptyForm());
-  const [selectedSection, setSelectedSection] = useState<Difficulty>("easy");
+  const [bankLoaded, setBankLoaded] = useState(false);
+  const mutationLock = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const assessmentRequestRef = useRef(0);
   const questionRequestRef = useRef(0);
@@ -289,7 +292,7 @@ export default function AdminQuestionsPage() {
     [assessments, selectedAssessmentId],
   );
 
-  const locked = isAssessmentLocked(selectedAssessment);
+  const locked = isAssessmentLocked(selectedAssessment) || !bankLoaded || loadingAssessments || loadingQuestions || refreshing || questions.some((question) => !question.correctOption);
 
   const sectionCounts = useMemo(() => {
     const result: Record<Difficulty, { total: number; active: number; draft: number; inactive: number }> = {
@@ -299,7 +302,7 @@ export default function AdminQuestionsPage() {
     };
     for (const question of questions) {
       const row = result[question.section];
-      row.total += 1;
+      if (question.status !== "inactive") row.total += 1;
       row[question.status] += 1;
     }
     return result;
@@ -313,7 +316,7 @@ export default function AdminQuestionsPage() {
     (section) => sectionCounts[section].total === SECTION_LIMIT &&
       sectionCounts[section].active === SECTION_LIMIT,
   );
-  const assessmentReady = totalReady && completeActiveCount === TOTAL_QUESTIONS;
+  const assessmentReady = bankLoaded && totalReady && completeActiveCount === TOTAL_QUESTIONS;
 
   const filteredQuestions = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -335,8 +338,15 @@ export default function AdminQuestionsPage() {
     const requestId = ++assessmentRequestRef.current;
     setLoadingAssessments(true);
     try {
-      const payload = await requestJson(`${ASSESSMENTS_API_URL}?page=1&limit=100`);
-      const rows = readArray(payload, "assessments")
+      const all: unknown[] = [];
+      for (let page = 1; page <= 100; page++) {
+        const payload = await requestJson(`${ASSESSMENTS_API_URL}?page=${page}&limit=100`);
+        if (requestId !== assessmentRequestRef.current) return;
+        all.push(...readArray(payload, "assessments"));
+        if (!isRecord(payload) || !isRecord(payload.pagination) || payload.pagination.hasNextPage !== true) break;
+        if (page === 100) throw new Error("Assessment list exceeds supported capacity.");
+      }
+      const rows = all
         .map(normalizeAssessment)
         .filter((item): item is Assessment => item !== null);
       if (requestId !== assessmentRequestRef.current) return;
@@ -351,6 +361,9 @@ export default function AdminQuestionsPage() {
       });
     } catch (error) {
       if (requestId === assessmentRequestRef.current) {
+        setAssessments([]);
+        setSelectedAssessmentId("");
+        setBankLoaded(false);
         setNotice({
           type: "error",
           message: error instanceof Error ? error.message : "Unable to load assessments.",
@@ -363,6 +376,7 @@ export default function AdminQuestionsPage() {
 
   const loadQuestions = useCallback(async (assessmentId: string, silent = false) => {
     const requestId = ++questionRequestRef.current;
+    setBankLoaded(false);
     if (!assessmentId) {
       setQuestions([]);
       setLoadingQuestions(false);
@@ -381,14 +395,23 @@ export default function AdminQuestionsPage() {
         sortField: "order",
         sortDirection: "asc",
       });
-      const payload = await requestJson(`${API_URL}?${params.toString()}`);
-      const rows = readArray(payload, "questions")
+      const all: unknown[] = [];
+      for (let page = 1; page <= 100; page++) {
+        params.set("page", String(page));
+        const payload = await requestJson(`${API_URL}?${params.toString()}`);
+        if (requestId !== questionRequestRef.current) return;
+        all.push(...readArray(payload, "questions"));
+        if (!isRecord(payload) || !isRecord(payload.pagination) || payload.pagination.hasNextPage !== true) break;
+        if (page === 100) throw new Error("Question bank exceeds supported capacity.");
+      }
+      const rows = all
         .map(normalizeQuestion)
         .filter((item): item is Question => item !== null)
         .filter((item) => !item.assessmentId || item.assessmentId === assessmentId);
-      if (requestId === questionRequestRef.current) setQuestions(rows);
+      if (rows.length !== all.length || new Set(rows.map((row) => row._id)).size !== rows.length) throw new Error("Invalid question bank response.");
+      if (requestId === questionRequestRef.current) { setQuestions(rows); setBankLoaded(true); }
     } catch (error) {
-      if (requestId === questionRequestRef.current && !silent) {
+      if (requestId === questionRequestRef.current ) {
         setQuestions([]);
         setNotice({
           type: "error",
@@ -396,16 +419,24 @@ export default function AdminQuestionsPage() {
         });
       }
     } finally {
-      if (requestId === questionRequestRef.current && !silent) setLoadingQuestions(false);
+      if (requestId === questionRequestRef.current ) setLoadingQuestions(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadAssessments();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) return loadAssessments();
+    });
+    return () => { cancelled = true; };
   }, [loadAssessments]);
 
   useEffect(() => {
-    void loadQuestions(selectedAssessmentId);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) return loadQuestions(selectedAssessmentId);
+    });
+    return () => { cancelled = true; };
   }, [selectedAssessmentId, loadQuestions]);
 
   const refreshAll = useCallback(async () => {
@@ -429,7 +460,6 @@ export default function AdminQuestionsPage() {
       setNotice({ type: "error", message: `${SECTION_META[section].title} section already contains 30 questions.` });
       return;
     }
-    setSelectedSection(section);
     setEditingQuestion(null);
     setForm(emptyForm(section));
     setNotice(null);
@@ -441,7 +471,6 @@ export default function AdminQuestionsPage() {
       setNotice({ type: "error", message: "Published or archived assessments cannot be edited." });
       return;
     }
-    setSelectedSection(question.section);
     setEditingQuestion(question);
     setForm({
       section: question.section,
@@ -479,7 +508,7 @@ export default function AdminQuestionsPage() {
     if (form.options.some((option) => option.text.trim().length > 1000)) {
       return "Each option must be 1000 characters or fewer.";
     }
-    const uniqueOptions = new Set(form.options.map((option) => option.text.trim().toLowerCase()));
+    const uniqueOptions = new Set(form.options.map((option) => option.text.normalize("NFKC").trim().toLowerCase()));
     if (uniqueOptions.size !== 4) return "All four options must be different.";
     if (!OPTION_IDS.includes(form.correctOption as OptionId)) return "Select the correct answer.";
     return null;
@@ -487,7 +516,7 @@ export default function AdminQuestionsPage() {
 
   const saveQuestion = useCallback(async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
-    if (saving) return;
+    if (saving || mutationLock.current) return;
     if (!selectedAssessmentId) {
       setNotice({ type: "error", message: "Select an assessment first." });
       return;
@@ -501,11 +530,12 @@ export default function AdminQuestionsPage() {
       setNotice({ type: "error", message: validation });
       return;
     }
-    if (!editingQuestion && sectionCounts[form.section].total >= SECTION_LIMIT) {
+    if ((!editingQuestion || editingQuestion.status === "inactive") && sectionCounts[form.section].total >= SECTION_LIMIT) {
       setNotice({ type: "error", message: `${SECTION_META[form.section].title} section already contains 30 questions.` });
       return;
     }
 
+    mutationLock.current = true;
     setSaving(true);
     setNotice(null);
     const payload = {
@@ -547,6 +577,7 @@ export default function AdminQuestionsPage() {
         message: error instanceof Error ? error.message : "Unable to save question.",
       });
     } finally {
+      mutationLock.current = false;
       setSaving(false);
     }
   }, [
@@ -561,12 +592,14 @@ export default function AdminQuestionsPage() {
   ]);
 
   const changeStatus = useCallback(async (question: Question, status: QuestionStatus) => {
-    if (locked || statusUpdatingId) return;
+    if (locked || statusUpdatingId || mutationLock.current) return;
+    if (status !== "inactive" && question.status === "inactive" && sectionCounts[question.section].total >= SECTION_LIMIT) { setNotice({ type: "error", message: "Section capacity reached." }); return; }
     if (status === "active" && !isComplete(question)) {
       setNotice({ type: "error", message: "Complete all question fields before activating this question." });
       return;
     }
     if (status === "inactive" && !window.confirm("Deactivate this question?")) return;
+    mutationLock.current = true;
     setStatusUpdatingId(question._id);
     setNotice(null);
     try {
@@ -585,33 +618,10 @@ export default function AdminQuestionsPage() {
         message: error instanceof Error ? error.message : "Unable to update question status.",
       });
     } finally {
+      mutationLock.current = false;
       setStatusUpdatingId("");
     }
-  }, [locked, statusUpdatingId, selectedAssessmentId, loadQuestions]);
-
-  const deleteQuestion = useCallback(async (question: Question) => {
-    if (locked || deletingId) return;
-    const confirmed = window.confirm(
-      `Permanently delete this ${question.section} question?\n\nThis action cannot be undone.`,
-    );
-    if (!confirmed) return;
-    setDeletingId(question._id);
-    setNotice(null);
-    try {
-      await requestJson(`${API_URL}?id=${encodeURIComponent(question._id)}`, {
-        method: "DELETE",
-      });
-      setNotice({ type: "success", message: "Question deleted successfully." });
-      await loadQuestions(selectedAssessmentId);
-    } catch (error) {
-      setNotice({
-        type: "error",
-        message: error instanceof Error ? error.message : "Unable to delete question.",
-      });
-    } finally {
-      setDeletingId("");
-    }
-  }, [locked, deletingId, selectedAssessmentId, loadQuestions]);
+  }, [locked, statusUpdatingId, selectedAssessmentId, loadQuestions, sectionCounts]);
 
   const duplicateQuestion = useCallback((question: Question) => {
     if (locked) return;
@@ -620,7 +630,6 @@ export default function AdminQuestionsPage() {
       return;
     }
     setEditingQuestion(null);
-    setSelectedSection(question.section);
     setForm({
       section: question.section,
       question: `${question.question} (Copy)`,
@@ -643,7 +652,6 @@ export default function AdminQuestionsPage() {
       difficulty: question.difficulty,
       question: question.question,
       options: question.options,
-      correctOption: question.correctOption,
       marks: question.marks,
       status: question.status,
     }));
@@ -681,6 +689,8 @@ export default function AdminQuestionsPage() {
   }, [modalOpen, saving, closeModal]);
 
   const changeAssessment = (value: string) => {
+    setBankLoaded(false);
+    setQuestions([]);
     setSelectedAssessmentId(value);
     setSearch("");
     setStatusFilter("all");
@@ -705,7 +715,7 @@ export default function AdminQuestionsPage() {
             <button
               type="button"
               onClick={() => void refreshAll()}
-              disabled={refreshing || loadingAssessments}
+              disabled={refreshing || loadingAssessments || loadingQuestions || saving || modalOpen || !!statusUpdatingId}
               className="inline-flex h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-bold text-slate-700 shadow-sm transition hover:border-blue-200 hover:text-blue-700 disabled:opacity-50"
             >
               <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
@@ -714,11 +724,11 @@ export default function AdminQuestionsPage() {
             <button
               type="button"
               onClick={exportQuestions}
-              disabled={!filteredQuestions.length}
+              disabled={!bankLoaded || loadingQuestions || !filteredQuestions.length}
               className="inline-flex h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-bold text-slate-700 shadow-sm transition hover:border-slate-300 disabled:opacity-50"
             >
               <Download className="h-4 w-4" />
-              Export JSON
+              Export questions (no answer keys)
             </button>
           </div>
         </header>
@@ -747,6 +757,13 @@ export default function AdminQuestionsPage() {
           </div>
         )}
 
+        <section className="rounded-3xl bg-slate-900 p-6 text-white">
+          <h2 className="text-lg font-bold">Eligibility assessment policy</h2>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {[["90 MCQs", "90 minutes · coding disabled"], ["36 / 90", "40% passing threshold"], ["72 hours", "Plan selection after official pass"], ["Dashboard access", "Verified payment and Operations approval"]].map(([title, detail]) => <div key={title} className="rounded-xl bg-white/10 p-4"><p className="font-bold">{title}</p><p className="mt-1 text-xs text-slate-300">{detail}</p></div>)}
+          </div>
+          <p className="mt-3 text-xs text-slate-300">Question management does not change student eligibility, pricing or payment status.</p>
+        </section>
         <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
           <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_auto] xl:items-center">
             <div>
@@ -764,6 +781,7 @@ export default function AdminQuestionsPage() {
                 <div className="relative max-w-2xl">
                   <select
                     value={selectedAssessmentId}
+                    disabled={refreshing || loadingQuestions || saving || modalOpen || !!statusUpdatingId}
                     onChange={(event) => changeAssessment(event.target.value)}
                     className="h-12 w-full appearance-none rounded-xl border border-slate-200 bg-slate-50 px-4 pr-11 text-sm font-bold outline-none transition focus:border-blue-500 focus:bg-white focus:ring-4 focus:ring-blue-500/10"
                   >
@@ -797,10 +815,10 @@ export default function AdminQuestionsPage() {
               )}
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <Metric label="Total questions" value={`${questions.length}/90`} />
-              <Metric label="Active" value={`${activeCount}/90`} />
-              <Metric label="Marks" value={`${activeCount}/90`} />
-              <Metric label="Readiness" value={assessmentReady ? "Ready" : "In progress"} />
+              <Metric label="Total questions" value={bankLoaded ? `${SECTION_ORDER.reduce((sum, section) => sum + sectionCounts[section].total, 0)}/90` : "—"} />
+              <Metric label="Active" value={bankLoaded ? `${activeCount}/90` : "—"} />
+              <Metric label="Marks" value={bankLoaded ? `${activeCount}/90` : "—"} />
+              <Metric label="Readiness" value={!bankLoaded ? "Unavailable" : assessmentReady ? "Ready" : "Review required"} />
             </div>
           </div>
           {locked && (
@@ -808,7 +826,7 @@ export default function AdminQuestionsPage() {
               <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0" />
               <div>
                 <p className="text-sm font-semibold">Assessment is locked</p>
-                <p className="mt-1 text-xs leading-5">Published or archived assessments are read-only. Create a new assessment version to make changes.</p>
+                <p className="mt-1 text-xs leading-5">Editing requires a loaded draft and authorized answer-key access. The server also protects assessments with historical attempts.</p>
               </div>
             </div>
           )}
@@ -828,7 +846,7 @@ export default function AdminQuestionsPage() {
                 {assessmentReady ? "Question bank is ready for assessment review." : "Step 2 · Complete all three difficulty sections"}
               </p>
               <p className={`mt-1 text-xs leading-5 ${assessmentReady ? "text-emerald-700" : "text-blue-700"}`}>
-                Required structure: 30 Easy + 30 Medium + 30 Hard. Each MCQ carries 1 mark. All 90 questions must be complete and active before the bank is ready.
+                Required structure: 30 Easy + 30 Medium + 30 Hard. Each MCQ carries 1 mark. All 90 questions must be complete and active before publication. Final readiness is validated by the server.
               </p>
             </div>
           </div>
@@ -895,12 +913,10 @@ export default function AdminQuestionsPage() {
                         key={question._id}
                         question={question}
                         index={index + 1}
-                        locked={locked}
+                        locked={locked || saving || !!statusUpdatingId}
                         savingStatus={statusUpdatingId === question._id}
-                        deleting={deletingId === question._id}
                         onEdit={() => openEdit(question)}
                         onDuplicate={() => duplicateQuestion(question)}
-                        onDelete={() => void deleteQuestion(question)}
                         onStatus={(status) => void changeStatus(question, status)}
                       />
                     ))
@@ -980,20 +996,16 @@ function QuestionItem({
   index,
   locked,
   savingStatus,
-  deleting,
   onEdit,
   onDuplicate,
-  onDelete,
   onStatus,
 }: {
   question: Question;
   index: number;
   locked: boolean;
   savingStatus: boolean;
-  deleting: boolean;
   onEdit: () => void;
   onDuplicate: () => void;
-  onDelete: () => void;
   onStatus: (status: QuestionStatus) => void;
 }) {
   const complete = isComplete(question);
@@ -1032,7 +1044,7 @@ function QuestionItem({
               </div>
             ))}
           </div>
-          {!complete && <p className="mt-2 text-xs font-bold text-rose-600">Incomplete question · review before activating</p>}
+          {!complete && <p className="mt-2 text-xs font-bold text-rose-600">Answer key unavailable or question incomplete</p>}
           {question.updatedAt && <p className="mt-2 text-xs text-slate-400">Updated {formatDate(question.updatedAt)}</p>}
           <div className="mt-3 flex flex-wrap gap-1.5">
             <button
@@ -1075,15 +1087,7 @@ function QuestionItem({
             >
               <Copy className="h-3 w-3" /> Duplicate
             </button>
-            <button
-              type="button"
-              disabled={locked || deleting}
-              onClick={onDelete}
-              title="Delete question"
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-rose-100 bg-white px-2.5 text-sm font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-40"
-            >
-              {deleting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />} Delete
-            </button>
+
           </div>
         </div>
       </div>

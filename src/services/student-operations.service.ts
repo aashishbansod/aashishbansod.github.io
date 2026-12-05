@@ -1,13 +1,39 @@
 import "server-only";
-
-import { createHmac, randomInt, randomBytes, timingSafeEqual } from "node:crypto";
-import { getStudentAdminModel } from "@/models/StudentAdmin";
+import StudentModel from "@/models/Student";
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
+import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
+import connectDB from "@/lib/db";
+import {
+  createHmac,
+  randomInt,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
+import {
+  getStudentAdminModel,
+  requireStudentAdminSessionPermission,
+  STUDENT_ADMIN_SECURITY_LIMITS,
+  type StudentAdminPermission,
+  type StudentAdminSessionContext,
+} from "@/models/StudentAdmin";
+import { approveStudentOperations, generateDashboardCredentials, updateDashboardStatus, listStudentOperationsDashboardRecords, type StudentOperationsDashboardQuery } from "@/services/student.service";
+import {
+  getStudentOperationsModel,
+  canStudentOperationsApprove,
+  canStudentOperationsGenerateCredentials,
+  canStudentOperationsActivateDashboard,
+  canStudentOperationsAccessTrainingModule,
+  isStudentOperationsSessionValid,
+  STUDENT_OPERATIONS_INTERNSHIP_PLANS,
+  STUDENT_OPERATIONS_FLOW_LIMITS as MODEL_FLOW_LIMITS,
+  type StudentOperationsTrainingModule,
+} from "@/models/StudentOperations";
 import { hashPassword } from "@/lib/auth";
 import {
   sendStudentAdminOtpEmail,
   sendStudentAdminRegistrationConfirmationEmail,
 } from "@/services/email.service";
-
 export type StudentAdminRegistrationInput = {
   fullName: string;
   email: string;
@@ -16,7 +42,6 @@ export type StudentAdminRegistrationInput = {
   password: string;
   invitationKey: string;
 };
-
 export type StudentAdminRegistrationResult = {
   success: true;
   message: string;
@@ -26,7 +51,6 @@ export type StudentAdminRegistrationResult = {
   expiresInMinutes: number;
   emailSent: boolean;
 };
-
 export type StudentAdminVerificationResult = {
   success: true;
   message: string;
@@ -36,69 +60,181 @@ export type StudentAdminVerificationResult = {
   active: true;
   confirmationEmailSent: boolean;
 };
-
 export type StudentAdminResendOtpInput = {
   email: string;
 };
-
 export type StudentAdminVerifyOtpInput = {
   email: string;
   otp: string;
 };
-
+export type StudentAdminResendOtpResult = {
+  success: true;
+  message: string;
+  email: string;
+  expiresInMinutes: number;
+  emailSent: boolean;
+};
+export interface StudentOperationsActor {
+  authenticatedAdminId: string;
+  session: StudentAdminSessionContext;
+}
 export class StudentOperationsServiceError extends Error {
   readonly code: string;
   readonly statusCode: number;
-
-  constructor(code: string, message: string, statusCode = 400) {
+  constructor(
+    code: string,
+    message: string,
+    statusCode = 400,
+  ) {
     super(message);
     this.name = "StudentOperationsServiceError";
     this.code = code;
     this.statusCode = statusCode;
   }
 }
-
-const OTP_LENGTH = 6;
-const OTP_TTL_MINUTES = 10;
-const OTP_TTL_MS = OTP_TTL_MINUTES * 60 * 1000;
-const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
-const MAX_OTP_ATTEMPTS = 5;
-const MAX_OTP_RESENDS = 5;
-const MIN_PASSWORD_LENGTH = 10;
-const MAX_PASSWORD_LENGTH = 128;
+export const STUDENT_OPERATIONS_FLOW_LIMITS = Object.freeze({
+  PLAN_SELECTION_HOURS: MODEL_FLOW_LIMITS.PLAN_SELECTION_HOURS,
+  CHECKOUT_MINUTES: MODEL_FLOW_LIMITS.CHECKOUT_EXPIRY_MINUTES,
+  INITIAL_CREDENTIALS_DAYS: MODEL_FLOW_LIMITS.INITIAL_CREDENTIALS_EXPIRY_DAYS,
+  CURRENCY: "INR",
+});
+export const STUDENT_OPERATIONS_PLAN_CONFIG = Object.freeze({
+  ONE_MONTH: Object.freeze({
+    code: "ONE_MONTH",
+    name: "1 Month",
+    durationMonths: STUDENT_OPERATIONS_INTERNSHIP_PLANS.ONE_MONTH.durationMonths,
+    durationDays: STUDENT_OPERATIONS_INTERNSHIP_PLANS.ONE_MONTH.durationDays,
+    amount: INTERNSHIP_PLAN_PRICES.ONE_MONTH,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.ONE_MONTH,
+    currency: STUDENT_OPERATIONS_INTERNSHIP_PLANS.ONE_MONTH.currency,
+  }),
+  THREE_MONTHS: Object.freeze({
+    code: "THREE_MONTHS",
+    name: "3 Months",
+    durationMonths: STUDENT_OPERATIONS_INTERNSHIP_PLANS.THREE_MONTHS.durationMonths,
+    durationDays: STUDENT_OPERATIONS_INTERNSHIP_PLANS.THREE_MONTHS.durationDays,
+    amount: INTERNSHIP_PLAN_PRICES.THREE_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.THREE_MONTHS,
+    currency: STUDENT_OPERATIONS_INTERNSHIP_PLANS.THREE_MONTHS.currency,
+  }),
+  SIX_MONTHS: Object.freeze({
+    code: "SIX_MONTHS",
+    name: "6 Months",
+    durationMonths: STUDENT_OPERATIONS_INTERNSHIP_PLANS.SIX_MONTHS.durationMonths,
+    durationDays: STUDENT_OPERATIONS_INTERNSHIP_PLANS.SIX_MONTHS.durationDays,
+    amount: INTERNSHIP_PLAN_PRICES.SIX_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.SIX_MONTHS,
+    currency: STUDENT_OPERATIONS_INTERNSHIP_PLANS.SIX_MONTHS.currency,
+  }),
+});
+export type StudentOperationsPlanCode =
+  keyof typeof STUDENT_OPERATIONS_PLAN_CONFIG;
+export type StudentOperationsPlan =
+  (typeof STUDENT_OPERATIONS_PLAN_CONFIG)[StudentOperationsPlanCode];
+const OTP_LENGTH =
+  STUDENT_ADMIN_SECURITY_LIMITS.OTP_LENGTH;
+const OTP_TTL_MINUTES =
+  STUDENT_ADMIN_SECURITY_LIMITS.OTP_EXPIRY_MINUTES;
+const OTP_TTL_MS =
+  OTP_TTL_MINUTES * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS =
+  STUDENT_ADMIN_SECURITY_LIMITS.OTP_RESEND_COOLDOWN_SECONDS *
+  1000;
+const MAX_OTP_ATTEMPTS =
+  STUDENT_ADMIN_SECURITY_LIMITS.OTP_MAX_ATTEMPTS;
+const MAX_OTP_RESENDS =
+  STUDENT_ADMIN_SECURITY_LIMITS.OTP_MAX_RESENDS;
+const MIN_PASSWORD_LENGTH =
+  STUDENT_ADMIN_SECURITY_LIMITS.MIN_PASSWORD_LENGTH;
+const MAX_PASSWORD_LENGTH =
+  STUDENT_ADMIN_SECURITY_LIMITS.MAX_PASSWORD_LENGTH;
 const MAX_INVITATION_KEY_LENGTH = 512;
 const MAX_NAME_LENGTH = 120;
 const MAX_PHONE_LENGTH = 20;
 const MAX_USERNAME_LENGTH = 30;
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const USERNAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])$/;
-const PHONE_PATTERN = /^\+?[1-9]\d{6,14}$/;
-const LOGIN_URL = "/login?mode=student-admin";
-
-
-function clean(value: unknown, maxLength: number): string {
-  return typeof value === "string"
-    ? value.normalize("NFKC").replace(/\u0000/g, "").trim().slice(0, maxLength)
+const EMAIL_PATTERN =
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const USERNAME_PATTERN =
+  /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])$/;
+const PHONE_PATTERN =
+  /^\+?[1-9]\d{6,14}$/;
+const OTP_HASH_PATTERN =
+  /^[a-f0-9]{64}$/i;
+const LOGIN_URL =
+  "/login?mode=student-admin";
+const REGISTRATION_ACTOR =
+  "private-self-registration";
+const DAY_MS =
+  24 * 60 * 60 * 1000;
+type PlainRecord =
+  Record<string, unknown>;
+function isRecord(
+  value: unknown,
+): value is PlainRecord {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  );
+}
+function isValidDate(
+  value: unknown,
+): value is Date {
+  return (
+    value instanceof Date &&
+    Number.isFinite(value.getTime())
+  );
+}
+function clean(
+  value: unknown,
+  maxLength: number,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+  if (
+    value.length > maxLength * 4 ||
+    value.includes("\u0000")
+  ) {
+    return "";
+  }
+  const normalized = value
+    .normalize("NFKC")
+    .trim();
+  return normalized.length <= maxLength
+    ? normalized
     : "";
 }
-
-function normalizeEmail(value: unknown): string {
+function normalizeEmail(
+  value: unknown,
+): string {
   return clean(value, 254).toLowerCase();
 }
-
-function normalizeUsername(value: unknown): string {
-  return clean(value, MAX_USERNAME_LENGTH).toLowerCase();
+function normalizeUsername(
+  value: unknown,
+): string {
+  return clean(
+    value,
+    MAX_USERNAME_LENGTH,
+  ).toLowerCase();
 }
-
-type PlainRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is PlainRecord {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+function requireEmail(
+  value: unknown,
+): string {
+  const email = normalizeEmail(value);
+  if (!EMAIL_PATTERN.test(email)) {
+    throw new StudentOperationsServiceError(
+      "INVALID_EMAIL",
+      "Enter a valid email address.",
+    );
+  }
+  return email;
 }
-
-function getRequiredSecret(name: string): string {
+function getRequiredSecret(
+  name: string,
+): string {
   const value = process.env[name]?.trim();
-  if (!value) {
+  if (!value || Buffer.byteLength(value, "utf8") < 32) {
     throw new StudentOperationsServiceError(
       "REGISTRATION_NOT_CONFIGURED",
       "Student Admin registration is temporarily unavailable.",
@@ -107,70 +243,121 @@ function getRequiredSecret(name: string): string {
   }
   return value;
 }
-
 function getOtpSecret(): string {
-  return getRequiredSecret("STUDENT_ADMIN_OTP_SECRET");
+  return getRequiredSecret(
+    "STUDENT_ADMIN_OTP_SECRET",
+  );
 }
-
 function getInvitationSecret(): string {
-  return getRequiredSecret("STUDENT_ADMIN_REGISTRATION_KEY");
+  return getRequiredSecret(
+    "STUDENT_ADMIN_REGISTRATION_KEY",
+  );
 }
-
-function safeSecretCompare(provided: string, expected: string): boolean {
-  const left = Buffer.from(provided, "utf8");
-  const right = Buffer.from(expected, "utf8");
-  if (left.length !== right.length || left.length === 0) return false;
-  return timingSafeEqual(left, right);
-}
-
-function createOtp(): string {
-  return randomInt(0, 10 ** OTP_LENGTH).toString().padStart(OTP_LENGTH, "0");
-}
-
-function hashOtp(email: string, otp: string): string {
-  return createHmac("sha256", getOtpSecret())
-    .update(`${normalizeEmail(email)}:${otp}`)
-    .digest("hex");
-}
-
-function isMatchingOtp(providedHash: string, expectedHash: string): boolean {
-  if (!/^[a-f0-9]{64}$/i.test(providedHash) || !/^[a-f0-9]{64}$/i.test(expectedHash)) {
+function safeSecretCompare(
+  provided: string,
+  expected: string,
+): boolean {
+  if (!provided || !expected) {
     return false;
   }
-  return timingSafeEqual(Buffer.from(providedHash, "hex"), Buffer.from(expectedHash, "hex"));
+  const comparisonKey =
+    randomBytes(32);
+  const left = createHmac(
+    "sha256",
+    comparisonKey,
+  )
+    .update(provided)
+    .digest();
+  const right = createHmac(
+    "sha256",
+    comparisonKey,
+  )
+    .update(expected)
+    .digest();
+  return timingSafeEqual(left, right);
 }
-
+function createOtp(): string {
+  return randomInt(
+    0,
+    10 ** OTP_LENGTH,
+  )
+    .toString()
+    .padStart(OTP_LENGTH, "0");
+}
+function hashOtp(
+  email: string,
+  otp: string,
+): string {
+  return createHmac(
+    "sha256",
+    getOtpSecret(),
+  )
+    .update(
+      `${normalizeEmail(email)}:${otp}`,
+    )
+    .digest("hex");
+}
+function isMatchingOtp(
+  providedHash: string,
+  expectedHash: string,
+): boolean {
+  if (
+    !OTP_HASH_PATTERN.test(providedHash) ||
+    !OTP_HASH_PATTERN.test(expectedHash)
+  ) {
+    return false;
+  }
+  return timingSafeEqual(
+    Buffer.from(providedHash, "hex"),
+    Buffer.from(expectedHash, "hex"),
+  );
+}
 function generateAdminId(): string {
-  const year = new Date().getFullYear();
-  const suffix = randomBytes(4).toString("hex").toUpperCase();
+  const year =
+    new Date().getUTCFullYear();
+  const suffix = randomBytes(8)
+    .toString("hex")
+    .toUpperCase();
   return `CN-OPS-ADMIN-${year}-${suffix}`;
 }
-
-function validateRegistration(input: StudentAdminRegistrationInput): {
-  fullName: string;
-  email: string;
-  phone: string;
-  username: string;
-  password: string;
-} {
+function validateRegistration(
+  input: StudentAdminRegistrationInput,
+) {
   if (!isRecord(input)) {
-    throw new StudentOperationsServiceError("INVALID_INPUT", "Registration details are invalid.");
+    throw new StudentOperationsServiceError(
+      "INVALID_INPUT",
+      "Registration details are invalid.",
+    );
   }
-
-  const fullName = clean(input.fullName, MAX_NAME_LENGTH);
-  const email = normalizeEmail(input.email);
-  const phone = clean(input.phone, MAX_PHONE_LENGTH);
-  const username = normalizeUsername(input.username);
-  const password = typeof input.password === "string" ? input.password : "";
-
-  if (fullName.length < 2) {
-    throw new StudentOperationsServiceError("INVALID_NAME", "Enter a valid full name.");
+  const fullName = clean(
+    input.fullName,
+    MAX_NAME_LENGTH,
+  );
+  const email = requireEmail(input.email);
+  const phone = clean(
+    input.phone,
+    MAX_PHONE_LENGTH,
+  ).replace(/[\s()-]/g, "");
+  const username =
+    normalizeUsername(input.username);
+  const password =
+    typeof input.password === "string"
+      ? input.password
+      : "";
+  if (
+    fullName.length < 2 ||
+    /[\r\n]/.test(fullName)
+  ) {
+    throw new StudentOperationsServiceError(
+      "INVALID_NAME",
+      "Enter a valid full name.",
+    );
   }
-  if (!EMAIL_PATTERN.test(email)) {
-    throw new StudentOperationsServiceError("INVALID_EMAIL", "Enter a valid email address.");
-  }
-  if (!PHONE_PATTERN.test(phone.replace(/[\s()-]/g, ""))) {
-    throw new StudentOperationsServiceError("INVALID_PHONE", "Enter a valid phone number with country code.");
+  if (!PHONE_PATTERN.test(phone)) {
+    throw new StudentOperationsServiceError(
+      "INVALID_PHONE",
+      "Enter a valid phone number with country code.",
+    );
   }
   if (
     username.length < 3 ||
@@ -179,41 +366,39 @@ function validateRegistration(input: StudentAdminRegistrationInput): {
   ) {
     throw new StudentOperationsServiceError(
       "INVALID_USERNAME",
-      "Username must be 3–30 characters and use lowercase letters, numbers, dots, underscores or hyphens.",
+      "Username must contain 3–30 valid characters.",
     );
   }
   if (
     password.length < MIN_PASSWORD_LENGTH ||
     password.length > MAX_PASSWORD_LENGTH ||
     password.trim() !== password ||
+    /[\r\n\u0000]/.test(password) ||
     !/[a-z]/.test(password) ||
     !/[A-Z]/.test(password) ||
     !/\d/.test(password)
   ) {
     throw new StudentOperationsServiceError(
       "WEAK_PASSWORD",
-      "Password must be 10–128 characters and include uppercase, lowercase and a number.",
+      "Password must contain 10–128 characters, uppercase, lowercase and a number.",
     );
   }
-
   return {
     fullName,
     email,
-    phone: phone.replace(/[\s()-]/g, ""),
+    phone,
     username,
     password,
   };
 }
-
-function getEmailDeliveryError(): StudentOperationsServiceError {
-  return new StudentOperationsServiceError(
-    "OTP_EMAIL_DELIVERY_FAILED",
-    "Registration was saved, but the verification email could not be delivered. Use resend OTP after the cooldown.",
-    502,
-  );
+function getEmailDeliveryMessage(): string {
+  return "Registration was saved, but the verification email could not be delivered. Request another OTP after the cooldown.";
 }
-
-async function sendOtp(email: string, name: string, otp: string): Promise<boolean> {
+async function sendOtp(
+  email: string,
+  name: string,
+  otp: string,
+): Promise<boolean> {
   try {
     await sendStudentAdminOtpEmail({
       email,
@@ -226,62 +411,80 @@ async function sendOtp(email: string, name: string, otp: string): Promise<boolea
     return false;
   }
 }
-
 export async function registerStudentAdmin(
   input: StudentAdminRegistrationInput,
 ): Promise<StudentAdminRegistrationResult> {
-  const normalized = validateRegistration(input);
-  const invitationKey = clean(input.invitationKey, MAX_INVITATION_KEY_LENGTH);
-  const expectedInvitationKey = getInvitationSecret();
-
-  if (!invitationKey || !safeSecretCompare(invitationKey, expectedInvitationKey)) {
+  const normalized =
+    validateRegistration(input);
+  const invitationKey =
+    typeof input.invitationKey === "string" &&
+    input.invitationKey.length <=
+      MAX_INVITATION_KEY_LENGTH
+      ? input.invitationKey
+      : "";
+  if (
+    !safeSecretCompare(
+      invitationKey,
+      getInvitationSecret(),
+    )
+  ) {
     throw new StudentOperationsServiceError(
       "INVALID_INVITATION",
       "Registration invitation is invalid or expired.",
       403,
     );
   }
-
-  const StudentAdmin = await getStudentAdminModel();
-
+  const StudentAdmin =
+    await getStudentAdminModel();
   const existing = await StudentAdmin.findOne({
     $or: [
       { email: normalized.email },
       { username: normalized.username },
     ],
   })
-    .select("_id email username registrationStatus")
+    .select("_id email username")
     .lean()
     .exec();
-
   if (existing) {
-    const existingEmail = clean(existing.email, 254).toLowerCase();
-    const existingUsername = clean(existing.username, MAX_USERNAME_LENGTH).toLowerCase();
-    if (existingEmail === normalized.email) {
+    if (existing.email === normalized.email) {
       throw new StudentOperationsServiceError(
         "EMAIL_ALREADY_REGISTERED",
-        "An account with this email already exists. Sign in or request OTP resend.",
+        "An account with this email already exists.",
         409,
       );
     }
-    if (existingUsername === normalized.username) {
-      throw new StudentOperationsServiceError(
-        "USERNAME_UNAVAILABLE",
-        "This username is already in use. Choose another username.",
-        409,
-      );
-    }
+    throw new StudentOperationsServiceError(
+      "USERNAME_UNAVAILABLE",
+      "This username is already in use.",
+      409,
+    );
   }
-
-  const now = new Date();
+  const passwordHash =
+    await hashPassword(normalized.password);
+  if (
+    typeof passwordHash !== "string" ||
+    !passwordHash.startsWith("scrypt$")
+  ) {
+    throw new StudentOperationsServiceError(
+      "PASSWORD_HASH_FAILED",
+      "Unable to securely create the account.",
+      500,
+    );
+  }
   const otp = createOtp();
-  const otpHash = hashOtp(normalized.email, otp);
-  const passwordHash = await hashPassword(normalized.password);
+  const otpHash = hashOtp(
+    normalized.email,
+    otp,
+  );
   let adminId = "";
   let created = false;
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (
+    let attempt = 0;
+    attempt < 3;
+    attempt += 1
+  ) {
     adminId = generateAdminId();
+    const now = new Date();
     try {
       await StudentAdmin.create({
         adminId,
@@ -291,55 +494,78 @@ export async function registerStudentAdmin(
         phone: normalized.phone,
         password: passwordHash,
         role: "Student Operations Admin",
-        designation: "Student Operations Administrator",
+        designation:
+          "Student Operations Administrator",
         department: "Student Operations",
-        registrationSource: "private-self-registration",
-        registrationStatus: "pending-verification",
+        registrationSource: REGISTRATION_ACTOR,
+        registrationStatus:
+          "pending-verification",
         isActive: false,
         isEmailVerified: false,
+        mainAdminApprovalStatus: "pending",
         emailOtpHash: otpHash,
-        emailOtpExpiresAt: new Date(now.getTime() + OTP_TTL_MS),
+        emailOtpExpiresAt: new Date(
+          now.getTime() + OTP_TTL_MS,
+        ),
         emailOtpAttempts: 0,
         emailOtpSentAt: now,
         emailOtpResendCount: 0,
-        createdBy: "private-self-registration",
-        updatedBy: "private-self-registration",
+        createdBy: REGISTRATION_ACTOR,
+        updatedBy: REGISTRATION_ACTOR,
       });
       created = true;
       break;
     } catch (error) {
-      const duplicate = isRecord(error) && error.code === 11000;
-      if (!duplicate) throw error;
-      const duplicateKey = isRecord(error) && isRecord(error.keyValue)
-        ? error.keyValue
-        : {};
-      if (duplicateKey.email || duplicateKey.username) {
+      if (
+        !isRecord(error) ||
+        error.code !== 11000
+      ) {
+        throw error;
+      }
+      const duplicateKey =
+        isRecord(error.keyValue)
+          ? error.keyValue
+          : {};
+      if (duplicateKey.email) {
         throw new StudentOperationsServiceError(
-          duplicateKey.email ? "EMAIL_ALREADY_REGISTERED" : "USERNAME_UNAVAILABLE",
-          duplicateKey.email
-            ? "An account with this email already exists."
-            : "This username is already in use.",
+          "EMAIL_ALREADY_REGISTERED",
+          "An account with this email already exists.",
+          409,
+        );
+      }
+      if (duplicateKey.username) {
+        throw new StudentOperationsServiceError(
+          "USERNAME_UNAVAILABLE",
+          "This username is already in use.",
+          409,
+        );
+      }
+      if (!duplicateKey.adminId) {
+        throw new StudentOperationsServiceError(
+          "REGISTRATION_CONFLICT",
+          "Registration conflicts with an existing account.",
           409,
         );
       }
     }
   }
-
   if (!created) {
     throw new StudentOperationsServiceError(
       "ADMIN_ID_GENERATION_FAILED",
-      "Unable to create the Student Admin account. Please try again.",
+      "Unable to create the Student Admin account.",
       503,
     );
   }
-
-  const emailSent = await sendOtp(normalized.email, normalized.fullName, otp);
-
+  const emailSent = await sendOtp(
+    normalized.email,
+    normalized.fullName,
+    otp,
+  );
   return {
     success: true,
     message: emailSent
       ? "Registration saved. Check your email for the verification code."
-      : getEmailDeliveryError().message,
+      : getEmailDeliveryMessage(),
     adminId,
     email: normalized.email,
     username: normalized.username,
@@ -347,102 +573,175 @@ export async function registerStudentAdmin(
     emailSent,
   };
 }
-
 export async function verifyStudentAdminRegistrationOtp(
   input: StudentAdminVerifyOtpInput,
 ): Promise<StudentAdminVerificationResult> {
-  const email = normalizeEmail(input?.email);
-  const otp = clean(input?.otp, OTP_LENGTH);
-
-  if (!EMAIL_PATTERN.test(email)) {
-    throw new StudentOperationsServiceError("INVALID_EMAIL", "Enter a valid email address.");
+  const email = requireEmail(input?.email);
+  const otp =
+    typeof input?.otp === "string"
+      ? input.otp.trim()
+      : "";
+  if (otp.length !== OTP_LENGTH || !/^\d+$/.test(otp)) {
+    throw new StudentOperationsServiceError(
+      "INVALID_OTP",
+      "Enter the six-digit verification code.",
+    );
   }
-  if (!/^\d{6}$/.test(otp)) {
-    throw new StudentOperationsServiceError("INVALID_OTP", "Enter the six-digit verification code.");
-  }
-
-  const StudentAdmin = await getStudentAdminModel();
-  const admin = await StudentAdmin.findOne({ email })
+  const StudentAdmin =
+    await getStudentAdminModel();
+  const admin = await StudentAdmin.findOne({
+    email,
+  })
     .select("+emailOtpHash")
     .exec();
-
   if (!admin) {
-    throw new StudentOperationsServiceError("REGISTRATION_NOT_FOUND", "Registration was not found.", 404);
-  }
-  if (admin.registrationStatus === "active" && admin.isEmailVerified === true && admin.isActive === true) {
-    throw new StudentOperationsServiceError("ALREADY_VERIFIED", "This Student Admin account is already active.", 409);
-  }
-  if (admin.registrationStatus !== "pending-verification") {
-    throw new StudentOperationsServiceError("REGISTRATION_NOT_PENDING", "This registration cannot be verified.", 409);
-  }
-
-  const now = new Date();
-  const expiresAt = admin.emailOtpExpiresAt instanceof Date
-    ? admin.emailOtpExpiresAt
-    : admin.emailOtpExpiresAt
-      ? new Date(String(admin.emailOtpExpiresAt))
-      : null;
-  if (!expiresAt || expiresAt.getTime() <= now.getTime()) {
-    throw new StudentOperationsServiceError("OTP_EXPIRED", "Verification code expired. Request a new code.", 410);
-  }
-  if (admin.emailOtpAttempts >= MAX_OTP_ATTEMPTS) {
-    throw new StudentOperationsServiceError("OTP_ATTEMPTS_EXCEEDED", "Too many incorrect codes. Request a new code.", 429);
-  }
-
-  const storedHash = clean(admin.emailOtpHash, 256);
-  const suppliedHash = hashOtp(email, otp);
-
-  if (!isMatchingOtp(suppliedHash, storedHash)) {
-    const updated = await StudentAdmin.updateOne(
-      {
-        _id: admin._id,
-        registrationStatus: "pending-verification",
-        emailOtpHash: storedHash,
-        emailOtpExpiresAt: { $gt: now },
-        emailOtpAttempts: { $lt: MAX_OTP_ATTEMPTS },
-      },
-      { $inc: { emailOtpAttempts: 1 }, $set: { updatedBy: "private-self-registration" } },
-    ).exec();
-
-    if (updated.matchedCount === 0) {
-      throw new StudentOperationsServiceError("OTP_INVALID_OR_EXPIRED", "Verification code is invalid or expired.", 409);
-    }
-    throw new StudentOperationsServiceError("OTP_INVALID", "Verification code is incorrect.", 400);
-  }
-
-  const activation = await StudentAdmin.updateOne(
-    {
-      _id: admin._id,
-      registrationStatus: "pending-verification",
-      isEmailVerified: false,
-      isActive: false,
-      emailOtpHash: storedHash,
-      emailOtpExpiresAt: { $gt: now },
-      emailOtpAttempts: { $lt: MAX_OTP_ATTEMPTS },
-    },
-    {
-      $set: {
-        registrationStatus: "active",
-        isEmailVerified: true,
-        isActive: true,
-        emailVerifiedAt: now,
-        registrationCompletedAt: now,
-        emailOtpHash: null,
-        emailOtpExpiresAt: null,
-        emailOtpAttempts: 0,
-        updatedBy: "private-self-registration",
-      },
-    },
-  ).exec();
-
-  if (activation.modifiedCount !== 1) {
     throw new StudentOperationsServiceError(
-      "VERIFICATION_CONFLICT",
-      "This verification request has expired or already been completed. Please sign in or request a new code.",
+      "REGISTRATION_NOT_FOUND",
+      "Registration was not found.",
+      404,
+    );
+  }
+  if (
+    admin.registrationStatus === "active" &&
+    admin.isEmailVerified &&
+    admin.isActive
+  ) {
+    throw new StudentOperationsServiceError(
+      "ALREADY_VERIFIED",
+      "This account is already verified.",
       409,
     );
   }
-
+  if (
+    admin.registrationStatus !==
+      "pending-verification" ||
+    admin.mainAdminApprovalStatus !== "pending"
+  ) {
+    throw new StudentOperationsServiceError(
+      "REGISTRATION_NOT_PENDING",
+      "This registration cannot be verified.",
+      409,
+    );
+  }
+  const now = new Date();
+  if (
+    !isValidDate(admin.emailOtpExpiresAt) ||
+    admin.emailOtpExpiresAt.getTime() <=
+      now.getTime()
+  ) {
+    throw new StudentOperationsServiceError(
+      "OTP_EXPIRED",
+      "Verification code expired. Request another code.",
+      410,
+    );
+  }
+  if (
+    admin.emailOtpAttempts >= MAX_OTP_ATTEMPTS
+  ) {
+    throw new StudentOperationsServiceError(
+      "OTP_ATTEMPTS_EXCEEDED",
+      "Too many incorrect codes. Request another code.",
+      429,
+    );
+  }
+  const storedHash =
+    typeof admin.emailOtpHash === "string"
+      ? admin.emailOtpHash
+      : "";
+  if (!OTP_HASH_PATTERN.test(storedHash)) {
+    throw new StudentOperationsServiceError(
+      "OTP_UNAVAILABLE",
+      "Request a new verification code.",
+      409,
+    );
+  }
+  const suppliedHash =
+    hashOtp(email, otp);
+  const verificationFilter = {
+    _id: admin._id,
+    registrationStatus:
+      "pending-verification" as const,
+    mainAdminApprovalStatus: "pending" as const,
+    isEmailVerified: false,
+    isActive: false,
+    emailOtpHash: storedHash,
+    emailOtpExpiresAt: { $gt: now },
+    emailOtpAttempts: {
+      $lt: MAX_OTP_ATTEMPTS,
+    },
+  };
+  if (!isMatchingOtp(suppliedHash, storedHash)) {
+    const updated =
+      await StudentAdmin.updateOne(
+        verificationFilter,
+        {
+          $inc: {
+            emailOtpAttempts: 1,
+          },
+          $set: {
+            updatedBy: REGISTRATION_ACTOR,
+          },
+        },
+        {
+          runValidators: true,
+        },
+      ).exec();
+    if (updated.modifiedCount !== 1) {
+      throw new StudentOperationsServiceError(
+        "OTP_INVALID_OR_EXPIRED",
+        "Verification code is invalid or expired.",
+        409,
+      );
+    }
+    throw new StudentOperationsServiceError(
+      "OTP_INVALID",
+      "Verification code is incorrect.",
+    );
+  }
+  const activation =
+    await StudentAdmin.updateOne(
+      verificationFilter,
+      {
+        $set: {
+          registrationStatus: "active",
+          isEmailVerified: true,
+          isActive: true,
+          emailVerifiedAt: now,
+          registrationCompletedAt: now,
+          emailOtpHash: null,
+          emailOtpExpiresAt: null,
+          emailOtpAttempts: 0,
+          updatedBy: REGISTRATION_ACTOR,
+        },
+        $push: {
+          auditHistory: {
+            $each: [
+              {
+                action:
+                  "REGISTRATION_EMAIL_VERIFIED",
+                performedBy: admin.adminId,
+                performedByRole:
+                  "Student Operations Admin",
+                reason:
+                  "Registration email verification completed.",
+                createdAt: now,
+              },
+            ],
+            $slice: -200,
+          },
+        },
+      },
+      {
+        runValidators: true,
+      },
+    ).exec();
+  if (activation.modifiedCount !== 1) {
+    throw new StudentOperationsServiceError(
+      "VERIFICATION_CONFLICT",
+      "Verification has expired or already been completed.",
+      409,
+    );
+  }
   let confirmationEmailSent = false;
   try {
     await sendStudentAdminRegistrationConfirmationEmail({
@@ -456,12 +755,10 @@ export async function verifyStudentAdminRegistrationOtp(
   } catch {
     confirmationEmailSent = false;
   }
-
   return {
     success: true,
-    message: confirmationEmailSent
-      ? "Email verified. Your Student Operations Admin account is now active."
-      : "Email verified and account activated. Confirmation email delivery failed; you can still sign in.",
+    message:
+      "Email verified successfully. Operational access requires Main Admin approval.",
     adminId: admin.adminId,
     username: admin.username,
     email,
@@ -469,109 +766,870 @@ export async function verifyStudentAdminRegistrationOtp(
     confirmationEmailSent,
   };
 }
-
 export async function resendStudentAdminRegistrationOtp(
   input: StudentAdminResendOtpInput,
-): Promise<{
-  success: true;
-  message: string;
-  email: string;
-  expiresInMinutes: number;
-  emailSent: boolean;
-}> {
-  const email = normalizeEmail(input?.email);
-  if (!EMAIL_PATTERN.test(email)) {
-    throw new StudentOperationsServiceError("INVALID_EMAIL", "Enter a valid email address.");
-  }
-
-  const StudentAdmin = await getStudentAdminModel();
-  const admin = await StudentAdmin.findOne({ email })
-    .select("_id fullName email registrationStatus emailOtpSentAt emailOtpResendCount")
+): Promise<StudentAdminResendOtpResult> {
+  const email = requireEmail(input?.email);
+  const StudentAdmin =
+    await getStudentAdminModel();
+  const admin = await StudentAdmin.findOne({
+    email,
+    registrationStatus:
+      "pending-verification",
+    mainAdminApprovalStatus: "pending",
+    isEmailVerified: false,
+    isActive: false,
+  })
+    .select(
+      "_id fullName email emailOtpSentAt emailOtpResendCount",
+    )
     .exec();
-
-  if (!admin || admin.registrationStatus !== "pending-verification") {
+  if (!admin) {
     throw new StudentOperationsServiceError(
       "REGISTRATION_NOT_PENDING",
-      "A pending Student Admin registration was not found for this email.",
+      "A pending registration was not found.",
       404,
     );
   }
-
   const now = new Date();
-  const lastSentAt = admin.emailOtpSentAt instanceof Date
-    ? admin.emailOtpSentAt
-    : admin.emailOtpSentAt
-      ? new Date(String(admin.emailOtpSentAt))
-      : null;
-  if (lastSentAt && now.getTime() - lastSentAt.getTime() < OTP_RESEND_COOLDOWN_MS) {
-    const retryAfter = Math.ceil(
-      (OTP_RESEND_COOLDOWN_MS - (now.getTime() - lastSentAt.getTime())) / 1000,
-    );
-    throw new StudentOperationsServiceError(
-      "OTP_RESEND_COOLDOWN",
-      `Please wait ${retryAfter} seconds before requesting another code.`,
-      429,
-    );
+  if (isValidDate(admin.emailOtpSentAt)) {
+    const remaining =
+      OTP_RESEND_COOLDOWN_MS -
+      (
+        now.getTime() -
+        admin.emailOtpSentAt.getTime()
+      );
+    if (remaining > 0) {
+      throw new StudentOperationsServiceError(
+        "OTP_RESEND_COOLDOWN",
+        `Please wait ${Math.ceil(
+          remaining / 1000,
+        )} seconds before requesting another code.`,
+        429,
+      );
+    }
   }
-
-  if (admin.emailOtpResendCount >= MAX_OTP_RESENDS) {
+  if (
+    admin.emailOtpResendCount >= MAX_OTP_RESENDS
+  ) {
     throw new StudentOperationsServiceError(
       "OTP_RESEND_LIMIT",
       "Maximum OTP resend limit reached. Contact support.",
       429,
     );
   }
-
   const otp = createOtp();
   const otpHash = hashOtp(email, otp);
-  const updated = await StudentAdmin.updateOne(
-    {
-      _id: admin._id,
-      registrationStatus: "pending-verification",
-      emailOtpResendCount: { $lt: MAX_OTP_RESENDS },
-      $or: [
-        { emailOtpSentAt: null },
-        { emailOtpSentAt: { $lte: new Date(now.getTime() - OTP_RESEND_COOLDOWN_MS) } },
-      ],
-    },
-    {
-      $set: {
-        emailOtpHash: otpHash,
-        emailOtpExpiresAt: new Date(now.getTime() + OTP_TTL_MS),
-        emailOtpSentAt: now,
-        emailOtpAttempts: 0,
-        updatedBy: "private-self-registration",
+  const updated =
+    await StudentAdmin.updateOne(
+      {
+        _id: admin._id,
+        registrationStatus:
+          "pending-verification",
+        mainAdminApprovalStatus: "pending",
+        isEmailVerified: false,
+        isActive: false,
+        emailOtpResendCount: {
+          $lt: MAX_OTP_RESENDS,
+        },
+        $or: [
+          { emailOtpSentAt: null },
+          {
+            emailOtpSentAt: {
+              $lte: new Date(
+                now.getTime() -
+                  OTP_RESEND_COOLDOWN_MS,
+              ),
+            },
+          },
+        ],
       },
-      $inc: { emailOtpResendCount: 1 },
-    },
-  ).exec();
-
+      {
+        $set: {
+          emailOtpHash: otpHash,
+          emailOtpExpiresAt: new Date(
+            now.getTime() + OTP_TTL_MS,
+          ),
+          emailOtpSentAt: now,
+          emailOtpAttempts: 0,
+          updatedBy: REGISTRATION_ACTOR,
+        },
+        $inc: {
+          emailOtpResendCount: 1,
+        },
+      },
+      {
+        runValidators: true,
+      },
+    ).exec();
   if (updated.modifiedCount !== 1) {
     throw new StudentOperationsServiceError(
       "OTP_RESEND_CONFLICT",
-      "A verification code was recently sent. Please wait before trying again.",
+      "A verification code was recently requested.",
       409,
     );
   }
-
-  const emailSent = await sendOtp(email, admin.fullName, otp);
-
+  const emailSent = await sendOtp(
+    email,
+    admin.fullName,
+    otp,
+  );
   return {
     success: true,
     message: emailSent
       ? "A new verification code has been sent."
-      : getEmailDeliveryError().message,
+      : getEmailDeliveryMessage(),
     email,
     expiresInMinutes: OTP_TTL_MINUTES,
     emailSent,
   };
 }
+export function normalizeStudentOperationsPlan(
+  value: unknown,
+): StudentOperationsPlanCode | "" {
+  const normalized = clean(value, 40)
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+  switch (normalized) {
+    case "ONE_MONTH":
+    case "1_MONTH":
+    case "1_MONTHS":
+    case "1M":
+      return "ONE_MONTH";
+    case "THREE_MONTHS":
+    case "3_MONTH":
+    case "3_MONTHS":
+    case "3M":
+      return "THREE_MONTHS";
+    case "SIX_MONTHS":
+    case "6_MONTH":
+    case "6_MONTHS":
+    case "6M":
+      return "SIX_MONTHS";
+    default:
+      return "";
+  }
+}
+export function getStudentOperationsPlan(
+  value: unknown,
+): StudentOperationsPlan {
+  const code =
+    normalizeStudentOperationsPlan(value);
+  if (!code) {
+    throw new StudentOperationsServiceError(
+      "INVALID_INTERNSHIP_PLAN",
+      "Select a valid internship plan.",
+    );
+  }
+  return STUDENT_OPERATIONS_PLAN_CONFIG[code];
+}
+export function getStudentOperationsPlans():
+  StudentOperationsPlan[] {
+  return Object.values(
+    STUDENT_OPERATIONS_PLAN_CONFIG,
+  );
+}
+export function getInternshipSelectionDeadline(
+  assessmentPassedAt: Date,
+): Date {
+  if (
+    !isValidDate(assessmentPassedAt) ||
+    assessmentPassedAt.getTime() > Date.now()
+  ) {
+    throw new StudentOperationsServiceError(
+      "INVALID_ASSESSMENT_DATE",
+      "A valid assessment completion date is required.",
+    );
+  }
+  return new Date(
+    assessmentPassedAt.getTime() +
+      STUDENT_OPERATIONS_FLOW_LIMITS
+        .PLAN_SELECTION_HOURS *
+        60 *
+        60 *
+        1000,
+  );
+}
+export function getInternshipCheckoutDeadline(
+  checkoutCreatedAt: Date,
+  selectionDeadline: Date,
+): Date {
+  if (
+    !isValidDate(checkoutCreatedAt) ||
+    !isValidDate(selectionDeadline) ||
+    checkoutCreatedAt.getTime() > Date.now() ||
+    checkoutCreatedAt.getTime() >=
+      selectionDeadline.getTime()
+  ) {
+    throw new StudentOperationsServiceError(
+      "INVALID_CHECKOUT_WINDOW",
+      "The internship selection window is invalid or expired.",
+      409,
+    );
+  }
+  return new Date(
+    Math.min(
+      checkoutCreatedAt.getTime() +
+        STUDENT_OPERATIONS_FLOW_LIMITS
+          .CHECKOUT_MINUTES *
+          60 *
+          1000,
+      selectionDeadline.getTime(),
+    ),
+  );
+}
+export function getInternshipCompletionDate(
+  planCode: unknown,
+  startedAt: Date,
+): Date {
+  const plan =
+    getStudentOperationsPlan(planCode);
+  if (!isValidDate(startedAt)) {
+    throw new StudentOperationsServiceError(
+      "INVALID_INTERNSHIP_START",
+      "A valid internship start date is required.",
+    );
+  }
+  return new Date(
+    startedAt.getTime() +
+      plan.durationDays * DAY_MS,
+  );
+}
+export function getInitialCredentialsExpiry(
+  generatedAt: Date,
+): Date {
+  if (
+    !isValidDate(generatedAt) ||
+    generatedAt.getTime() > Date.now()
+  ) {
+    throw new StudentOperationsServiceError(
+      "INVALID_CREDENTIALS_DATE",
+      "A valid credentials generation date is required.",
+    );
+  }
+  return new Date(
+    generatedAt.getTime() +
+      STUDENT_OPERATIONS_FLOW_LIMITS
+        .INITIAL_CREDENTIALS_DAYS *
+        DAY_MS,
+  );
+}
+export async function requireStudentOperationsPermission(
+  actor: StudentOperationsActor,
+  permission: StudentAdminPermission,
+) {
+  if (
+    !actor ||
+    typeof actor.authenticatedAdminId !==
+      "string" ||
+    !actor.session
+  ) {
+    throw new StudentOperationsServiceError(
+      "AUTHENTICATION_REQUIRED",
+      "An authenticated administrator session is required.",
+      401,
+    );
+  }
+  return requireStudentAdminSessionPermission(
+    actor.authenticatedAdminId,
+    permission,
+    actor.session,
+  );
+}
+export interface StudentOperationsEligibilityRecord {
+  isActive?: boolean;
+  accountLocked?: boolean;
+  applicationStatus?: string;
+  adminApprovedBy?: unknown;
+  adminApprovedAt?: Date | null;
+  adminApprovalStatus?: string;
+  internshipSelectionWindowStartedAt?: Date | null;
+  internshipDurationDays?: number;
+  internshipDurationMonths?: number;
+  paymentReconciliationRequired?: boolean;
+  paymentRefundAmount?: number;
+  dashboardCredentialsGeneratedAt?: Date | null;
+  assessmentStatus?: string;
+  resultStatus?: string;
+  assessmentScore?: number | null;
+  assessmentPassingScore?: number | null;
+  internshipTrack?: string;
+  internshipPlanCode?: string;
+  internshipSelectionAt?: Date | null;
+  internshipSelectionDeadlineAt?: Date | null;
+  paymentStatus?: string;
+  paymentAmount?: number;
+  paymentCurrency?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  paymentVerifiedAt?: Date | null;
+  paymentVerificationSource?: string;
+  studentOpsApprovalStatus?: string;
+  operationsApprovalStatus?: string;
+  internshipStartedAt?: Date | null;
+  internshipEndsAt?: Date | null;
+  dashboardCredentialsGenerated?: boolean;
+  dashboardStudentId?: string;
+  dashboardCredentialsExpiresAt?: Date | null;
+  dashboardAccountLocked?: boolean;
+  dashboardDeactivatedAt?: Date | null;
+}
+export function assertStudentOperationsMainApproval(
+  student: StudentOperationsEligibilityRecord,
+): void {
+  if (student.isActive === false || student.accountLocked === true || student.adminApprovalStatus !== "approved" || student.applicationStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) || !isValidDate(student.adminApprovedAt) || student.adminApprovedAt.getTime() > Date.now()) {
+    throw new StudentOperationsServiceError(
+      "MAIN_ADMIN_APPROVAL_REQUIRED",
+      "Main Admin approval is required.",
+      403,
+    );
+  }
+}
+export function assertStudentOperationsAssessmentPassed(
+  student: StudentOperationsEligibilityRecord,
+): void {
+  assertStudentOperationsMainApproval(student);
+  if (student.resultStatus !== "passed" || student.assessmentStatus !== "passed" || typeof student.assessmentScore !== "number" || student.assessmentScore < ASSESSMENT_CONSTANTS.PASSING_MARKS) {
+    throw new StudentOperationsServiceError(
+      "ASSESSMENT_NOT_PASSED",
+      "The student must pass the assessment.",
+      409,
+    );
+  }
+  if (
+    student.assessmentScore != null &&
+    (
+      !Number.isSafeInteger(student.assessmentScore) ||
+      student.assessmentScore < 0 ||
+      student.assessmentScore > ASSESSMENT_CONSTANTS.TOTAL_MARKS
+    )
+  ) {
+    throw new StudentOperationsServiceError(
+      "INVALID_ASSESSMENT_SCORE",
+      "The assessment score is invalid.",
+      409,
+    );
+  }
+  if (
+    student.assessmentPassingScore != null &&
+    (
+      !Number.isFinite(
+        student.assessmentPassingScore,
+      ) ||
+      student.assessmentPassingScore !== ASSESSMENT_CONSTANTS.PASSING_MARKS ||
+      student.assessmentScore == null ||
+      student.assessmentScore <
+        student.assessmentPassingScore
+    )
+  ) {
+    throw new StudentOperationsServiceError(
+      "ASSESSMENT_SCORE_INSUFFICIENT",
+      "The assessment passing score has not been achieved.",
+      409,
+    );
+  }
+}
+export function assertStudentOperationsPlanSelection(
+  student: StudentOperationsEligibilityRecord,
+  now = new Date(),
+): StudentOperationsPlan {
+  assertStudentOperationsAssessmentPassed(student);
+  if (!isValidDate(now)) {
+    throw new StudentOperationsServiceError(
+      "INVALID_CURRENT_DATE",
+      "The current date is invalid.",
+    );
+  }
+  if (!clean(student.internshipTrack, 150)) {
+    throw new StudentOperationsServiceError(
+      "INTERNSHIP_TRACK_REQUIRED",
+      "An internship track is required.",
+      409,
+    );
+  }
+  const selectedAt =
+    student.internshipSelectionAt;
+  const deadline =
+    student.internshipSelectionDeadlineAt;
+  if (
+    !isValidDate(selectedAt) ||
+    !isValidDate(deadline) ||
+    selectedAt.getTime() >= deadline.getTime() ||
+    selectedAt.getTime() > now.getTime()
+  ) {
+    throw new StudentOperationsServiceError(
+      "INVALID_PLAN_SELECTION",
+      "A valid internship plan selection is required.",
+      409,
+    );
+  }
+  const plan = getStudentOperationsPlan(student.internshipPlanCode);
+  const startedAt = student.internshipSelectionWindowStartedAt;
+  if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || deadline.getTime() - startedAt.getTime() > STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000 || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
+    throw new StudentOperationsServiceError("INVALID_PLAN_SELECTION", "The selected plan or selection window is invalid.", 409);
+  }
+  return plan;
+}
+export function assertStudentOperationsCheckoutAllowed(
+  student: StudentOperationsEligibilityRecord,
+  now = new Date(),
+): StudentOperationsPlan {
+  const plan =
+    assertStudentOperationsPlanSelection(
+      student,
+      now,
+    );
+  if (
+    !isValidDate(
+      student.internshipSelectionDeadlineAt,
+    ) ||
+    student.internshipSelectionDeadlineAt.getTime() <=
+      now.getTime()
+  ) {
+    throw new StudentOperationsServiceError(
+      "PLAN_SELECTION_EXPIRED",
+      "The internship selection window has expired.",
+      410,
+    );
+  }
+  if (
+    student.paymentStatus === "paid" ||
+    student.paymentStatus === "refunded" ||
+    student.paymentReconciliationRequired === true ||
+    (student.paymentRefundAmount ?? 0) !== 0
+  ) {
+    throw new StudentOperationsServiceError(
+      "CHECKOUT_NOT_ALLOWED",
+      "A new checkout is not permitted for this payment state.",
+      409,
+    );
+  }
+  return plan;
+}
+export interface StudentOperationsPaymentEvidence {
+  archivedAt?: Date | null;
+  refundedAt?: Date | null;
+  planDurationDays?: number;
+  adminReviewStatus?: string;
+  adminReviewedBy?: unknown;
+  adminReviewedAt?: Date | null;
+  adminReviewReason?: string;
+  paymentAttempts?: ReadonlyArray<{ status?: string; paymentId?: string; amountInPaise?: number; currency?: string; capturedAt?: Date | null }>;
+  status?: string;
+  studentId?: string;
+  applicationId?: string;
+  planCode?: string;
+  amount?: number;
+  currency?: string;
+  orderId?: string;
+  paymentId?: string;
+  verifiedAt?: Date | null;
+  verificationSource?: string;
+  gatewayOrderStatus?: string;
+  gatewayPaymentStatus?: string;
+  reconciliationRequired?: boolean;
+  totalRefundedAmount?: number;
+  totalRefundedAmountInPaise?: number;
+}
+export interface StudentOperationsPaymentRecord
+  extends StudentOperationsEligibilityRecord {
+  studentId?: string;
+  applicationId?: string;
+}
+export function assertStudentOperationsVerifiedPayment(
+  student: StudentOperationsPaymentRecord,
+  payment: StudentOperationsPaymentEvidence,
+  now = new Date(),
+): StudentOperationsPlan {
+  const plan =
+    assertStudentOperationsPlanSelection(
+      student,
+      now,
+    );
+  if (
+    student.paymentStatus !== "paid" || student.paymentReconciliationRequired === true || (student.paymentRefundAmount ?? 0) !== 0 || payment.archivedAt != null || payment.refundedAt != null || payment.planDurationDays !== plan.durationDays ||
+    payment.status !== "success" ||
+    student.paymentAmount !== plan.amount ||
+    payment.amount !== plan.amount ||
+    student.paymentCurrency !== plan.currency ||
+    payment.currency !== plan.currency ||
+    normalizeStudentOperationsPlan(
+      payment.planCode,
+    ) !== plan.code
+  ) {
+    throw new StudentOperationsServiceError(
+      "PAYMENT_PLAN_MISMATCH",
+      "A successful payment matching the selected plan is required.",
+      409,
+    );
+  }
+  if (
+    !student.studentId ||
+    !student.applicationId ||
+    payment.studentId !== student.studentId ||
+    payment.applicationId !== student.applicationId
+  ) {
+    throw new StudentOperationsServiceError(
+      "PAYMENT_OWNERSHIP_MISMATCH",
+      "Payment does not belong to this student application.",
+      409,
+    );
+  }
+  if (
+    !/^order_[A-Za-z0-9]+$/.test(student.razorpayOrderId ?? "") || !/^pay_[A-Za-z0-9]+$/.test(student.razorpayPaymentId ?? "") ||
+    !student.razorpayPaymentId ||
+    payment.orderId !== student.razorpayOrderId ||
+    payment.paymentId !== student.razorpayPaymentId
+  ) {
+    throw new StudentOperationsServiceError(
+      "PAYMENT_REFERENCE_MISMATCH",
+      "Payment references could not be matched.",
+      409,
+    );
+  }
+  if (
+    !isValidDate(student.paymentVerifiedAt) ||
+    !isValidDate(payment.verifiedAt) ||
+    student.paymentVerifiedAt.getTime() >
+      now.getTime() ||
+    payment.verifiedAt.getTime() >
+      now.getTime()
+  ) {
+    throw new StudentOperationsServiceError(
+      "PAYMENT_NOT_VERIFIED",
+      "Payment verification is incomplete.",
+      409,
+    );
+  }
+  if (
+    payment.verificationSource !==
+      "razorpay_checkout" &&
+    payment.verificationSource !==
+      "razorpay_webhook" && !(payment.verificationSource === "admin_reconciliation" && payment.adminReviewStatus === "approved" && Boolean(payment.adminReviewedBy) && isValidDate(payment.adminReviewedAt) && payment.adminReviewedAt.getTime() <= now.getTime() && Boolean(clean(payment.adminReviewReason, 1000)))
+  ) {
+    throw new StudentOperationsServiceError(
+      "PAYMENT_RECONCILIATION_REQUIRED",
+      "Payment requires authorized reconciliation.",
+      409,
+    );
+  }
+  if (
+    student.paymentVerificationSource !==
+      payment.verificationSource ||
+    payment.gatewayOrderStatus !== "paid" ||
+    payment.gatewayPaymentStatus !== "captured" ||
+    payment.reconciliationRequired === true ||
+    (payment.totalRefundedAmount ?? 0) !== 0 ||
+    (payment.totalRefundedAmountInPaise ?? 0) !== 0
+  ) {
+    throw new StudentOperationsServiceError(
+      "PAYMENT_NOT_ELIGIBLE",
+      "Payment is not eligible for internship approval.",
+      409,
+    );
+  }
+  const captures = payment.paymentAttempts?.filter(attempt => attempt.status === "captured") ?? [];
+  const capture = captures[0];
+  if (captures.length !== 1 || !capture || capture.paymentId !== payment.paymentId || capture.amountInPaise !== plan.amountInPaise || capture.currency !== plan.currency || !isValidDate(capture.capturedAt) || capture.capturedAt.getTime() > now.getTime()) {
+    throw new StudentOperationsServiceError("PAYMENT_CAPTURE_INVALID", "A unique verified capture is required.", 409);
+  }
+  return plan;
+}
+export async function assertStudentOperationsApprovalAllowed(
+  actor: StudentOperationsActor,
+  student: StudentOperationsPaymentRecord,
+  payment: StudentOperationsPaymentEvidence,
+) {
+  const administrator =
+    await requireStudentOperationsPermission(
+      actor,
+      "approveInternships",
+    );
+  const plan =
+    assertStudentOperationsVerifiedPayment(
+      student,
+      payment,
+    );
+  if (
+    student.studentOpsApprovalStatus !== "pending" ||
+    (student.operationsApprovalStatus != null && student.operationsApprovalStatus !== "pending")
+  ) {
+    throw new StudentOperationsServiceError(
+      "OPERATIONS_APPROVAL_CONFLICT",
+      "The internship is not pending Operations approval.",
+      409,
+    );
+  }
+  return {
+    administrator,
+    plan,
+    eligible: true as const,
+  };
+}
+export async function assertStudentOperationsDashboardActivationAllowed(
+  actor: StudentOperationsActor,
+  student: StudentOperationsPaymentRecord,
+  payment: StudentOperationsPaymentEvidence,
+) {
+  const administrator =
+    await requireStudentOperationsPermission(
+      actor,
+      "activateStudentDashboard",
+    );
+  const now = new Date();
+  const plan =
+    assertStudentOperationsVerifiedPayment(
+      student,
+      payment,
+      now,
+    );
+  if (
+    student.studentOpsApprovalStatus !== "approved" ||
+    (student.operationsApprovalStatus != null && student.operationsApprovalStatus !== "approved")
+  ) {
+    throw new StudentOperationsServiceError(
+      "OPERATIONS_APPROVAL_REQUIRED",
+      "Student Operations approval is required.",
+      403,
+    );
+  }
+  if (
+    student.dashboardCredentialsGenerated !== true ||
+    !clean(student.dashboardStudentId, 60)
+  ) {
+    throw new StudentOperationsServiceError(
+      "DASHBOARD_CREDENTIALS_REQUIRED",
+      "Dashboard credentials must be generated first.",
+      409,
+    );
+  }
+  if (
+    !isValidDate(
+      student.dashboardCredentialsExpiresAt,
+    ) ||
+    student.dashboardCredentialsExpiresAt.getTime() <=
+      now.getTime()
+  ) {
+    throw new StudentOperationsServiceError(
+      "DASHBOARD_CREDENTIALS_EXPIRED",
+      "Initial dashboard credentials have expired.",
+      410,
+    );
+  }
+  if (
+    student.dashboardAccountLocked === true ||
+    student.dashboardDeactivatedAt != null
+  ) {
+    throw new StudentOperationsServiceError(
+      "DASHBOARD_ACCOUNT_UNAVAILABLE",
+      "The dashboard account is locked or deactivated.",
+      403,
+    );
+  }
+  if (
+    !isValidDate(student.internshipStartedAt) ||
+    !isValidDate(student.internshipEndsAt) ||
+    student.internshipStartedAt.getTime() >
+      now.getTime() ||
+    student.internshipEndsAt.getTime() <=
+      now.getTime() ||
+    student.internshipEndsAt.getTime() -
+      student.internshipStartedAt.getTime() !==
+      plan.durationDays * DAY_MS
+  ) {
+    throw new StudentOperationsServiceError(
+      "INVALID_INTERNSHIP_PERIOD",
+      "The internship period is invalid or expired.",
+      409,
+    );
+  }
+  return {
+    administrator,
+    plan,
+    eligible: true as const,
+  };
+}
+function requireStudentIdentifier(value: unknown): string {
+  if (typeof value !== "string" || value.length > 100 || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)) {
+    throw new StudentOperationsServiceError("INVALID_STUDENT_ID", "A valid student identifier is required.", 400);
+  }
+  return value;
+}
 
+async function loadOperationsRecord(studentId: string) {
+  const id = requireStudentIdentifier(studentId);
+  const model = await getStudentOperationsModel();
+  const records = await model.find({ $or: [{ mainStudentId: id }, { studentId: id }] }).limit(2).lean().exec();
+  if (records.length !== 1) {
+    throw new StudentOperationsServiceError("STUDENT_RECORD_UNAVAILABLE", "A unique synchronized student record is required.", records.length ? 409 : 404);
+  }
+  const record = records[0];
+  return { ...record, mainStudentId: requireStudentIdentifier(record.mainStudentId) };
+}
 
+async function requireAuthoritativeEnrollment(mainStudentId: string) {
+  if (!/^[a-f0-9]{24}$/i.test(mainStudentId)) {
+    throw new StudentOperationsServiceError("INVALID_STUDENT_REFERENCE", "The synchronized student reference is invalid.", 409);
+  }
+  await connectDB();
+  const student = await StudentModel.findById(mainStudentId).exec();
+  if (!student) throw new StudentOperationsServiceError("STUDENT_NOT_FOUND", "The main student account was not found.", 404);
+  const snapshot = student.toObject() as unknown as StudentOperationsPaymentRecord & { email?: string; updatedAt?: Date; resultDeclaredAt?: Date };
+  assertStudentOperationsAssessmentPassed(snapshot);
+  const Attempt = await getAssessmentAttemptModel();
+  const attempt = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
+  const eligibility = attempt ? getAssessmentPlanEligibility(attempt) : null;
+  const selectedAt = snapshot.internshipSelectionAt;
+  if (!attempt || !eligibility?.selectionDeadline || attempt.totalScore !== snapshot.assessmentScore || !isValidDate(attempt.resultDeclaredAt) || !isValidDate(selectedAt) || selectedAt < attempt.resultDeclaredAt || selectedAt >= eligibility.selectionDeadline || clean(attempt.domain, 150).toLowerCase() !== clean(snapshot.internshipTrack, 150).toLowerCase()) {
+    throw new StudentOperationsServiceError("ASSESSMENT_EVIDENCE_INVALID", "The official assessment and selection require Main Admin review.", 409);
+  }
+  const deadline = snapshot.internshipSelectionDeadlineAt;
+  const startedAt = snapshot.internshipSelectionWindowStartedAt;
+  if (!isValidDate(deadline) || !isValidDate(startedAt) || deadline.getTime() > eligibility.selectionDeadline.getTime() || startedAt.getTime() < attempt.resultDeclaredAt.getTime()) {
+    throw new StudentOperationsServiceError("SELECTION_WINDOW_MISMATCH", "The selection window requires Main Admin review.", 409);
+  }
+  const orderId = snapshot.razorpayOrderId;
+  const paymentId = snapshot.razorpayPaymentId;
+  if (!orderId || !paymentId) throw new StudentOperationsServiceError("PAYMENT_NOT_VERIFIED", "Verified payment is required.", 409);
+  const payments = await Payment.find({ $or: [{ orderId }, { paymentId }, { applicationId: snapshot.applicationId, status: "success" }] }).limit(2).maxTimeMS(8000).exec();
+  const payment = payments[0];
+  if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || clean(payment.internship, 150).toLowerCase() !== clean(snapshot.internshipTrack, 150).toLowerCase()) {
+    throw new StudentOperationsServiceError("PAYMENT_EVIDENCE_INVALID", "Payment requires Main Admin reconciliation.", 409);
+  }
+  assertStudentOperationsVerifiedPayment(snapshot, payment);
+  const capture = (payment.paymentAttempts ?? []).find(item => item.status === "captured");
+  if (!capture || !isValidDate(capture.capturedAt) || capture.capturedAt < selectedAt || (payment.verificationSource !== "admin_reconciliation" && capture.capturedAt >= deadline)) {
+    throw new StudentOperationsServiceError("PAYMENT_WINDOW_MISMATCH", "Payment timing requires Main Admin reconciliation.", 409);
+  }
+  const current = await StudentModel.findById(student._id).select("updatedAt").lean().exec();
+  if (!current || !isValidDate((current as { updatedAt?: Date }).updatedAt) || !isValidDate(snapshot.updatedAt) || (current as { updatedAt: Date }).updatedAt.getTime() !== snapshot.updatedAt.getTime()) {
+    throw new StudentOperationsServiceError("ENROLLMENT_CHANGED", "The enrollment changed. Refresh and retry.", 409);
+  }
+  return { student, snapshot, payment };
+}
+
+export interface StudentOperationsTrainingSession {
+  mainStudentId: string;
+  sessionVersion: number;
+  issuedAt: Date;
+}
+
+export async function requireStudentOperationsTrainingAccess(
+  session: StudentOperationsTrainingSession,
+  module: StudentOperationsTrainingModule,
+) {
+  if (!session || !Number.isSafeInteger(session.sessionVersion) || session.sessionVersion < 0 || !isValidDate(session.issuedAt) || session.issuedAt.getTime() > Date.now()) {
+    throw new StudentOperationsServiceError("AUTHENTICATION_REQUIRED", "A verified student session is required.", 401);
+  }
+  const id = requireStudentIdentifier(session.mainStudentId);
+  const model = await getStudentOperationsModel();
+  const record = await model.findOne({ mainStudentId: id }).lean().exec();
+  const now = new Date();
+  if (!record || !isStudentOperationsSessionValid(record, session.sessionVersion, session.issuedAt, now)) {
+    throw new StudentOperationsServiceError("INVALID_STUDENT_SESSION", "The student session is no longer valid.", 401);
+  }
+  if (!canStudentOperationsAccessTrainingModule(record, module, now)) {
+    throw new StudentOperationsServiceError("TRAINING_ACCESS_DENIED", "This training module is not available for the current enrollment.", 403);
+  }
+  const enrollment = await requireAuthoritativeEnrollment(requireStudentIdentifier(record.mainStudentId));
+  if (enrollment.student.dashboardSessionVersion !== session.sessionVersion || enrollment.snapshot.studentId !== record.studentId || enrollment.snapshot.applicationId !== record.applicationId || enrollment.snapshot.studentOpsApprovalStatus !== "approved" || enrollment.student.dashboardLoginEnabled !== true || enrollment.student.dashboardStatus !== "active" || enrollment.snapshot.dashboardAccountLocked === true || !isValidDate(enrollment.snapshot.internshipEndsAt) || enrollment.snapshot.internshipEndsAt <= now) {
+    throw new StudentOperationsServiceError("TRAINING_ACCESS_DENIED", "The main enrollment is not active.", 403);
+  }
+  return { mainStudentId: record.mainStudentId, studentId: record.studentId, applicationId: record.applicationId, plan: getStudentOperationsPlan(enrollment.snapshot.internshipPlanCode), internshipEndsAt: enrollment.snapshot.internshipEndsAt };
+}
+
+async function resolveOperationsActor(actor: StudentOperationsActor, permission: StudentAdminPermission) {
+  const authorized = await requireStudentOperationsPermission(actor, permission);
+  const model = await getStudentAdminModel();
+  const administrator = await model.findOne({ adminId: authorized.adminId }).select("_id adminId role").lean().exec();
+  if (!administrator) throw new StudentOperationsServiceError("ADMIN_NOT_FOUND", "Administrator not found.", 403);
+  await requireStudentOperationsPermission(actor, permission);
+  return { id: String(administrator._id), role: administrator.role };
+}
+export async function getEligibleStudents(actor: StudentOperationsActor, query: StudentOperationsDashboardQuery = {}) {
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  return listStudentOperationsDashboardRecords({ ...query, paymentStatus: "paid", studentOpsApprovalStatus: "pending" });
+}
+export async function approveStudentInternship(actor: StudentOperationsActor, studentId: string) {
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  await requireStudentOperationsPermission(actor, "generateDashboardCredentials");
+  const administrator = await resolveOperationsActor(actor, "approveInternships");
+  requireStudentIdentifier(studentId);
+  const record = await loadOperationsRecord(studentId);
+  if (!canStudentOperationsApprove(record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
+  const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  await assertStudentOperationsApprovalAllowed(actor, enrollment.snapshot, enrollment.payment);
+  await requireStudentOperationsPermission(actor, "approveInternships");
+  await requireStudentOperationsPermission(actor, "generateDashboardCredentials");
+  await requireStudentOperationsPermission(actor, "activateStudentDashboard");
+  return approveStudentOperations({ studentId: record.mainStudentId, actor: administrator, approved: true });
+}
+export async function rejectStudentInternship(actor: StudentOperationsActor, studentId: string, reason: string) {
+  const validatedReason = clean(reason, 500);
+  if (validatedReason.length < 10 || /[\r\n]/.test(validatedReason)) throw new StudentOperationsServiceError("INVALID_REASON", "A review reason of 10–500 characters is required.");
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  const administrator = await resolveOperationsActor(actor, "rejectInternships");
+  requireStudentIdentifier(studentId);
+  const record = await loadOperationsRecord(studentId);
+  const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (enrollment.snapshot.studentOpsApprovalStatus !== "pending") throw new StudentOperationsServiceError("OPERATIONS_APPROVAL_CONFLICT", "The internship is not pending review.", 409);
+  await requireStudentOperationsPermission(actor, "rejectInternships");
+  return approveStudentOperations({ studentId: record.mainStudentId, actor: administrator, approved: false, reason: validatedReason });
+}
+export async function generateStudentDashboardCredentials(actor: StudentOperationsActor, studentId: string) {
+  const administrator = await resolveOperationsActor(actor, "generateDashboardCredentials");
+  requireStudentIdentifier(studentId);
+  const record = await loadOperationsRecord(studentId);
+  if (!canStudentOperationsGenerateCredentials(record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
+  const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (enrollment.snapshot.studentOpsApprovalStatus !== "approved") throw new StudentOperationsServiceError("OPERATIONS_APPROVAL_REQUIRED", "Student Operations approval is required.", 403);
+  await requireStudentOperationsPermission(actor, "generateDashboardCredentials");
+  return generateDashboardCredentials({ studentId: record.mainStudentId, actor: administrator, sendCredentials: true });
+}
+export async function activateStudentDashboard(actor: StudentOperationsActor, studentId: string) {
+  const administrator = await resolveOperationsActor(actor, "activateStudentDashboard");
+  requireStudentIdentifier(studentId);
+  const record = await loadOperationsRecord(studentId);
+  if (!canStudentOperationsActivateDashboard(record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
+  const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  await assertStudentOperationsDashboardActivationAllowed(actor, enrollment.snapshot, enrollment.payment);
+  await requireStudentOperationsPermission(actor, "activateStudentDashboard");
+  return updateDashboardStatus({ studentId: record.mainStudentId, actor: administrator, status: "active" });
+}
+export async function suspendStudentDashboard(actor: StudentOperationsActor, studentId: string, reason: string) {
+  const validatedReason = clean(reason, 500);
+  if (validatedReason.length < 10) throw new StudentOperationsServiceError("INVALID_REASON", "A suspension reason is required.");
+  const administrator = await resolveOperationsActor(actor, "suspendStudentDashboard");
+  requireStudentIdentifier(studentId);
+  const record = await loadOperationsRecord(studentId);
+  await requireStudentOperationsPermission(actor, "suspendStudentDashboard");
+  return updateDashboardStatus({ studentId: record.mainStudentId, actor: administrator, status: "suspended", reason: validatedReason });
+}
 export const studentOperationsService = {
+  requireStudentOperationsTrainingAccess,
+  getEligibleStudents,
+  approveStudentInternship,
+  rejectStudentInternship,
+  generateStudentDashboardCredentials,
+  activateStudentDashboard,
+  suspendStudentDashboard,
   registerStudentAdmin,
   verifyStudentAdminRegistrationOtp,
   resendStudentAdminRegistrationOtp,
+  normalizeStudentOperationsPlan,
+  getStudentOperationsPlan,
+  getStudentOperationsPlans,
+  getInternshipSelectionDeadline,
+  getInternshipCheckoutDeadline,
+  getInternshipCompletionDate,
+  getInitialCredentialsExpiry,
+  requireStudentOperationsPermission,
+  assertStudentOperationsMainApproval,
+  assertStudentOperationsAssessmentPassed,
+  assertStudentOperationsPlanSelection,
+  assertStudentOperationsCheckoutAllowed,
+  assertStudentOperationsVerifiedPayment,
+  assertStudentOperationsApprovalAllowed,
+  assertStudentOperationsDashboardActivationAllowed,
 };
-
 export default studentOperationsService;

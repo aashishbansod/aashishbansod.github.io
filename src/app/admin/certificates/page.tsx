@@ -3,7 +3,6 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -30,6 +29,13 @@ type Certificate = {
   createdAt: string;
   updatedAt: string;
   revocationReason: string;
+  plan: string;
+  duration: string;
+  requiresReview: boolean;
+  verifiedAt: string;
+  verifiedBy: string;
+  revokedAt: string;
+  revokedBy: string;
 };
 
 type ApiResponse = {
@@ -37,6 +43,9 @@ type ApiResponse = {
   message?: string;
   data?: unknown;
   total?: number;
+  page?: number;
+  pages?: number;
+  limit?: number;
   stats?: {
     total?: number;
     issued?: number;
@@ -230,10 +239,6 @@ function normalizeStatus(value: unknown): CertificateStatus {
   return "unknown";
 }
 
-function stringValue(value: unknown, fallback = "") {
-  return value === null || value === undefined ? fallback : String(value);
-}
-
 function firstString(item: Record<string, unknown>, keys: string[], fallback = "") {
   for (const key of keys) {
     const value = item[key];
@@ -258,15 +263,22 @@ function normalizeCertificate(item: Record<string, unknown>, index: number): Cer
     email: firstString(item, ["email", "studentEmail"], "—"),
     internship: firstString(item, ["internship", "internshipTitle", "internshipTrack", "domain", "title", "course"], "—"),
     course: firstString(item, ["course", "program"], ""),
-    issueDate: firstString(item, ["issueDate", "issuedAt", "createdAt"], ""),
+    issueDate: firstString(item, ["issueDate", "issuedAt"], ""),
     expiryDate: firstString(item, ["expiryDate", "expiresAt"], ""),
     status: normalizeStatus(item.status ?? item.certificateStatus),
     verificationUrl: firstString(item, ["verificationUrl", "verifyUrl", "publicVerificationUrl"], ""),
     pdfUrl: firstString(item, ["pdfUrl", "certificateUrl", "fileUrl", "downloadUrl"], ""),
     issuedBy: firstString(item, ["issuedByName", "issuedBy", "approvedBy", "createdBy"], "—"),
-    source: firstString(item, ["source", "origin", "recordSource"], "Student Operations"),
+    source: firstString(item, ["source", "origin", "recordSource"], "Not reported"),
     createdAt: firstString(item, ["createdAt"], ""),
     updatedAt: firstString(item, ["updatedAt"], ""),
+    plan: firstString(item, ["internshipPlan", "planCode"], "Not reported"),
+    duration: firstString(item, ["internshipDurationDays"]),
+    requiresReview: item.requiresReview !== false || item.planConsistent !== true || item.evidenceConsistent !== true,
+    verifiedAt: firstString(item, ["certificateVerifiedAt"]),
+    verifiedBy: firstString(item, ["certificateVerifiedBy"]),
+    revokedAt: firstString(item, ["certificateRevokedAt"]),
+    revokedBy: firstString(item, ["certificateRevokedBy"]),
     revocationReason: firstString(item, ["revocationReason", "revokeReason", "reason"], ""),
   };
 }
@@ -304,7 +316,7 @@ function calculateStats(certificates: Certificate[]): Stats {
 function safeHttpUrl(value: string): string {
   try {
     const url = new URL(value, window.location.origin);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return "";
+    if (!value.trim() || url.origin !== window.location.origin || url.username || url.password || !["https:", "http:"].includes(url.protocol)) return "";
     return url.href;
   } catch {
     return "";
@@ -384,6 +396,10 @@ export default function AdminCertificatesPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [pages, setPages] = useState(0);
+  const [limit, setLimit] = useState(20);
   const [statusFilter, setStatusFilter] = useState<"all" | CertificateStatus>("all");
   const [selectedCertificate, setSelectedCertificate] = useState<Certificate | null>(null);
   const [copied, setCopied] = useState("");
@@ -399,16 +415,18 @@ export default function AdminCertificatesPage() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 20000);
+    setSelectedCertificate(null);
 
     try {
       if (isRefresh) setRefreshing(true);
-      else setLoading(true);
+      else { setLoading(true); setCertificates([]); setServerTotal(null); setServerStats(null); }
       setError("");
 
-      const response = await fetch("/api/admin/certificates", {
+      const response = await fetch(`/api/admin/certificates?${new URLSearchParams({ page: String(page), limit: String(limit), search: query, status: statusFilter })}`, {
         method: "GET",
         cache: "no-store",
-        credentials: "include",
+        credentials: "same-origin",
         headers: { Accept: "application/json", "Cache-Control": "no-cache" },
         signal: controller.signal,
       });
@@ -420,7 +438,7 @@ export default function AdminCertificatesPage() {
         payload = null;
       }
 
-      if (!response.ok || payload?.success === false) {
+      if (!response.ok || payload?.success !== true || !Array.isArray(payload.data)) {
         throw new Error(payload?.message || `Unable to load certificates (${response.status}).`);
       }
 
@@ -428,6 +446,9 @@ export default function AdminCertificatesPage() {
 
       const normalized = extractRows(payload).map(normalizeCertificate);
       setCertificates(normalized);
+      const count = typeof payload.pages === "number" && Number.isSafeInteger(payload.pages) ? Math.max(0, Math.min(100000, payload.pages)) : 0;
+      setPages(count);
+      if (page > Math.max(1, count)) setPage(Math.max(1, count));
       setServerTotal(typeof payload?.total === "number" && Number.isFinite(payload.total) ? payload.total : null);
 
       if (payload?.stats) {
@@ -445,22 +466,29 @@ export default function AdminCertificatesPage() {
 
       setLastUpdated(new Date());
     } catch (fetchError) {
-      if (fetchError instanceof DOMException && fetchError.name === "AbortError") return;
+
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
-      console.error("[ADMIN CERTIFICATES]", fetchError);
-      setError(fetchError instanceof Error ? fetchError.message : "Unable to load certificate records.");
+      setCertificates([]); setServerStats(null); setServerTotal(null); setPages(0); setSelectedCertificate(null); setLastUpdated(null);
+      setError(controller.signal.aborted ? "Request timed out. Please retry." : fetchError instanceof Error ? fetchError.message : "Unable to load certificate records.");
     } finally {
+      window.clearTimeout(timeout);
       if (mountedRef.current && requestId === requestIdRef.current) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, []);
+  }, [page, limit, query, statusFilter]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { setQuery(search.trim()); setPage(1); }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     mountedRef.current = true;
-    void fetchCertificates();
+    const initialFetch = window.setTimeout(() => { void fetchCertificates(); }, 0);
     return () => {
+      window.clearTimeout(initialFetch);
       mountedRef.current = false;
       abortRef.current?.abort();
     };
@@ -494,26 +522,8 @@ export default function AdminCertificatesPage() {
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  const calculatedStats = useMemo(() => calculateStats(certificates), [certificates]);
-  const stats = serverStats ?? calculatedStats;
-
-  const filteredCertificates = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return certificates.filter((certificate) => {
-      const matchesSearch =
-        !query ||
-        [
-          certificate.studentName,
-          certificate.studentId,
-          certificate.email,
-          certificate.certificateId,
-          certificate.internship,
-          certificate.issuedBy,
-        ].some((value) => value.toLowerCase().includes(query));
-      const matchesStatus = statusFilter === "all" || certificate.status === statusFilter;
-      return matchesSearch && matchesStatus;
-    });
-  }, [certificates, search, statusFilter]);
+  const stats = serverStats ?? calculateStats(certificates);
+  const filteredCertificates = certificates;
 
   const copyValue = useCallback(async (value: string, label: string) => {
     if (!value || value === "—") return;
@@ -539,9 +549,15 @@ export default function AdminCertificatesPage() {
         ["Issue Date", "issueDate"],
         ["Expiry Date", "expiryDate"],
         ["Issued By", "issuedBy"],
-        ["Verification URL", "verificationUrl"],
+        ["Plan", "plan"],
+        ["Duration days", "duration"],
+        ["Requires review", "requiresReview"],
       ];
-      const escapeCell = (value: unknown) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+      const escapeCell = (value: unknown) => {
+        const raw = String(value ?? "");
+        const safe = /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(raw) ? "'" + raw : raw;
+        return `"${safe.replace(/"/g, '""')}"`;
+      };
       const csv = [
         columns.map(([label]) => escapeCell(label)).join(","),
         ...filteredCertificates.map((certificate) =>
@@ -565,12 +581,14 @@ export default function AdminCertificatesPage() {
   const clearFilters = () => {
     setSearch("");
     setStatusFilter("all");
+    setQuery("");
+    setPage(1);
   };
 
   return (
-    <main className="min-h-screen bg-[#f6f8fc] p-4 sm:p-6 lg:p-8">
+    <main className="min-h-screen bg-[#f1f5f9] p-4 sm:p-6 lg:p-8">
       <div className="mx-auto max-w-[1500px] space-y-6">
-        <header className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+        <header className="flex flex-col gap-5 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm lg:flex-row lg:items-end lg:justify-between">
           <div>
             <div className="flex items-center gap-2">
               <span className="h-1.5 w-1.5 rounded-full bg-blue-600" />
@@ -602,11 +620,11 @@ export default function AdminCertificatesPage() {
             <button
               type="button"
               onClick={exportCsv}
-              disabled={!filteredCertificates.length || exporting}
+              disabled={!filteredCertificates.length || exporting || loading || refreshing || !!error}
               className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Icon name="download" className="h-4 w-4" />
-              {exporting ? "Preparing..." : "Export CSV"}
+              {exporting ? "Preparing..." : "Export current page"}
             </button>
           </div>
         </header>
@@ -627,11 +645,11 @@ export default function AdminCertificatesPage() {
         )}
 
         <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-          <StatCard label="Total Certificates" value={loading ? "—" : stats.total} description="All synchronized records" icon="certificate" tone="blue" />
-          <StatCard label="Issued" value={loading ? "—" : stats.issued} description="Valid issued certificates" icon="shield" tone="emerald" />
-          <StatCard label="Pending" value={loading ? "—" : stats.pending} description="Awaiting issuance" icon="clock" tone="amber" />
-          <StatCard label="Revoked" value={loading ? "—" : stats.revoked} description="Invalidated certificates" icon="shield" tone="rose" />
-          <StatCard label="Expired" value={loading ? "—" : stats.expired} description="Past validity date" icon="certificate" tone="slate" />
+          <StatCard label="Total Certificates" value={loading || error ? "—" : stats.total} description="All synchronized records" icon="certificate" tone="blue" />
+          <StatCard label="Issued" value={loading || error ? "—" : stats.issued} description="Generated or verified records" icon="shield" tone="emerald" />
+          <StatCard label="Pending" value={loading || error ? "—" : stats.pending} description="Eligible for issuance" icon="clock" tone="amber" />
+          <StatCard label="Revoked" value={loading || error ? "—" : stats.revoked} description="Invalidated certificates" icon="shield" tone="rose" />
+          <StatCard label="Expired" value={loading || error ? "—" : stats.expired} description="Past validity date" icon="certificate" tone="slate" />
         </section>
 
         <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -651,6 +669,7 @@ export default function AdminCertificatesPage() {
                     onChange={(event: ChangeEvent<HTMLInputElement>) => setSearch(event.target.value)}
                     placeholder="Search name, ID, email..."
                     autoComplete="off"
+                    maxLength={120}
                     className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-10 pr-4 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-4 focus:ring-blue-50 sm:w-80"
                   />
                 </label>
@@ -659,21 +678,20 @@ export default function AdminCertificatesPage() {
                   <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"><Icon name="filter" className="h-4 w-4" /></span>
                   <select
                     value={statusFilter}
-                    onChange={(event) => setStatusFilter(event.target.value as "all" | CertificateStatus)}
+                    onChange={(event) => { setStatusFilter(event.target.value as "all" | CertificateStatus); setPage(1); }}
                     className="h-11 w-full appearance-none rounded-xl border border-slate-200 bg-white pl-10 pr-9 text-sm font-medium text-slate-700 outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-50 sm:w-52"
                   >
                     <option value="all">All statuses</option>
                     <option value="issued">Issued</option>
                     <option value="pending">Pending</option>
                     <option value="revoked">Revoked</option>
-                    <option value="expired">Expired</option>
-                    <option value="unknown">Unknown</option>
+
                   </select>
                 </label>
               </div>
             </div>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
-              <span>Showing <strong className="text-slate-800">{filteredCertificates.length}</strong> of <strong className="text-slate-800">{serverTotal ?? certificates.length}</strong> loaded records</span>
+              <span>Showing <strong className="text-slate-800">{filteredCertificates.length}</strong> of <strong className="text-slate-800">{serverTotal ?? certificates.length}</strong> matching records</span>
               {(search || statusFilter !== "all") && <button type="button" onClick={clearFilters} className="font-semibold text-blue-600 hover:text-blue-700">Clear filters</button>}
             </div>
           </div>
@@ -682,16 +700,18 @@ export default function AdminCertificatesPage() {
             <div className="space-y-3 p-6">
               {Array.from({ length: 6 }).map((_, index) => <div key={index} className="h-16 animate-pulse rounded-xl bg-slate-100" />)}
             </div>
+          ) : error ? (
+            <div className="p-10 text-center text-sm text-slate-600">Certificate data unavailable. Retry the request.</div>
           ) : filteredCertificates.length === 0 ? (
             <div className="flex min-h-[340px] flex-col items-center justify-center px-6 text-center">
               <div className="rounded-2xl bg-slate-100 p-4 text-slate-400"><Icon name="certificate" className="h-7 w-7" /></div>
-              <h3 className="mt-5 text-base font-bold text-slate-900">{certificates.length === 0 ? "No certificate records found" : "No matching certificates"}</h3>
+              <h3 className="mt-5 text-base font-bold text-slate-900">{query || statusFilter !== "all" ? "No matching certificates" : "No certificate records found"}</h3>
               <p className="mt-2 max-w-lg text-sm leading-6 text-slate-500">
                 {certificates.length === 0
                   ? "When Student Operations Admin issues a certificate and the record is synchronized, it will appear here automatically."
                   : "Try a different search term or status filter."}
               </p>
-              {certificates.length > 0 && <button type="button" onClick={clearFilters} className="mt-5 rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">Clear filters</button>}
+              {(query || statusFilter !== "all") && <button type="button" onClick={clearFilters} className="mt-5 rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">Clear filters</button>}
             </div>
           ) : (
             <>
@@ -725,7 +745,7 @@ export default function AdminCertificatesPage() {
                         <td className="px-5 py-4"><p className="text-sm font-semibold text-slate-800">{certificate.internship}</p>{certificate.course && <p className="mt-1 text-xs text-slate-500">{certificate.course}</p>}</td>
                         <td className="px-5 py-4"><p className="flex items-center gap-1.5 text-sm font-medium text-slate-700"><Icon name="calendar" className="h-4 w-4 text-slate-400" />{formatDate(certificate.issueDate)}</p></td>
                         <td className="px-5 py-4 text-sm text-slate-600">{certificate.issuedBy}</td>
-                        <td className="px-5 py-4"><StatusBadge status={certificate.status} /></td>
+                        <td className="px-5 py-4"><div className="space-y-1"><StatusBadge status={certificate.status} />{certificate.requiresReview && <p className="text-xs font-semibold text-amber-700">Review required</p>}</div></td>
                         <td className="px-5 py-4"><button type="button" onClick={() => setSelectedCertificate(certificate)} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"><Icon name="eye" className="h-4 w-4" />View</button></td>
                       </tr>
                     ))}
@@ -741,7 +761,7 @@ export default function AdminCertificatesPage() {
                         <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-cyan-500 text-xs font-bold text-white">{getInitials(certificate.studentName)}</div>
                         <div className="min-w-0"><p className="truncate text-sm font-bold text-slate-900">{certificate.studentName}</p><p className="mt-0.5 truncate text-xs text-slate-500">{certificate.email}</p></div>
                       </div>
-                      <StatusBadge status={certificate.status} />
+                      <div className="space-y-1"><StatusBadge status={certificate.status} />{certificate.requiresReview && <p className="text-xs font-semibold text-amber-700">Review required</p>}</div>
                     </div>
                     <div className="mt-5 grid gap-4 sm:grid-cols-2">
                       <Info label="Certificate ID" value={certificate.certificateId} mono />
@@ -755,7 +775,14 @@ export default function AdminCertificatesPage() {
               </div>
             </>
           )}
-          {!loading && filteredCertificates.length > 0 && <div className="border-t border-slate-200 px-5 py-4 text-xs text-slate-500">Displaying {filteredCertificates.length} certificate record{filteredCertificates.length === 1 ? "" : "s"} from the current API response.</div>}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 p-5 text-sm text-slate-600">
+            <span>Page {page} of {Math.max(1, pages)}</span>
+            <div className="flex items-center gap-2">
+              <select aria-label="Records per page" value={limit} onChange={event => { setLimit(Number(event.target.value)); setPage(1); }} className="rounded-lg border p-2">{[10,20,50,100].map(size => <option key={size} value={size}>{size} per page</option>)}</select>
+              <button type="button" disabled={loading || refreshing || page <= 1} onClick={() => setPage(p => Math.max(1,p-1))} className="rounded-lg border px-3 py-2 disabled:opacity-40">Previous</button>
+              <button type="button" disabled={loading || refreshing || page >= pages} onClick={() => setPage(p => p+1)} className="rounded-lg border px-3 py-2 disabled:opacity-40">Next</button>
+            </div>
+          </div>
         </section>
 
         <section className="rounded-2xl border border-blue-100 bg-blue-50/70 p-5">
@@ -764,7 +791,7 @@ export default function AdminCertificatesPage() {
             <div>
               <h3 className="text-sm font-bold text-slate-900">Central certificate oversight</h3>
               <p className="mt-1 max-w-4xl text-xs leading-5 text-slate-600">
-                Certificate issuance remains controlled by Student Operations Admin. Main Admin can inspect synchronized records, download available certificate files and verify public certificate links. Issuance or revocation actions are intentionally not exposed in this dashboard.
+                Certificate issuance remains controlled by Student Operations Admin. Main Admin can inspect synchronized records and server-reported verification evidence. File and verification links are unavailable unless returned by the API. Issuance or revocation actions are intentionally not exposed in this dashboard.
               </p>
             </div>
           </div>
@@ -802,7 +829,12 @@ export default function AdminCertificatesPage() {
                 <Info label="Student Name" value={selectedCertificate.studentName} />
                 <Info label="Email" value={selectedCertificate.email} />
                 <Info label="Internship" value={selectedCertificate.internship} />
-                <Info label="Course" value={selectedCertificate.course || "—"} />
+                <Info label="Internship plan" value={selectedCertificate.plan} />
+                <Info label="Duration" value={selectedCertificate.duration ? `${selectedCertificate.duration} days` : "Not reported"} />
+                <Info label="Verified at" value={formatDateTime(selectedCertificate.verifiedAt)} />
+                <Info label="Verified by" value={selectedCertificate.verifiedBy} />
+                <Info label="Revoked at" value={formatDateTime(selectedCertificate.revokedAt)} />
+                <Info label="Revoked by" value={selectedCertificate.revokedBy} />
                 <Info label="Issue Date" value={formatDate(selectedCertificate.issueDate)} />
                 <Info label="Expiry Date" value={formatDate(selectedCertificate.expiryDate)} />
                 <Info label="Issued By" value={selectedCertificate.issuedBy} />
@@ -811,6 +843,7 @@ export default function AdminCertificatesPage() {
                 <Info label="Last Updated" value={formatDateTime(selectedCertificate.updatedAt)} />
               </div>
 
+              {selectedCertificate.requiresReview && <div role="alert" className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">Server evidence or internship plan requires review. This record is not confirmation of certificate validity.</div>}
               {selectedCertificate.revocationReason && (
                 <div className="mt-5 rounded-2xl border border-rose-200 bg-rose-50 p-4">
                   <p className="text-[10px] font-bold uppercase tracking-wider text-rose-700">Revocation reason</p>
@@ -820,7 +853,7 @@ export default function AdminCertificatesPage() {
 
               <div className="mt-5 flex flex-wrap gap-2">
                 <button type="button" onClick={() => void copyValue(selectedCertificate.certificateId, "certificate-id")} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"><Icon name="copy" className="h-3.5 w-3.5" />{copied === "certificate-id" ? "Copied ID" : "Copy Certificate ID"}</button>
-                {selectedCertificate.pdfUrl && safeHttpUrl(selectedCertificate.pdfUrl) && (
+                {!selectedCertificate.requiresReview && selectedCertificate.status === "issued" && selectedCertificate.pdfUrl && safeHttpUrl(selectedCertificate.pdfUrl) && (
                   <a href={safeHttpUrl(selectedCertificate.pdfUrl)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700"><Icon name="download" className="h-3.5 w-3.5" />Open Certificate PDF</a>
                 )}
                 {selectedCertificate.verificationUrl && safeHttpUrl(selectedCertificate.verificationUrl) && (

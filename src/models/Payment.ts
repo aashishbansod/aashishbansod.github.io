@@ -1,4 +1,10 @@
-import mongoose, { Schema, type Model } from "mongoose";
+import mongoose, {
+  Schema,
+  type Model,
+  type HydratedDocument,
+} from "mongoose";
+
+import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "./Application";
 
 export type PaymentStatus =
   | "success"
@@ -57,6 +63,19 @@ export type PaymentAdminAction =
   | "manual_review"
   | "payment_note_updated";
 
+export type PaymentAdminReviewStatus =
+  | "not_required"
+  | "pending"
+  | "approved"
+  | "rejected";
+
+export type PaymentReconciliationStatus =
+  | "not_required"
+  | "pending"
+  | "processing"
+  | "completed"
+  | "failed";
+
 export interface PaymentPlan {
   code: InternshipPlanCode;
   name: string;
@@ -73,54 +92,147 @@ export const PAYMENT_PLAN_CONFIG: Record<
     code: "ONE_MONTH",
     name: "1 Month",
     durationDays: 30,
-    amount: 499,
-    amountInPaise: 49900,
+    amount: INTERNSHIP_PLAN_PRICES.ONE_MONTH,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.ONE_MONTH,
   },
   THREE_MONTHS: {
     code: "THREE_MONTHS",
     name: "3 Months",
     durationDays: 90,
-    amount: 999,
-    amountInPaise: 99900,
+    amount: INTERNSHIP_PLAN_PRICES.THREE_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.THREE_MONTHS,
   },
   SIX_MONTHS: {
     code: "SIX_MONTHS",
     name: "6 Months",
     durationDays: 180,
-    amount: 1699,
-    amountInPaise: 169900,
+    amount: INTERNSHIP_PLAN_PRICES.SIX_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.SIX_MONTHS,
   },
 };
+
+Object.freeze(PAYMENT_PLAN_CONFIG.ONE_MONTH);
+Object.freeze(PAYMENT_PLAN_CONFIG.THREE_MONTHS);
+Object.freeze(PAYMENT_PLAN_CONFIG.SIX_MONTHS);
+Object.freeze(PAYMENT_PLAN_CONFIG);
+
+export const PAYMENT_FLOW_LIMITS = Object.freeze({
+  CHECKOUT_DURATION_MINUTES: 10,
+  CHECKOUT_DURATION_MS: 600000,
+  SELECTION_WINDOW_HOURS: 72,
+  SELECTION_WINDOW_MS: 259200000,
+  MAX_PAYMENT_ATTEMPTS: 100,
+  MAX_AUDIT_ENTRIES: 100,
+  MAX_RECEIPT_ATTEMPTS: 1000,
+  MAX_AMOUNT: 10000000,
+  MAX_AUDIT_VALUE_SIZE: 10000,
+});
+
+const PAYMENT_STATUSES: PaymentStatus[] = [
+  "success",
+  "pending",
+  "failed",
+  "refunded",
+  "expired",
+];
+
+const RECEIPT_EMAIL_STATUSES: ReceiptEmailStatus[] = [
+  "pending",
+  "sent",
+  "failed",
+  "not_required",
+];
+
+const ATTEMPT_STATUSES: PaymentAttemptStatus[] = [
+  "created",
+  "authorized",
+  "captured",
+  "failed",
+  "refunded",
+  "pending",
+  "unknown",
+];
+
+const VERIFICATION_SOURCES: PaymentVerificationSource[] = [
+  "razorpay_checkout",
+  "razorpay_webhook",
+  "admin_reconciliation",
+  "legacy",
+];
+
+const ADMIN_REVIEW_STATUSES: PaymentAdminReviewStatus[] = [
+  "not_required",
+  "pending",
+  "approved",
+  "rejected",
+];
+
+const RECONCILIATION_STATUSES: PaymentReconciliationStatus[] = [
+  "not_required",
+  "pending",
+  "processing",
+  "completed",
+  "failed",
+];
+
+const PLAN_CODES: InternshipPlanCode[] = [
+  "ONE_MONTH",
+  "THREE_MONTHS",
+  "SIX_MONTHS",
+];
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const RAZORPAY_ORDER_PATTERN = /^order_[A-Za-z0-9]{1,80}$/;
+const RAZORPAY_PAYMENT_PATTERN = /^pay_[A-Za-z0-9]{1,80}$/;
+const RAZORPAY_REFUND_PATTERN = /^rfnd_[A-Za-z0-9]{1,80}$/;
 
 export function normalizePaymentPlanCode(
   value: unknown,
 ): InternshipPlanCode | null {
-  if (typeof value !== "string") return null;
+  if (typeof value !== "string") {
+    return null;
+  }
 
   const normalized = value
     .trim()
     .toUpperCase()
     .replace(/[\s-]+/g, "_");
 
-  if (
-    ["ONE_MONTH", "1_MONTH", "1M"].includes(normalized)
-  ) {
-    return "ONE_MONTH";
-  }
+  switch (normalized) {
+    case "ONE_MONTH":
+    case "ONE_MONTHS":
+    case "1_MONTH":
+    case "1_MONTHS":
+    case "1M":
+      return "ONE_MONTH";
 
-  if (
-    ["THREE_MONTHS", "3_MONTHS", "3M"].includes(normalized)
-  ) {
-    return "THREE_MONTHS";
-  }
+    case "THREE_MONTHS":
+    case "THREE_MONTH":
+    case "3_MONTHS":
+    case "3_MONTH":
+    case "3M":
+      return "THREE_MONTHS";
 
-  if (
-    ["SIX_MONTHS", "6_MONTHS", "6M"].includes(normalized)
-  ) {
-    return "SIX_MONTHS";
-  }
+    case "SIX_MONTHS":
+    case "SIX_MONTH":
+    case "6_MONTHS":
+    case "6_MONTH":
+    case "6M":
+      return "SIX_MONTHS";
 
-  return null;
+    default:
+      return null;
+  }
+}
+
+export function getPaymentPlanConfig(
+  value: unknown,
+): PaymentPlan | null {
+  const code = normalizePaymentPlanCode(value);
+
+  return code
+    ? { ...PAYMENT_PLAN_CONFIG[code] }
+    : null;
 }
 
 export interface IPaymentAuditEntry {
@@ -205,10 +317,21 @@ export interface IPayment {
   lastEditedAt: Date | null;
   lastEditedBy: string;
 
-  adminReviewStatus?: "not_required" | "pending" | "approved" | "rejected";
+  adminReviewStatus?: PaymentAdminReviewStatus;
   adminReviewedAt?: Date | null;
   adminReviewedBy?: string;
   adminReviewReason?: string;
+
+  reconciliationStatus?: PaymentReconciliationStatus;
+  reconciliationRequired?: boolean;
+  reconciliationReason?: string;
+  reconciliationAttempts?: number;
+  reconciliationLastAttemptAt?: Date | null;
+  reconciledAt?: Date | null;
+  reconciledBy?: string;
+
+  gatewayOrderCreatedAt?: Date | null;
+  gatewayPaymentCapturedAt?: Date | null;
 
   auditHistory: IPaymentAuditEntry[];
 
@@ -216,251 +339,17 @@ export interface IPayment {
   updatedAt: Date;
 }
 
-const MAX_TEXT_LENGTH = 200;
-const MAX_EMAIL_LENGTH = 254;
-const MAX_AMOUNT = 10_000_000;
-const MAX_NOTES_LENGTH = 2000;
-const MAX_EMAIL_ERROR_LENGTH = 500;
-const MAX_RECEIPT_ATTEMPTS = 1000;
-const MAX_AUDIT_ENTRIES = 100;
-const MAX_PAYMENT_ATTEMPTS = 100;
-const MAX_AUDIT_VALUE_SIZE = 10000;
-
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const RAZORPAY_ORDER_PATTERN = /^order_[A-Za-z0-9]+$/;
-const RAZORPAY_PAYMENT_PATTERN = /^pay_[A-Za-z0-9]+$/;
-
-const PAYMENT_STATUSES: PaymentStatus[] = [
-  "success",
-  "pending",
-  "failed",
-  "refunded",
-  "expired",
-];
-
-const ATTEMPT_STATUSES: PaymentAttemptStatus[] = [
-  "created",
-  "authorized",
-  "captured",
-  "failed",
-  "refunded",
-  "pending",
-  "unknown",
-];
-
-const VERIFICATION_SOURCES: PaymentVerificationSource[] = [
-  "razorpay_checkout",
-  "razorpay_webhook",
-  "admin_reconciliation",
-  "legacy",
-];
-
-const PLAN_CONFIG: Record<
-  InternshipPlanCode,
-  {
-    name: string;
-    days: number;
-    amount: number;
-    paise: number;
-  }
-> = {
-  ONE_MONTH: {
-    name: PAYMENT_PLAN_CONFIG.ONE_MONTH.name,
-    days: PAYMENT_PLAN_CONFIG.ONE_MONTH.durationDays,
-    amount: PAYMENT_PLAN_CONFIG.ONE_MONTH.amount,
-    paise: PAYMENT_PLAN_CONFIG.ONE_MONTH.amountInPaise,
-  },
-  THREE_MONTHS: {
-    name: PAYMENT_PLAN_CONFIG.THREE_MONTHS.name,
-    days: PAYMENT_PLAN_CONFIG.THREE_MONTHS.durationDays,
-    amount: PAYMENT_PLAN_CONFIG.THREE_MONTHS.amount,
-    paise: PAYMENT_PLAN_CONFIG.THREE_MONTHS.amountInPaise,
-  },
-  SIX_MONTHS: {
-    name: PAYMENT_PLAN_CONFIG.SIX_MONTHS.name,
-    days: PAYMENT_PLAN_CONFIG.SIX_MONTHS.durationDays,
-    amount: PAYMENT_PLAN_CONFIG.SIX_MONTHS.amount,
-    paise: PAYMENT_PLAN_CONFIG.SIX_MONTHS.amountInPaise,
-  },
-};
-
-const auditEntrySchema = new Schema<IPaymentAuditEntry>(
-  {
-    action: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 80,
-    },
-    performedBy: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 120,
-    },
-    performedByRole: {
-      type: String,
-      default: "",
-      trim: true,
-      maxlength: 80,
-    },
-    reason: {
-      type: String,
-      default: "",
-      trim: true,
-      maxlength: 500,
-    },
-    previousValue: {
-      type: Schema.Types.Mixed,
-      default: {},
-      validate: {
-        validator: (value: unknown) =>
-          isSafeAuditValue(value),
-        message: "Invalid previous audit value.",
-      },
-    },
-    newValue: {
-      type: Schema.Types.Mixed,
-      default: {},
-      validate: {
-        validator: (value: unknown) =>
-          isSafeAuditValue(value),
-        message: "Invalid new audit value.",
-      },
-    },
-    createdAt: {
-      type: Date,
-      default: Date.now,
-      required: true,
-    },
-  },
-  {
-    _id: false,
-    versionKey: false,
-    strict: true,
-  },
-);
-
-const paymentAttemptSchema = new Schema<IPaymentAttempt>(
-  {
-    paymentId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 100,
-      validate: {
-        validator: (value: string) =>
-          value === "" || RAZORPAY_PAYMENT_PATTERN.test(value),
-        message: "Invalid Razorpay payment ID.",
-      },
-    },
-    status: {
-      type: String,
-      enum: ATTEMPT_STATUSES,
-      default: "created",
-      required: true,
-    },
-    amount: {
-      type: Number,
-      required: true,
-      min: 0,
-      max: MAX_AMOUNT,
-    },
-    amountInPaise: {
-      type: Number,
-      required: true,
-      min: 0,
-      max: MAX_AMOUNT * 100,
-      validate: {
-        validator: (value: number) =>
-          Number.isSafeInteger(value) && value >= 0,
-        message: "Invalid payment attempt amount in paise.",
-      },
-    },
-    currency: {
-      type: String,
-      trim: true,
-      uppercase: true,
-      default: "INR",
-      enum: ["INR"],
-      required: true,
-    },
-    method: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 80,
-    },
-    errorCode: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 120,
-    },
-    errorDescription: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 500,
-    },
-    errorSource: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 100,
-    },
-    createdAt: {
-      type: Date,
-      default: Date.now,
-      required: true,
-    },
-    authorizedAt: {
-      type: Date,
-      default: null,
-    },
-    capturedAt: {
-      type: Date,
-      default: null,
-    },
-    failedAt: {
-      type: Date,
-      default: null,
-    },
-    refundedAt: {
-      type: Date,
-      default: null,
-    },
-    updatedAt: {
-      type: Date,
-      default: Date.now,
-    },
-  },
-  {
-    _id: true,
-    versionKey: false,
-    strict: true,
-  },
-);
-
-function isSafeAuditValue(value: unknown): boolean {
-  if (value === null || value === undefined) return true;
-
-  try {
-    const serialized = JSON.stringify(value);
-
-    if (typeof serialized !== "string") return false;
-
-    return (
-      Buffer.byteLength(serialized, "utf8") <=
-      MAX_AUDIT_VALUE_SIZE
-    );
-  } catch {
-    return false;
-  }
-}
+export type PaymentDocument = HydratedDocument<IPayment>;
 
 function isValidAmount(value: number): boolean {
-  if (!Number.isFinite(value) || value <= 0) return false;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value <= 0 ||
+    value > PAYMENT_FLOW_LIMITS.MAX_AMOUNT
+  ) {
+    return false;
+  }
 
   const paise = Math.round(value * 100);
 
@@ -470,107 +359,466 @@ function isValidAmount(value: number): boolean {
   );
 }
 
-function getCapturedAttemptCount(
-  attempts: IPaymentAttempt[],
-): number {
-  return attempts.filter(
-    (attempt) => attempt.status === "captured",
-  ).length;
+function isValidNonNegativeAmount(
+  value: number,
+): boolean {
+  return value === 0 || isValidAmount(value);
 }
 
-function getSuccessfulPlan(
-  planCode: InternshipPlanCode,
-): PaymentPlan {
-  return PAYMENT_PLAN_CONFIG[planCode];
+function isValidPaise(value: number): boolean {
+  return (
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= PAYMENT_FLOW_LIMITS.MAX_AMOUNT * 100
+  );
 }
 
-const paymentSchema = new Schema<IPayment>(
+function isValidDate(value: unknown): value is Date {
+  return (
+    value instanceof Date &&
+    Number.isFinite(value.getTime())
+  );
+}
+
+function isValidOptionalDate(value: unknown): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    isValidDate(value)
+  );
+}
+
+function isValidInteger(value: number): boolean {
+  return Number.isSafeInteger(value);
+}
+
+function isSafeAuditValue(value: unknown): boolean {
+  if (
+    value === null ||
+    value === undefined
+  ) {
+    return true;
+  }
+
+  if (
+    typeof value !== "object" ||
+    Array.isArray(value)
+  ) {
+    return false;
+  }
+
+  try {
+    const serialized = JSON.stringify(value);
+
+    if (
+      typeof serialized !== "string" ||
+      Buffer.byteLength(serialized, "utf8") >
+        PAYMENT_FLOW_LIMITS.MAX_AUDIT_VALUE_SIZE
+    ) {
+      return false;
+    }
+
+    const parsed: unknown = JSON.parse(serialized);
+
+    const inspect = (
+      item: unknown,
+      depth: number,
+    ): boolean => {
+      if (depth > 12) {
+        return false;
+      }
+
+      if (
+        item === null ||
+        typeof item !== "object"
+      ) {
+        return true;
+      }
+
+      if (Array.isArray(item)) {
+        return item.every((entry) =>
+          inspect(entry, depth + 1),
+        );
+      }
+
+      return Object.entries(
+        item as Record<string, unknown>,
+      ).every(([key, entry]) => {
+        const normalized = key
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, "");
+
+        if (
+          key.startsWith("$") ||
+          key.includes(".") ||
+          [
+            "__proto__",
+            "constructor",
+            "prototype",
+          ].includes(key) ||
+          [
+            "password",
+            "passwordhash",
+            "secret",
+            "keysecret",
+            "razorpaykeysecret",
+            "razorpaysignature",
+            "authorization",
+            "accesstoken",
+            "refreshtoken",
+            "cvv",
+            "cardnumber",
+            "otp",
+          ].includes(normalized)
+        ) {
+          return false;
+        }
+
+        return inspect(entry, depth + 1);
+      });
+    };
+
+    return inspect(parsed, 0);
+  } catch {
+    return false;
+  }
+}
+
+function optionalText(
+  maxlength = 200,
+) {
+  return {
+    type: String,
+    trim: true,
+    default: "",
+    maxlength,
+  };
+}
+
+function requiredText(
+  maxlength = 200,
+) {
+  return {
+    type: String,
+    trim: true,
+    required: true,
+    maxlength,
+  };
+}
+
+function nullableDate() {
+  return {
+    type: Date,
+    default: null,
+    validate: {
+      validator: isValidOptionalDate,
+      message: "Invalid date value.",
+    },
+  };
+}
+
+function requiredDate() {
+  return {
+    type: Date,
+    required: true,
+    default: Date.now,
+    validate: {
+      validator: isValidDate,
+      message: "Invalid date value.",
+    },
+  };
+}
+
+function nonNegativeInteger(
+  maximum: number,
+  defaultValue = 0,
+) {
+  return {
+    type: Number,
+    default: defaultValue,
+    min: 0,
+    max: maximum,
+    validate: {
+      validator: isValidInteger,
+      message: "Value must be a valid integer.",
+    },
+  };
+}
+
+const auditEntrySchema = new Schema<IPaymentAuditEntry>(
   {
-    studentName: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: MAX_TEXT_LENGTH,
+    action: requiredText(80),
+
+    performedBy: requiredText(120),
+
+    performedByRole: optionalText(80),
+
+    reason: optionalText(500),
+
+    previousValue: {
+      type: Schema.Types.Mixed,
+      default: () => ({}),
+      validate: {
+        validator: isSafeAuditValue,
+        message: "Invalid previous audit value.",
+      },
     },
 
-    studentId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: MAX_TEXT_LENGTH,
-      required: true,
+    newValue: {
+      type: Schema.Types.Mixed,
+      default: () => ({}),
+      validate: {
+        validator: isSafeAuditValue,
+        message: "Invalid new audit value.",
+      },
     },
 
-    applicationId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: MAX_TEXT_LENGTH,
-      index: true,
-    },
+    createdAt: requiredDate(),
+  },
+  {
+    _id: false,
+    versionKey: false,
+    strict: true,
+    minimize: false,
+  },
+);
 
-    email: {
-      type: String,
-      trim: true,
-      lowercase: true,
-      default: "",
-      maxlength: MAX_EMAIL_LENGTH,
+const paymentAttemptSchema = new Schema<IPaymentAttempt>(
+  {
+    paymentId: {
+      ...optionalText(100),
       validate: {
         validator: (value: string) =>
-          value === "" || EMAIL_PATTERN.test(value),
-        message: "Payment email address is invalid.",
+          value === "" ||
+          RAZORPAY_PAYMENT_PATTERN.test(value),
+        message: "Invalid Razorpay payment ID.",
       },
     },
 
-    internship: {
+    status: {
       type: String,
-      trim: true,
-      default: "",
-      maxlength: MAX_TEXT_LENGTH,
-    },
-
-    internshipId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 100,
-      index: true,
-    },
-
-    planCode: {
-      type: String,
-      enum: ["", "ONE_MONTH", "THREE_MONTHS", "SIX_MONTHS"],
-      default: "",
-      index: true,
-    },
-
-    planName: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 80,
-    },
-
-    planDurationDays: {
-      type: Number,
-      default: 0,
-      min: 0,
-      max: 3650,
-      validate: {
-        validator: (value: number) =>
-          Number.isInteger(value),
-        message: "Plan duration must be a whole number of days.",
-      },
+      enum: ATTEMPT_STATUSES,
+      default: "created",
+      required: true,
     },
 
     amount: {
       type: Number,
       required: true,
+      min: 0,
+      max: PAYMENT_FLOW_LIMITS.MAX_AMOUNT,
+      validate: {
+        validator: isValidNonNegativeAmount,
+        message: "Invalid payment attempt amount.",
+      },
+    },
+
+    amountInPaise: {
+      type: Number,
+      required: true,
+      min: 0,
+      max: PAYMENT_FLOW_LIMITS.MAX_AMOUNT * 100,
+      validate: {
+        validator: isValidPaise,
+        message: "Invalid payment attempt amount in paise.",
+      },
+    },
+
+    currency: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      default: "INR",
+      enum: ["INR"],
+      required: true,
+    },
+
+    method: optionalText(80),
+
+    errorCode: optionalText(120),
+
+    errorDescription: optionalText(500),
+
+    errorSource: optionalText(100),
+
+    createdAt: requiredDate(),
+
+    authorizedAt: nullableDate(),
+
+    capturedAt: nullableDate(),
+
+    failedAt: nullableDate(),
+
+    refundedAt: nullableDate(),
+
+    updatedAt: requiredDate(),
+  },
+  {
+    _id: true,
+    versionKey: false,
+    strict: true,
+    minimize: false,
+  },
+);
+
+paymentAttemptSchema.pre(
+  "validate",
+  function () {
+    if (
+      Math.round(this.amount * 100) !==
+      this.amountInPaise
+    ) {
+      this.invalidate(
+        "amountInPaise",
+        "Payment attempt amount values do not match.",
+      );
+    }
+
+    if (
+      [
+        "authorized",
+        "captured",
+        "refunded",
+      ].includes(this.status) &&
+      !RAZORPAY_PAYMENT_PATTERN.test(this.paymentId)
+    ) {
+      this.invalidate(
+        "paymentId",
+        "A gateway payment ID is required.",
+      );
+    }
+
+    if (
+      this.status === "captured" &&
+      !isValidDate(this.capturedAt)
+    ) {
+      this.invalidate(
+        "capturedAt",
+        "Captured payment attempts require a capture timestamp.",
+      );
+    }
+
+    if (
+      isValidDate(this.capturedAt) &&
+      this.capturedAt.getTime() >
+        Date.now() + 60000
+    ) {
+      this.invalidate(
+        "capturedAt",
+        "Capture timestamp cannot be in the future.",
+      );
+    }
+  },
+);
+
+function validatePaymentAttempts(
+  attempts: IPaymentAttempt[],
+): boolean {
+  if (
+    !Array.isArray(attempts) ||
+    attempts.length >
+      PAYMENT_FLOW_LIMITS.MAX_PAYMENT_ATTEMPTS
+  ) {
+    return false;
+  }
+
+  const paymentIds = new Set<string>();
+
+  for (const attempt of attempts) {
+    if (!attempt) {
+      return false;
+    }
+
+    if (attempt.paymentId) {
+      if (
+        !RAZORPAY_PAYMENT_PATTERN.test(
+          attempt.paymentId,
+        ) ||
+        paymentIds.has(attempt.paymentId)
+      ) {
+        return false;
+      }
+
+      paymentIds.add(attempt.paymentId);
+    }
+
+    if (
+      !ATTEMPT_STATUSES.includes(attempt.status) ||
+      attempt.currency !== "INR" ||
+      !isValidNonNegativeAmount(attempt.amount) ||
+      !isValidPaise(attempt.amountInPaise) ||
+      Math.round(attempt.amount * 100) !==
+        attempt.amountInPaise
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export const paymentSchema = new Schema<IPayment>(
+  {
+    studentName: optionalText(200),
+
+    studentId: requiredText(200),
+
+    applicationId: {
+      ...optionalText(200),
+      index: true,
+    },
+
+    email: {
+      ...optionalText(254),
+      lowercase: true,
+      validate: {
+        validator: (value: string) =>
+          value === "" ||
+          EMAIL_PATTERN.test(value),
+        message: "Invalid payment email address.",
+      },
+    },
+
+    internship: optionalText(200),
+
+    internshipId: {
+      ...optionalText(100),
+      index: true,
+    },
+
+    planCode: {
+      type: String,
+      enum: ["", ...PLAN_CODES],
+      default: "",
+      index: true,
+      set: (value: unknown) => {
+        if (
+          value === "" ||
+          value === null ||
+          value === undefined
+        ) {
+          return "";
+        }
+
+        return (
+          normalizePaymentPlanCode(value) ||
+          value
+        );
+      },
+    },
+
+    planName: optionalText(80),
+
+    planDurationDays: nonNegativeInteger(3650),
+
+    amount: {
+      type: Number,
+      required: true,
       min: 0.01,
-      max: MAX_AMOUNT,
+      max: PAYMENT_FLOW_LIMITS.MAX_AMOUNT,
       validate: {
         validator: isValidAmount,
-        message: "Payment amount must be a valid currency amount.",
+        message: "Payment amount must be a valid INR amount.",
       },
     },
 
@@ -592,208 +840,144 @@ const paymentSchema = new Schema<IPayment>(
     },
 
     method: {
-      type: String,
-      trim: true,
+      ...optionalText(80),
       default: "Razorpay",
-      maxlength: 80,
     },
 
     paymentId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 100,
+      ...optionalText(100),
       validate: {
         validator: (value: string) =>
-          value === "" || RAZORPAY_PAYMENT_PATTERN.test(value),
+          value === "" ||
+          RAZORPAY_PAYMENT_PATTERN.test(value),
         message: "Invalid Razorpay payment ID.",
       },
     },
 
     orderId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 100,
+      ...optionalText(100),
       validate: {
         validator: (value: string) =>
-          value === "" || RAZORPAY_ORDER_PATTERN.test(value),
+          value === "" ||
+          RAZORPAY_ORDER_PATTERN.test(value),
         message: "Invalid Razorpay order ID.",
       },
     },
 
     attemptGroupId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 120,
+      ...optionalText(120),
       index: true,
     },
 
     paymentAttempts: {
       type: [paymentAttemptSchema],
-      default: [],
+      default: () => [],
       validate: {
-        validator: (value: IPaymentAttempt[]) =>
-          Array.isArray(value) &&
-          value.length <= MAX_PAYMENT_ATTEMPTS &&
-          new Set(
-            value
-              .map((attempt) => attempt.paymentId)
-              .filter(Boolean),
-          ).size === value.filter((attempt) => attempt.paymentId).length,
+        validator: validatePaymentAttempts,
         message: "Payment attempt history is invalid or duplicated.",
       },
     },
 
     checkoutExpiresAt: {
-      type: Date,
-      default: null,
+      ...nullableDate(),
       index: true,
     },
 
     selectionWindowExpiresAt: {
-      type: Date,
-      default: null,
+      ...nullableDate(),
       index: true,
     },
 
-    expiredAt: {
-      type: Date,
-      default: null,
-    },
+    expiredAt: nullableDate(),
 
-    verifiedAt: {
-      type: Date,
-      default: null,
-    },
+    verifiedAt: nullableDate(),
 
     verificationSource: {
       type: String,
-      enum: [
-        "",
-        "razorpay_checkout",
-        "razorpay_webhook",
-        "admin_reconciliation",
-        "legacy",
-      ],
+      enum: ["", ...VERIFICATION_SOURCES],
       default: "",
     },
 
     gatewayOrderStatus: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 80,
+      ...optionalText(80),
+      lowercase: true,
     },
 
     gatewayPaymentStatus: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 80,
+      ...optionalText(80),
+      lowercase: true,
     },
+
+    gatewayOrderCreatedAt: nullableDate(),
+
+    gatewayPaymentCapturedAt: nullableDate(),
 
     totalRefundedAmount: {
       type: Number,
       default: 0,
       min: 0,
-      max: MAX_AMOUNT,
+      max: PAYMENT_FLOW_LIMITS.MAX_AMOUNT,
+      validate: {
+        validator: isValidNonNegativeAmount,
+        message: "Invalid total refunded amount.",
+      },
     },
 
     totalRefundedAmountInPaise: {
       type: Number,
       default: 0,
       min: 0,
-      max: MAX_AMOUNT * 100,
+      max: PAYMENT_FLOW_LIMITS.MAX_AMOUNT * 100,
       validate: {
-        validator: (value: number) =>
-          Number.isSafeInteger(value) && value >= 0,
+        validator: isValidPaise,
         message: "Invalid refunded amount in paise.",
       },
     },
 
     refundId: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 100,
+      ...optionalText(100),
+      validate: {
+        validator: (value: string) =>
+          value === "" ||
+          RAZORPAY_REFUND_PATTERN.test(value),
+        message: "Invalid Razorpay refund ID.",
+      },
     },
 
     refundStatus: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 80,
+      ...optionalText(80),
+      lowercase: true,
     },
 
-    refundedAt: {
-      type: Date,
-      default: null,
-    },
+    refundedAt: nullableDate(),
 
-    notes: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: MAX_NOTES_LENGTH,
-    },
+    notes: optionalText(2000),
 
     archivedAt: {
-      type: Date,
-      default: null,
+      ...nullableDate(),
       index: true,
     },
 
-    archivedBy: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 120,
-    },
+    archivedBy: optionalText(120),
 
     receiptEmailStatus: {
       type: String,
-      enum: [
-        "pending",
-        "sent",
-        "failed",
-        "not_required",
-      ],
+      enum: RECEIPT_EMAIL_STATUSES,
       default: "not_required",
       required: true,
       index: true,
     },
 
-    receiptEmailSentAt: {
-      type: Date,
-      default: null,
-    },
+    receiptEmailSentAt: nullableDate(),
 
-    receiptEmailLastAttemptAt: {
-      type: Date,
-      default: null,
-    },
+    receiptEmailLastAttemptAt: nullableDate(),
 
-    receiptEmailAttempts: {
-      type: Number,
-      default: 0,
-      min: 0,
-      max: MAX_RECEIPT_ATTEMPTS,
-      validate: {
-        validator: (value: number) =>
-          Number.isInteger(value) &&
-          value >= 0 &&
-          value <= MAX_RECEIPT_ATTEMPTS,
-        message: "Receipt email attempts must be valid.",
-      },
-    },
+    receiptEmailAttempts: nonNegativeInteger(
+      PAYMENT_FLOW_LIMITS.MAX_RECEIPT_ATTEMPTS,
+    ),
 
     receiptEmailError: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: MAX_EMAIL_ERROR_LENGTH,
+      ...optionalText(500),
       select: false,
     },
 
@@ -803,57 +987,53 @@ const paymentSchema = new Schema<IPayment>(
       index: true,
     },
 
-    lastEditedAt: {
-      type: Date,
-      default: null,
-    },
+    lastEditedAt: nullableDate(),
 
-    lastEditedBy: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 120,
-    },
+    lastEditedBy: optionalText(120),
 
     adminReviewStatus: {
       type: String,
-      enum: [
-        "not_required",
-        "pending",
-        "approved",
-        "rejected",
-      ],
+      enum: ADMIN_REVIEW_STATUSES,
       default: "not_required",
       index: true,
     },
 
-    adminReviewedAt: {
-      type: Date,
-      default: null,
+    adminReviewedAt: nullableDate(),
+
+    adminReviewedBy: optionalText(120),
+
+    adminReviewReason: optionalText(500),
+
+    reconciliationStatus: {
+      type: String,
+      enum: RECONCILIATION_STATUSES,
+      default: "not_required",
     },
 
-    adminReviewedBy: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 120,
+    reconciliationRequired: {
+      type: Boolean,
+      default: false,
     },
 
-    adminReviewReason: {
-      type: String,
-      trim: true,
-      default: "",
-      maxlength: 500,
-    },
+    reconciliationReason: optionalText(1000),
+
+    reconciliationAttempts: nonNegativeInteger(1000),
+
+    reconciliationLastAttemptAt: nullableDate(),
+
+    reconciledAt: nullableDate(),
+
+    reconciledBy: optionalText(120),
 
     auditHistory: {
       type: [auditEntrySchema],
-      default: [],
+      default: () => [],
       validate: {
         validator: (value: IPaymentAuditEntry[]) =>
           Array.isArray(value) &&
-          value.length <= MAX_AUDIT_ENTRIES,
-        message: `Payment audit history cannot exceed ${MAX_AUDIT_ENTRIES} entries.`,
+          value.length <=
+            PAYMENT_FLOW_LIMITS.MAX_AUDIT_ENTRIES,
+        message: "Payment audit history exceeds the allowed limit.",
       },
     },
   },
@@ -864,425 +1044,955 @@ const paymentSchema = new Schema<IPayment>(
     minimize: false,
     versionKey: false,
     autoIndex: process.env.NODE_ENV !== "production",
+    toJSON: {
+      virtuals: false,
+    },
+    toObject: {
+      virtuals: false,
+    },
   },
 );
 
-paymentSchema.pre("validate", function () {
-  if (typeof this.studentName === "string") {
-    this.studentName = this.studentName.trim();
-  }
+paymentSchema.pre(
+  "validate",
+  function () {
+    const now = Date.now();
 
-  if (typeof this.studentId === "string") {
-    this.studentId = this.studentId.trim();
-  }
+    const normalizedPlan = normalizePaymentPlanCode(
+      this.planCode,
+    );
 
-  if (typeof this.applicationId === "string") {
-    this.applicationId = this.applicationId.trim();
-  }
+    const plan = normalizedPlan
+      ? PAYMENT_PLAN_CONFIG[normalizedPlan]
+      : null;
 
-  if (typeof this.email === "string") {
-    this.email = this.email.trim().toLowerCase();
-  }
+    const attempts = this.paymentAttempts || [];
 
-  if (typeof this.internship === "string") {
-    this.internship = this.internship.trim();
-  }
+    const capturedAttempts = attempts.filter(
+      (attempt) =>
+        attempt.status === "captured",
+    );
 
-  if (typeof this.internshipId === "string") {
-    this.internshipId = this.internshipId.trim();
-  }
+    const hasCapturedEvidence =
+      capturedAttempts.length > 0 ||
+      this.gatewayPaymentStatus === "captured" ||
+      this.gatewayOrderStatus === "paid";
 
-  if (typeof this.currency === "string") {
-    this.currency = this.currency.trim().toUpperCase();
-  }
+    const isFinalPayment =
+      this.status === "success" ||
+      this.status === "refunded";
 
-  if (typeof this.paymentId === "string") {
-    this.paymentId = this.paymentId.trim();
-  }
+    const isNewGatewayPayment =
+      this.isNew && Boolean(this.orderId);
 
-  if (typeof this.orderId === "string") {
-    this.orderId = this.orderId.trim();
-  }
+    if (isNewGatewayPayment) {
+      if (!this.email || !EMAIL_PATTERN.test(this.email)) {
+        this.invalidate("email", "A valid student email is required.");
+      }
+      if (!isValidDate(this.selectionWindowExpiresAt)) {
+        this.invalidate("selectionWindowExpiresAt", "An official selection deadline is required.");
+      }
+      if (!isValidDate(this.gatewayOrderCreatedAt)) {
+        this.invalidate("gatewayOrderCreatedAt", "Gateway order creation time is required.");
+      }
+      if (isValidDate(this.gatewayOrderCreatedAt) && isValidDate(this.selectionWindowExpiresAt)) {
+        const created = this.gatewayOrderCreatedAt.getTime();
+        const deadline = this.selectionWindowExpiresAt.getTime();
+        if (created >= deadline || deadline - created > PAYMENT_FLOW_LIMITS.SELECTION_WINDOW_MS || created > now + 60000) {
+          this.invalidate("selectionWindowExpiresAt", "Gateway order is outside the selection window.");
+        }
+      }
+      if (this.status === "pending" && isValidDate(this.checkoutExpiresAt) && this.checkoutExpiresAt.getTime() <= now) {
+        this.invalidate("checkoutExpiresAt", "New checkout must have an active payment window.");
+      }
+    }
 
-  if (typeof this.attemptGroupId === "string") {
-    this.attemptGroupId = this.attemptGroupId.trim();
-  }
+    if (!this.isNew && this.isModified("orderId") && !this.orderId) {
+      this.invalidate("orderId", "Gateway order identity cannot be cleared.");
+    }
 
-  if (typeof this.gatewayOrderStatus === "string") {
-    this.gatewayOrderStatus = this.gatewayOrderStatus.trim().toLowerCase();
-  }
-
-  if (typeof this.gatewayPaymentStatus === "string") {
-    this.gatewayPaymentStatus = this.gatewayPaymentStatus.trim().toLowerCase();
-  }
-
-  if (typeof this.refundId === "string") {
-    this.refundId = this.refundId.trim();
-  }
-
-  if (typeof this.refundStatus === "string") {
-    this.refundStatus = this.refundStatus.trim().toLowerCase();
-  }
-
-  if (this.planCode) {
-    const normalizedPlanCode =
-      normalizePaymentPlanCode(this.planCode);
-
-    if (!normalizedPlanCode) {
+    if (
+      this.planCode &&
+      !normalizedPlan
+    ) {
       this.invalidate(
         "planCode",
         "The selected internship plan is invalid.",
       );
-    } else {
-      this.planCode = normalizedPlanCode;
+    }
 
-      const plan = getSuccessfulPlan(normalizedPlanCode);
+    if (
+      isNewGatewayPayment &&
+      !plan
+    ) {
+      this.invalidate(
+        "planCode",
+        "A valid internship plan is required.",
+      );
+    }
+
+    if (plan) {
+      this.planCode = plan.code;
 
       if (!this.planName) {
         this.planName = plan.name;
       }
 
       if (!this.planDurationDays) {
-        this.planDurationDays = plan.durationDays;
+        this.planDurationDays =
+          plan.durationDays;
       }
 
-      if (this.planName !== plan.name) {
+      if (
+        this.planName !== plan.name
+      ) {
         this.invalidate(
           "planName",
           "Plan name does not match the selected plan.",
         );
       }
 
-      if (this.planDurationDays !== plan.durationDays) {
+      if (
+        this.planDurationDays !==
+        plan.durationDays
+      ) {
         this.invalidate(
           "planDurationDays",
           "Plan duration does not match the selected plan.",
         );
       }
 
-      if (this.amount !== plan.amount) {
+      if (
+        this.amount !== plan.amount
+      ) {
         this.invalidate(
           "amount",
-          "Payment amount does not match the selected internship plan.",
+          "Payment amount does not match the official internship plan price.",
         );
       }
-
-      if (this.currency !== "INR") {
-        this.invalidate(
-          "currency",
-          "Internship plan payments must use INR.",
-        );
-      }
-
-      this.planName = plan.name;
-    }
-  }
-
-  if (this.currency !== "INR") {
-    this.invalidate(
-      "currency",
-      "Only INR payments are supported.",
-    );
-  }
-
-  if (
-    this.planCode &&
-    !normalizePaymentPlanCode(this.planCode)
-  ) {
-    this.invalidate(
-      "planCode",
-      "The selected internship plan is invalid.",
-    );
-  }
-
-  if (
-    this.totalRefundedAmountInPaise !== undefined &&
-    this.totalRefundedAmount !== undefined &&
-    Math.round(this.totalRefundedAmount * 100) !==
-      this.totalRefundedAmountInPaise
-  ) {
-    this.invalidate(
-      "totalRefundedAmountInPaise",
-      "Refund amount values do not match.",
-    );
-  }
-
-  if (
-    Number(this.totalRefundedAmountInPaise || 0) >
-    Math.round(Number(this.amount || 0) * 100)
-  ) {
-    this.invalidate(
-      "totalRefundedAmountInPaise",
-      "The total refunded amount cannot exceed the original payment amount.",
-    );
-  }
-
-  if (
-    this.totalRefundedAmount !== undefined &&
-    (!Number.isFinite(this.totalRefundedAmount) ||
-      this.totalRefundedAmount < 0 ||
-      !Number.isSafeInteger(Math.round(this.totalRefundedAmount * 100)))
-  ) {
-    this.invalidate(
-      "totalRefundedAmount",
-      "The total refunded amount must be a valid INR amount.",
-    );
-  }
-
-  if (this.status === "success") {
-    if (!this.paymentId) {
-      this.invalidate(
-        "paymentId",
-        "A successful payment requires a verified Razorpay payment ID.",
-      );
-    }
-
-    if (!this.verifiedAt) {
-      this.verifiedAt = new Date();
-    }
-
-    if (!this.verificationSource) {
-      this.verificationSource = "legacy";
-    }
-
-    if (this.verificationSource === "razorpay_checkout" ||
-        this.verificationSource === "razorpay_webhook") {
-      if (!RAZORPAY_ORDER_PATTERN.test(this.orderId || "")) {
-        this.invalidate(
-          "orderId",
-          "The verified Razorpay order ID is invalid.",
-        );
-      }
-
-      if (!RAZORPAY_PAYMENT_PATTERN.test(this.paymentId || "")) {
-        this.invalidate(
-          "paymentId",
-          "The verified payment ID is invalid.",
-        );
-      }
-
-      if (!RAZORPAY_ORDER_PATTERN.test(this.orderId || "")) {
-        this.invalidate(
-          "orderId",
-          "The verified order ID is invalid.",
-        );
-      }
-    }
-
-    this.expiredAt = null;
-    this.checkoutExpiresAt = null;
-
-    if (this.receiptEmailStatus === "not_required") {
-      this.receiptEmailStatus = "pending";
-    }
-
-    if (this.adminReviewStatus === "not_required") {
-      this.adminReviewStatus = "pending";
-    }
-  }
-
-  if (this.status === "expired") {
-    if (this.paymentId) {
-      this.invalidate(
-        "status",
-        "A payment with a captured payment ID cannot be marked expired.",
-      );
     }
 
     if (
-      (Array.isArray(this.paymentAttempts) &&
-        getCapturedAttemptCount(this.paymentAttempts) > 0) ||
-      this.gatewayPaymentStatus?.toLowerCase() === "captured" ||
-      this.gatewayOrderStatus?.toLowerCase() === "paid"
+      this.currency !== "INR"
     ) {
       this.invalidate(
-        "status",
-        "A payment with a captured gateway payment cannot be expired.",
+        "currency",
+        "Only INR payments are supported.",
       );
-    }
-
-    if (!this.expiredAt) {
-      this.expiredAt = new Date();
-    }
-
-    this.verifiedAt = null;
-    this.verificationSource = "";
-    this.receiptEmailStatus = "not_required";
-    this.receiptEmailSentAt = null;
-  }
-
-  if (this.status === "failed") {
-    this.receiptEmailStatus = "not_required";
-    this.receiptEmailSentAt = null;
-  }
-
-  if (this.status === "refunded") {
-    if (!this.paymentId) {
-      this.invalidate(
-        "status",
-        "A payment cannot be marked refunded without a verified payment ID.",
-      );
-    }
-
-    if (!this.refundedAt) {
-      this.refundedAt = new Date();
     }
 
     if (
-      this.totalRefundedAmountInPaise !== undefined &&
-      this.totalRefundedAmountInPaise <= 0
+      isNewGatewayPayment &&
+      !this.applicationId
+    ) {
+      this.invalidate(
+        "applicationId",
+        "A valid student application is required.",
+      );
+    }
+
+    if (
+      isNewGatewayPayment &&
+      !this.internship
+    ) {
+      this.invalidate(
+        "internship",
+        "An internship track is required.",
+      );
+    }
+
+    if (
+      isNewGatewayPayment &&
+      this.status === "pending" &&
+      !isValidDate(this.checkoutExpiresAt)
+    ) {
+      this.invalidate(
+        "checkoutExpiresAt",
+        "Pending gateway payments require a checkout expiry.",
+      );
+    }
+
+    if (
+      isValidDate(this.checkoutExpiresAt) &&
+      isValidDate(this.selectionWindowExpiresAt) &&
+      this.checkoutExpiresAt.getTime() >
+        this.selectionWindowExpiresAt.getTime()
+    ) {
+      this.invalidate(
+        "checkoutExpiresAt",
+        "Checkout expiry cannot exceed the internship selection deadline.",
+      );
+    }
+
+    if (
+      isValidDate(this.gatewayOrderCreatedAt) &&
+      isValidDate(this.checkoutExpiresAt)
+    ) {
+      const checkoutDuration =
+        this.checkoutExpiresAt.getTime() -
+        this.gatewayOrderCreatedAt.getTime();
+
+      if (
+        checkoutDuration <= 0 ||
+        checkoutDuration >
+          PAYMENT_FLOW_LIMITS.CHECKOUT_DURATION_MS
+      ) {
+        this.invalidate(
+          "checkoutExpiresAt",
+          "Checkout duration cannot exceed 10 minutes.",
+        );
+      }
+    }
+
+    if (
+      this.isNew &&
+      this.status === "pending" &&
+      isValidDate(this.checkoutExpiresAt) &&
+      this.checkoutExpiresAt.getTime() >
+        now +
+          PAYMENT_FLOW_LIMITS.CHECKOUT_DURATION_MS
+    ) {
+      this.invalidate(
+        "checkoutExpiresAt",
+        "Checkout expiry exceeds the allowed payment window.",
+      );
+    }
+
+    const refundedAmount =
+      this.totalRefundedAmount ?? 0;
+
+    const refundedPaise =
+      this.totalRefundedAmountInPaise ?? 0;
+
+    if (
+      !isValidNonNegativeAmount(refundedAmount) ||
+      !isValidPaise(refundedPaise) ||
+      Math.round(refundedAmount * 100) !==
+        refundedPaise
     ) {
       this.invalidate(
         "totalRefundedAmountInPaise",
-        "A refunded payment must have a positive refunded amount.",
+        "Refund amount values are inconsistent.",
       );
     }
-  }
 
-  if (
-    this.refundId &&
-    !/^rfnd_[A-Za-z0-9]+$/.test(this.refundId)
-  ) {
-    this.invalidate(
-      "refundId",
-      "Invalid Razorpay refund ID.",
-    );
-  }
-
-  if (this.receiptEmailStatus === "sent") {
-    if (!this.receiptEmailSentAt) {
-      this.receiptEmailSentAt = new Date();
-    }
-  } else {
-    this.receiptEmailSentAt = null;
-  }
-
-  if (this.paymentAttempts?.length) {
-    const seenPaymentIds = new Set<string>();
-
-    for (const attempt of this.paymentAttempts) {
-      if (attempt.paymentId) {
-        if (seenPaymentIds.has(attempt.paymentId)) {
-          this.invalidate(
-            "paymentAttempts",
-            "Duplicate payment IDs are not allowed in payment history.",
-          );
-          break;
-        }
-
-        seenPaymentIds.add(attempt.paymentId);
-      }
-
-      if (attempt.currency !== "INR") {
-        this.invalidate(
-          "paymentAttempts",
-          "Payment attempts must use INR.",
-        );
-        break;
-      }
-
-      if (
-        !Number.isSafeInteger(attempt.amountInPaise) ||
-        Math.round(attempt.amount * 100) !==
-          attempt.amountInPaise
-      ) {
-        this.invalidate(
-          "paymentAttempts",
-          "Payment attempt amount is inconsistent.",
-        );
-        break;
-      }
-
-      if (
-        attempt.paymentId &&
-        !RAZORPAY_PAYMENT_PATTERN.test(attempt.paymentId)
-      ) {
-        this.invalidate(
-          "paymentAttempts",
-          "Invalid Razorpay payment attempt ID.",
-        );
-        break;
-      }
-    }
-  }
-
-  if (
-    this.status === "success" &&
-    this.paymentId &&
-    this.paymentAttempts?.length
-  ) {
-    const matchingAttempt = this.paymentAttempts.find(
-      (attempt) => attempt.paymentId === this.paymentId,
-    );
-
-    if (!matchingAttempt) {
+    if (
+      refundedPaise >
+      Math.round(this.amount * 100)
+    ) {
       this.invalidate(
-        "paymentAttempts",
-        "The successful payment must exist in the payment attempt history.",
+        "totalRefundedAmountInPaise",
+        "The refunded amount cannot exceed the original payment amount.",
       );
-    } else if (
-      matchingAttempt.status !== "captured" &&
-      matchingAttempt.status !== "refunded"
+    }
+
+    if (
+      !validatePaymentAttempts(attempts)
     ) {
       this.invalidate(
         "paymentAttempts",
-        "The successful payment must match a captured payment attempt.",
+        "Payment attempt history is invalid.",
       );
     }
+
+    for (const attempt of attempts) {
+      if (
+        plan &&
+        attempt.amountInPaise !==
+          plan.amountInPaise
+      ) {
+        this.invalidate(
+          "paymentAttempts",
+          "Payment attempt amount does not match the selected plan.",
+        );
+
+        break;
+      }
+    }
+
+    if (this.status === "success" && isValidDate(this.gatewayPaymentCapturedAt) && isValidDate(this.checkoutExpiresAt) && this.gatewayPaymentCapturedAt.getTime() > this.checkoutExpiresAt.getTime() && !(this.verificationSource === "admin_reconciliation" && this.reconciliationStatus === "completed" && this.adminReviewStatus === "approved")) {
+      this.reconciliationRequired = true;
+      this.reconciliationStatus = "pending";
+      this.reconciliationReason = "Capture occurred after checkout expiry; Main Admin reconciliation is required.";
+      this.adminReviewStatus = "pending";
+    }
+
+    if (this.status === "success" && refundedPaise > 0) {
+      this.reconciliationRequired = true;
+      this.reconciliationStatus = "pending";
+      this.reconciliationReason = "Partial refund requires Main Admin reconciliation.";
+      this.adminReviewStatus = "pending";
+    }
+
+    if (
+      capturedAttempts.length > 1
+    ) {
+      this.reconciliationRequired = true;
+      this.reconciliationStatus = "pending";
+      this.reconciliationReason =
+        "Multiple captured payments require Main Admin reconciliation.";
+      this.adminReviewStatus = "pending";
+    }
+
+    if (isFinalPayment) {
+      if (
+        !RAZORPAY_PAYMENT_PATTERN.test(
+          this.paymentId || "",
+        )
+      ) {
+        this.invalidate(
+          "paymentId",
+          "A finalized payment requires a valid Razorpay payment ID.",
+        );
+      }
+
+      if (
+        !isValidDate(this.verifiedAt)
+      ) {
+        this.invalidate(
+          "verifiedAt",
+          "Explicit payment verification evidence is required.",
+        );
+      } else if (
+        this.verifiedAt.getTime() >
+        now + 60000
+      ) {
+        this.invalidate(
+          "verifiedAt",
+          "Payment verification time cannot be in the future.",
+        );
+      }
+
+      if (
+        !this.verificationSource ||
+        !VERIFICATION_SOURCES.includes(
+          this.verificationSource,
+        )
+      ) {
+        this.invalidate(
+          "verificationSource",
+          "An explicit payment verification source is required.",
+        );
+      }
+
+      if (
+        this.verificationSource === "legacy" &&
+        (
+          this.isNew ||
+          this.isModified("status") ||
+          this.isModified("verificationSource")
+        )
+      ) {
+        this.invalidate(
+          "verificationSource",
+          "Legacy verification cannot finalize a new payment.",
+        );
+      }
+
+      if (
+        this.verificationSource !== "legacy" &&
+        !RAZORPAY_ORDER_PATTERN.test(
+          this.orderId || "",
+        )
+      ) {
+        this.invalidate(
+          "orderId",
+          "A verified Razorpay order ID is required.",
+        );
+      }
+
+      if (
+        this.verificationSource !== "legacy" &&
+        !plan
+      ) {
+        this.invalidate(
+          "planCode",
+          "A finalized internship payment requires a valid plan.",
+        );
+      }
+
+      if (
+        this.verificationSource ===
+          "razorpay_checkout" ||
+        this.verificationSource ===
+          "razorpay_webhook"
+      ) {
+        if (
+          this.gatewayOrderStatus !== "paid"
+        ) {
+          this.invalidate(
+            "gatewayOrderStatus",
+            "The gateway order must be confirmed as paid.",
+          );
+        }
+
+        if (
+          this.status === "success" &&
+          this.gatewayPaymentStatus !== "captured"
+        ) {
+          this.invalidate(
+            "gatewayPaymentStatus",
+            "The gateway payment must be confirmed as captured.",
+          );
+        }
+
+        const matchingAttempt = attempts.find(
+          (attempt) =>
+            attempt.paymentId === this.paymentId,
+        );
+
+        if (
+          !matchingAttempt ||
+          (
+            this.status === "success" &&
+            matchingAttempt.status !== "captured"
+          ) ||
+          (
+            this.status === "refunded" &&
+            ![
+              "captured",
+              "refunded",
+            ].includes(matchingAttempt.status)
+          )
+        ) {
+          this.invalidate(
+            "paymentAttempts",
+            "A finalized payment requires matching gateway attempt evidence.",
+          );
+        }
+      }
+
+      if (
+        this.verificationSource ===
+        "admin_reconciliation"
+      ) {
+        if (
+          this.adminReviewStatus !== "approved" ||
+          !this.adminReviewedBy ||
+          !isValidDate(this.adminReviewedAt) ||
+          !this.adminReviewReason
+        ) {
+          this.invalidate(
+            "adminReviewedBy",
+            "Administrator identity, review time and reconciliation reason are required.",
+          );
+        }
+      }
+    }
+
+    if (
+      this.status === "success"
+    ) {
+      if (
+        refundedPaise >=
+        Math.round(this.amount * 100)
+      ) {
+        this.invalidate(
+          "status",
+          "A fully refunded payment cannot remain successful.",
+        );
+      }
+
+      if (
+        this.receiptEmailStatus === "not_required"
+      ) {
+        this.receiptEmailStatus = "pending";
+      }
+
+      if (
+        this.adminReviewStatus === "not_required"
+      ) {
+        this.adminReviewStatus = "pending";
+      }
+    }
+
+    if (
+      this.status === "expired"
+    ) {
+      if (
+        this.paymentId ||
+        hasCapturedEvidence ||
+        this.verifiedAt
+      ) {
+        this.invalidate(
+          "status",
+          "A captured or verified payment cannot be marked expired.",
+        );
+      }
+
+      if (
+        isValidDate(this.checkoutExpiresAt) &&
+        this.checkoutExpiresAt.getTime() > now
+      ) {
+        this.invalidate(
+          "checkoutExpiresAt",
+          "The checkout window has not expired.",
+        );
+      }
+
+      if (
+        !isValidDate(this.expiredAt)
+      ) {
+        this.expiredAt = new Date();
+      }
+
+      this.receiptEmailStatus = "not_required";
+      this.receiptEmailSentAt = null;
+    }
+
+    if (
+      this.status === "failed"
+    ) {
+      if (
+        hasCapturedEvidence ||
+        this.verifiedAt
+      ) {
+        this.invalidate(
+          "status",
+          "A captured or verified payment cannot be marked failed.",
+        );
+      }
+
+      this.receiptEmailStatus = "not_required";
+      this.receiptEmailSentAt = null;
+    }
+
+    if (
+      this.status === "refunded"
+    ) {
+      if (
+        refundedPaise !==
+        Math.round(this.amount * 100)
+      ) {
+        this.invalidate(
+          "totalRefundedAmountInPaise",
+          "Refunded status requires a confirmed full refund.",
+        );
+      }
+
+      if (
+        !RAZORPAY_REFUND_PATTERN.test(
+          this.refundId || "",
+        )
+      ) {
+        this.invalidate(
+          "refundId",
+          "A valid gateway refund ID is required.",
+        );
+      }
+
+      if (
+        this.refundStatus !== "processed"
+      ) {
+        this.invalidate(
+          "refundStatus",
+          "The gateway refund must be confirmed as processed.",
+        );
+      }
+
+      if (
+        !isValidDate(this.refundedAt)
+      ) {
+        this.invalidate(
+          "refundedAt",
+          "A confirmed refund timestamp is required.",
+        );
+      }
+    }
+
+    if (
+      this.receiptEmailStatus === "sent"
+    ) {
+      if (
+        !isValidDate(this.receiptEmailSentAt)
+      ) {
+        this.invalidate(
+          "receiptEmailSentAt",
+          "Receipt delivery requires an explicit sent timestamp.",
+        );
+      }
+
+      if (
+        !isFinalPayment
+      ) {
+        this.invalidate(
+          "receiptEmailStatus",
+          "A payment receipt requires a finalized payment.",
+        );
+      }
+    }
+
+    if (
+      this.archivedAt &&
+      !this.archivedBy
+    ) {
+      this.invalidate(
+        "archivedBy",
+        "Administrator identity is required when archiving a payment.",
+      );
+    }
+
+    if (
+      this.isManuallyEdited &&
+      (
+        !isValidDate(this.lastEditedAt) ||
+        !this.lastEditedBy
+      )
+    ) {
+      this.invalidate(
+        "lastEditedBy",
+        "Manual payment changes require administrator details.",
+      );
+    }
+
+    if (this.adminReviewStatus === "approved" && this.status !== "success" && this.status !== "refunded") {
+      this.invalidate("adminReviewStatus", "Payment approval requires a finalized payment.");
+    }
+
+    if (
+      this.adminReviewStatus === "approved" ||
+      this.adminReviewStatus === "rejected"
+    ) {
+      if (
+        !isValidDate(this.adminReviewedAt) ||
+        !this.adminReviewedBy
+      ) {
+        this.invalidate(
+          "adminReviewedBy",
+          "Completed payment reviews require administrator details.",
+        );
+      }
+
+      if (
+        this.adminReviewStatus === "rejected" &&
+        !this.adminReviewReason
+      ) {
+        this.invalidate(
+          "adminReviewReason",
+          "A rejected payment review requires a reason.",
+        );
+      }
+    }
+
+    if (
+      this.reconciliationStatus === "completed"
+    ) {
+      if (
+        !isValidDate(this.reconciledAt) ||
+        !this.reconciledBy
+      ) {
+        this.invalidate(
+          "reconciledBy",
+          "Completed reconciliation requires administrator details.",
+        );
+      }
+
+      this.reconciliationRequired = false;
+    }
+
+    if (
+      this.reconciliationStatus === "pending" ||
+      this.reconciliationStatus === "processing" ||
+      this.reconciliationStatus === "failed"
+    ) {
+      this.reconciliationRequired = true;
+    }
+
+    if (
+      this.reconciliationRequired &&
+      !this.reconciliationReason
+    ) {
+      this.invalidate(
+        "reconciliationReason",
+        "Payment reconciliation requires a reason.",
+      );
+    }
+
+    if (
+      this.auditHistory.length >
+      PAYMENT_FLOW_LIMITS.MAX_AUDIT_ENTRIES
+    ) {
+      this.invalidate(
+        "auditHistory",
+        "Payment audit history has reached its maximum capacity.",
+      );
+    }
+  },
+);
+
+paymentSchema.pre(
+  "updateOne",
+  function () {
+    if (Array.isArray(this.getUpdate())) {
+      throw new Error("Payment aggregation pipeline updates are not permitted.");
+    }
+    this.setOptions({
+      runValidators: true,
+    });
+  },
+);
+
+paymentSchema.pre(
+  "updateMany",
+  function () {
+    if (Array.isArray(this.getUpdate())) {
+      throw new Error("Payment aggregation pipeline updates are not permitted.");
+    }
+    this.setOptions({
+      runValidators: true,
+    });
+  },
+);
+
+paymentSchema.pre(
+  "findOneAndUpdate",
+  function () {
+    if (Array.isArray(this.getUpdate())) {
+      throw new Error("Payment aggregation pipeline updates are not permitted.");
+    }
+    this.setOptions({
+      runValidators: true,
+    });
+  },
+);
+
+paymentSchema.pre(
+  "replaceOne",
+  function () {
+    this.setOptions({
+      runValidators: true,
+    });
+  },
+);
+
+paymentSchema.pre(
+  "findOneAndReplace",
+  function () {
+    this.setOptions({
+      runValidators: true,
+    });
+  },
+);
+
+export function isPaymentCheckoutExpired(
+  payment: Pick<
+    IPayment,
+    "status" | "checkoutExpiresAt"
+  >,
+  now = new Date(),
+): boolean {
+  if (
+    payment.status === "success" ||
+    payment.status === "refunded"
+  ) {
+    return false;
   }
 
   if (
-    this.auditHistory &&
-    this.auditHistory.length > MAX_AUDIT_ENTRIES
+    payment.status === "expired"
   ) {
-    this.auditHistory = this.auditHistory.slice(
-      -MAX_AUDIT_ENTRIES,
+    return true;
+  }
+
+  return (
+    !isValidDate(payment.checkoutExpiresAt) ||
+    payment.checkoutExpiresAt.getTime() <=
+      now.getTime()
+  );
+}
+
+export function getPaymentCheckoutRemainingSeconds(
+  payment: Pick<
+    IPayment,
+    "status" | "checkoutExpiresAt"
+  >,
+  now = new Date(),
+): number {
+  if (
+    payment.status !== "pending" ||
+    !isValidDate(payment.checkoutExpiresAt)
+  ) {
+    return 0;
+  }
+
+  return Math.max(
+    0,
+    Math.ceil(
+      (
+        payment.checkoutExpiresAt.getTime() -
+        now.getTime()
+      ) / 1000,
+    ),
+  );
+}
+
+export function isPaymentSelectionWindowExpired(
+  payment: Pick<
+    IPayment,
+    "selectionWindowExpiresAt"
+  >,
+  now = new Date(),
+): boolean {
+  return (
+    !isValidDate(
+      payment.selectionWindowExpiresAt,
+    ) ||
+    payment.selectionWindowExpiresAt.getTime() <=
+      now.getTime()
+  );
+}
+
+export function hasVerifiedPaymentEvidence(
+  payment: IPayment,
+): boolean {
+  const plan = getPaymentPlanConfig(
+    payment.planCode,
+  );
+
+  if (
+    !plan ||
+    payment.status !== "success" ||
+    payment.amount !== plan.amount ||
+    payment.planDurationDays !==
+      plan.durationDays ||
+    payment.currency !== "INR" ||
+    !RAZORPAY_ORDER_PATTERN.test(
+      payment.orderId,
+    ) ||
+    !RAZORPAY_PAYMENT_PATTERN.test(
+      payment.paymentId,
+    ) ||
+    !isValidDate(payment.verifiedAt) ||
+    payment.verifiedAt.getTime() >
+      Date.now() ||
+    payment.reconciliationRequired ||
+    Boolean(payment.archivedAt) ||
+    payment.adminReviewStatus === "rejected" ||
+    ["pending", "processing", "failed"].includes(payment.reconciliationStatus || "not_required") ||
+    (payment.totalRefundedAmount ?? 0) !== 0 ||
+    (payment.totalRefundedAmountInPaise ?? 0) !== 0 ||
+    !payment.studentId || !payment.applicationId || !payment.email || !payment.internship ||
+    !isValidDate(payment.selectionWindowExpiresAt) ||
+    !isValidDate(payment.checkoutExpiresAt) ||
+    !isValidDate(payment.gatewayOrderCreatedAt) ||
+    payment.gatewayOrderCreatedAt.getTime() >= payment.selectionWindowExpiresAt.getTime() ||
+    payment.selectionWindowExpiresAt.getTime() - payment.gatewayOrderCreatedAt.getTime() > PAYMENT_FLOW_LIMITS.SELECTION_WINDOW_MS ||
+    payment.checkoutExpiresAt.getTime() > payment.selectionWindowExpiresAt.getTime() ||
+    payment.checkoutExpiresAt.getTime() <= payment.gatewayOrderCreatedAt.getTime() ||
+    payment.checkoutExpiresAt.getTime() - payment.gatewayOrderCreatedAt.getTime() > PAYMENT_FLOW_LIMITS.CHECKOUT_DURATION_MS ||
+    (payment.paymentAttempts || []).filter(attempt => attempt.status === "captured").length !== 1
+  ) {
+    return false;
+  }
+
+  const matchingCapture = payment.paymentAttempts?.find(attempt => attempt.paymentId === payment.paymentId && attempt.status === "captured");
+  if (!matchingCapture || matchingCapture.amount !== plan.amount || matchingCapture.amountInPaise !== plan.amountInPaise || matchingCapture.currency !== "INR" || !isValidDate(matchingCapture.capturedAt) || matchingCapture.capturedAt.getTime() > payment.verifiedAt.getTime() || matchingCapture.capturedAt.getTime() < payment.gatewayOrderCreatedAt.getTime() || payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured") {
+    return false;
+  }
+
+  if (
+    payment.verificationSource ===
+    "admin_reconciliation"
+  ) {
+    return (
+      payment.adminReviewStatus === "approved" &&
+      Boolean(payment.adminReviewedBy) &&
+      Boolean(payment.adminReviewReason) &&
+      isValidDate(payment.adminReviewedAt)
     );
   }
 
   if (
-    this.paymentAttempts &&
-    this.paymentAttempts.length > MAX_PAYMENT_ATTEMPTS
+    payment.verificationSource !==
+      "razorpay_checkout" &&
+    payment.verificationSource !==
+      "razorpay_webhook"
   ) {
-    this.invalidate(
-      "paymentAttempts",
-      "Payment attempt history has reached its maximum capacity.",
-    );
+    return false;
+  }
+
+  if (matchingCapture.capturedAt.getTime() > payment.checkoutExpiresAt.getTime()) {
+    return false;
+  }
+
+  return (
+    payment.gatewayOrderStatus === "paid" &&
+    payment.gatewayPaymentStatus === "captured" &&
+    Boolean(
+      payment.paymentAttempts?.some(
+        (attempt) =>
+          attempt.paymentId === payment.paymentId &&
+          attempt.status === "captured" &&
+          attempt.amountInPaise ===
+            plan.amountInPaise &&
+          attempt.currency === "INR",
+      ),
+    )
+  );
+}
+
+export function canAdminReviewPayment(
+  payment: IPayment,
+): boolean {
+  return (
+    !payment.archivedAt &&
+    hasVerifiedPaymentEvidence(payment) &&
+    [
+      "not_required",
+      "pending",
+    ].includes(
+      payment.adminReviewStatus ||
+        "not_required",
+    )
+  );
+}
+
+export function requiresPaymentReconciliation(
+  payment: IPayment,
+): boolean {
+  if (
+    payment.reconciliationRequired ||
+    [
+      "pending",
+      "processing",
+      "failed",
+    ].includes(
+      payment.reconciliationStatus ||
+        "not_required",
+    )
+  ) {
+    return true;
   }
 
   if (
-    this.archivedAt &&
-    !this.archivedBy
+    payment.status === "success" &&
+    !hasVerifiedPaymentEvidence(payment)
   ) {
-    this.invalidate(
-      "archivedBy",
-      "An administrator must be identified when archiving a payment.",
-    );
+    return true;
   }
 
   if (
-    this.isManuallyEdited &&
-    (!this.lastEditedAt || !this.lastEditedBy)
+    payment.status !== "success" &&
+    payment.status !== "refunded" &&
+    (
+      payment.gatewayOrderStatus === "paid" ||
+      payment.gatewayPaymentStatus === "captured" ||
+      payment.paymentAttempts?.some(
+        (attempt) =>
+          attempt.status === "captured",
+      )
+    )
   ) {
-    this.invalidate(
-      "lastEditedBy",
-      "Manual payment changes require administrator details.",
-    );
+    return true;
   }
 
-  if (
-    this.adminReviewStatus === "approved" &&
-    (!this.adminReviewedAt || !this.adminReviewedBy)
-  ) {
-    this.invalidate(
-      "adminReviewedBy",
-      "Approved payment reviews require administrator details.",
-    );
-  }
-});
+  return false;
+}
 
 paymentSchema.index(
-  { paymentId: 1 },
+  {
+    paymentId: 1,
+  },
   {
     name: "uniq_payment_gateway_payment_id_nonempty",
     unique: true,
@@ -1296,7 +2006,9 @@ paymentSchema.index(
 );
 
 paymentSchema.index(
-  { orderId: 1 },
+  {
+    orderId: 1,
+  },
   {
     name: "uniq_payment_gateway_order_id_nonempty",
     unique: true,
@@ -1310,119 +2022,172 @@ paymentSchema.index(
 );
 
 paymentSchema.index(
-  { studentId: 1, createdAt: -1 },
+  {
+    studentId: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_student_created_at",
   },
 );
 
 paymentSchema.index(
-  { applicationId: 1, createdAt: -1 },
+  {
+    applicationId: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_application_created_at",
   },
 );
 
 paymentSchema.index(
-  { internshipId: 1, status: 1 },
+  {
+    internshipId: 1,
+    status: 1,
+  },
   {
     name: "payments_internship_status",
   },
 );
 
 paymentSchema.index(
-  { status: 1, createdAt: -1 },
+  {
+    status: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_status_created_at",
   },
 );
 
 paymentSchema.index(
-  { status: 1, archivedAt: 1, createdAt: -1 },
+  {
+    status: 1,
+    archivedAt: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_admin_status_archive_created_at",
   },
 );
 
 paymentSchema.index(
-  { receiptEmailStatus: 1, createdAt: 1 },
+  {
+    receiptEmailStatus: 1,
+    createdAt: 1,
+  },
   {
     name: "payments_receipt_email_delivery",
   },
 );
 
 paymentSchema.index(
-  { archivedAt: 1, createdAt: -1 },
+  {
+    archivedAt: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_archive_created_at",
   },
 );
 
 paymentSchema.index(
-  { studentId: 1, attemptGroupId: 1, createdAt: -1 },
+  {
+    studentId: 1,
+    attemptGroupId: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_student_attempt_group",
   },
 );
 
 paymentSchema.index(
-  { studentId: 1, status: 1, createdAt: -1 },
+  {
+    studentId: 1,
+    status: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_student_status_created_at",
   },
 );
 
 paymentSchema.index(
-  { attemptGroupId: 1, status: 1, createdAt: -1 },
+  {
+    attemptGroupId: 1,
+    status: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_attempt_group_status",
   },
 );
 
 paymentSchema.index(
-  { status: 1, checkoutExpiresAt: 1 },
+  {
+    status: 1,
+    checkoutExpiresAt: 1,
+  },
   {
     name: "payments_status_checkout_expiry",
   },
 );
 
 paymentSchema.index(
-  { status: 1, selectionWindowExpiresAt: 1 },
+  {
+    status: 1,
+    selectionWindowExpiresAt: 1,
+  },
   {
     name: "payments_selection_window_expiry",
   },
 );
 
 paymentSchema.index(
-  { createdAt: -1 },
+  {
+    createdAt: -1,
+  },
   {
     name: "payments_created_at",
   },
 );
 
 paymentSchema.index(
-  { email: 1, createdAt: -1 },
+  {
+    email: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_email_created_at",
   },
 );
 
 paymentSchema.index(
-  { verificationSource: 1, verifiedAt: -1 },
+  {
+    verificationSource: 1,
+    verifiedAt: -1,
+  },
   {
     name: "payments_verification_source_verified_at",
   },
 );
 
 paymentSchema.index(
-  { adminReviewStatus: 1, createdAt: -1 },
+  {
+    adminReviewStatus: 1,
+    createdAt: -1,
+  },
   {
     name: "payments_admin_review_status",
   },
 );
 
 paymentSchema.index(
-  { "paymentAttempts.paymentId": 1 },
+  {
+    "paymentAttempts.paymentId": 1,
+  },
   {
     name: "payments_attempt_payment_id",
     sparse: true,
@@ -1430,14 +2195,59 @@ paymentSchema.index(
 );
 
 paymentSchema.index(
-  { "paymentAttempts.status": 1, updatedAt: -1 },
+  {
+    "paymentAttempts.status": 1,
+    updatedAt: -1,
+  },
   {
     name: "payments_attempt_status_updated_at",
   },
 );
 
+paymentSchema.index(
+  {
+    reconciliationRequired: 1,
+    reconciliationStatus: 1,
+    updatedAt: 1,
+  },
+  {
+    name: "payments_reconciliation_queue",
+  },
+);
+
+paymentSchema.index(
+  {
+    studentId: 1,
+    applicationId: 1,
+    status: 1,
+    createdAt: -1,
+  },
+  {
+    name: "payments_student_application_status",
+  },
+);
+
+paymentSchema.index(
+  { applicationId: 1 },
+  {
+    name: "uniq_successful_payment_per_application",
+    unique: true,
+    partialFilterExpression: {
+      applicationId: { $type: "string", $gt: "" },
+      status: "success",
+    },
+  },
+);
+
 const Payment: Model<IPayment> =
-  (mongoose.models.Payment as Model<IPayment> | undefined) ??
-  mongoose.model<IPayment>("Payment", paymentSchema);
+  (
+    mongoose.models.Payment as
+      | Model<IPayment>
+      | undefined
+  ) ??
+  mongoose.model<IPayment>(
+    "Payment",
+    paymentSchema,
+  );
 
 export default Payment;

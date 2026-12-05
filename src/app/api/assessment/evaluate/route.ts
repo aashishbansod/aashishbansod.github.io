@@ -4,8 +4,10 @@ import { NextRequest, NextResponse } from "next/server";
 import connectDB from "@/lib/db";
 import getAssessmentAttemptModel, {
   ASSESSMENT_CONSTANTS,
+  getAssessmentPlanEligibility,
 } from "@/models/AssessmentAttempt";
 import StudentModel from "@/models/Student";
+import { INTERNSHIP_PLANS } from "@/services/student.service";
 import { finalizeAssessmentAttempt } from "@/services/assessment.service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -87,7 +89,7 @@ async function readLimitedJson(
   request: NextRequest,
 ): Promise<JsonRecord | null> {
   const contentType = request.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("application/json")) {
+  if (contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
     return null;
   }
   const rawLength = request.headers.get("content-length");
@@ -201,7 +203,7 @@ export async function POST(
 
     const attemptId = cleanString(body.attemptId);
     const studentId = cleanString(body.studentId, 100);
-    const codingScore = finiteScore(body.codingScore);
+    const codingScore = body.codingScore === undefined ? 0 : finiteScore(body.codingScore);
     if (!attemptId || !studentId) {
       return fail(
         "attemptId and studentId are required.",
@@ -210,7 +212,7 @@ export async function POST(
       );
     }
 
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(attemptId)) {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(attemptId)) {
       return fail(
         "attemptId must be a valid assessment attempt identifier.",
         "INVALID_ATTEMPT_ID",
@@ -237,110 +239,59 @@ export async function POST(
       );
     }
     await connectDB();
-    const student = await StudentModel.findOne({ studentId }).select("_id studentId").lean().exec();
-    if (!student) {
-      return fail(
-        "Student account was not found.",
-        "STUDENT_NOT_FOUND",
-        404,
-      );
-    }
+    const student = await StudentModel.findOne({ studentId }).lean().exec();
+    if (!student) return fail("Student account was not found.", "STUDENT_NOT_FOUND", 404);
+    const account = student as unknown as JsonRecord;
+    const now = new Date();
+    const validAccount = (record: JsonRecord) => {
+      const expiry = (value: unknown) => value == null ? false : !Number.isFinite(new Date(String(value)).getTime()) || new Date(String(value)) <= new Date();
+      return record.loginEnabled === true && record.applicationStatus === "approved" && record.adminApprovalStatus === "approved" && record.accountLocked !== true && record.journeyExpired !== true && !expiry(record.journeyExpiresAt) && !expiry(record.credentialsExpiresAt);
+    };
+    if (!validAccount(account)) return fail("Student account requires administrative review.", "STUDENT_NOT_ELIGIBLE", 403);
     const Attempt = await getAssessmentAttemptModel();
-    const attempt = (await Attempt.findOne({ attemptId })
-      .lean()
-      .exec()) as StoredAttempt | null;
-    if (!attempt || String(attempt.studentId ?? "") !== String(student._id)) {
-      return fail(
-        "Assessment attempt was not found.",
-        "ATTEMPT_NOT_FOUND",
-        404,
-      );
-    }
+    const filter = { attemptId, studentId: student._id };
+    const attempt = await Attempt.findOne(filter).select("+answerKey").lean().exec();
+    if (!attempt) return fail("Assessment attempt was not found.", "ATTEMPT_NOT_FOUND", 404);
     const status = normalizedStatus(attempt.status);
-    if (status === "passed" || status === "failed") {
-      return json({
-        success: true,
-        message: "Assessment attempt has already been finalized.",
-        code: "ASSESSMENT_ALREADY_FINALIZED",
-        data: resultSnapshot(attempt),
-      });
+    const terminal = status === "passed" || status === "failed";
+    if (!terminal && !["submitted", "evaluating"].includes(status)) return fail("Assessment attempt is not awaiting evaluation.", "ATTEMPT_NOT_EVALUATING", 409);
+    let score = finiteScore(attempt.totalScore);
+    if (!terminal) {
+      if (!(attempt.submittedAt instanceof Date) || !Number.isFinite(attempt.submittedAt.getTime()) || attempt.submittedAt > now) return fail("Submission timestamp is invalid.", "INVALID_SUBMISSION_TIME", 409);
+      const rawKey = attempt.answerKey;
+      const key = new Map<string, unknown>(rawKey instanceof Map ? Array.from(rawKey.entries()) : Object.entries(rawKey ?? {}));
+      const ids = new Set<string>();
+      const counts = { easy: 0, medium: 0, hard: 0 };
+      for (const question of attempt.questions) {
+        if (!question.questionId || ids.has(question.questionId) || question.section !== "mcq" || question.marks !== C.MCQ_MARKS_PER_QUESTION || !Object.prototype.hasOwnProperty.call(counts, question.difficulty) || !["A", "B", "C", "D"].includes(String(key.get(question.questionId)))) return fail("Invalid question snapshot.", "INVALID_QUESTION_SNAPSHOT", 409);
+        ids.add(question.questionId);
+        counts[question.difficulty as keyof typeof counts]++;
+      }
+      if (ids.size !== C.MCQ_COUNT || key.size !== ids.size || counts.easy !== C.EASY_COUNT || counts.medium !== C.MEDIUM_COUNT || counts.hard !== C.HARD_COUNT) return fail("Question snapshot requires administrative review.", "INVALID_QUESTION_SNAPSHOT", 409);
+      score = 0;
+      const answered = new Set<string>();
+      for (const answer of attempt.mcqAnswers) {
+        if (!ids.has(answer.questionId) || answered.has(answer.questionId) || !["A", "B", "C", "D"].includes(answer.answer) || !(answer.answeredAt instanceof Date) || !Number.isFinite(answer.answeredAt.getTime()) || answer.answeredAt > attempt.finalDeadline) return fail("Stored answers require administrative review.", "INVALID_STORED_ANSWERS", 409);
+        answered.add(answer.questionId);
+        const marks = key.get(answer.questionId) === answer.answer ? C.MCQ_MARKS_PER_QUESTION : 0;
+        if (answer.marksAwarded !== marks) return fail("Stored marks require reconciliation.", "STORED_MARKS_MISMATCH", 409);
+        score += marks;
+      }
     }
-    if (status !== "submitted" && status !== "evaluating") {
-      return fail(
-        "Assessment attempt is not awaiting evaluation.",
-        "ATTEMPT_NOT_EVALUATING",
-        409,
-      );
-    }
-    const mcqScore = finiteScore(attempt.mcqScore);
-    if (
-      mcqScore === null ||
-      mcqScore < 0 ||
-      mcqScore > C.MCQ_TOTAL_MARKS
-    ) {
-      console.error(
-        "[assessment/evaluate] Invalid stored MCQ score.",
-        { attemptId },
-      );
-      return fail(
-        "The stored MCQ score is invalid; manual reconciliation is required.",
-        "INVALID_STORED_MCQ_SCORE",
-        409,
-      );
-    }
-    const totalScore = mcqScore + codingScore;
-    if (
-      !Number.isSafeInteger(totalScore) ||
-      totalScore < 0 ||
-      totalScore > C.TOTAL_MARKS
-    ) {
-      return fail(
-        "The calculated total score is outside the assessment limits.",
-        "TOTAL_SCORE_OUT_OF_RANGE",
-        409,
-      );
-    }
-    const passed = totalScore >= C.PASSING_MARKS;
-    const result = await finalizeAssessmentAttempt({
-      studentId,
-      attemptId,
-      score: totalScore,
-      mcqScore,
-      codingScore,
-      passed,
-    } as Parameters<typeof finalizeAssessmentAttempt>[0]);
-    if (!result.success) {
-      const resultCode = String(
-        result.code ?? "EVALUATION_FINALIZATION_FAILED",
-      );
-      const conflict = /CONFLICT|ALREADY|NOT_EVALUATING/i.test(resultCode);
-      return fail(
-        result.message || "Assessment result could not be finalized.",
-        resultCode,
-        conflict ? 409 : 422,
-      );
-    }
-    const percentage = Number(
-      ((totalScore / C.TOTAL_MARKS) * 100).toFixed(2),
-    );
-    return json({
-      success: true,
-      message: result.message,
-      code: result.code,
-      data: {
-        attemptId,
-        status: passed ? "passed" : "failed",
-        mcqScore,
-        codingScore,
-        totalScore,
-        percentage,
-        passed,
-        passingMarks: C.PASSING_MARKS,
-        totalMarks: C.TOTAL_MARKS,
-        studentSyncPending:
-          result.code === "ASSESSMENT_FINALIZED_SYNC_PENDING",
-      },
-    });
+    if (score === null || score < 0 || score > C.TOTAL_MARKS || attempt.mcqScore !== score || attempt.codingScore !== 0 || (terminal && (attempt.passed !== (score >= C.PASSING_MARKS) || status !== (score >= C.PASSING_MARKS ? "passed" : "failed")))) return fail("Stored score requires reconciliation.", "INVALID_STORED_SCORE", 409);
+    const result = await finalizeAssessmentAttempt({ studentId, attemptId, score, mcqScore: score, codingScore: 0, passed: score >= C.PASSING_MARKS });
+    if (!result.success) return fail("Assessment result could not be synchronized.", result.code ?? "EVALUATION_FINALIZATION_FAILED", result.code === "ASSESSMENT_FINALIZED_SYNC_PENDING" ? 503 : 409);
+    const [finalAttempt, refreshed] = await Promise.all([Attempt.findOne(filter).lean().exec(), StudentModel.findById(student._id).lean().exec()]);
+    if (!finalAttempt || !refreshed || !["passed", "failed"].includes(finalAttempt.status)) return fail("Result synchronization is pending.", "RESULT_SYNC_PENDING", 503);
+    const record = refreshed as unknown as JsonRecord;
+    if (record.resultStatus !== finalAttempt.status || record.assessmentScore !== finalAttempt.totalScore) return fail("Result synchronization is pending.", "RESULT_SYNC_PENDING", 503);
+    const window = getAssessmentPlanEligibility(finalAttempt);
+    const storedDeadline = new Date(String(record.internshipSelectionDeadlineAt ?? ""));
+    const deadline = window.selectionDeadline && Number.isFinite(storedDeadline.getTime()) ? new Date(Math.min(window.selectionDeadline.getTime(), storedDeadline.getTime())) : null;
+    const selected = Boolean(record.internshipPlanCode || record.internshipSelectionAt);
+    const expired = window.expired || record.internshipSelectionWindowExpired === true || Boolean(deadline && deadline.getTime() <= Date.now());
+    const unlocked = validAccount(record) && window.eligible && !expired && !selected && record.internshipApplicationAllowed === true && !!deadline && record.paymentStatus !== "paid";
+    return json({ success: true, message: result.message, code: result.code, data: { ...resultSnapshot(finalAttempt), totalScore: finalAttempt.totalScore, studentSyncPending: false, internshipSelectionUnlocked: unlocked, internshipSelectionDeadlineAt: deadline?.toISOString() ?? null, internshipSelectionWindowExpired: expired, internshipSelectionRemainingSeconds: deadline ? Math.max(0, Math.ceil((deadline.getTime() - Date.now()) / 1000)) : 0, internship: { eligible: unlocked, selectionAllowed: unlocked, paymentRequired: (unlocked || selected) && record.paymentStatus !== "paid", operationsApprovalRequired: true, plans: Object.values(INTERNSHIP_PLANS) } } });
   } catch (error) {
     if (error instanceof Error && error.message === "BODY_TOO_LARGE") {
       return fail(

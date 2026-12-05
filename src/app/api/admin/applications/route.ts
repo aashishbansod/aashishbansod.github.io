@@ -1,3 +1,5 @@
+import "server-only";
+
 import { NextRequest, NextResponse } from "next/server";
 import {
   GET as approvalGET,
@@ -9,24 +11,98 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const ALLOWED_METHODS = "GET, POST, PATCH, OPTIONS";
+const ALLOWED_METHODS = "GET, HEAD, POST, PATCH, OPTIONS";
+const MAX_REQUEST_BODY_BYTES = 16 * 1024;
+
+type SupportedMethod = "GET" | "POST" | "PATCH";
+
+type RouteHandler = (
+  request: NextRequest,
+) => Promise<Response>;
+
+type ErrorDefinition = {
+  code: string;
+  message: string;
+};
+
+const METHOD_ERRORS: Record<SupportedMethod, ErrorDefinition> = {
+  GET: {
+    code: "APPLICATIONS_LOAD_FAILED",
+    message: "Unable to load applications right now.",
+  },
+  POST: {
+    code: "APPLICATION_ACTION_FAILED",
+    message: "Unable to process this application action right now.",
+  },
+  PATCH: {
+    code: "APPLICATION_STATUS_UPDATE_FAILED",
+    message: "Unable to update the application status right now.",
+  },
+};
+
+function mergeVaryHeaders(headers: Headers): void {
+  const current = headers.get("Vary") ?? "";
+
+  if (current.trim() === "*") {
+    return;
+  }
+
+  const values = new Map<string, string>();
+
+  for (const value of current.split(",")) {
+    const normalized = value.trim();
+
+    if (normalized) {
+      values.set(normalized.toLowerCase(), normalized);
+    }
+  }
+
+  values.set("cookie", "Cookie");
+  values.set("authorization", "Authorization");
+  values.set("origin", "Origin");
+
+  headers.set("Vary", Array.from(values.values()).join(", "));
+}
 
 function responseHeaders(input?: HeadersInit): Headers {
   const headers = new Headers(input);
 
   headers.set(
     "Cache-Control",
-    "private, no-store, no-cache, must-revalidate, proxy-revalidate",
+    "private, no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",
   );
+
   headers.set("Pragma", "no-cache");
   headers.set("Expires", "0");
+  headers.set("Surrogate-Control", "no-store");
+  headers.set("CDN-Cache-Control", "no-store");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
-  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("X-Permitted-Cross-Domain-Policies", "none");
+  headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-  headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+
+  headers.set(
+    "Permissions-Policy",
+    "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+  );
+
+  headers.set(
+    "Content-Security-Policy",
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  );
+
   headers.set("Allow", ALLOWED_METHODS);
-  headers.set("Vary", "Cookie");
+
+  headers.delete("X-Powered-By");
+  headers.delete("Server");
+  headers.delete("Access-Control-Allow-Origin");
+  headers.delete("Access-Control-Allow-Credentials");
+  headers.delete("Access-Control-Allow-Methods");
+  headers.delete("Access-Control-Allow-Headers");
+  headers.delete("Access-Control-Expose-Headers");
+
+  mergeVaryHeaders(headers);
 
   return headers;
 }
@@ -43,16 +119,6 @@ function jsonResponse(
   });
 }
 
-function normalizeDelegatedResponse(
-  response: NextResponse,
-): NextResponse {
-  return new NextResponse(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: responseHeaders(response.headers),
-  });
-}
-
 function errorResponse(
   message: string,
   status: number,
@@ -61,61 +127,380 @@ function errorResponse(
   return jsonResponse(
     {
       success: false,
-      message,
       code,
+      message,
     },
     status,
   );
 }
 
-async function delegate(
-  handler: (request: NextRequest) => Promise<NextResponse>,
+function normalizeDelegatedResponse(
+  response: Response,
+  headOnly = false,
+): NextResponse {
+  const headers = responseHeaders(response.headers);
+
+  const bodyForbidden =
+    headOnly ||
+    response.status === 204 ||
+    response.status === 205 ||
+    response.status === 304;
+
+  if (bodyForbidden) {
+    headers.delete("Content-Length");
+  }
+
+  return new NextResponse(
+    bodyForbidden ? null : response.body,
+    {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    },
+  );
+}
+
+function hasValidMutationOrigin(
   request: NextRequest,
-  method: string,
+): boolean {
+  const fetchSite = request.headers
+    .get("sec-fetch-site")
+    ?.trim()
+    .toLowerCase();
+
+  if (fetchSite === "cross-site") {
+    return false;
+  }
+
+  const origin = request.headers.get("origin");
+
+  if (!origin) {
+    return fetchSite !== "same-site";
+  }
+
+  if (origin === "null") {
+    return false;
+  }
+
+  try {
+    const parsedOrigin = new URL(origin);
+
+    if (
+      parsedOrigin.protocol !== "https:" &&
+      parsedOrigin.protocol !== "http:"
+    ) {
+      return false;
+    }
+
+    if (
+      parsedOrigin.username ||
+      parsedOrigin.password ||
+      parsedOrigin.search ||
+      parsedOrigin.hash ||
+      parsedOrigin.pathname !== "/"
+    ) {
+      return false;
+    }
+
+    return parsedOrigin.origin === request.nextUrl.origin;
+  } catch {
+    return false;
+  }
+}
+
+function validateContentLength(
+  request: NextRequest,
+): NextResponse | null {
+  const rawLength = request.headers.get("content-length");
+
+  if (rawLength === null) {
+    return null;
+  }
+
+  if (!/^\d+$/.test(rawLength.trim())) {
+    return errorResponse(
+      "Invalid request content length.",
+      400,
+      "INVALID_CONTENT_LENGTH",
+    );
+  }
+
+  const contentLength = Number(rawLength);
+
+  if (
+    !Number.isSafeInteger(contentLength) ||
+    contentLength < 0
+  ) {
+    return errorResponse(
+      "Invalid request content length.",
+      400,
+      "INVALID_CONTENT_LENGTH",
+    );
+  }
+
+  if (contentLength === 0) {
+    return errorResponse(
+      "A JSON request body is required.",
+      400,
+      "EMPTY_REQUEST_BODY",
+    );
+  }
+
+  if (contentLength > MAX_REQUEST_BODY_BYTES) {
+    return errorResponse(
+      "Request body exceeds the allowed size.",
+      413,
+      "REQUEST_BODY_TOO_LARGE",
+    );
+  }
+
+  return null;
+}
+
+function validateMutationRequest(
+  request: NextRequest,
+): NextResponse | null {
+  if (!hasValidMutationOrigin(request)) {
+    return errorResponse(
+      "Request origin is not allowed.",
+      403,
+      "INVALID_ORIGIN",
+    );
+  }
+
+  const contentType = request.headers
+    .get("content-type")
+    ?.split(";")[0]
+    ?.trim()
+    .toLowerCase();
+
+  if (contentType !== "application/json") {
+    return errorResponse(
+      "Content-Type must be application/json.",
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+    );
+  }
+
+  const contentEncoding = request.headers
+    .get("content-encoding")
+    ?.trim()
+    .toLowerCase();
+
+  if (
+    contentEncoding &&
+    contentEncoding !== "identity"
+  ) {
+    return errorResponse(
+      "Encoded request bodies are not supported.",
+      415,
+      "UNSUPPORTED_CONTENT_ENCODING",
+    );
+  }
+
+  if (request.bodyUsed) {
+    return errorResponse(
+      "The request body is no longer available.",
+      400,
+      "REQUEST_BODY_UNAVAILABLE",
+    );
+  }
+
+  if (!request.body) {
+    return errorResponse(
+      "A JSON request body is required.",
+      400,
+      "EMPTY_REQUEST_BODY",
+    );
+  }
+
+  return validateContentLength(request);
+}
+
+async function validateBodySize(
+  request: NextRequest,
+): Promise<NextResponse | null> {
+  const clonedRequest = request.clone();
+  const reader = clonedRequest.body?.getReader();
+
+  if (!reader) {
+    return errorResponse(
+      "A JSON request body is required.",
+      400,
+      "EMPTY_REQUEST_BODY",
+    );
+  }
+
+  let receivedBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) {
+        break;
+      }
+
+      receivedBytes += value.byteLength;
+
+      if (receivedBytes > MAX_REQUEST_BODY_BYTES) {
+        void reader.cancel().catch(() => undefined);
+
+        return errorResponse(
+          "Request body exceeds the allowed size.",
+          413,
+          "REQUEST_BODY_TOO_LARGE",
+        );
+      }
+    }
+
+    if (receivedBytes === 0) {
+      return errorResponse(
+        "A JSON request body is required.",
+        400,
+        "EMPTY_REQUEST_BODY",
+      );
+    }
+
+    return null;
+  } catch {
+    return errorResponse(
+      "Unable to read the request body.",
+      400,
+      "INVALID_REQUEST_BODY",
+    );
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function logUnexpectedError(
+  method: SupportedMethod,
+  error: unknown,
+): void {
+  const details: {
+    method: SupportedMethod;
+    name: string;
+    code?: string;
+  } = {
+    method,
+    name: error instanceof Error
+      ? error.name
+      : "UnknownError",
+  };
+
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error
+  ) {
+    const code = error.code;
+
+    if (
+      typeof code === "string" ||
+      typeof code === "number"
+    ) {
+      details.code = String(code).slice(0, 100);
+    }
+  }
+
+  console.error("[ADMIN_APPLICATIONS]", details);
+}
+
+async function delegate(
+  handler: RouteHandler,
+  request: NextRequest,
+  method: SupportedMethod,
+  headOnly = false,
 ): Promise<NextResponse> {
   try {
-    const response = await handler(request);
-    return normalizeDelegatedResponse(response);
-  } catch (error) {
-    console.error(`[ADMIN_APPLICATIONS_${method}]`, error);
+    if (method === "POST" || method === "PATCH") {
+      const validationFailure =
+        validateMutationRequest(request);
 
-    return errorResponse(
-      method === "GET"
-        ? "Unable to load applications right now."
-        : method === "POST"
-          ? "Unable to process this application action right now."
-          : "Unable to update the application status right now.",
-      500,
-      method === "GET"
-        ? "APPLICATIONS_LOAD_FAILED"
-        : method === "POST"
-          ? "APPLICATION_ACTION_FAILED"
-          : "APPLICATION_STATUS_UPDATE_FAILED",
+      if (validationFailure) {
+        return validationFailure;
+      }
+
+      const bodySizeFailure =
+        await validateBodySize(request);
+
+      if (bodySizeFailure) {
+        return bodySizeFailure;
+      }
+    }
+
+    const response = await handler(request);
+
+    if (!(response instanceof Response)) {
+      throw new TypeError("Invalid delegated response.");
+    }
+
+    return normalizeDelegatedResponse(
+      response,
+      headOnly,
     );
+  } catch (error) {
+    logUnexpectedError(method, error);
+
+    const failure = METHOD_ERRORS[method];
+
+    const response = errorResponse(
+      failure.message,
+      500,
+      failure.code,
+    );
+
+    return headOnly
+      ? normalizeDelegatedResponse(response, true)
+      : response;
   }
 }
 
 export async function GET(
   request: NextRequest,
 ): Promise<NextResponse> {
-  return delegate(approvalGET, request, "GET");
+  return delegate(
+    approvalGET,
+    request,
+    "GET",
+  );
+}
+
+export async function HEAD(
+  request: NextRequest,
+): Promise<NextResponse> {
+  return delegate(
+    approvalGET,
+    request,
+    "GET",
+    true,
+  );
 }
 
 export async function POST(
   request: NextRequest,
 ): Promise<NextResponse> {
-  return delegate(approvalPOST, request, "POST");
+  return delegate(
+    approvalPOST,
+    request,
+    "POST",
+  );
 }
 
 export async function PATCH(
   request: NextRequest,
 ): Promise<NextResponse> {
-  return delegate(approvalPATCH, request, "PATCH");
+  return delegate(
+    approvalPATCH,
+    request,
+    "PATCH",
+  );
 }
 
 export async function DELETE(): Promise<NextResponse> {
   return errorResponse(
-    "Permanent application deletion is disabled to preserve audit history and linked student, assessment, and payment records.",
+    "Permanent application deletion is disabled to preserve audit history and linked student, assessment, internship, and payment records.",
     405,
     "APPLICATION_DELETE_DISABLED",
   );
@@ -123,7 +508,7 @@ export async function DELETE(): Promise<NextResponse> {
 
 export async function PUT(): Promise<NextResponse> {
   return errorResponse(
-    "PUT is not supported. Use POST for approval actions or PATCH for permitted status changes.",
+    "PUT is not supported. Use POST for application approval actions or PATCH for permitted status changes.",
     405,
     "METHOD_NOT_ALLOWED",
   );

@@ -517,9 +517,14 @@ applicationSchema.pre("validate", async function () {
     application.internshipDomain = normalizeText(application.internshipDomain);
   }
 
-  application.skills = normalizeSkills(application.skills);
+  if (application.isNew || application.isModified("skills")) {
+    application.skills = normalizeSkills(application.skills);
+  }
+  if (typeof application.studentId === "string") {
+    application.studentId = application.studentId.trim() || undefined;
+  }
 
-  if (application.planCode && isInternshipPlanCode(application.planCode)) {
+  if (application.planCode && isInternshipPlanCode(application.planCode) && (application.isNew || application.isModified("planCode"))) {
     application.selectedDuration = getPlanDuration(application.planCode);
     application.durationMonths = getPlanDurationMonths(application.planCode);
     application.price = getPlanPrice(application.planCode);
@@ -535,12 +540,17 @@ applicationSchema.pre("validate", async function () {
 applicationSchema.pre("validate", async function () {
   const application = this as IApplication;
 
-  if (!application.internshipId) {
+  const planChanged = application.isNew || ["planCode", "selectedDuration", "durationMonths", "price", "priceInPaise"].some((path) => application.isModified(path));
+  if (!planChanged && !application.isModified("paymentStatus")) return;
+  if (!application.planCode) {
+    if (application.paymentStatus === "paid" || [application.selectedDuration, application.durationMonths, application.price, application.priceInPaise].some((value) => value != null)) {
+      application.invalidate("planCode", "A valid plan is required for pricing or paid enrollment.");
+    }
     return;
   }
-
-  if (!application.planCode || !isInternshipPlanCode(application.planCode)) {
-    throw new Error("A valid internship plan code is required for this application.");
+  if (!isInternshipPlanCode(application.planCode)) {
+    application.invalidate("planCode", "Invalid internship plan code.");
+    return;
   }
 
   const expectedPrice = getPlanPrice(application.planCode);
@@ -571,6 +581,27 @@ applicationSchema.pre("validate", async function () {
   }
 });
 
+applicationSchema.pre("validate", function () {
+  const application = this as IApplication;
+  if (application.isModified("status") && application.status === "approved" && !application.emailVerified) {
+    application.invalidate("emailVerified", "Email verification is required before approval.");
+  }
+  if (application.isModified("assessmentStatus") && application.assessmentStatus === "active" && application.status !== "approved") {
+    application.invalidate("assessmentStatus", "Application approval is required before assessment access.");
+  }
+  if (application.isModified("internshipEligible") && application.internshipEligible && (application.status !== "approved" || application.assessmentStatus !== "passed")) {
+    application.invalidate("internshipEligible", "An approved application and passed assessment are required.");
+  }
+  if (application.isModified("paymentStatus") && application.paymentStatus === "paid") {
+    if (application.status !== "approved" || application.assessmentStatus !== "passed") {
+      application.invalidate("paymentStatus", "Approved application and passed assessment are required for paid enrollment.");
+    }
+    if (!application.paymentId || !application.paymentPaidAt || !Number.isFinite(application.paymentPaidAt.getTime())) {
+      application.invalidate("paymentStatus", "Payment reference and verification timestamp are required.");
+    }
+  }
+});
+
 applicationSchema.index({ createdAt: -1 });
 applicationSchema.index({ status: 1, createdAt: -1 });
 applicationSchema.index({ assessmentStatus: 1, createdAt: -1 });
@@ -586,6 +617,8 @@ applicationSchema.index({ internshipEligible: 1, createdAt: -1 });
 applicationSchema.index({ emailVerified: 1, status: 1, createdAt: -1 });
 applicationSchema.index({ internshipTrack: 1, status: 1, createdAt: -1 });
 applicationSchema.index({ paymentId: 1 });
+
+export { applicationSchema };
 
 const Application: Model<IApplication> =
   (mongoose.models.Application as Model<IApplication>) ||

@@ -1,1032 +1,1345 @@
-
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
-  Activity,
-  ArrowLeft,
-  ArrowRight,
-  BadgeCheck,
-  Banknote,
-  CalendarDays,
-  CheckCircle2,
-  CreditCard,
-  Download,
-  Eye,
-  FileCheck2,
-  Filter,
-  GraduationCap,
-  RefreshCw,
-  Search,
-  ShieldCheck,
-  UserRound,
-  Users,
-  X,
-  XCircle,
-} from "lucide-react";
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
-type StudentRecord = {
+const API = "/api/student-admin/applications";
+
+const PLANS = {
+  ONE_MONTH: { name: "1 Month", days: 30, amount: 499 },
+  THREE_MONTHS: { name: "3 Months", days: 90, amount: 999 },
+  SIX_MONTHS: { name: "6 Months", days: 180, amount: 1699 },
+} as const;
+
+type PlanCode = keyof typeof PLANS;
+type Filter = "all" | "pending" | "approved" | "rejected";
+type Action = "approve" | "reject";
+
+interface Student {
   id: string;
   studentId?: string;
-  dashboardStudentId?: string;
   applicationId?: string;
   fullName?: string;
+  name?: string;
   email?: string;
   phone?: string;
   applicationStatus?: string;
   adminApprovalStatus?: string;
+  adminApprovedBy?: string;
+  adminApprovedAt?: string;
   assessmentStatus?: string;
   resultStatus?: string;
-  internshipStatus?: string;
-  internshipPlan?: string;
+  assessmentScore?: number | null;
+  assessmentPassingScore?: number | null;
   internshipTrack?: string;
+  internshipPlanCode?: string;
+  internshipDurationDays?: number;
+  internshipSelectionAt?: string;
+  internshipSelectionDeadlineAt?: string;
+  internshipStartedAt?: string;
+  internshipEndsAt?: string;
   paymentStatus?: string;
   paymentAmount?: number;
   paymentCurrency?: string;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
-  paymentVerifiedAt?: string | null;
+  paymentVerifiedAt?: string;
   paymentVerificationSource?: string;
-  internshipPlanCode?: string;
-  internshipDurationDays?: number;
-  dateOfBirth?: string | null;
+  paymentGatewayOrderStatus?: string;
+  paymentGatewayPaymentStatus?: string;
+  paymentReconciliationRequired?: boolean;
+  paymentRefundAmount?: number;
   studentOpsApprovalStatus?: string;
-  studentOpsStatus?: string;
+  studentOpsApprovedBy?: string;
+  studentOpsApprovedAt?: string;
+  studentOpsRejectionReason?: string;
+  dashboardStudentId?: string;
+  internId?: string;
   dashboardStatus?: string;
-  dashboardLoginEnabled?: boolean;
   dashboardCredentialsGenerated?: boolean;
-  internshipId?: string;
-  planCode?: string;
-  durationMonths?: number;
-  dashboardExpiresAt?: string | null;
-  credentialEmailStatus?: string;
-  credentialsIssuedAt?: string | null;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-};
+  dashboardCredentialsEmailSent?: boolean;
+  dashboardLoginEnabled?: boolean;
+  dashboardActivatedAt?: string;
+}
 
-type ApiResponse = {
+interface Reviewer {
+  adminId?: string;
+  fullName?: string;
+  permissions?: Record<string, boolean>;
+  effectivePermissions?: Record<string, boolean>;
+}
+
+interface Queue {
+  students: Student[];
+  total: number;
+  totalPages: number;
+  reviewer?: Reviewer;
+  administrator?: Reviewer;
+}
+
+interface ApiResponse {
   success?: boolean;
   message?: string;
   code?: string;
-  data?: {
-    students?: StudentRecord[];
-    total?: number;
-    page?: number;
-    limit?: number;
-    totalPages?: number;
-  };
-  students?: StudentRecord[];
-  total?: number;
-  page?: number;
-  limit?: number;
-  totalPages?: number;
   requestId?: string;
-};
-
-type QueueTab = "pending" | "approved" | "rejected" | "all";
-type ModalMode = "details" | "approve" | "reject" | null;
-
-const API_URL = "/api/student-admin/applications";
-const PAGE_SIZE = 25;
-const REFRESH_INTERVAL = 30000;
-
-function clean(value: unknown, fallback = "—"): string {
-  if (typeof value !== "string") return fallback;
-  const result = value.replace(/[\u0000-\u001f\u007f]/g, "").trim();
-  return result || fallback;
+  data?: Queue;
+  students?: Student[];
+  total?: number;
+  totalPages?: number;
+  reviewer?: Reviewer;
+  administrator?: Reviewer;
 }
 
-function numeric(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+const money = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  maximumFractionDigits: 0,
+});
+
+const dateFormatter = new Intl.DateTimeFormat("en-IN", {
+  dateStyle: "medium",
+  timeStyle: "short",
+  timeZone: "Asia/Kolkata",
+});
+
+function normalize(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
-function normalized(value: unknown): string {
-  return clean(value, "pending").toLowerCase().replace(/[_-]+/g, " ");
-}
-
-function formatDate(value?: string | null): string {
-  if (!value) return "—";
+function formatDate(value?: string): string {
+  if (!value) return "Not available";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
+  return Number.isFinite(date.getTime())
+    ? dateFormatter.format(date)
+    : "Not available";
 }
 
-function formatCurrency(value?: number): string {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    return "Not available";
-  }
-  return new Intl.NumberFormat("en-IN", {
-    style: "currency",
-    currency: "INR",
-    maximumFractionDigits: 0,
-  }).format(value);
+function historical(value?: string): boolean {
+  if (!value) return false;
+  const timestamp = new Date(value).getTime();
+  return Number.isFinite(timestamp) && timestamp <= Date.now();
 }
 
-function statusClass(value: unknown): string {
-  const status = normalized(value);
+function getPlan(student: Student) {
+  const code = student.internshipPlanCode?.trim().toUpperCase();
 
-  if (["paid", "approved", "passed", "active", "completed"].includes(status)) {
-    return "border-emerald-200 bg-emerald-50 text-emerald-700";
+  if (!code || !Object.prototype.hasOwnProperty.call(PLANS, code)) {
+    return null;
   }
 
-  if (["rejected", "failed", "suspended", "refunded"].includes(status)) {
-    return "border-rose-200 bg-rose-50 text-rose-700";
-  }
-
-  if (["pending", "submitted", "under review", "created"].includes(status)) {
-    return "border-amber-200 bg-amber-50 text-amber-700";
-  }
-
-  return "border-slate-200 bg-slate-50 text-slate-600";
+  return PLANS[code as PlanCode];
 }
 
-function StatusPill({ value }: { value?: string }) {
+function studentName(student: Student): string {
+  return student.fullName || student.name || "Unnamed student";
+}
+
+function reviewStatus(student: Student): string {
+  return normalize(student.studentOpsApprovalStatus) || "pending";
+}
+
+function getChecks(student: Student) {
+  const plan = getPlan(student);
+
+  const mainApproval =
+    normalize(student.adminApprovalStatus) === "approved" &&
+    !["rejected", "cancelled", "withdrawn"].includes(
+      normalize(student.applicationStatus),
+    ) &&
+    Boolean(student.adminApprovedBy) &&
+    historical(student.adminApprovedAt);
+
+  const score = student.assessmentScore;
+  const passingScore = student.assessmentPassingScore ?? 36;
+
+  const assessment =
+    normalize(student.resultStatus) === "passed" &&
+    ["passed", "completed"].includes(
+      normalize(student.assessmentStatus),
+    ) &&
+    typeof score === "number" &&
+    Number.isFinite(score) &&
+    score >= passingScore &&
+    score <= 100 &&
+    passingScore >= 0 &&
+    passingScore <= 100;
+
+  const validPlan =
+    Boolean(plan) &&
+    Boolean(student.internshipTrack?.trim()) &&
+    student.internshipDurationDays === plan?.days;
+
+  const source = normalize(student.paymentVerificationSource);
+
+  const payment =
+    Boolean(plan) &&
+    normalize(student.paymentStatus) === "paid" &&
+    student.paymentAmount === plan?.amount &&
+    student.paymentCurrency?.toUpperCase() === "INR" &&
+    /^order_[A-Za-z0-9]+$/.test(student.razorpayOrderId || "") &&
+    /^pay_[A-Za-z0-9]+$/.test(student.razorpayPaymentId || "") &&
+    historical(student.paymentVerifiedAt) &&
+    ["razorpay_checkout", "razorpay_webhook", "admin_reconciliation"].includes(
+      source,
+    ) &&
+    (!student.paymentGatewayOrderStatus ||
+      normalize(student.paymentGatewayOrderStatus) === "paid") &&
+    (!student.paymentGatewayPaymentStatus ||
+      normalize(student.paymentGatewayPaymentStatus) === "captured") &&
+    student.paymentReconciliationRequired !== true &&
+    (student.paymentRefundAmount ?? 0) === 0;
+
+  const pending =
+    reviewStatus(student) === "pending" &&
+    student.dashboardCredentialsGenerated !== true &&
+    student.dashboardLoginEnabled !== true;
+
+  return [
+    { label: "Main Admin approval", passed: mainApproval },
+    { label: "Assessment qualification", passed: assessment },
+    { label: "Internship plan validation", passed: validPlan },
+    { label: "Payment verification evidence", passed: payment },
+    { label: "Pending Operations review", passed: pending },
+  ];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "An unexpected error occurred.";
+}
+
+async function request(
+  url: string,
+  options: RequestInit = {},
+): Promise<ApiResponse> {
+  const response = await fetch(url, {
+    ...options,
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: {
+      Accept: "application/json",
+      ...options.headers,
+    },
+  });
+
+  let result: ApiResponse;
+
+  try {
+    result = (await response.json()) as ApiResponse;
+  } catch {
+    throw new Error(`Invalid server response (${response.status}).`);
+  }
+
+  if (!response.ok || result.success !== true) {
+    const message =
+      result.message ||
+      (response.status === 401
+        ? "Your session has expired. Please sign in again."
+        : response.status === 403
+          ? "Main Admin authorization is required."
+          : `Request failed (${response.status}).`);
+
+    throw new Error(
+      result.requestId
+        ? `${message} Reference: ${result.requestId}`
+        : message,
+    );
+  }
+
+  return result;
+}
+
+function Status({ value }: { value?: string }) {
+  const status = normalize(value) || "unknown";
+
+  const color = [
+    "approved",
+    "paid",
+    "passed",
+    "active",
+    "completed",
+  ].includes(status)
+    ? "bg-emerald-50 text-emerald-700 ring-emerald-600/20"
+    : ["rejected", "failed", "refunded", "expired", "suspended"].includes(
+          status,
+        )
+      ? "bg-red-50 text-red-700 ring-red-600/20"
+      : "bg-amber-50 text-amber-700 ring-amber-600/20";
+
   return (
-    <span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold capitalize ${statusClass(value)}`}>
-      {clean(value, "Pending")}
+    <span
+      className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold capitalize ring-1 ring-inset ${color}`}
+    >
+      {status.replace(/[-_]/g, " ")}
     </span>
   );
 }
 
-function studentName(student: StudentRecord): string {
-  return clean(student.fullName, "Student");
+function Field({
+  label,
+  value,
+}: {
+  label: string;
+  value?: string | number | null;
+}) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-xs font-medium text-slate-500">{label}</dt>
+      <dd className="mt-1 break-words text-sm font-semibold text-slate-900">
+        {value ?? "Not available"}
+      </dd>
+    </div>
+  );
 }
 
-function isPaymentVerified(student: StudentRecord): boolean {
-  return ["paid", "success", "verified", "captured"].includes(normalized(student.paymentStatus));
-}
+function csvCell(value: unknown): string {
+  let text = String(value ?? "");
 
-function isAssessmentPassed(student: StudentRecord): boolean {
-  const status = normalized(student.assessmentStatus || student.resultStatus);
-  return ["passed", "pass", "completed"].includes(status);
-}
-
-function planDuration(student: StudentRecord): string {
-  const months = numeric(student.durationMonths);
-  if ([1, 3, 6].includes(months)) return `${months} month${months === 1 ? "" : "s"}`;
-  const source = `${student.internshipPlan || ""} ${student.planCode || ""}`.toLowerCase();
-  if (/six|6.month|six.month/.test(source)) return "6 months";
-  if (/three|3.month|three.month/.test(source)) return "3 months";
-  if (/one|1.month|one.month/.test(source)) return "1 month";
-  return clean(student.internshipPlan, "Plan not recorded");
-}
-
-function isMainAdminApproved(student: StudentRecord): boolean {
-  return ["approved", "accepted"].includes(normalized(student.adminApprovalStatus));
-}
-
-function canApproveStudent(student: StudentRecord): boolean {
-  return isMainAdminApproved(student) &&
-    isPaymentVerified(student) &&
-    isAssessmentPassed(student) &&
-    Boolean(clean(student.internshipTrack || student.internshipPlan, "")) &&
-    Boolean(student.email?.trim());
-}
-
-function domainCode(value?: string): string {
-  const source = (value || "").toLowerCase();
-  const rules: Array<[RegExp, string]> = [
-    [/java/, "JD"],
-    [/mern|mean|full.?stack|node|react/, "FS"],
-    [/frontend|front.?end|ui.?ux|web design/, "FD"],
-    [/backend|back.?end|spring|python|django/, "BD"],
-    [/android|mobile|flutter|ios/, "AD"],
-    [/data science|data analytics|machine learning|ai|ml/, "AI"],
-    [/cyber|security|ethical hacking/, "CS"],
-    [/cloud|devops/, "CD"],
-    [/testing|qa|software test/, "QA"],
-  ];
-  return rules.find(([pattern]) => pattern.test(source))?.[1] || "GN";
-}
-
-
-function buildQuery(tab: QueueTab, page: number, search: string): string {
-  const params = new URLSearchParams({
-    page: String(page),
-    limit: String(PAGE_SIZE),
-  });
-
-  if (search.trim()) params.set("search", search.trim());
-
-  if (tab === "pending") {
-    params.set("studentOpsApprovalStatus", "pending");
-  } else if (tab === "approved") {
-    params.set("studentOpsApprovalStatus", "approved");
-  } else if (tab === "rejected") {
-    params.set("studentOpsApprovalStatus", "rejected");
+  if (/^[\s]*[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`;
   }
 
-  return params.toString();
-}
-
-function extractData(result: ApiResponse) {
-  const data = result.data ?? result;
-  return {
-    students: Array.isArray(data.students) ? data.students : [],
-    total: numeric(data.total),
-    totalPages: numeric(data.totalPages),
-  };
+  return `"${text.replace(/"/g, '""')}"`;
 }
 
 export default function StudentAdminApplicationsPage() {
-  const [students, setStudents] = useState<StudentRecord[]>([]);
-  const [selectedStudent, setSelectedStudent] = useState<StudentRecord | null>(null);
-  const [modalMode, setModalMode] = useState<ModalMode>(null);
-  const [activeTab, setActiveTab] = useState<QueueTab>("pending");
-  const [searchInput, setSearchInput] = useState("");
+  const [students, setStudents] = useState<Student[]>([]);
+  const [reviewer, setReviewer] = useState<Reviewer | null>(null);
+  const [filter, setFilter] = useState<Filter>("pending");
   const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
-  const [totalPages, setTotalPages] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [rejectReason, setRejectReason] = useState("");
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
-  const [requestId, setRequestId] = useState("");
-  const sequence = useRef(0);
+  const [selected, setSelected] = useState<Student | null>(null);
+  const [action, setAction] = useState<Action | null>(null);
+  const [reason, setReason] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [lastUpdated, setLastUpdated] = useState<string>();
 
-  const loadApplications = useCallback(async (signal?: AbortSignal) => {
-    const current = ++sequence.current;
-    setRefreshing(true);
-    setError("");
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const sequenceRef = useRef(0);
+  const submissionRef = useRef(false);
 
-    try {
-      const response = await fetch(
-        `${API_URL}?${buildQuery(activeTab, page, search)}`,
-        {
-          method: "GET",
-          credentials: "same-origin",
-          cache: "no-store",
-          headers: { Accept: "application/json" },
-          signal,
-        }
+  const permissions =
+    reviewer?.effectivePermissions ?? reviewer?.permissions;
+
+  const canApprove = permissions?.approveInternships === true;
+  const canReject = permissions?.rejectInternships === true;
+
+  const load = useCallback(
+    async (background = false) => {
+      requestRef.current?.abort();
+
+      const controller = new AbortController();
+      requestRef.current = controller;
+
+      const sequence = ++sequenceRef.current;
+
+      const timeout = window.setTimeout(
+        () => controller.abort(),
+        20000,
       );
 
-      const result = (await response.json().catch(() => null)) as ApiResponse | null;
+      if (background) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
 
-      if (signal?.aborted || current !== sequence.current) return;
+      setError("");
 
-      if (response.status === 401 || response.status === 403) {
-        setStudents([]);
-        setTotal(0);
-        setTotalPages(0);
-        setError(
-          response.status === 401
-            ? "Your Student Operations session was not accepted by the API. Please sign in again only if your session has expired. The page has not redirected you."
-            : "Your account does not have permission to access Student Operations applications."
+      try {
+        const params = new URLSearchParams({
+          page: String(page),
+          limit: "25",
+        });
+
+        if (query) params.set("search", query);
+
+        if (filter !== "all") {
+          params.set("studentOpsApprovalStatus", filter);
+        }
+
+        const result = await request(`${API}?${params}`, {
+          signal: controller.signal,
+        });
+
+        if (sequence !== sequenceRef.current) return;
+
+        const data = result.data ?? result;
+
+        if (
+          !Array.isArray(data.students) ||
+          typeof data.total !== "number" ||
+          !Number.isFinite(data.total) ||
+          data.total < 0
+        ) {
+          throw new Error("The applications API returned invalid data.");
+        }
+
+        const validStudents = data.students.filter(
+          (student) =>
+            student &&
+            typeof student.id === "string" &&
+            student.id.trim().length > 0,
         );
-        setRequestId(clean(result?.requestId, ""));
+
+        if (validStudents.length !== data.students.length) {
+          throw new Error("One or more applications have invalid identifiers.");
+        }
+
+        const pages =
+          typeof data.totalPages === "number" &&
+          Number.isFinite(data.totalPages)
+            ? Math.max(1, Math.floor(data.totalPages))
+            : Math.max(1, Math.ceil(data.total / 25));
+
+        setStudents(validStudents);
+        setTotal(data.total);
+        setTotalPages(pages);
+        setReviewer(data.reviewer ?? data.administrator ?? null);
+        setLastUpdated(new Date().toISOString());
+
+        if (page > pages) setPage(pages);
+      } catch (caught) {
+        if (sequence !== sequenceRef.current) return;
+
+        setError(
+          controller.signal.aborted
+            ? "The request timed out. Please refresh."
+            : errorMessage(caught),
+        );
+
+        setStudents([]);
+        setReviewer(null);
+        setTotal(0);
+      } finally {
+        window.clearTimeout(timeout);
+
+        if (sequence === sequenceRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [filter, page, query],
+  );
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setQuery(search.trim().slice(0, 120));
+      setPage(1);
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void load();
+    }, 0);
+
+    return () => {
+      window.clearTimeout(timer);
+      sequenceRef.current += 1;
+      requestRef.current?.abort();
+    };
+  }, [load]);
+
+  useEffect(() => {
+    if (selected || submitting) return;
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void load(true);
+      }
+    }, 30000);
+
+    return () => window.clearInterval(timer);
+  }, [load, selected, submitting]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+
+    if (selected && dialog && !dialog.open) {
+      dialog.showModal();
+    } else if (!selected && dialog?.open) {
+      dialog.close();
+    }
+  }, [selected]);
+
+  function openStudent(student: Student) {
+    setSelected(student);
+    setAction(null);
+    setReason("");
+    setConfirmed(false);
+    setActionError("");
+    setNotice("");
+  }
+
+  function closeStudent() {
+    if (submissionRef.current) return;
+
+    setSelected(null);
+    setAction(null);
+    setReason("");
+    setConfirmed(false);
+    setActionError("");
+  }
+
+  function chooseAction(next: Action) {
+    setAction(next);
+    setReason("");
+    setConfirmed(false);
+    setActionError("");
+  }
+
+  async function submitReview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (!selected || !action || submissionRef.current) return;
+
+    setActionError("");
+
+    if (!confirmed) {
+      setActionError("Confirm the review decision before continuing.");
+      return;
+    }
+
+    if (reviewStatus(selected) !== "pending") {
+      setActionError("This application has already been reviewed.");
+      return;
+    }
+
+    if (action === "approve") {
+      if (!canApprove) {
+        setActionError("Internship approval permission is required.");
         return;
       }
 
-      if (!response.ok || result?.success !== true) {
-        throw new Error(
-          result?.message || `Unable to load applications (${response.status}).`
+      if (!getChecks(selected).every((check) => check.passed)) {
+        setActionError("The application has not passed all required checks.");
+        return;
+      }
+    }
+
+    const cleanReason = reason.trim();
+
+    if (action === "reject") {
+      if (!canReject) {
+        setActionError("Internship rejection permission is required.");
+        return;
+      }
+
+      if (
+        cleanReason.length < 10 ||
+        cleanReason.length > 500 ||
+        /[\u0000-\u001F\u007F]/.test(cleanReason)
+      ) {
+        setActionError(
+          "Enter a valid single-line rejection reason of 10–500 characters.",
         );
-      }
-
-      const data = extractData(result);
-      setStudents(data.students);
-      setTotal(data.total);
-      setTotalPages(data.totalPages);
-      setRequestId(clean(result.requestId, ""));
-      setLastUpdated(new Date());
-    } catch (requestError) {
-      if (requestError instanceof Error && requestError.name === "AbortError") return;
-      if (signal?.aborted || current !== sequence.current) return;
-
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to load student applications."
-      );
-    } finally {
-      if (!signal?.aborted && current === sequence.current) {
-        setLoading(false);
-        setRefreshing(false);
+        return;
       }
     }
-  }, [activeTab, page, search]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    void loadApplications(controller.signal);
-    return () => controller.abort();
-  }, [loadApplications]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible" && !modalMode) {
-        void loadApplications();
-      }
-    }, REFRESH_INTERVAL);
-
-    return () => window.clearInterval(timer);
-  }, [loadApplications, modalMode]);
-
-  const paidAmount = useMemo(
-    () => students.reduce((sum, student) => sum + numeric(student.paymentAmount), 0),
-    [students]
-  );
-
-  const pageStart = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
-  const pageEnd = Math.min(page * PAGE_SIZE, total);
-
-  function submitSearch(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setPage(1);
-    setSearch(searchInput.trim());
-  }
-
-  function openDetails(student: StudentRecord) {
-    setSelectedStudent(student);
-    setModalMode("details");
-    setRejectReason("");
-  }
-
-  function closeModal() {
-    if (actionLoading) return;
-    setModalMode(null);
-    setSelectedStudent(null);
-    setRejectReason("");
-  }
-
-  async function submitAction(action: "approve" | "reject") {
-    if (!selectedStudent?.id) {
-      setError("Student record ID is missing. Refresh the list and try again.");
-      return;
-    }
-
-    if (action === "reject" && !rejectReason.trim()) {
-      setError("Please enter a rejection reason.");
-      return;
-    }
-
-    if (action === "approve" && !canApproveStudent(selectedStudent)) {
-      setError("Approval is blocked: Main Admin approval, passed assessment, captured payment, selected internship plan/domain and student email must all be confirmed. Refresh the record and verify it with the Main Admin and Payments records before approval.");
-      return;
-    }
-
-    setActionLoading(true);
-    setError("");
-    setNotice("");
+    submissionRef.current = true;
+    setSubmitting(true);
 
     try {
-      const response = await fetch(API_URL, {
+      const result = await request(API, {
         method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
         headers: {
           "Content-Type": "application/json",
-          Accept: "application/json",
         },
         body: JSON.stringify({
           action,
-          studentId: selectedStudent.id,
-          ...(action === "reject" ? { reason: rejectReason.trim() } : {}),
+          studentId: selected.id,
+          ...(action === "reject" ? { reason: cleanReason } : {}),
         }),
       });
-
-      const result = (await response.json().catch(() => null)) as ApiResponse | null;
-
-      if (response.status === 401 || response.status === 403) {
-        setError(
-          response.status === 401
-            ? "Your session was not accepted. No approval action was completed."
-            : "You do not have permission to review this student."
-        );
-        return;
-      }
-
-      if (!response.ok || result?.success !== true) {
-        throw new Error(result?.message || `Unable to ${action} this student.`);
-      }
 
       setNotice(
         result.message ||
           (action === "approve"
-            ? "Student Operations approval request completed."
-            : "Student review rejection completed.")
+            ? "Internship application approved successfully."
+            : "Internship application rejected successfully."),
       );
 
-      setModalMode(null);
-      setSelectedStudent(null);
-      setRejectReason("");
-      await loadApplications();
-    } catch (actionError) {
-      setError(
-        actionError instanceof Error
-          ? actionError.message
-          : "The requested action could not be completed."
-      );
+      setSelected(null);
+      setAction(null);
+      setConfirmed(false);
+      setReason("");
+
+      await load(true);
+    } catch (caught) {
+      setActionError(errorMessage(caught));
     } finally {
-      setActionLoading(false);
+      submissionRef.current = false;
+      setSubmitting(false);
     }
   }
 
-  function exportCurrentPage() {
-    const headers = [
-      "Student ID",
-      "Application ID",
-      "Name",
-      "Email",
-      "Phone",
-      "Internship",
-      "Assessment",
-      "Payment Status",
-      "Payment Amount",
-      "Plan Code",
-      "Plan Duration Days",
-      "Razorpay Order ID",
-      "Razorpay Payment ID",
-      "Operations Approval",
-      "Created At",
+  function exportCsv() {
+    if (!students.length || loading || error) return;
+
+    const rows = [
+      [
+        "Application ID",
+        "Student ID",
+        "Intern ID",
+        "Student Name",
+        "Email",
+        "Internship",
+        "Plan",
+        "Duration Days",
+        "Amount INR",
+        "Payment Status",
+        "Operations Approval",
+        "Dashboard Status",
+      ],
+      ...students.map((student) => [
+        student.applicationId,
+        student.studentId,
+        student.dashboardStudentId || student.internId,
+        studentName(student),
+        student.email,
+        student.internshipTrack,
+        getPlan(student)?.name,
+        getPlan(student)?.days,
+        student.paymentAmount,
+        student.paymentStatus,
+        reviewStatus(student),
+        student.dashboardStatus,
+      ]),
     ];
 
-    const rows = students.map((student) => [
-      student.studentId,
-      student.applicationId,
-      studentName(student),
-      student.email,
-      student.phone,
-      student.internshipTrack || student.internshipPlan,
-      student.assessmentStatus || student.resultStatus,
-      student.paymentStatus,
-      student.paymentAmount,
-      student.internshipPlanCode || student.planCode,
-      student.internshipDurationDays,
-      student.razorpayOrderId,
-      student.razorpayPaymentId,
-      student.studentOpsApprovalStatus,
-      student.createdAt,
-    ]);
-
-    const csv = [headers, ...rows]
-      .map((row) =>
-        row
-          .map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`)
-          .join(",")
-      )
+    const content = rows
+      .map((row) => row.map(csvCell).join(","))
       .join("\r\n");
 
-    const blob = new Blob(["\uFEFF", csv], {
+    const blob = new Blob(["\uFEFF", content], {
       type: "text/csv;charset=utf-8;",
     });
+
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
+
     anchor.href = url;
-    anchor.download = `cybernet-applications-page-${page}.csv`;
+    anchor.download = `internship-applications-${filter}-page-${page}.csv`;
+
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    URL.revokeObjectURL(url);
+
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  const tabs: { key: QueueTab; label: string }[] = [
-    { key: "pending", label: "Pending review" },
-    { key: "approved", label: "Approved" },
-    { key: "rejected", label: "Rejected" },
-    { key: "all", label: "All applications" },
-  ];
+  const buttonClass =
+    "inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50";
+
+  const checks = selected ? getChecks(selected) : [];
+  const eligible = checks.length > 0 && checks.every((check) => check.passed);
 
   return (
-    <main className="min-h-screen bg-[#f3f6fc] px-4 py-6 sm:px-6 lg:px-8">
-      <div className="mx-auto max-w-[1500px] space-y-6">
-        <section className="relative overflow-hidden rounded-[28px] border border-blue-100 bg-white p-6 shadow-sm sm:p-8">
-          <div className="pointer-events-none absolute -right-20 -top-28 h-80 w-80 rounded-full bg-blue-100/70 blur-3xl" />
-          <div className="relative flex flex-col gap-6 xl:flex-row xl:items-end xl:justify-between">
-            <div className="max-w-3xl">
-              <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-blue-100 bg-blue-50 px-3 py-1.5 text-[11px] font-bold uppercase tracking-[0.16em] text-blue-700">
-                <FileCheck2 size={14} />
-                Student Operations / Enrollment review
-              </div>
-              <h1 className="text-3xl font-black tracking-tight text-slate-950 sm:text-4xl">
-                Applications & verification
-              </h1>
-              <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-600 sm:text-base">
-                Review verified payments, assessment outcomes, selected domain and 1 / 3 / 6-month plans. Approval triggers the server-side student dashboard credential workflow.
+    <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
+      <div className="mx-auto max-w-[1600px] space-y-6">
+        <header className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-widest text-blue-600">
+              CyberNet Technology Systems
+            </p>
+            <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
+              Internship Applications
+            </h1>
+            <p className="mt-2 text-sm text-slate-500">
+              Student Operations · Verified payment and internship review
+            </p>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={buttonClass}
+              disabled={loading || refreshing || submitting}
+              onClick={() => void load(true)}
+            >
+              {refreshing ? "Refreshing…" : "Refresh"}
+            </button>
+            <button
+              type="button"
+              className={buttonClass}
+              disabled={loading || !students.length || Boolean(error)}
+              onClick={exportCsv}
+            >
+              Export current page
+            </button>
+          </div>
+        </header>
+
+        <section
+          aria-label="Internship plans"
+          className="grid gap-4 sm:grid-cols-3"
+        >
+          {Object.entries(PLANS).map(([code, plan]) => (
+            <div
+              key={code}
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
+            >
+              <p className="text-sm font-medium text-slate-500">
+                {plan.name} Internship
               </p>
-              <div className="mt-5 flex flex-wrap items-center gap-2 text-xs">
-                <span className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-2 font-semibold text-emerald-700">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  API status
+              <p className="mt-2 text-2xl font-bold">
+                {money.format(plan.amount)}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                {plan.days} calendar days
+              </p>
+            </div>
+          ))}
+        </section>
+
+        <section className="rounded-xl border border-slate-200 bg-white p-5">
+          <h2 className="text-sm font-bold">Internship workflow</h2>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {[
+              ["01", "Main Admin approval"],
+              ["02", "Assessment qualification"],
+              ["03", "Verified internship payment"],
+              ["04", "Operations review and onboarding"],
+            ].map(([number, label]) => (
+              <div
+                key={number}
+                className="flex items-center gap-3 rounded-lg bg-slate-50 p-3"
+              >
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-100 text-xs font-bold text-blue-700">
+                  {number}
                 </span>
-                <span className="rounded-full border border-slate-200 bg-white px-3 py-2 text-slate-600">
-                  {lastUpdated ? `Updated ${formatDate(lastUpdated.toISOString())}` : "Waiting for data"}
+                <span className="text-sm font-medium">{label}</span>
+              </div>
+            ))}
+          </div>
+
+          <p className="mt-4 text-xs leading-6 text-slate-500">
+            Plan selection: 72 hours · Payment checkout: up to 10 minutes ·
+            Initial dashboard credentials: 3 days
+          </p>
+        </section>
+
+        {notice && (
+          <div
+            role="status"
+            className="flex items-start justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800"
+          >
+            <span>{notice}</span>
+            <button type="button" onClick={() => setNotice("")}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {error && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800"
+          >
+            <p className="font-bold">Unable to load applications</p>
+            <p className="mt-1 break-words">{error}</p>
+            <button
+              type="button"
+              className="mt-3 font-semibold underline"
+              onClick={() => void load()}
+            >
+              Try again
+            </button>
+          </div>
+        )}
+
+        {!loading && !error && (
+          <section className="rounded-xl border border-slate-200 bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold">
+                  {reviewer?.fullName || "Student Operations Admin"}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {reviewer?.adminId || "Authenticated review session"}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2 text-xs">
+                <span className="rounded-lg bg-slate-100 px-3 py-2">
+                  Approval: {canApprove ? "Enabled" : "Restricted"}
                 </span>
-                <span className="rounded-full border border-slate-200 bg-white px-3 py-2 text-slate-600">
-                  Auto refresh: 30 seconds
+                <span className="rounded-lg bg-slate-100 px-3 py-2">
+                  Rejection: {canReject ? "Enabled" : "Restricted"}
                 </span>
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={() => void loadApplications()}
-                disabled={refreshing}
-                className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 shadow-sm transition hover:border-blue-200 hover:text-blue-700 disabled:opacity-60"
-              >
-                <RefreshCw size={16} className={refreshing ? "animate-spin" : ""} />
-                Refresh
-              </button>
-              <a
-                href="/student-admin/payments"
-                className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 text-sm font-semibold text-blue-700 transition hover:bg-blue-100"
-              >
-                <CreditCard size={16} />
-                Payments & refunds
-              </a>
-              <button
-                type="button"
-                onClick={exportCurrentPage}
-                disabled={students.length === 0}
-                className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Download size={16} />
-                Export page
-              </button>
-            </div>
-          </div>
-        </section>
+            {!permissions && (
+              <p className="mt-3 text-xs text-amber-700">
+                Review permissions were not included in the server response.
+                Approval and rejection remain disabled.
+              </p>
+            )}
+          </section>
+        )}
 
-        <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-500">Matching records</span>
-              <span className="rounded-xl bg-blue-50 p-3 text-blue-600"><Users size={20} /></span>
-            </div>
-            <p className="mt-3 text-3xl font-black text-slate-950">{total.toLocaleString("en-IN")}</p>
-            <p className="mt-1 text-xs text-slate-500">Records matching this filter</p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-500">Current page</span>
-              <span className="rounded-xl bg-emerald-50 p-3 text-emerald-600"><FileCheck2 size={20} /></span>
-            </div>
-            <p className="mt-3 text-3xl font-black text-slate-950">{students.length}</p>
-            <p className="mt-1 text-xs text-slate-500">Records currently loaded</p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-500">Paid amount on page</span>
-              <span className="rounded-xl bg-violet-50 p-3 text-violet-600"><Banknote size={20} /></span>
-            </div>
-            <p className="mt-3 text-2xl font-black text-slate-950">{formatCurrency(paidAmount)}</p>
-            <p className="mt-1 text-xs text-slate-500">Sum of displayed payment amounts</p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-500">Review workflow</span>
-              <span className="rounded-xl bg-amber-50 p-3 text-amber-600"><ShieldCheck size={20} /></span>
-            </div>
-            <p className="mt-3 text-lg font-black text-slate-950">Server validated</p>
-            <p className="mt-1 text-xs text-slate-500">Approval is processed by the backend</p>
-          </div>
-        </section>
-
-        <section className="overflow-hidden rounded-[24px] border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-100 p-5 sm:p-6">
-            <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+          <div className="space-y-4 border-b border-slate-200 p-4 sm:p-5">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div>
-                <div className="flex items-center gap-2">
-                  <h2 className="text-xl font-extrabold text-slate-950">Student applications</h2>
-                  <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700">
-                    {total.toLocaleString("en-IN")} records
-                  </span>
-                </div>
-                <p className="mt-1 text-sm text-slate-500">
-                  Student Operations review queue. Main Admin approval remains a separate step.
+                <h2 className="font-bold">Application review queue</h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  {total} matching applications
                 </p>
               </div>
 
-              <form onSubmit={submitSearch} className="flex w-full gap-2 xl:max-w-xl">
-                <label className="relative min-w-0 flex-1">
-                  <span className="sr-only">Search applications</span>
-                  <Search size={17} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    value={searchInput}
-                    onChange={(event) => setSearchInput(event.target.value)}
-                    maxLength={120}
-                    placeholder="Search name, email, student ID..."
-                    className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-3 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-blue-400 focus:bg-white focus:ring-4 focus:ring-blue-100"
-                  />
-                </label>
-                <button type="submit" className="h-11 rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white transition hover:bg-blue-700">
-                  Search
-                </button>
-              </form>
+              <input
+                type="search"
+                aria-label="Search applications"
+                value={search}
+                maxLength={120}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search name, email or student ID"
+                className="w-full rounded-lg border border-slate-200 px-4 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 lg:max-w-sm"
+              />
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap gap-2">
-                {tabs.map((tab) => (
+            <div className="flex flex-wrap gap-2">
+              {(["pending", "approved", "rejected", "all"] as const).map(
+                (item) => (
                   <button
-                    key={tab.key}
+                    key={item}
                     type="button"
+                    aria-pressed={filter === item}
                     onClick={() => {
-                      setActiveTab(tab.key);
+                      setFilter(item);
                       setPage(1);
                     }}
-                    className={`rounded-xl px-4 py-2.5 text-sm font-semibold transition ${
-                      activeTab === tab.key
-                        ? "bg-blue-600 text-white shadow-md shadow-blue-600/20"
-                        : "border border-slate-200 bg-white text-slate-600 hover:border-blue-200 hover:text-blue-700"
+                    className={`rounded-lg px-4 py-2 text-sm font-semibold capitalize transition ${
+                      filter === item
+                        ? "bg-blue-600 text-white"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                     }`}
                   >
-                    {tab.label}
+                    {item}
                   </button>
-                ))}
-              </div>
-              <div className="inline-flex items-center gap-2 text-xs text-slate-500">
-                <Filter size={14} />
-                {activeTab === "pending" ? "Pending Operations review" : "Filtered student records"}
-              </div>
+                ),
+              )}
             </div>
           </div>
-
-          {notice && (
-            <div className="mx-5 mt-5 flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800 sm:mx-6">
-              <CheckCircle2 size={18} className="mt-0.5 shrink-0" />
-              <p>{notice}</p>
-              <button type="button" onClick={() => setNotice("")} className="ml-auto text-emerald-700"><X size={16} /></button>
-            </div>
-          )}
-
-          {error && (
-            <div className="mx-5 mt-5 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 sm:mx-6">
-              <div className="flex items-start gap-3">
-                <XCircle size={18} className="mt-0.5 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <p className="font-semibold">{error}</p>
-                  {requestId && <p className="mt-1 text-xs text-rose-700">Request ID: {requestId}</p>}
-                  <p className="mt-2 text-xs text-rose-700">
-                    Your page session has not been redirected. Check the API authentication and server logs.
-                  </p>
-                </div>
-                <button type="button" onClick={() => setError("")} className="text-rose-700"><X size={16} /></button>
-              </div>
-            </div>
-          )}
 
           {loading ? (
-            <div className="space-y-3 p-6">
-              {[1, 2, 3, 4, 5].map((item) => (
-                <div key={item} className="h-16 animate-pulse rounded-xl bg-slate-100" />
+            <div role="status" className="space-y-4 p-5">
+              <p className="text-sm text-slate-500">
+                Loading internship applications…
+              </p>
+              {Array.from({ length: 5 }, (_, index) => (
+                <div
+                  key={index}
+                  className="h-16 animate-pulse rounded-lg bg-slate-100"
+                />
               ))}
             </div>
-          ) : students.length === 0 ? (
-            <div className="flex flex-col items-center px-6 py-16 text-center">
-              <div className="rounded-2xl bg-blue-50 p-4 text-blue-600"><FileCheck2 size={30} /></div>
-              <h3 className="mt-4 text-lg font-bold text-slate-900">
-                {error ? "Applications could not be loaded" : "No student records found"}
+          ) : !students.length ? (
+            <div className="px-5 py-20 text-center">
+              <h3 className="font-semibold">
+                {error ? "Applications unavailable" : "No applications found"}
               </h3>
-              <p className="mt-2 max-w-lg text-sm leading-6 text-slate-500">
+              <p className="mt-2 text-sm text-slate-500">
                 {error
-                  ? "Resolve the API or session error, then refresh this page."
-                  : "Students will appear here when their records match the selected review filter."}
+                  ? "Resolve the server or authorization issue and refresh."
+                  : "No internship applications match the selected filters."}
               </p>
-              <button
-                type="button"
-                onClick={() => void loadApplications()}
-                className="mt-5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:border-blue-200 hover:text-blue-700"
-              >
-                Try again
-              </button>
             </div>
           ) : (
-            <>
-              <div className="hidden overflow-x-auto lg:block">
-                <table className="w-full min-w-[1100px] border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-slate-100 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500">
-                      <th className="px-6 py-4 font-bold">Student</th>
-                      <th className="px-5 py-4 font-bold">Domain & plan</th>
-                      <th className="px-5 py-4 font-bold">Assessment</th>
-                      <th className="px-5 py-4 font-bold">Payment</th>
-                      <th className="px-5 py-4 font-bold">Operations review</th>
-                      <th className="px-5 py-4 font-bold">Submitted</th>
-                      <th className="px-6 py-4 text-right font-bold">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {students.map((student) => (
-                      <tr key={student.id} className="transition hover:bg-blue-50/40">
-                        <td className="px-6 py-4">
-                          <div className="flex min-w-[230px] items-center gap-3">
-                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-sm font-extrabold text-blue-700">
-                              {studentName(student).slice(0, 1).toUpperCase()}
-                            </div>
-                            <div className="min-w-0">
-                              <p className="truncate text-sm font-bold text-slate-900">{studentName(student)}</p>
-                              <p className="mt-0.5 truncate text-xs text-slate-500">{clean(student.email)}</p>
-                              <p className="mt-1 text-[11px] text-slate-400">{clean(student.studentId, clean(student.applicationId))}</p>
-                            </div>
-                          </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[1100px] text-left text-sm">
+                <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    {[
+                      "Student",
+                      "Application",
+                      "Internship plan",
+                      "Payment",
+                      "Operations",
+                      "Intern ID",
+                      "Dashboard",
+                      "Action",
+                    ].map((heading) => (
+                      <th key={heading} scope="col" className="px-4 py-4">
+                        {heading}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+
+                <tbody className="divide-y divide-slate-100">
+                  {students.map((student) => {
+                    const plan = getPlan(student);
+
+                    return (
+                      <tr key={student.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-4">
+                          <p className="font-semibold">{studentName(student)}</p>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {student.email || "Email unavailable"}
+                          </p>
                         </td>
-                        <td className="px-5 py-4">
-                          <p className="text-sm font-semibold text-slate-800">{clean(student.internshipTrack || student.internshipPlan)}</p>
-                          <p className="mt-1 text-xs font-semibold text-blue-700">{planDuration(student)}</p>
-                         <p className="mt-1 text-[10px] font-bold tracking-wide text-slate-500">ID format: CNT-{domainCode(student.internshipTrack || student.internshipPlan)}-{new Date().getFullYear()}-XXXX</p>
-                          <p className="mt-1 text-xs text-slate-500">{clean(student.internshipStatus, "Not set")}</p>
+
+                        <td className="px-4 py-4">
+                          <p className="font-medium">
+                            {student.applicationId || "Not assigned"}
+                          </p>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {student.studentId || "Not assigned"}
+                          </p>
                         </td>
-                        <td className="px-5 py-4">
-                          <StatusPill value={student.assessmentStatus || student.resultStatus} />
+
+                        <td className="px-4 py-4">
+                          <p className="font-medium">
+                            {student.internshipTrack || "Not selected"}
+                          </p>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {plan
+                              ? `${plan.name} · ${plan.days} days`
+                              : "Invalid or missing plan"}
+                          </p>
                         </td>
-                        <td className="px-5 py-4">
-                          <StatusPill value={student.paymentStatus} />
-                          <p className="mt-1 text-xs text-slate-500">{formatCurrency(student.paymentAmount)}</p>
+
+                        <td className="px-4 py-4">
+                          <Status value={student.paymentStatus} />
+                          <p className="mt-1 text-xs font-medium">
+                            {typeof student.paymentAmount === "number" &&
+                            Number.isFinite(student.paymentAmount)
+                              ? money.format(student.paymentAmount)
+                              : "Not available"}
+                          </p>
                         </td>
-                        <td className="px-5 py-4">
-                          <StatusPill value={student.studentOpsApprovalStatus || student.studentOpsStatus} />
+
+                        <td className="px-4 py-4">
+                          <Status value={reviewStatus(student)} />
                         </td>
-                        <td className="px-5 py-4 text-xs text-slate-500">{formatDate(student.createdAt)}</td>
-                        <td className="px-6 py-4">
-                          <div className="flex justify-end gap-2">
-                            <button type="button" onClick={() => openDetails(student)} className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:border-blue-200 hover:text-blue-700">
-                              <Eye size={14} /> Review
-                            </button>
-                            {activeTab === "pending" && (
-                              <>
-                                <button type="button" onClick={() => { setSelectedStudent(student); setModalMode("approve"); }} disabled={!canApproveStudent(student)} className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700">
-                                  <CheckCircle2 size={14} /> Approve
-                                </button>
-                                <button type="button" onClick={() => { setSelectedStudent(student); setModalMode("reject"); }} className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-rose-200 px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50">
-                                  <X size={14} /> Reject
-                                </button>
-                              </>
-                            )}
-                          </div>
+
+                        <td className="px-4 py-4 text-xs font-medium">
+                          {student.dashboardStudentId ||
+                            student.internId ||
+                            "Awaiting assignment"}
+                        </td>
+
+                        <td className="px-4 py-4">
+                          <Status value={student.dashboardStatus || "locked"} />
+                        </td>
+
+                        <td className="px-4 py-4">
+                          <button
+                            type="button"
+                            className={buttonClass}
+                            onClick={() => openStudent(student)}
+                          >
+                            Review
+                          </button>
                         </td>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="space-y-3 p-4 lg:hidden">
-                {students.map((student) => (
-                  <article key={student.id} className="rounded-2xl border border-slate-200 p-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex min-w-0 items-center gap-3">
-                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-50 font-bold text-blue-700">
-                          {studentName(student).slice(0, 1).toUpperCase()}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="truncate font-bold text-slate-900">{studentName(student)}</p>
-                          <p className="truncate text-xs text-slate-500">{clean(student.email)}</p>
-                          <p className="mt-1 text-[11px] text-slate-400">{clean(student.studentId, clean(student.applicationId))}</p>
-                        </div>
-                      </div>
-                      <StatusPill value={student.studentOpsApprovalStatus || student.studentOpsStatus} />
-                    </div>
-                    <div className="mt-4 grid grid-cols-2 gap-3 text-sm">
-                      <div>
-                        <p className="text-xs text-slate-400">Internship</p>
-                        <p className="mt-1 font-semibold text-slate-700">{clean(student.internshipTrack || student.internshipPlan)}</p>
-                         <p className="mt-1 text-xs font-semibold text-blue-700">{planDuration(student)}</p>
-                         <p className="mt-1 text-[10px] font-bold tracking-wide text-slate-500">ID format: CNT-{domainCode(student.internshipTrack || student.internshipPlan)}-{new Date().getFullYear()}-XXXX</p>
-                      </div>
-                      <div>
-                        <p className="text-xs text-slate-400">Payment</p>
-                        <p className="mt-1 font-semibold text-slate-700">{formatCurrency(student.paymentAmount)}</p>
-                      </div>
-                    </div>
-                    <div className="mt-4 flex flex-wrap gap-2">
-                      <button type="button" onClick={() => openDetails(student)} className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700">Review details</button>
-                      {activeTab === "pending" && (
-                        <>
-                          <button type="button" onClick={() => { setSelectedStudent(student); setModalMode("approve"); }} disabled={!canApproveStudent(student)} className="h-9 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">Approve</button>
-                          <button type="button" onClick={() => { setSelectedStudent(student); setModalMode("reject"); }} className="h-9 rounded-lg border border-rose-200 px-3 text-xs font-semibold text-rose-700">Reject</button>
-                        </>
-                      )}
-                    </div>
-                  </article>
-                ))}
-              </div>
-            </>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
 
-          <div className="flex flex-col gap-3 border-t border-slate-100 px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+          <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 p-4">
             <p className="text-xs text-slate-500">
-              Showing <span className="font-semibold text-slate-800">{pageStart}-{pageEnd}</span> of{" "}
-              <span className="font-semibold text-slate-800">{total}</span> records
+              Page {page} of {totalPages} · {total} applications
             </p>
-            <div className="flex items-center gap-2">
+
+            <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setPage((current) => Math.max(1, current - 1))}
+                className={buttonClass}
                 disabled={page <= 1 || loading}
-                className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                onClick={() => setPage((current) => Math.max(1, current - 1))}
               >
-                <ArrowLeft size={14} /> Previous
+                Previous
               </button>
-              <span className="min-w-20 text-center text-xs font-semibold text-slate-600">
-                Page {page} / {Math.max(totalPages, 1)}
-              </span>
+
               <button
                 type="button"
-                onClick={() => setPage((current) => Math.min(Math.max(totalPages, 1), current + 1))}
-                disabled={page >= totalPages || loading || totalPages === 0}
-                className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                className={buttonClass}
+                disabled={page >= totalPages || loading}
+                onClick={() =>
+                  setPage((current) => Math.min(totalPages, current + 1))
+                }
               >
-                Next <ArrowRight size={14} />
+                Next
               </button>
             </div>
-          </div>
+          </footer>
         </section>
 
-        <section className="rounded-2xl border border-blue-100 bg-blue-50/70 p-5">
-          <div className="flex items-start gap-3">
-            <ShieldCheck size={20} className="mt-0.5 shrink-0 text-blue-700" />
-            <div>
-              <h3 className="text-sm font-bold text-blue-950">Approval and credential security</h3>
-              <p className="mt-1 text-sm leading-6 text-blue-900/80">
-                Approval is processed by the server. It must generate a unique Internship ID, create a secure temporary password, force a password change at first login, and email the credentials. Date of birth must not be used as a permanent password because it is guessable. This page never displays passwords or password hashes.
-              </p>
-            </div>
-          </div>
-        </section>
+        <p className="text-right text-xs text-slate-500">
+          Last refreshed: {formatDate(lastUpdated)} IST
+        </p>
       </div>
 
-      {modalMode && selectedStudent && (
-        <div
-          className="fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-slate-950/50 p-4 backdrop-blur-sm"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) closeModal();
-          }}
-        >
-          <div className="my-8 w-full max-w-2xl overflow-hidden rounded-3xl bg-white shadow-2xl">
-            <div className="flex items-start justify-between border-b border-slate-100 p-5 sm:p-6">
+      <dialog
+        ref={dialogRef}
+        aria-labelledby="application-review-title"
+        onCancel={(event) => {
+          event.preventDefault();
+          closeStudent();
+        }}
+        className="fixed inset-0 m-auto max-h-[92dvh] w-[calc(100%-2rem)] max-w-4xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-0 text-slate-900 shadow-2xl backdrop:bg-slate-950/60"
+      >
+        {selected && (
+          <div>
+            <header className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white p-5">
               <div>
-                <p className="text-xs font-bold uppercase tracking-[0.16em] text-blue-600">Student Operations review</p>
-                <h2 className="mt-1 text-xl font-extrabold text-slate-950">
-                  {modalMode === "details"
-                    ? "Student application profile"
-                    : modalMode === "approve"
-                      ? "Approve and activate dashboard"
-                      : "Reject student review"}
+                <h2 id="application-review-title" className="text-xl font-bold">
+                  Application review
                 </h2>
                 <p className="mt-1 text-sm text-slate-500">
-                  {studentName(selectedStudent)} · {clean(selectedStudent.studentId, clean(selectedStudent.applicationId))}
+                  {studentName(selected)} · {selected.applicationId || selected.id}
                 </p>
               </div>
-              <button type="button" onClick={closeModal} disabled={actionLoading} className="rounded-xl p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40">
-                <X size={20} />
+
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={submitting}
+                onClick={closeStudent}
+              >
+                Close
               </button>
-            </div>
+            </header>
 
-            <div className="max-h-[65vh] space-y-5 overflow-y-auto p-5 sm:p-6">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="rounded-xl border border-slate-200 p-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><UserRound size={14} /> Student contact</div>
-                  <p className="mt-2 break-all text-sm font-bold text-slate-900">{clean(selectedStudent.email)}</p>
-                  <p className="mt-1 text-sm text-slate-600">{clean(selectedStudent.phone)}</p>
-                  <p className="mt-1 text-xs text-slate-500">Date of birth: {selectedStudent.dateOfBirth ? formatDate(selectedStudent.dateOfBirth) : "Not provided"}</p>
-                </div>
+            <div className="space-y-6 p-5 sm:p-6">
+              <section>
+                <h3 className="mb-4 font-bold">Student information</h3>
 
-                <div className="rounded-xl border border-slate-200 p-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><CalendarDays size={14} /> Application received</div>
-                  <p className="mt-2 text-sm font-bold text-slate-900">{formatDate(selectedStudent.createdAt)}</p>
-                  <p className="mt-1 text-xs text-slate-500">Application ID: {clean(selectedStudent.applicationId)}</p>
-                </div>
-
-                <div className="rounded-xl border border-slate-200 p-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><GraduationCap size={14} /> Assessment</div>
-                  <div className="mt-2"><StatusPill value={selectedStudent.assessmentStatus || selectedStudent.resultStatus} /></div>
-                  <p className="mt-2 text-xs text-slate-500">Main Admin approval: {clean(selectedStudent.adminApprovalStatus)}</p>
-                  <p className="mt-1 text-xs text-slate-500">Main application: {clean(selectedStudent.applicationStatus)}</p>
-                </div>
-
-                <div className="rounded-xl border border-slate-200 p-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><CreditCard size={14} /> Payment verification</div>
-                  <div className="mt-2"><StatusPill value={selectedStudent.paymentStatus} /></div>
-                  <p className="mt-2 text-sm font-bold text-slate-900">{formatCurrency(selectedStudent.paymentAmount)}</p>
-                  <p className="mt-1 break-all text-xs text-slate-500">Order ID: {clean(selectedStudent.razorpayOrderId)}</p>
-                  <p className="mt-1 break-all text-xs text-slate-500">Payment ID: {clean(selectedStudent.razorpayPaymentId)}</p>
-                  <p className="mt-1 text-xs text-slate-500">Verified: {formatDate(selectedStudent.paymentVerifiedAt)}</p>
-                  <p className="mt-1 text-xs text-slate-500">Source: {clean(selectedStudent.paymentVerificationSource)}</p>
-                  {isPaymentVerified(selectedStudent) && (
-                    <a href="/student-admin/payments" className="mt-3 inline-flex items-center gap-2 text-xs font-bold text-blue-700 hover:text-blue-900">
-                      <Banknote size={14} /> Open payment record for refund review
-                    </a>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-slate-200 p-4 sm:col-span-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><ShieldCheck size={14} /> Student dashboard access</div>
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <StatusPill value={selectedStudent.dashboardStatus || (selectedStudent.dashboardLoginEnabled ? "active" : "locked")} />
-                    <StatusPill value={selectedStudent.credentialEmailStatus || (selectedStudent.dashboardCredentialsGenerated ? "generated" : "not issued")} />
-                  </div>
-                  <p className="mt-2 text-xs text-slate-500">Internship ID: {clean(selectedStudent.internshipId || selectedStudent.dashboardStudentId, "Issued after approval")}</p>
-                  <p className="mt-1 text-xs text-slate-500">Credentials issued: {formatDate(selectedStudent.credentialsIssuedAt)}</p>
-                  <p className="mt-1 text-xs text-slate-500">Access expiry: {formatDate(selectedStudent.dashboardExpiresAt)}</p>
-                </div>
-
-                <div className="rounded-xl border border-slate-200 p-4 sm:col-span-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><Activity size={14} /> Selected internship</div>
-                  <p className="mt-2 text-sm font-bold text-slate-900">{clean(selectedStudent.internshipTrack || selectedStudent.internshipPlan)}</p>
-                  <p className="mt-1 text-xs font-semibold text-blue-700">Selected duration: {planDuration(selectedStudent)}</p>
-                  <p className="mt-1 text-xs text-slate-500">Internship status: {clean(selectedStudent.internshipStatus)}</p>
-                </div>
-              </div>
-
-              {modalMode === "approve" && (
-                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4">
-                  <div className="flex items-start gap-3">
-                    <BadgeCheck size={20} className="mt-0.5 shrink-0 text-emerald-700" />
-                    <div>
-                      <p className="text-sm font-bold text-emerald-900">Dashboard credential workflow</p>
-                      <p className="mt-1 text-sm leading-6 text-emerald-800">
-                        The server must independently verify Main Admin approval, passed assessment, captured payment, selected domain and paid plan. It must then generate a unique ID in the format CNT-JD-2026-1234, create a cryptographically random temporary password, require a password change at first login and send credentials to the verified student email. Date of birth must never be used as the account password because it is predictable.
-                      </p>
-                      <p className="mt-3 rounded-lg border border-emerald-200 bg-white/80 px-3 py-2 font-mono text-xs font-bold text-emerald-900">
-                        ID format preview: CNT-{domainCode(selectedStudent.internshipTrack || selectedStudent.internshipPlan)}-{new Date().getFullYear()}-1234
-                      </p>
-                      <p className="mt-1 text-[11px] text-emerald-800">
-                        Preview only. The unique four-digit number must be allocated by the server with a database uniqueness check.
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {modalMode === "reject" && (
-                <label className="block">
-                  <span className="mb-2 block text-sm font-semibold text-slate-800">
-                    Rejection reason <span className="text-rose-600">*</span>
-                  </span>
-                  <textarea
-                    value={rejectReason}
-                    onChange={(event) => setRejectReason(event.target.value)}
-                    maxLength={1000}
-                    rows={4}
-                    placeholder="Enter a clear reason for rejecting this review..."
-                    className="w-full rounded-xl border border-slate-200 bg-white p-3 text-sm text-slate-800 outline-none focus:border-rose-300 focus:ring-4 focus:ring-rose-100"
+                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                  <Field label="Full name" value={studentName(selected)} />
+                  <Field label="Email" value={selected.email} />
+                  <Field label="Phone" value={selected.phone} />
+                  <Field label="Student ID" value={selected.studentId} />
+                  <Field label="Application ID" value={selected.applicationId} />
+                  <Field
+                    label="Permanent Intern ID"
+                    value={
+                      selected.dashboardStudentId ||
+                      selected.internId ||
+                      "Awaiting server assignment"
+                    }
                   />
-                  <span className="mt-1 block text-right text-xs text-slate-400">{rejectReason.length}/1000</span>
-                </label>
-              )}
-            </div>
+                </dl>
+              </section>
 
-            <div className="flex flex-col-reverse gap-2 border-t border-slate-100 bg-slate-50/70 p-5 sm:flex-row sm:justify-end sm:p-6">
-              <button type="button" onClick={closeModal} disabled={actionLoading} className="h-11 rounded-xl border border-slate-200 bg-white px-5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-                Cancel
-              </button>
+              <section>
+                <h3 className="mb-4 font-bold">Main Admin and assessment</h3>
 
-              {modalMode === "details" && activeTab === "pending" && (
-                <>
-                  <button type="button" onClick={() => setModalMode("reject")} className="h-11 rounded-xl border border-rose-200 bg-white px-5 text-sm font-semibold text-rose-700 hover:bg-rose-50">
-                    Reject
-                  </button>
-                  <button type="button" onClick={() => setModalMode("approve")} className="h-11 rounded-xl bg-emerald-600 px-5 text-sm font-semibold text-white hover:bg-emerald-700">
-                    Continue to approval
-                  </button>
-                </>
-              )}
+                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                  <Field
+                    label="Main Admin approval"
+                    value={selected.adminApprovalStatus}
+                  />
+                  <Field label="Approved by" value={selected.adminApprovedBy} />
+                  <Field
+                    label="Approved at"
+                    value={formatDate(selected.adminApprovedAt)}
+                  />
+                  <Field label="Assessment result" value={selected.resultStatus} />
+                  <Field label="Assessment score" value={selected.assessmentScore} />
+                  <Field
+                    label="Passing score"
+                    value={selected.assessmentPassingScore ?? 36}
+                  />
+                </dl>
+              </section>
 
-              {modalMode === "approve" && (
-                <button
-                  type="button"
-                  onClick={() => void submitAction("approve")}
-                  disabled={actionLoading}
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {actionLoading ? <RefreshCw size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
-                  {actionLoading ? "Processing..." : "Approve & issue dashboard login"}
-                </button>
-              )}
+              <section>
+                <h3 className="mb-4 font-bold">Internship plan</h3>
 
-              {modalMode === "reject" && (
-                <button
-                  type="button"
-                  onClick={() => void submitAction("reject")}
-                  disabled={actionLoading || !rejectReason.trim()}
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-rose-600 px-5 text-sm font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {actionLoading ? <RefreshCw size={16} className="animate-spin" /> : <XCircle size={16} />}
-                  {actionLoading ? "Processing..." : "Confirm rejection"}
-                </button>
+                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                  <Field label="Internship domain" value={selected.internshipTrack} />
+                  <Field label="Selected plan" value={getPlan(selected)?.name} />
+                  <Field label="Duration in days" value={getPlan(selected)?.days} />
+                  <Field
+                    label="Expected payment"
+                    value={
+                      getPlan(selected)
+                        ? money.format(getPlan(selected)!.amount)
+                        : "Invalid plan"
+                    }
+                  />
+                  <Field
+                    label="Selection date"
+                    value={formatDate(selected.internshipSelectionAt)}
+                  />
+                  <Field
+                    label="Selection deadline"
+                    value={formatDate(selected.internshipSelectionDeadlineAt)}
+                  />
+                </dl>
+              </section>
+
+              <section>
+                <h3 className="mb-4 font-bold">Payment verification</h3>
+
+                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                  <Field label="Payment status" value={selected.paymentStatus} />
+                  <Field
+                    label="Amount received"
+                    value={
+                      typeof selected.paymentAmount === "number"
+                        ? money.format(selected.paymentAmount)
+                        : "Not available"
+                    }
+                  />
+                  <Field label="Razorpay order ID" value={selected.razorpayOrderId} />
+                  <Field label="Razorpay payment ID" value={selected.razorpayPaymentId} />
+                  <Field
+                    label="Verification source"
+                    value={selected.paymentVerificationSource}
+                  />
+                  <Field
+                    label="Verified at"
+                    value={formatDate(selected.paymentVerifiedAt)}
+                  />
+                  <Field
+                    label="Reconciliation required"
+                    value={selected.paymentReconciliationRequired ? "Yes" : "No"}
+                  />
+                  <Field
+                    label="Refund amount"
+                    value={money.format(selected.paymentRefundAmount ?? 0)}
+                  />
+                </dl>
+              </section>
+
+              <section>
+                <h3 className="mb-4 font-bold">Review eligibility</h3>
+
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                  {checks.map((check) => (
+                    <div
+                      key={check.label}
+                      className="flex items-center justify-between gap-3 p-4 text-sm"
+                    >
+                      <span className="font-medium">{check.label}</span>
+                      <span
+                        className={
+                          check.passed
+                            ? "font-semibold text-emerald-700"
+                            : "font-semibold text-red-700"
+                        }
+                      >
+                        {check.passed ? "Passed" : "Not satisfied"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <p className="mt-3 text-xs leading-5 text-slate-500">
+                  These are preliminary interface checks. The server must
+                  independently validate authorization, the payment ledger,
+                  application state and eligibility before recording a decision.
+                </p>
+              </section>
+
+              <section>
+                <h3 className="mb-4 font-bold">Operations and dashboard</h3>
+
+                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                  <Field label="Review status" value={reviewStatus(selected)} />
+                  <Field label="Reviewed by" value={selected.studentOpsApprovedBy} />
+                  <Field
+                    label="Approval date"
+                    value={formatDate(selected.studentOpsApprovedAt)}
+                  />
+                  <Field
+                    label="Rejection reason"
+                    value={selected.studentOpsRejectionReason}
+                  />
+                  <Field
+                    label="Internship start"
+                    value={formatDate(selected.internshipStartedAt)}
+                  />
+                  <Field
+                    label="Internship end"
+                    value={formatDate(selected.internshipEndsAt)}
+                  />
+                  <Field
+                    label="Credentials generated"
+                    value={selected.dashboardCredentialsGenerated ? "Yes" : "No"}
+                  />
+                  <Field
+                    label="Credentials email"
+                    value={selected.dashboardCredentialsEmailSent ? "Sent" : "Not sent"}
+                  />
+                  <Field
+                    label="Dashboard status"
+                    value={selected.dashboardStatus || "locked"}
+                  />
+                  <Field
+                    label="Dashboard login"
+                    value={selected.dashboardLoginEnabled ? "Enabled" : "Disabled"}
+                  />
+                  <Field
+                    label="Dashboard activated"
+                    value={formatDate(selected.dashboardActivatedAt)}
+                  />
+                </dl>
+              </section>
+
+              {reviewStatus(selected) === "pending" && (
+                <section className="rounded-xl border border-slate-200 p-4">
+                  <h3 className="font-bold">Record review decision</h3>
+
+                  <p className="mt-2 text-sm text-slate-500">
+                    Approval does not independently activate dashboard access.
+                    Credential generation and activation must be authorized by
+                    the server.
+                  </p>
+
+                  <div className="mt-4 flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      disabled={!canApprove || !eligible || submitting}
+                      onClick={() => chooseAction("approve")}
+                      className="rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Approve internship
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!canReject || submitting}
+                      onClick={() => chooseAction("reject")}
+                      className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Reject application
+                    </button>
+                  </div>
+
+                  {action && (
+                    <form
+                      onSubmit={submitReview}
+                      className="mt-5 space-y-4 border-t border-slate-200 pt-5"
+                    >
+                      <h4 className="font-semibold capitalize">
+                        Confirm {action === "approve" ? "approval" : "rejection"}
+                      </h4>
+
+                      {action === "reject" && (
+                        <div>
+                          <label
+                            htmlFor="rejection-reason"
+                            className="text-sm font-medium"
+                          >
+                            Rejection reason
+                          </label>
+
+                          <input
+                            id="rejection-reason"
+                            value={reason}
+                            onChange={(event) => setReason(event.target.value)}
+                            minLength={10}
+                            maxLength={500}
+                            required
+                            disabled={submitting}
+                            className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3 text-sm outline-none focus:border-blue-500"
+                            placeholder="Enter the reason for rejection"
+                          />
+
+                          <p className="mt-1 text-right text-xs text-slate-500">
+                            {reason.length}/500
+                          </p>
+                        </div>
+                      )}
+
+                      <label className="flex items-start gap-3 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={confirmed}
+                          disabled={submitting}
+                          onChange={(event) => setConfirmed(event.target.checked)}
+                          className="mt-1 h-4 w-4 accent-blue-600"
+                          required
+                        />
+                        <span>
+                          I have reviewed this application and authorize the
+                          selected decision under my Student Operations Admin
+                          permissions.
+                        </span>
+                      </label>
+
+                      {actionError && (
+                        <p
+                          role="alert"
+                          className="rounded-lg bg-red-50 p-3 text-sm text-red-700"
+                        >
+                          {actionError}
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="submit"
+                          disabled={
+                            submitting ||
+                            !confirmed ||
+                            (action === "reject" && reason.trim().length < 10)
+                          }
+                          className={`rounded-lg px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50 ${
+                            action === "approve"
+                              ? "bg-emerald-600 hover:bg-emerald-700"
+                              : "bg-red-600 hover:bg-red-700"
+                          }`}
+                        >
+                          {submitting
+                            ? "Submitting decision…"
+                            : action === "approve"
+                              ? "Confirm approval"
+                              : "Confirm rejection"}
+                        </button>
+
+                        <button
+                          type="button"
+                          className={buttonClass}
+                          disabled={submitting}
+                          onClick={() => {
+                            setAction(null);
+                            setConfirmed(false);
+                            setActionError("");
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </section>
               )}
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </dialog>
     </main>
   );
 }

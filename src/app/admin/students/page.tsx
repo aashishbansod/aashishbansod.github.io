@@ -47,12 +47,27 @@ type StatusFilter =
   | "inactive"
   | "verified"
   | "assessment_passed"
-  | "assessment_failed";
+  | "assessment_failed"
+  | "paid" | "payment_pending" | "operations_pending" | "dashboard_active" | "selection_expired" | "internship_expired" | "completed";
 
 type SortKey = "fullName" | "studentId" | "email" | "createdAt";
 type SortDirection = "asc" | "desc";
 
+interface Plan { code: string; name: string; amount: number; days: number; }
+
 interface Student {
+  planFlow?: { plan?: Plan | null; paymentVerified?: boolean; selectionAllowed?: boolean; operationsApprovalEligible?: boolean; dashboardAccessEligible?: boolean };
+  internshipPlanCode?: string;
+  internshipSelectionDeadlineAt?: string;
+  internshipSelectionAt?: string;
+  internshipSelectionWindowExpired?: boolean;
+  resultDeclaredAt?: string;
+  paymentVerifiedAt?: string;
+  studentOpsApprovalStatus?: string;
+  studentOpsStatus?: string;
+  dashboardLoginEnabled?: boolean;
+  internshipEndsAt?: string;
+  isActive?: boolean;
   _id?: string;
   applicationId?: string;
   studentId?: string;
@@ -114,6 +129,7 @@ interface ApiPayload {
   code?: string;
   data?: {
     students?: Student[];
+    plans?: Plan[];
     pagination?: Partial<Pagination>;
     stats?: Partial<Stats>;
   };
@@ -166,7 +182,7 @@ function studentIdentifier(student: Student): string {
 function studentDomain(student: Student): string {
   return safeText(
     student.internshipTrack,
-    safeText(student.internshipPlan, "Not selected"),
+    "Not assigned",
   );
 }
 
@@ -202,7 +218,8 @@ function normalizedStatus(value: unknown): string {
 
 function accountStatus(student: Student): string {
   if (student.accountLocked) return "Locked";
-  if (student.loginEnabled === true) return "Active";
+  if (student.isActive === false) return "Inactive";
+  if (student.loginEnabled === true) return "Assessment login enabled";
   const status = normalizedStatus(
     student.applicationStatus || student.adminApprovalStatus,
   );
@@ -229,6 +246,27 @@ function assessmentStatus(student: Student): string {
   return "Not recorded";
 }
 
+function planName(student: Student): string {
+  return safeText(student.planFlow?.plan?.name, safeText(student.internshipPlan, "Not selected"));
+}
+
+function paymentLabel(student: Student): string {
+  if (normalizedStatus(student.paymentStatus) === "refunded") return "Refunded";
+  if (student.planFlow?.paymentVerified === true) return "Paid · student record";
+  if (normalizedStatus(student.paymentStatus) === "paid") return "Paid · review required";
+  return safeText(student.paymentStatus, "Not recorded");
+}
+
+function journeyStage(student: Student): string {
+  if (student.planFlow?.dashboardAccessEligible === true) return "Dashboard eligible · record";
+  if (student.planFlow?.paymentVerified === true) return student.studentOpsApprovalStatus === "approved" ? "Operations approved" : "Operations review";
+  if (normalizedStatus(student.paymentStatus) === "paid") return "Payment review required";
+  if (student.internshipSelectionAt) return "Plan selected";
+  if (student.planFlow?.selectionAllowed === true) return "Plan selection open";
+  if (student.internshipSelectionWindowExpired === true || (student.internshipSelectionDeadlineAt && Date.parse(student.internshipSelectionDeadlineAt) <= Date.now())) return "Selection expired";
+  return assessmentStatus(student);
+}
+
 function statusClasses(status: string): string {
   const value = status.toLowerCase();
   if (["active", "passed", "paid", "verified", "approved"].includes(value)) {
@@ -245,7 +283,7 @@ function statusClasses(status: string): string {
 
 function csvCell(value: unknown): string {
   let content = String(value ?? "");
-  if (/^[\s]*[=+\-@]/.test(content)) content = `'${content}`;
+  if (/^[\s]*[=+\-@]|^[\t\r\n]/.test(content)) content = `'${content}`;
   return `"${content.replace(/"/g, '""')}"`;
 }
 
@@ -347,6 +385,8 @@ function StatusPill({ value }: { value: string }) {
 }
 
 export default function AdminStudentsPage() {
+  const [plans, setPlans] = useState<Plan[]>([]);
+  const [planFilter, setPlanFilter] = useState("all");
   const [students, setStudents] = useState<Student[]>([]);
   const [stats, setStats] = useState<Stats>(EMPTY_STATS);
   const [pagination, setPagination] = useState<Pagination>(EMPTY_PAGINATION);
@@ -391,6 +431,7 @@ export default function AdminStudentsPage() {
         page: String(page),
         limit: String(pageSize),
       });
+      if (planFilter !== "all") params.set("plan", planFilter);
       if (search) params.set("search", search);
       if (statusFilter !== "all") params.set("status", statusFilter);
 
@@ -407,7 +448,7 @@ export default function AdminStudentsPage() {
         });
 
         if (response.status === 401) {
-          window.location.replace("/login");
+          window.location.replace("/admin/login");
           return;
         }
 
@@ -426,7 +467,11 @@ export default function AdminStudentsPage() {
         if (requestId !== requestRef.current) return;
 
         const data = payload.data;
-        setStudents(Array.isArray(data?.students) ? data.students : []);
+        if (!Array.isArray(data?.students) || !data.pagination || !data.stats) throw new Error("Invalid student directory response.");
+        const rows = data.students.filter((row): row is Student => Boolean(row && typeof row === "object" && !Array.isArray(row)));
+        setStudents(rows);
+        setPlans(Array.isArray(data.plans) ? data.plans.filter((plan) => plan && typeof plan.code === "string" && typeof plan.name === "string" && Number.isFinite(plan.amount)) : []);
+        setSelectedStudent((current) => current ? rows.find((row) => Boolean(current._id && row._id === current._id) || Boolean(current.studentId && row.studentId === current.studentId)) ?? null : null);
 
         const rawStats = data?.stats ?? {};
         setStats({
@@ -459,6 +504,10 @@ export default function AdminStudentsPage() {
           return;
         }
         if (requestId !== requestRef.current) return;
+        setStudents([]);
+        setSelectedStudent(null);
+        setStats(EMPTY_STATS);
+        setPagination(EMPTY_PAGINATION);
         setError(
           requestError instanceof Error
             ? requestError.message
@@ -466,28 +515,34 @@ export default function AdminStudentsPage() {
         );
       } finally {
         if (requestId === requestRef.current) {
+          abortRef.current = null;
           setLoading(false);
           setRefreshing(false);
         }
       }
     },
-    [page, pageSize, search, statusFilter],
+    [page, pageSize, search, statusFilter, planFilter],
   );
 
   useEffect(() => {
-    void loadStudents("initial");
-    return () => abortRef.current?.abort();
+    const timeout = window.setTimeout(() => {
+      void loadStudents("initial");
+    }, 0);
+    return () => {
+      window.clearTimeout(timeout);
+      abortRef.current?.abort();
+    };
   }, [loadStudents]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && !abortRef.current) {
         void loadStudents("refresh");
       }
     }, REFRESH_MS);
 
     const onVisibility = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && !abortRef.current) {
         void loadStudents("refresh");
       }
     };
@@ -538,7 +593,7 @@ export default function AdminStudentsPage() {
   }, [students, sortKey, sortDirection]);
 
   const exportCsv = useCallback(() => {
-    if (!sortedStudents.length) return;
+    if (!sortedStudents.length || loading || refreshing || error) return;
 
     const rows = [
       [
@@ -552,6 +607,8 @@ export default function AdminStudentsPage() {
         "Account status",
         "Assessment result",
         "Assessment score",
+        "Selected plan",
+        "Journey stage",
         "Payment status",
         "Dashboard status",
         "Registered",
@@ -567,7 +624,9 @@ export default function AdminStudentsPage() {
         accountStatus(student),
         assessmentStatus(student),
         student.assessmentScore ?? "",
-        safeText(student.paymentStatus, ""),
+        planName(student),
+        journeyStage(student),
+        paymentLabel(student),
         safeText(student.dashboardStatus, ""),
         formatDate(student.createdAt),
       ]),
@@ -588,7 +647,7 @@ export default function AdminStudentsPage() {
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setNotice("Current page exported successfully.");
-  }, [sortedStudents]);
+  }, [sortedStudents, loading, refreshing, error]);
 
   const selectStatus = (value: StatusFilter) => {
     setStatusFilter(value);
@@ -608,6 +667,7 @@ export default function AdminStudentsPage() {
     setSearchInput("");
     setSearch("");
     setStatusFilter("all");
+    setPlanFilter("all");
     setPage(1);
   };
 
@@ -632,7 +692,7 @@ export default function AdminStudentsPage() {
     {
       label: "Active students",
       value: stats.activeStudents,
-      description: "Login-enabled accounts",
+      description: "Assessment login enabled (server count)",
       icon: Activity,
       tone: "green" as const,
       filter: "active" as StatusFilter,
@@ -689,21 +749,21 @@ export default function AdminStudentsPage() {
   );
 
   return (
-    <div className="min-h-full bg-[#f4f7fc] text-slate-900">
+    <div className="min-h-full bg-[#f1f5f9] text-slate-900">
       <main className="mx-auto w-full max-w-[1700px] space-y-5 px-3 py-4 sm:px-5 lg:px-7 lg:py-6">
         <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
           <div className="flex flex-col gap-5 p-5 sm:p-6 lg:flex-row lg:items-center lg:justify-between">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.2em] text-blue-600">
                 <span className="h-2 w-2 rounded-full bg-blue-600" />
-                Admin workspace · CyberNet Careers
+                Main Admin · CyberNet Careers
               </div>
               <div className="mt-2 flex flex-wrap items-center gap-3">
                 <h1 className="text-3xl font-black tracking-tight text-slate-950 sm:text-4xl">
                   Students
                 </h1>
                 <span className="rounded-full border border-blue-100 bg-blue-50 px-3 py-1 text-[10px] font-bold text-blue-700">
-                  Student directory
+                  Enrollment workspace
                 </span>
               </div>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">
@@ -713,7 +773,7 @@ export default function AdminStudentsPage() {
               <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  Live database connection
+                  {error ? "Sync failed" : lastUpdated ? "API synchronized" : "Connecting to API"}
                 </span>
                 <span>
                   {lastUpdated
@@ -728,7 +788,7 @@ export default function AdminStudentsPage() {
               <button
                 type="button"
                 onClick={() => void loadStudents("refresh")}
-                disabled={refreshing}
+                disabled={refreshing || loading}
                 className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-bold text-slate-700 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:cursor-wait disabled:opacity-60"
               >
                 <RefreshCw
@@ -739,7 +799,7 @@ export default function AdminStudentsPage() {
               <button
                 type="button"
                 onClick={exportCsv}
-                disabled={!sortedStudents.length || loading}
+                disabled={!sortedStudents.length || loading || refreshing || Boolean(error)}
                 className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Download className="h-4 w-4" />
@@ -766,7 +826,7 @@ export default function AdminStudentsPage() {
             </div>
             <div className="border-r border-slate-100 px-5 py-3">
               <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                Payments received
+                Recorded paid students
               </p>
               <p className="mt-1 text-lg font-black text-slate-900">
                 {stats.paid.toLocaleString("en-IN")}
@@ -846,6 +906,10 @@ export default function AdminStudentsPage() {
                 </select>
               </label>
 
+              <select aria-label="Filter internship plan" value={planFilter} onChange={(event) => { setPlanFilter(event.target.value); setPage(1); }} className="h-12 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold">
+                <option value="all">All plans</option>
+                {plans.map((plan) => <option key={plan.code} value={plan.code}>{plan.name} · ₹{plan.amount}</option>)}
+              </select>
               <label className="flex h-12 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-500">
                 <Filter className="h-4 w-4" />
                 <select
@@ -865,7 +929,7 @@ export default function AdminStudentsPage() {
                 </select>
               </label>
 
-              {(searchInput || statusFilter !== "all") && (
+              {(searchInput || statusFilter !== "all" || planFilter !== "all") && (
                 <button
                   type="button"
                   onClick={clearFilters}
@@ -892,7 +956,7 @@ export default function AdminStudentsPage() {
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              {refreshing ? "Synchronizing..." : "Live database data"}
+              {refreshing ? "Synchronizing..." : error ? "Sync failed" : "Latest API snapshot"}
             </span>
           </div>
         </section>
@@ -947,7 +1011,7 @@ export default function AdminStudentsPage() {
                 <h2 className="font-black text-slate-950">Student directory</h2>
               </div>
               <p className="mt-2 text-xs text-slate-500">
-                Student account, assessment and payment information.
+                Student lifecycle and enrollment records · sorting applies to the current page.
               </p>
             </div>
             <span className="text-xs font-semibold text-slate-400">
@@ -977,7 +1041,7 @@ export default function AdminStudentsPage() {
                   ? "Resolve the API error and refresh the records."
                   : "No student records match the current search or filters."}
               </p>
-              {(search || statusFilter !== "all") && (
+              {(search || statusFilter !== "all" || planFilter !== "all") && (
                 <button
                   type="button"
                   onClick={clearFilters}
@@ -1086,7 +1150,7 @@ export default function AdminStudentsPage() {
                           <StatusPill value={assessment} />
                           {student.assessmentScore != null ? (
                             <p className="mt-1.5 text-[10px] text-slate-400">
-                              Score: {student.assessmentScore}
+                              Score: {student.assessmentScore}/90
                             </p>
                           ) : null}
                         </td>
@@ -1095,8 +1159,9 @@ export default function AdminStudentsPage() {
                             {studentDomain(student)}
                           </p>
                           <p className="mt-1 text-[10px] text-slate-400">
-                            Payment: {safeText(student.paymentStatus, "Not recorded")}
+                            {planName(student)} · {paymentLabel(student)}
                           </p>
+                          <p className="mt-1 text-xs font-semibold text-blue-700">{journeyStage(student)}</p>
                         </td>
                         <td className="px-5 py-4 text-right">
                           <button
@@ -1255,7 +1320,7 @@ export default function AdminStudentsPage() {
                   </h3>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <Detail label="Internship domain" value={studentDomain(selectedStudent)} />
-                    <Detail label="Internship plan" value={safeText(selectedStudent.internshipPlan)} />
+                    <Detail label="Internship plan" value={planName(selectedStudent)} />
                     <Detail label="Internship status" value={safeText(selectedStudent.internshipStatus)} />
                     <Detail label="Assessment status" value={assessmentStatus(selectedStudent)} />
                     <Detail label="Assessment score" value={selectedStudent.assessmentScore == null ? "Not recorded" : String(selectedStudent.assessmentScore)} />
@@ -1273,7 +1338,7 @@ export default function AdminStudentsPage() {
                     <Detail label="Account locked" value={selectedStudent.accountLocked ? "Yes" : "No"} />
                     <Detail label="Must change password" value={selectedStudent.mustChangePassword ? "Yes" : "No"} />
                     <Detail label="Dashboard status" value={safeText(selectedStudent.dashboardStatus)} />
-                    <Detail label="Payment status" value={safeText(selectedStudent.paymentStatus)} icon={CircleDollarSign} />
+                    <Detail label="Payment status" value={paymentLabel(selectedStudent)} icon={CircleDollarSign} />
                     <Detail
                       label="Payment amount"
                       value={
@@ -1282,6 +1347,14 @@ export default function AdminStudentsPage() {
                           : `${safeText(selectedStudent.paymentCurrency, "INR")} ${selectedStudent.paymentAmount.toLocaleString("en-IN")}`
                       }
                     />
+                    <Detail label="Selection deadline (72h policy)" value={formatDateTime(selectedStudent.internshipSelectionDeadlineAt)} />
+                    <Detail label="Result declared" value={formatDateTime(selectedStudent.resultDeclaredAt)} />
+                    <Detail label="Plan selected at" value={formatDateTime(selectedStudent.internshipSelectionAt)} />
+                    <Detail label="Recorded payment verification" value={formatDateTime(selectedStudent.paymentVerifiedAt)} />
+                    <Detail label="Student Operations approval" value={safeText(selectedStudent.studentOpsApprovalStatus)} />
+                    <Detail label="Operations status" value={safeText(selectedStudent.studentOpsStatus)} />
+                    <Detail label="Dashboard eligibility (student record)" value={selectedStudent.planFlow?.dashboardAccessEligible === true ? "Eligible" : "Not confirmed"} />
+                    <Detail label="Internship ends" value={formatDateTime(selectedStudent.internshipEndsAt)} />
                     <Detail label="Admin approval" value={safeText(selectedStudent.adminApprovalStatus)} />
                   </div>
                 </section>

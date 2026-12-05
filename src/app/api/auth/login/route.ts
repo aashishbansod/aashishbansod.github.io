@@ -1,3 +1,4 @@
+import "server-only";
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
@@ -77,6 +78,7 @@ function jsonResponse(
     headers: {
       ...SECURITY_HEADERS,
       "X-Request-ID": requestId,
+      Vary: "Cookie, Origin, Sec-Fetch-Site",
     },
   });
 }
@@ -171,6 +173,8 @@ function detectPortal(user: AuthUser, token: string): Portal | null {
     return null;
   }
 
+  if (!Number.isSafeInteger(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+
   const portal = getPortalFromSessionType(payload.sessionType);
   if (!portal) return null;
 
@@ -203,6 +207,26 @@ function detectPortal(user: AuthUser, token: string): Portal | null {
   }
 
   if (authenticationMode !== portal) return null;
+
+  if (portal === "student-admin") {
+    if (
+      typeof payload.sessionVersion !== "number" ||
+      !Number.isSafeInteger(payload.sessionVersion) ||
+      payload.sessionVersion < 0 ||
+      typeof payload.permissionsVersion !== "number" ||
+      !Number.isSafeInteger(payload.permissionsVersion) ||
+      payload.permissionsVersion < 1 ||
+      payload.sessionVersion !== record.sessionVersion ||
+      payload.permissionsVersion !== record.permissionsVersion
+    ) return null;
+  }
+
+  if (portal === "student-dashboard" && (
+    typeof payload.sessionVersion !== "number" ||
+    !Number.isSafeInteger(payload.sessionVersion) ||
+    payload.sessionVersion < 0 ||
+    payload.sessionVersion !== record.sessionVersion
+  )) return null;
 
   return portal;
 }
@@ -290,6 +314,12 @@ function serializePublicUser(user: AuthUser): JsonRecord {
     "operationsSyncStatus",
     "registrationStatus",
     "permissions",
+    "username",
+    "mainAdminApprovalStatus",
+    "sessionVersion",
+    "permissionsVersion",
+    "requiresPasswordChange",
+    "internshipDurationMonths",
   ] as const;
 
   const output: JsonRecord = {};
@@ -317,57 +347,28 @@ function getNextStep(user: AuthUser, portal: Portal): string {
   const record = user as unknown as JsonRecord;
   const status = (key: string) => normalize(record[key]);
 
-  if (
-    record.dashboardLoginEnabled === true &&
-    ["active", "completed"].includes(status("dashboardStatus"))
-  ) {
-    return "student-dashboard";
-  }
-
-  if (
-    status("studentOpsApprovalStatus") === "pending" ||
-    ["pending-review", "pending"].includes(status("studentOpsStatus"))
-  ) {
-    return "student-admin-review";
-  }
-
-  if (
-    status("paymentStatus") === "paid" ||
-    status("paymentStatus") === "captured"
-  ) {
-    return "student-admin-review";
-  }
-
-  if (
-    status("applicationStatus") !== "approved" ||
-    status("adminApprovalStatus") !== "approved"
-  ) {
+  if (status("applicationStatus") !== "approved" || status("adminApprovalStatus") !== "approved") {
     return "application-status";
   }
 
-  if (
-    status("assessmentStatus") !== "passed" ||
-    status("resultStatus") !== "passed"
-  ) {
+  if (status("assessmentStatus") !== "passed" || status("resultStatus") !== "passed") {
     return "assessment";
   }
 
-  if (
-    [
-      "available",
-      "locked",
-      "not-selected",
-      "selection-pending",
-    ].includes(status("internshipStatus")) ||
-    !status("internshipStatus")
-  ) {
-    return "internships";
+  if (status("paymentStatus") === "paid") {
+    if (
+      status("studentOpsApprovalStatus") === "approved" &&
+      record.dashboardLoginEnabled === true &&
+      status("dashboardStatus") === "active"
+    ) return "student-dashboard";
+    return "student-admin-review";
   }
 
-  if (
-    ["pending", "failed", "unpaid"].includes(status("paymentStatus")) ||
-    ["selected", "approved"].includes(status("internshipStatus"))
-  ) {
+  if (status("paymentStatus") === "refunded") return "internships";
+
+  const plan = status("internshipPlanCode");
+  if (["one-month", "three-months", "six-months"].includes(plan) &&
+      ["selected", "payment-pending", "approved"].includes(status("internshipStatus"))) {
     return "payment";
   }
 
@@ -400,9 +401,11 @@ function setSessionCookie(
   name: string,
   options: CookieOptions,
   token: string,
+  maxAge: number,
 ): void {
   response.cookies.set(name, token, {
     ...options,
+    maxAge: Math.min(options.maxAge, maxAge),
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
@@ -411,40 +414,54 @@ function setSessionCookie(
 }
 
 function isSameOriginRequest(request: NextRequest): boolean {
-  const origin = request.headers.get("origin");
+  const site = request.headers.get("sec-fetch-site");
+  if (site === "cross-site" || site === "same-site") return false;
 
-  if (origin) {
+  const allowed = new Set<string>();
+  for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+    if (!value) continue;
     try {
-      return new URL(origin).origin === request.nextUrl.origin;
+      const url = new URL(value);
+      if (url.protocol === "https:" || (
+        process.env.NODE_ENV !== "production" &&
+        url.protocol === "http:" &&
+        ["localhost", "127.0.0.1"].includes(url.hostname)
+      )) allowed.add(url.origin);
     } catch {
-      return false;
+      continue;
     }
   }
+
+  if (process.env.NODE_ENV !== "production" &&
+      ["localhost", "127.0.0.1"].includes(request.nextUrl.hostname)) {
+    allowed.add(request.nextUrl.origin);
+  }
+
+  const origin = request.headers.get("origin");
+  if (origin !== null) return allowed.has(origin);
 
   const referer = request.headers.get("referer");
-
-  if (referer) {
-    try {
-      return new URL(referer).origin === request.nextUrl.origin;
-    } catch {
-      return false;
-    }
+  if (!referer) return false;
+  try {
+    return allowed.has(new URL(referer).origin);
+  } catch {
+    return false;
   }
-
-  return request.headers.get("sec-fetch-site") !== "cross-site";
 }
 
 async function readRequestBody(
   request: NextRequest,
 ): Promise<{ body: string } | { tooLarge: true } | { invalidEncoding: true }> {
   const declaredLengthHeader = request.headers.get("content-length");
+  if (declaredLengthHeader !== null && !/^\d+$/.test(declaredLengthHeader)) {
+    return { invalidEncoding: true };
+  }
   const declaredLength =
     declaredLengthHeader && /^\d+$/.test(declaredLengthHeader)
       ? Number(declaredLengthHeader)
       : 0;
 
   if (
-    Number.isSafeInteger(declaredLength) &&
     declaredLength > MAX_BODY_BYTES
   ) {
     return { tooLarge: true };
@@ -466,7 +483,7 @@ async function readRequestBody(
       totalBytes += value.byteLength;
 
       if (totalBytes > MAX_BODY_BYTES) {
-        await reader.cancel();
+        await reader.cancel().catch(() => undefined);
         return { tooLarge: true };
       }
 
@@ -515,11 +532,18 @@ function statusForError(code: string): number {
   }
 
   if (code === "INVALID_ORIGIN") return 403;
-  if (code === "DATABASE_UNAVAILABLE") return 503;
+  if (["DATABASE_UNAVAILABLE", "ATTENDANCE_RECORDING_FAILED"].includes(code)) return 503;
+  if (code === "SESSION_CHANGED") return 409;
 
   if (
     [
       "AUTH_MODE_MISMATCH",
+      "MAIN_ADMIN_APPROVAL_REQUIRED",
+      "INTERNSHIP_PLAN_INVALID",
+      "PAYMENT_PLAN_MISMATCH",
+      "INTERNSHIP_DURATION_MISMATCH",
+      "PAYMENT_RECONCILIATION_REQUIRED",
+      "PORTAL_ACCESS_DENIED",
       "ACCOUNT_ROLE_NOT_CONFIGURED",
       "REGISTRATION_NOT_ACTIVE",
       "ACCOUNT_NOT_ACTIVE",
@@ -588,8 +612,10 @@ function failureResponse(
     requestId,
   );
 
-  if (typeof result.retryAfter === "number" && result.retryAfter > 0) {
+  if (typeof result.retryAfter === "number" && Number.isSafeInteger(result.retryAfter) && result.retryAfter > 0) {
     response.headers.set("Retry-After", String(result.retryAfter));
+  } else if (status === 503) {
+    response.headers.set("Retry-After", "5");
   }
 
   return response;
@@ -781,6 +807,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    const payload = verifyAccessToken(result.token);
+    const remainingSeconds = payload ? payload.exp - Math.floor(Date.now() / 1000) : 0;
+    const expiresIn = Math.min(result.expiresIn, remainingSeconds);
+    if (!Number.isSafeInteger(expiresIn) || expiresIn <= 0) {
+      return invalidRequest("Unable to establish a valid session.", "AUTHENTICATION_ERROR", 500, requestId);
+    }
+
     const cookie = getCookieConfig(portal);
     const response = jsonResponse(
       {
@@ -790,7 +823,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         portal,
         sessionType: portal,
         nextStep: getNextStep(result.user, portal),
-        expiresIn: result.expiresIn,
+        expiresIn,
+        requiresPasswordChange: result.user.requiresPasswordChange === true,
         requestId,
       },
       200,
@@ -798,7 +832,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
 
     clearAuthenticationCookies(response);
-    setSessionCookie(response, cookie.name, cookie.options, result.token);
+    setSessionCookie(response, cookie.name, cookie.options, result.token, expiresIn);
 
     if (portal === "student-admin") {
       setSessionCookie(
@@ -806,6 +840,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         ADMIN_AUTH_COOKIE_NAME,
         ADMIN_AUTH_COOKIE_OPTIONS,
         result.token,
+        expiresIn,
       );
     } else {
       setSessionCookie(
@@ -813,10 +848,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         AUTH_COOKIE_NAME,
         AUTH_COOKIE_OPTIONS,
         result.token,
+        expiresIn,
       );
     }
 
-    response.headers.set("Vary", "Cookie");
+    response.headers.set("Vary", "Cookie, Origin, Sec-Fetch-Site");
     return response;
   } catch (error) {
     logLoginApiFailure(requestId, error);

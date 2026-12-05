@@ -14,7 +14,6 @@ import {
   XCircle,
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
-export const PAYMENT_PAGE_VERSION = "2026-11-11";
 type PlanCode = "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS";
 type PaymentState = "loading" | "ready" | "processing" | "verifying" | "pending" | "failed";
 type JsonObject = Record<string, unknown>;
@@ -128,6 +127,11 @@ function PaymentPageContent() {
   const internshipId = str(search.get("internshipId"));
   const planCode = normalizePlan(search.get("planCode"));
   const selectedPlan = planCode ? PLANS[planCode] : null;
+  const [profileReady, setProfileReady] = useState(false);
+  const [paymentId, setPaymentId] = useState("");
+  const [verifiedAt, setVerifiedAt] = useState("");
+  const [opsStatus, setOpsStatus] = useState("");
+  const [dashboardActive, setDashboardActive] = useState(false);
   const [state, setState] = useState<PaymentState>("loading");
   const [razorpayLoaded, setRazorpayLoaded] = useState(false);
   const [error, setError] = useState("");
@@ -170,7 +174,6 @@ function PaymentPageContent() {
       countdownInterval.current = null;
     }
     if (!checkoutExpiresAt) {
-      setCheckoutSecondsLeft(null);
       return;
     }
     const updateCountdown = () => {
@@ -181,41 +184,78 @@ function PaymentPageContent() {
         countdownInterval.current = null;
       }
     };
-    updateCountdown();
+    const initialUpdate = window.setTimeout(updateCountdown, 0);
     countdownInterval.current = window.setInterval(updateCountdown, 1000);
     return () => {
+      window.clearTimeout(initialUpdate);
       if (countdownInterval.current !== null) window.clearInterval(countdownInterval.current);
       countdownInterval.current = null;
     };
   }, [checkoutExpiresAt]);
-  useEffect(() => {
-    if (!internshipId || !planCode) {
-      setState("failed");
-      setError(!internshipId
-        ? "Internship details are missing. Please return to the internship list and select a plan."
-        : "The selected plan is invalid. Please select a valid plan again.");
-      return;
-    }
-    setDuration(PLANS[planCode].duration);
-    setBaseAmountPaise(PLANS[planCode].amountPaise);
-    setTotalAmountPaise(PLANS[planCode].amountPaise);
-    if (typeof window !== "undefined" && window.Razorpay) {
-      setRazorpayLoaded(true);
+  const refreshProfile = useCallback(async () => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const response = await fetch("/api/student/profile", { credentials: "include", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" } });
+      const payload: unknown = await response.json().catch(() => null);
+      if (response.status === 401) { router.replace("/login"); return; }
+      if (!response.ok || obj(payload).success === false) throw new Error("Unable to verify your student account.");
+      const data = dataOf(payload);
+      const profile = obj(data.student ?? data.profile ?? data);
+      if (!mounted.current) return;
+      const status = str(profile.paymentStatus).toLowerCase();
+      const storedPlan = normalizePlan(firstString(profile, ["internshipPlanCode", "internshipPlan"]));
+      const amount = num(profile.paymentAmount) * 100;
+      const verified = str(profile.paymentVerifiedAt);
+      setStudentName(str(profile.fullName));
+      setStudentEmail(str(profile.email));
+      setApplicationId(str(profile.applicationId));
+      setOpsStatus(firstString(profile, ["studentOpsApprovalStatus", "operationsApprovalStatus"]).toLowerCase());
+      setDashboardActive(str(profile.dashboardStatus) === "active" && profile.dashboardLoginEnabled === true && profile.dashboardCredentialsGenerated === true);
+      if (status === "paid" && Number.isFinite(Date.parse(verified)) && storedPlan && Number.isSafeInteger(amount) && amount > 0 && str(profile.paymentCurrency).toUpperCase() === INR) {
+        setTitle(firstString(profile, ["internshipTitle", "internshipTrack"]) || "Selected internship");
+        setDuration(PLANS[storedPlan].duration);
+        setTotalAmountPaise(amount);
+        setBaseAmountPaise(amount);
+        setPaymentId(str(profile.razorpayPaymentId));
+        setOrderId(str(profile.razorpayOrderId));
+        setVerifiedAt(verified);
+        setPaymentUncertain(false);
+        setState("pending");
+        return;
+      }
+      if (status === "paid" || status === "refunded" || str(profile.razorpayPaymentId) || str(profile.razorpayOrderId) || str(profile.paymentAttemptGroupId)) {
+        setPaymentUncertain(true);
+        setState("failed");
+        setError("An existing payment requires confirmation. Do not pay again until its status is reconciled.");
+        return;
+      }
+      if (!internshipId || !planCode || storedPlan !== planCode || str(profile.adminApprovalStatus) !== "approved" || str(profile.applicationStatus) !== "approved" || str(profile.assessmentStatus) !== "passed" || str(profile.resultStatus) !== "passed" || status !== "pending" || amount !== PLANS[planCode].amountPaise || str(profile.paymentCurrency).toUpperCase() !== INR) throw new Error("Your saved selection could not be verified. Return to internship selection.");
+      const deadline = Date.parse(str(profile.internshipSelectionDeadlineAt));
+      if (profile.internshipSelectionWindowExpired === true || (Number.isFinite(deadline) && deadline <= Date.now())) throw new Error("Your selection window has expired.");
+      setTitle(firstString(profile, ["internshipTitle", "internshipTrack"]) || "Selected internship");
+      setDuration(PLANS[planCode].duration);
+      setBaseAmountPaise(amount);
+      setTotalAmountPaise(amount);
+      setProfileReady(true);
       setState("ready");
-    } else {
-      setState("loading");
-    }
-    setError("");
-    setPaymentUncertain(false);
-    setCheckoutExpiresAt(null);
-    setCheckoutSecondsLeft(null);
-  }, [internshipId, planCode]);
+    } catch (cause) {
+      if (!mounted.current) return;
+      setProfileReady(false);
+      setError(cause instanceof Error ? cause.message : "Unable to verify payment status.");
+      setState(current => current === "pending" ? current : "failed");
+    } finally { window.clearTimeout(timer); }
+  }, [internshipId, planCode, router]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void refreshProfile(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [refreshProfile]);
   const goBack = useCallback(() => {
     if (state === "processing" || state === "verifying" || paymentUncertain) return;
     router.push("/student/internships");
   }, [paymentUncertain, router, state]);
   const createOrder = useCallback(async () => {
-    if (!internshipId || !planCode) throw new Error("Select an internship plan before continuing.");
+    if (!profileReady || !internshipId || !planCode) throw new Error("Select an internship plan before continuing.");
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
@@ -327,7 +367,7 @@ function PaymentPageContent() {
     } finally {
       window.clearTimeout(timer);
     }
-  }, [internshipId, planCode]);
+  }, [internshipId, planCode, profileReady]);
   const verifyPayment = useCallback(async (
     createdOrder: {
       orderId: string;
@@ -397,10 +437,12 @@ function PaymentPageContent() {
             ? "Payment confirmed. Your receipt has been sent to your registered email."
             : "Payment confirmed. Your receipt may take a little time to arrive."
         );
+        setPaymentId(responseData.razorpay_payment_id);
+        setVerifiedAt(firstString(data, ["paymentVerifiedAt", "verifiedAt", "paymentCompletedAt"]));
+        setOpsStatus(ops);
+        setDashboardActive(dashboard === "active" && data.dashboardLoginEnabled === true && data.dashboardCredentialsGenerated === true);
         setState("pending");
         checkout.current = null;
-        void ops;
-        void dashboard;
       } finally {
         window.clearTimeout(timer);
       }
@@ -409,7 +451,7 @@ function PaymentPageContent() {
     }
   }, [internshipId, planCode]);
   const startPayment = useCallback(async () => {
-    if (paymentStarted.current || state === "processing" || state === "verifying") return;
+    if (paymentStarted.current || state !== "ready" || !profileReady || paymentUncertain) return;
     if (!internshipId || !planCode) {
       setState("failed");
       setError("Internship details are missing. Please select a plan again.");
@@ -455,8 +497,10 @@ function PaymentPageContent() {
           ondismiss: () => {
             paymentStarted.current = false;
             if (!mounted.current) return;
-            setState("ready");
-            setNotice("Checkout closed. No successful payment has been confirmed.");
+            if (verifyStarted.current) return;
+            setPaymentUncertain(true);
+            setState(current => current === "pending" ? current : "failed");
+            setError("Checkout closed. Check payment status before attempting another payment.");
           },
         },
         handler: async (razorpayResponse) => {
@@ -487,6 +531,8 @@ function PaymentPageContent() {
         paymentStarted.current = false;
         checkout.current = null;
         if (!mounted.current) return;
+        if (verifyStarted.current) return;
+        setPaymentUncertain(true);
         const detail = failure.error?.description || failure.error?.reason;
         setError(
           `${detail || "The payment attempt was not completed."} If your bank or UPI app shows a debit, do not pay again immediately; contact support to check the transaction.`
@@ -506,47 +552,32 @@ function PaymentPageContent() {
             ? paymentError.message
             : "Unable to start payment. Please try again."
       );
+      setPaymentUncertain(true);
       setState("failed");
     }
-  }, [createOrder, internshipId, planCode, razorpayLoaded, state, verifyPayment]);
-  const retry = useCallback(() => {
-    if (paymentUncertain) return;
-    try {
-      checkout.current?.close?.();
-    } catch {}
-    checkout.current = null;
-    paymentStarted.current = false;
-    verifyStarted.current = false;
-    setError("");
-    setNotice("");
-    setOrderId("");
-    setCheckoutExpiresAt(null);
-    setCheckoutSecondsLeft(null);
-    setReceiptEmailSent(false);
-    setPaymentUncertain(false);
-    setState(razorpayLoaded ? "ready" : "loading");
-  }, [paymentUncertain, razorpayLoaded]);
+  }, [createOrder, internshipId, planCode, razorpayLoaded, state, verifyPayment, profileReady, paymentUncertain]);
+  const retry = useCallback(() => { void refreshProfile(); }, [refreshProfile]);
   const busy = state === "processing" || state === "verifying";
-  const canPay = state === "ready" && razorpayLoaded && Boolean(internshipId && planCode);
+  const canPay = state === "ready" && profileReady && !paymentUncertain && razorpayLoaded && Boolean(internshipId && planCode);
   return (
     <>
       <Script
         src={RAZORPAY_SCRIPT}
         strategy="afterInteractive"
-        onLoad={() => {
+        onReady={() => {
           if (!mounted.current) return;
           if (window.Razorpay) {
             setRazorpayLoaded(true);
-            if (internshipId && planCode) setState((current) => current === "loading" ? "ready" : current);
+            
           } else {
             setError("Secure checkout could not be initialized. Please refresh and try again.");
-            setState("failed");
+            setState(current => current === "pending" ? current : "failed");
           }
         }}
         onError={() => {
           setRazorpayLoaded(false);
           setError("Unable to load secure checkout. Check your internet connection and refresh the page.");
-          setState("failed");
+          setState(current => current === "pending" ? current : "failed");
         }}
       />
       <main className="min-h-screen bg-slate-50 text-slate-900">
@@ -559,7 +590,7 @@ function PaymentPageContent() {
             <button
               type="button"
               onClick={goBack}
-              disabled={busy || state === "pending"}
+              disabled={busy || state === "pending" || paymentUncertain}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               <ArrowLeft className="h-4 w-4" /> Back
@@ -567,7 +598,37 @@ function PaymentPageContent() {
           </div>
         </header>
         <section className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-10">
-          {!internshipId || !planCode ? (
+          {state === "pending" ? (
+            <section className="mx-auto max-w-3xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xl">
+              <div className="bg-gradient-to-br from-slate-950 to-emerald-900 p-8 text-center text-white sm:p-12">
+                <CheckCircle2 className="mx-auto h-16 w-16 text-emerald-300"/>
+                <h2 className="mt-5 text-3xl font-black">Payment successful</h2>
+                <p className="mt-2 text-sm text-emerald-100">Your payment has been verified by the server.</p>
+                <p className="mt-5 text-4xl font-black">{money(totalAmountPaise, currency)}</p>
+              </div>
+              <div className="space-y-4 p-6 sm:p-8">
+                <SummaryRow label="Internship" value={title}/><SummaryRow label="Duration" value={duration}/>
+                {studentName && <SummaryRow label="Student" value={studentName}/>}
+                {applicationId && <SummaryRow label="Application ID" value={applicationId}/>}
+                {paymentId && <SummaryRow label="Transaction ID" value={paymentId}/>}
+                {orderId && <SummaryRow label="Order reference" value={orderId}/>}
+                {verifiedAt && Number.isFinite(Date.parse(verifiedAt)) && <SummaryRow label="Verified at" value={new Date(verifiedAt).toLocaleString("en-IN")}/>}
+                {studentEmail && <SummaryRow label="Receipt email" value={studentEmail}/>}
+                {receiptEmailSent && <p className="text-sm text-emerald-700">Receipt sent to your registered email.</p>}
+                <div className="rounded-2xl border border-slate-200 p-5">
+                  <h3 className="text-lg font-black">Admin Review</h3>
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                    <InfoTile icon={<CheckCircle2/>} label="Payment" value="Verified"/>
+                    <InfoTile icon={<Clock3/>} label="Student Operations" value={opsStatus === "approved" ? "Approved" : opsStatus === "rejected" ? "Rejected — contact support" : "Awaiting approval confirmation"}/>
+                    <InfoTile icon={<LockKeyhole/>} label="Internship credentials" value={dashboardActive && opsStatus === "approved" ? "Issued" : "Awaiting confirmation"}/>
+                    <InfoTile icon={<ShieldCheck/>} label="Dashboard" value={dashboardActive && opsStatus === "approved" ? "Active" : "Access not confirmed"}/>
+                  </div>
+                </div>
+                <button onClick={() => void refreshProfile()} className="w-full rounded-xl border px-4 py-3 text-sm font-bold">Refresh approval status</button>
+                {dashboardActive && opsStatus === "approved" && <button onClick={() => router.replace("/student/dashboard")} className="w-full rounded-xl bg-blue-700 px-4 py-3 font-bold text-white">Continue to dashboard</button>}
+              </div>
+            </section>
+          ) : !internshipId || !planCode ? (
             <div className="mx-auto max-w-xl rounded-3xl border border-red-200 bg-white p-8 text-center shadow-sm">
               <XCircle className="mx-auto h-12 w-12 text-red-500" />
               <h2 className="mt-4 text-xl font-black">Select an internship plan</h2>
@@ -592,7 +653,7 @@ function PaymentPageContent() {
                   </div>
                   <div className="grid gap-3 p-5 sm:grid-cols-2 sm:p-6">
                     <InfoTile icon={<ShieldCheck className="h-5 w-5" />} label="Secure checkout" value="Razorpay" />
-                    <InfoTile icon={<Clock3 className="h-5 w-5" />} label="After payment" value="Operations review" />
+                    <InfoTile icon={<Clock3 className="h-5 w-5" />} label="After payment" value="Server verification" />
                     {studentName ? <InfoTile icon={<CheckCircle2 className="h-5 w-5" />} label="Student" value={studentName} /> : null}
                     {studentEmail ? <InfoTile icon={<Mail className="h-5 w-5" />} label="Receipt email" value={studentEmail} /> : null}
                     {applicationId ? <InfoTile icon={<CheckCircle2 className="h-5 w-5" />} label="Application ID" value={applicationId} /> : null}
@@ -611,7 +672,7 @@ function PaymentPageContent() {
                   <div className="mt-5 grid gap-3 sm:grid-cols-3">
                     <ProcessStep number="1" title="Pay securely" text="Complete the payment in Razorpay Checkout." />
                     <ProcessStep number="2" title="Payment confirmation" text="Your payment is checked before the status is updated." />
-                    <ProcessStep number="3" title="Review" text="Student Operations reviews your application." />
+                    <ProcessStep number="3" title="Confirmation" text="Check your verified payment status." />
                   </div>
                 </section>
               </div>
@@ -636,7 +697,7 @@ function PaymentPageContent() {
                         </div>
                       </div>
                     </div>
-                    {checkoutSecondsLeft !== null && state !== "pending" ? (
+                    {checkoutExpiresAt !== null && checkoutSecondsLeft !== null ? (
                       <div className={`rounded-xl border p-3 ${checkoutSecondsLeft > 0 ? "border-blue-100 bg-blue-50" : "border-amber-200 bg-amber-50"}`}>
                         <div className="flex items-center justify-between gap-3">
                           <span className={`text-xs font-semibold ${checkoutSecondsLeft > 0 ? "text-blue-800" : "text-amber-800"}`}>
@@ -666,22 +727,7 @@ function PaymentPageContent() {
                       </button>
                     ) : null}
                     {busy ? <StatusPanel title={state === "processing" ? "Preparing payment" : "Confirming payment"} text={state === "processing" ? "Please wait while your payment is prepared." : "Please wait while your payment is confirmed."} /> : null}
-                    {state === "pending" ? (
-                      <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
-                        <div className="flex gap-3">
-                          <Clock3 className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
-                          <div>
-                            <h3 className="font-extrabold text-amber-900">Payment confirmed</h3>
-                            <p className="mt-1 text-sm leading-6 text-amber-800">Your payment is confirmed. Student Operations review is the next step; your dashboard is not active until approval.</p>
-                          </div>
-                        </div>
-                        {studentEmail ? <p className="mt-3 text-xs text-amber-900">Receipt email: {studentEmail}{receiptEmailSent ? " · sent" : " · processing"}</p> : null}
-                        <button type="button" onClick={() => router.replace("/student/dashboard")} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl border border-amber-300 bg-white px-4 py-3 text-sm font-bold text-amber-900 hover:bg-amber-100">
-                          View dashboard status <ArrowRight className="h-4 w-4" />
-                        </button>
-                      </div>
-                    ) : null}
-                    {notice && state !== "pending" ? <p role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm leading-6 text-blue-800">{notice}</p> : null}
+                    {notice ? <p role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm leading-6 text-blue-800">{notice}</p> : null}
                     {state === "failed" ? (
                       <div className={`rounded-2xl border p-4 ${paymentUncertain ? "border-amber-200 bg-amber-50" : "border-red-200 bg-red-50"}`}>
                         <div className="flex gap-3">
@@ -692,8 +738,8 @@ function PaymentPageContent() {
                           </div>
                         </div>
                         <div className={`mt-4 grid gap-3 ${paymentUncertain ? "grid-cols-1" : "grid-cols-2"}`}>
-                          {!paymentUncertain ? <button type="button" onClick={retry} className="rounded-xl bg-blue-600 px-3 py-3 text-sm font-bold text-white hover:bg-blue-700">Try again</button> : null}
-                          <button type="button" onClick={goBack} className="rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50">{paymentUncertain ? "Return to internships" : "Back"}</button>
+                          {<button type="button" onClick={retry} className="rounded-xl bg-blue-600 px-3 py-3 text-sm font-bold text-white hover:bg-blue-700">Check payment status</button>}
+                          <button type="button" disabled={paymentUncertain} onClick={goBack} className="rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50">{paymentUncertain ? "Return to internships" : "Back"}</button>
                         </div>
                       </div>
                     ) : null}

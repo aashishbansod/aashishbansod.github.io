@@ -1,14 +1,13 @@
- "use client";
+"use client";
 
 import dynamic from "next/dynamic";
 import {
   Activity,
+  Video,
   ArrowDownRight,
   ArrowRight,
   BarChart3,
   BriefcaseBusiness,
-  CheckCircle2,
-  ChevronDown,
   ClipboardCheck,
   CreditCard,
   Database,
@@ -32,6 +31,7 @@ import {
   GraduationCap,
   Award,
   CalendarClock,
+  ChevronDown,
 } from "lucide-react";
 import {
   useCallback,
@@ -50,6 +50,7 @@ const PaymentsModule = dynamic(() => import("../payments/page"), { ssr: false })
 const CertificatesModule = dynamic(() => import("../certificates/page"), { ssr: false });
 const QuestionsModule = dynamic(() => import("../questions/page"), { ssr: false });
 const AnalyticsModule = dynamic(() => import("../analytics/page"), { ssr: false });
+const ProctoringModule = dynamic(() => import("@/components/proctoring/AdminLiveMonitor"), { ssr: false, loading: () => <p role="status" className="p-6 text-sm text-slate-600">Loading live monitoring…</p> });
 const SettingsModule = dynamic(() => import("../settings/page"), { ssr: false });
 
 const DASHBOARD_API = "/api/admin/dashboard";
@@ -66,7 +67,8 @@ type ModuleKey =
   | "certificates"
   | "questions"
   | "analytics"
-  | "settings";
+  | "settings"
+  | "proctoring";
 
 type Admin = {
   fullName?: string;
@@ -77,6 +79,7 @@ type Admin = {
 
 type DatabaseUsage = {
   connected: boolean;
+  metricsAvailable?: boolean;
   databaseName: string;
   dataSizeBytes: number;
   storageSizeBytes: number;
@@ -108,12 +111,35 @@ type Stats = {
   activeInternships: number;
 };
 
+type PlanRow = { code: string; name: string; durationMonths: number; durationDays: number; amount: number; selected: number; paymentPending: number; verifiedPaid: number; operationsPending: number; dashboardActive: number; completed: number };
+type PlanFlow = { selectionOpen: number; selectionExpired: number; selected: number; paymentPending: number; verifiedPaid: number; operationsPending: number; dashboardActive: number; completed: number; paidWithoutVerifiedPlan: number; plans: PlanRow[] };
+
+function parsePlanFlow(value: unknown): PlanFlow {
+  if (!value || typeof value !== "object") throw new Error("Plan metrics unavailable.");
+  const raw = value as Record<string, unknown>;
+  const count = (v: unknown): number => {
+    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw new Error("Invalid plan metrics.");
+    return v;
+  };
+  if (!Array.isArray(raw.plans) || raw.plans.length !== 3) throw new Error("Invalid plan catalog.");
+  const plans = raw.plans.map((entry: unknown): PlanRow => {
+    if (!entry || typeof entry !== "object") throw new Error("Invalid plan record.");
+    const row = entry as Record<string, unknown>;
+    if (typeof row.code !== "string" || typeof row.name !== "string") throw new Error("Invalid plan identity.");
+    return { code: row.code, name: row.name, durationMonths: count(row.durationMonths), durationDays: count(row.durationDays), amount: count(row.amount), selected: count(row.selected), paymentPending: count(row.paymentPending), verifiedPaid: count(row.verifiedPaid), operationsPending: count(row.operationsPending), dashboardActive: count(row.dashboardActive), completed: count(row.completed) };
+  });
+  if (new Set(plans.map(p => p.code)).size !== 3 || new Set(plans.map(p => p.durationMonths)).size !== 3 || !plans.every(p => [[1,30,499],[3,90,999],[6,180,1699]].some(([m,d,a]) => p.durationMonths === m && p.durationDays === d && p.amount === a))) throw new Error("Plan catalog mismatch.");
+  return { selectionOpen: count(raw.selectionOpen), selectionExpired: count(raw.selectionExpired), selected: count(raw.selected), paymentPending: count(raw.paymentPending), verifiedPaid: count(raw.verifiedPaid), operationsPending: count(raw.operationsPending), dashboardActive: count(raw.dashboardActive), completed: count(raw.completed), paidWithoutVerifiedPlan: count(raw.paidWithoutVerifiedPlan), plans };
+}
+
 type ApiResponse = {
   success?: boolean;
   message?: string;
   admin?: Admin;
   stats?: Partial<Stats>;
   database?: Partial<DatabaseUsage>;
+  planFlow?: unknown;
+  meta?: { authenticated?: boolean; generatedAt?: string };
 };
 
 type NavItem = {
@@ -128,6 +154,7 @@ const NAV: NavItem[] = [
   { key: "students", label: "Students", icon: Users },
   { key: "internships", label: "Internships", icon: BriefcaseBusiness },
   { key: "assessments", label: "Assessments", icon: ClipboardCheck },
+  { key: "proctoring", label: "Live Proctoring", icon: Video },
   { key: "payments", label: "Payments", icon: CreditCard },
   { key: "certificates", label: "Certificates", icon: Award },
   { key: "questions", label: "Questions", icon: GraduationCap },
@@ -136,6 +163,7 @@ const NAV: NavItem[] = [
 ];
 
 const MODULES: Record<Exclude<ModuleKey, "dashboard">, ComponentType> = {
+  proctoring: ProctoringModule,
   applications: ApplicationsModule,
   students: StudentsModule,
   internships: InternshipsModule,
@@ -341,21 +369,27 @@ export default function AdminDashboardPage() {
   const [admin, setAdmin] = useState<Admin>({});
   const [stats, setStats] = useState<Stats>(EMPTY_STATS);
   const [database, setDatabase] = useState<DatabaseUsage>(EMPTY_DB);
+  const [planFlow, setPlanFlow] = useState<PlanFlow | null>(null);
+  const [authorized, setAuthorized] = useState(false);
   const [lastUpdated, setLastUpdated] = useState("");
   const [clock, setClock] = useState(() => new Date());
   const abortRef = useRef<AbortController | null>(null);
   const requestSequence = useRef(0);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
+  const canOpenProctoring = authorized && (admin.role === "Super Admin" || admin.role === "Assessment Manager");
+  const visibleNav = useMemo(() => NAV.filter(item => item.key !== "proctoring" || canOpenProctoring), [canOpenProctoring]);
+
   const openModule = useCallback((module: ModuleKey) => {
+    if (module === "proctoring" && !canOpenProctoring) return;
     setActiveModule(module);
     setSidebarOpen(false);
     setSearch("");
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }, []);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, [canOpenProctoring]);
 
   const loadDashboard = useCallback(async (initial = false) => {
-    abortRef.current?.abort();
+    if (abortRef.current && !abortRef.current.signal.aborted) return;
     const controller = new AbortController();
     abortRef.current = controller;
     const sequence = ++requestSequence.current;
@@ -363,6 +397,7 @@ export default function AdminDashboardPage() {
     if (initial) setLoading(true);
     else setRefreshing(true);
     setError("");
+    const timeout = window.setTimeout(() => controller.abort(), 25000);
 
     try {
       const response = await fetch(DASHBOARD_API, {
@@ -375,12 +410,17 @@ export default function AdminDashboardPage() {
 
       const data = (await response.json().catch(() => null)) as ApiResponse | null;
 
+      if (sequence !== requestSequence.current || controller.signal.aborted) return;
       if (response.status === 401 || response.status === 403) {
-        window.location.replace("/login");
+        setAuthorized(false);
+        setPlanFlow(null);
+        setStats(EMPTY_STATS);
+        setDatabase(EMPTY_DB);
+        window.location.replace("/admin/login");
         return;
       }
 
-      if (!response.ok || data?.success === false) {
+      if (!response.ok || data?.success !== true) {
         throw new Error(data?.message || `Dashboard request failed (${response.status}).`);
       }
 
@@ -390,7 +430,15 @@ export default function AdminDashboardPage() {
 
       if (sequence !== requestSequence.current || controller.signal.aborted) return;
 
-      if (data.admin && typeof data.admin === "object") setAdmin(data.admin);
+      if (data.meta?.authenticated !== true || !data.admin || typeof data.admin.role !== "string" || !data.stats || !data.database) throw new Error("Invalid dashboard response.");
+      const flow = parsePlanFlow(data.planFlow);
+      for (const key of Object.keys(EMPTY_STATS) as (keyof Stats)[]) {
+        const value = data.stats[key];
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("Invalid dashboard statistics.");
+      }
+      setAdmin(data.admin);
+      setPlanFlow(flow);
+      setAuthorized(true);
       if (data.stats && typeof data.stats === "object") {
         setStats((current) => {
           const next = { ...current };
@@ -417,22 +465,28 @@ export default function AdminDashboardPage() {
       }
 
       setLastUpdated(new Date().toISOString());
-    } catch (requestError) {
-      if (requestError instanceof DOMException && requestError.name === "AbortError") return;
+    } catch {
+      if (controller.signal.aborted && abortRef.current !== controller) return;
       if (sequence !== requestSequence.current) return;
-      console.error("[ADMIN DASHBOARD]", requestError);
+      setDatabase(EMPTY_DB);
       setOnline(false);
-      setError(requestError instanceof Error ? requestError.message : "Dashboard synchronization failed.");
+      setError(controller.signal.aborted ? "Dashboard request timed out. Please retry." : "Dashboard synchronization failed. Please retry.");
     } finally {
-      if (sequence === requestSequence.current && !controller.signal.aborted) {
+      window.clearTimeout(timeout);
+      if (abortRef.current === controller) abortRef.current = null;
+      if (sequence === requestSequence.current) {
         setLoading(false);
         setRefreshing(false);
       }
     }
   }, []);
 
+  const invalidateRequests = useCallback(() => {
+    requestSequence.current++;
+  }, []);
+
   useEffect(() => {
-    void loadDashboard(true);
+    const initialLoadTimer = window.setTimeout(() => void loadDashboard(true), 0);
     const refreshTimer = window.setInterval(() => {
       if (document.visibilityState === "visible") void loadDashboard(false);
     }, REFRESH_MS);
@@ -445,12 +499,15 @@ export default function AdminDashboardPage() {
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
+      window.clearTimeout(initialLoadTimer);
       window.clearInterval(refreshTimer);
       window.clearInterval(clockTimer);
       document.removeEventListener("visibilitychange", handleVisibility);
+      invalidateRequests();
       abortRef.current?.abort();
+      abortRef.current = null;
     };
-  }, [loadDashboard]);
+  }, [invalidateRequests, loadDashboard]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -472,28 +529,32 @@ export default function AdminDashboardPage() {
     if (loggingOut) return;
     setLoggingOut(true);
     try {
-      await fetch(LOGOUT_API, {
+      const response = await fetch(LOGOUT_API, {
         method: "POST",
         credentials: "include",
         cache: "no-store",
         headers: { Accept: "application/json" },
       });
-    } catch (logoutError) {
-      console.error("[ADMIN LOGOUT]", logoutError);
-    } finally {
-      window.location.replace("/login");
+      if (!response.ok && response.status !== 401) throw new Error("Logout failed");
+      invalidateRequests();
+      abortRef.current?.abort();
+      setAuthorized(false);
+      window.location.replace("/admin/login");
+    } catch {
+      setError("Sign out failed. Please retry.");
+      setLoggingOut(false);
     }
-  }, [loggingOut]);
+  }, [loggingOut, invalidateRequests]);
 
   const searchResults = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return [];
-    return NAV.filter((item) => item.label.toLowerCase().includes(query));
-  }, [search]);
+    return visibleNav.filter((item) => item.label.toLowerCase().includes(query));
+  }, [search, visibleNav]);
 
   const adminName = admin.fullName?.trim() || "CyberNet Admin";
   const adminRole = admin.role || admin.designation || "Administrator";
-  const ActiveModule = activeModule === "dashboard" ? null : MODULES[activeModule];
+  const ActiveModule = activeModule === "dashboard" || (activeModule === "proctoring" && (!canOpenProctoring || loggingOut)) ? null : MODULES[activeModule];
   const activeRate = stats.students > 0
     ? Math.min(100, Math.round((stats.activeStudents / stats.students) * 100))
     : 0;
@@ -503,8 +564,10 @@ export default function AdminDashboardPage() {
     stats.paymentApprovalPending +
     stats.expiringWithin3Days > 0;
 
+  if (!authorized) return <main className="grid min-h-screen place-items-center bg-slate-100 p-6"><section className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm"><ShieldCheck className="mx-auto h-10 w-10 text-blue-700" /><h1 className="mt-4 text-xl font-bold">Main Admin workspace</h1><p role="status" className="mt-3 text-sm text-slate-600">{loading ? "Verifying session and loading dashboard…" : error || "Session unavailable."}</p>{!loading && <button type="button" onClick={() => void loadDashboard(true)} className="mt-5 rounded-xl bg-blue-700 px-5 py-3 text-white">Retry</button>}</section></main>;
+
   return (
-    <div className="min-h-screen overflow-x-hidden bg-[#f5f8fc] text-slate-900 selection:bg-blue-100 selection:text-blue-900">
+    <div className="min-h-screen overflow-x-hidden bg-[#f1f5f9] text-slate-900 selection:bg-blue-100 selection:text-blue-900">
       {sidebarOpen && (
         <button
           type="button"
@@ -556,7 +619,7 @@ export default function AdminDashboardPage() {
             </p>
           )}
           <nav className="space-y-1.5" aria-label="Admin sections">
-            {NAV.map((item) => {
+            {visibleNav.map((item) => {
               const Icon = item.icon;
               const active = activeModule === item.key;
               return (
@@ -643,7 +706,6 @@ export default function AdminDashboardPage() {
               }}
               placeholder="Search admin sections..."
               aria-label="Search admin sections"
-              aria-expanded={Boolean(search)}
               className="h-11 w-full rounded-2xl border border-slate-200 bg-slate-50/80 pl-10 pr-20 text-sm outline-none transition placeholder:text-slate-400 focus:border-blue-300 focus:bg-white focus:ring-4 focus:ring-blue-50"
             />
             {search ? (
@@ -711,7 +773,9 @@ export default function AdminDashboardPage() {
         </header>
 
         <div className="mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {activeModule !== "dashboard" && ActiveModule ? (
+          {activeModule === "proctoring" && !ActiveModule ? (
+            <section role="status" className="rounded-2xl border border-slate-200 bg-white p-6">{loggingOut ? "Closing monitoring workspace…" : "Monitoring access restricted."}<button type="button" onClick={() => openModule("dashboard")} className="ml-4 font-semibold text-blue-700">Back to dashboard</button></section>
+          ) : activeModule !== "dashboard" && ActiveModule ? (
             <section>
               <div className="mb-5 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                 <div>
@@ -729,8 +793,8 @@ export default function AdminDashboardPage() {
                   Back to dashboard
                 </button>
               </div>
-              <div className="min-h-[500px] rounded-2xl border border-slate-200/80 bg-white p-1 shadow-sm">
-                <ActiveModule />
+              <div className="min-h-[500px] min-w-0 rounded-2xl border border-slate-200/80 bg-white p-1 shadow-sm">
+                <ActiveModule key={activeModule} />
               </div>
             </section>
           ) : (
@@ -749,7 +813,7 @@ export default function AdminDashboardPage() {
                       <span className="block text-blue-600">{adminName.split(/\s+/)[0]}</span>
                     </h1>
                     <p className="mt-3 max-w-xl text-sm leading-6 text-slate-500 sm:text-base">
-                      Your CyberNet Careers operations at a glance. Monitor student activity, applications, assessments and payments from one workspace.
+                      Track enrollment, assessment eligibility, plan selection, payment evidence and student activation from one workspace.
                     </p>
                     <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-medium text-slate-400">
                       <span className="inline-flex items-center gap-2">
@@ -764,7 +828,7 @@ export default function AdminDashboardPage() {
                     </div>
                   </div>
 
-                  <div className="relative min-w-0 overflow-hidden rounded-[22px] bg-[#071329] p-5 text-white shadow-xl shadow-blue-950/10 sm:p-6">
+                  <div className="relative min-w-0 overflow-hidden rounded-[22px] bg-[#0b1830] p-5 text-white shadow-xl shadow-blue-950/10 sm:p-6">
                     <div className="absolute -right-10 -top-16 h-44 w-44 rounded-full border-[28px] border-blue-500/10" />
                     <div className="relative">
                       <div className="flex items-center justify-between gap-3">
@@ -778,16 +842,16 @@ export default function AdminDashboardPage() {
                         </span>
                       </div>
                       <p className="mt-5 break-words text-4xl font-black tracking-tight tabular-nums">
-                        {formatBytes(database.totalSizeBytes)}
+                        {database.metricsAvailable !== true || !database.connected ? "Unavailable" : formatBytes(database.totalSizeBytes)}
                       </p>
                       <p className="mt-1 truncate text-xs text-slate-400" title={database.databaseName || "Database name unavailable"}>
                         {database.databaseName || "Database name unavailable"} · data + indexes
                       </p>
                       <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                        <InfoTile label="Data" value={formatBytes(database.dataSizeBytes)} />
-                        <InfoTile label="Indexes" value={formatBytes(database.indexSizeBytes)} />
-                        <InfoTile label="Collections" value={formatNumber(database.collections)} />
-                        <InfoTile label="Objects" value={formatNumber(database.objects)} />
+                        <InfoTile label="Data" value={database.connected && database.metricsAvailable === true ? formatBytes(database.dataSizeBytes) : "Unavailable"} />
+                        <InfoTile label="Indexes" value={database.connected && database.metricsAvailable === true ? formatBytes(database.indexSizeBytes) : "Unavailable"} />
+                        <InfoTile label="Collections" value={database.connected && database.metricsAvailable === true ? formatNumber(database.collections) : "Unavailable"} />
+                        <InfoTile label="Objects" value={database.connected && database.metricsAvailable === true ? formatNumber(database.objects) : "Unavailable"} />
                       </div>
                       <p className="mt-3 text-[10px] text-slate-500">
                         Database metrics last refreshed: {safeDateLabel(database.refreshedAt)}
@@ -833,6 +897,16 @@ export default function AdminDashboardPage() {
                 </div>
               )}
 
+              {canOpenProctoring && <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 sm:p-6"><div className="flex items-start gap-4"><span className="rounded-xl bg-blue-50 p-3 text-blue-700"><Video className="h-6 w-6" aria-hidden="true" /></span><div><h2 className="text-lg font-bold text-slate-950">Live assessment proctoring</h2><p className="mt-1 text-sm text-slate-600">Open authorized, consent-based assessment video monitoring. Access is checked by the server.</p><p className="mt-2 text-xs text-slate-500">Monitoring does not independently determine assessment results or internship eligibility.</p></div></div><button type="button" onClick={() => openModule("proctoring")} className="inline-flex items-center gap-2 rounded-xl bg-blue-700 px-4 py-3 text-sm font-bold text-white hover:bg-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-700">Open live monitor <ArrowRight className="h-4 w-4" /></button></section>}
+              {planFlow && <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-widest text-blue-700">Enrollment lifecycle</p><h2 className="mt-1 text-2xl font-bold">Internship plan operations</h2><p className="mt-2 text-sm text-slate-500">90 MCQs · 90 minutes · 36/90 to pass · 72-hour selection window</p></div><span className="rounded-lg bg-slate-100 px-3 py-2 text-xs font-semibold">{error ? "Last successful snapshot" : "Server snapshot"}</span></div>
+                <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  {[["Selection open", planFlow.selectionOpen], ["Selection expired", planFlow.selectionExpired], ["Plan selected", planFlow.selected], ["Payment pending", planFlow.paymentPending], ["Payment evidence recorded", planFlow.verifiedPaid], ["Operations review", planFlow.operationsPending], ["Dashboard active", planFlow.dashboardActive], ["Completed", planFlow.completed]].map(([label,value]) => <InfoTile key={String(label)} label={String(label)} value={formatNumber(value)} />)}
+                </div>
+                {planFlow.paidWithoutVerifiedPlan > 0 && <div role="alert" className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">{formatNumber(planFlow.paidWithoutVerifiedPlan)} paid student records lack consistent plan payment evidence. <button type="button" onClick={() => openModule("payments")} className="font-bold underline">Review payments</button></div>}
+                <div className="mt-5 grid gap-4 lg:grid-cols-3">{planFlow.plans.map(plan => <article key={plan.code} className="rounded-xl border border-slate-200 p-4"><div className="flex items-center justify-between gap-2"><h3 className="font-bold">{plan.name}</h3><span className="text-xl font-black text-blue-700">{formatMoney(plan.amount)}</span></div><p className="mt-1 text-xs text-slate-500">{plan.durationDays} days</p><div className="mt-4 grid grid-cols-2 gap-2"><InfoTile label="Selected" value={formatNumber(plan.selected)} /><InfoTile label="Payment evidence" value={formatNumber(plan.verifiedPaid)} /><InfoTile label="Review pending" value={formatNumber(plan.operationsPending)} /><InfoTile label="Dashboard active" value={formatNumber(plan.dashboardActive)} /><InfoTile label="Payment pending" value={formatNumber(plan.paymentPending)} /><InfoTile label="Completed" value={formatNumber(plan.completed)} /></div></article>)}</div>
+                <p className="mt-4 text-xs leading-5 text-slate-500">Counts reflect student records reported by the dashboard API, not an independent gateway reconciliation. Dashboard access requires verified payment and Student Operations approval. Lifecycle counts can overlap.</p>
+              </section>}
               <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(340px,0.85fr)]">
                 <section className="rounded-[22px] border border-slate-200/80 bg-white p-5 shadow-[0_2px_10px_rgba(15,23,42,0.03)] sm:p-6">
                   <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
@@ -843,7 +917,7 @@ export default function AdminDashboardPage() {
                     </div>
                     <span className={`inline-flex w-fit items-center gap-2 rounded-full px-3 py-1.5 text-[10px] font-extrabold ${hasPendingWork ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}`}>
                       <span className={`h-1.5 w-1.5 rounded-full ${hasPendingWork ? "bg-amber-500" : "bg-emerald-500"}`} />
-                      {hasPendingWork ? "ACTION REQUIRED" : "ALL CLEAR"}
+                      {hasPendingWork ? "ACTION REQUIRED" : error ? "DATA STALE" : "ALL CLEAR"}
                     </span>
                   </div>
                   <div className="mt-5 grid gap-3 sm:grid-cols-2">
@@ -977,7 +1051,7 @@ export default function AdminDashboardPage() {
                 <span>CyberNet Careers Admin · Secure operations workspace</span>
                 <span className="inline-flex items-center gap-1.5">
                   <ArrowDownRight className="h-3.5 w-3.5" />
-                  Live operational data supplied by your dashboard API
+                  Operational snapshot supplied by your dashboard API
                 </span>
               </footer>
             </section>

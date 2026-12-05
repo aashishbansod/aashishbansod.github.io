@@ -4,19 +4,116 @@ import { NextRequest, NextResponse } from "next/server";
 import connectDB, { connectStudentDB } from "@/lib/db";
 import InternshipModel from "@/models/Internship";
 import {
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  verifyAuthToken,
-} from "@/lib/auth";
+  requireStudentAdminPermissions,
+  createStudentAdminAuthErrorResponse,
+  isStudentAdminAuthError,
+} from "@/lib/student-admin-auth";
+import {
+  normalizeWeeklyAssessmentDomain,
+  normalizeWeeklyAssessmentPlanCode,
+  WEEKLY_ASSESSMENT_LIMITS,
+  WEEKLY_ASSESSMENT_PLAN_CODES,
+  WEEKLY_ASSESSMENT_PLAN_CONFIG,
+  WEEKLY_ASSESSMENT_SECURITY_POLICY,
+  type WeeklyAssessmentPlanCode,
+} from "@/models/WeeklyAssessment";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 const COLLECTION_NAME = "weekly_assessment_configurations";
-const MAX_BODY_BYTES = 64 * 1024;
+const MODEL_NAME = "WeeklyAssessmentConfiguration";
+const CONFIG_KEY = "weekly-assessment-defaults";
+const MAX_BODY_BYTES = 128 * 1024;
 const MAX_DOMAIN_OVERRIDES = 200;
-const ALLOWED_FORMATS = new Set(["zip", "pdf", "images", "github", "multiple"]);
-const DEFAULTS = {
+const QUERY_TIMEOUT_MS = 15000;
+const SCHEMA_VERSION = 2;
+
+const ALLOWED_FORMATS = [
+  "zip",
+  "pdf",
+  "images",
+  "github",
+  "multiple",
+] as const;
+
+type SubmissionFormat = (typeof ALLOWED_FORMATS)[number];
+
+type AnyRecord = Record<string, unknown>;
+
+type AuthenticatedAdmin = Awaited<
+  ReturnType<typeof requireStudentAdminPermissions>
+>;
+
+interface LegacySettings {
+  totalMarks: number;
+  passingMarks: number;
+  maxAttempts: number;
+  submissionWindowDays: number;
+  submissionFormat: SubmissionFormat;
+  lateSubmissionAllowed: boolean;
+  lateSubmissionGraceMinutes: number;
+  timezone: string;
+}
+
+interface McqSettings {
+  assessmentType: "mcq";
+  enabled: boolean;
+  questionCount: number;
+  optionsPerQuestion: number;
+  durationMinutes: number;
+  durationSeconds: number;
+  marksPerQuestion: number;
+  totalMarks: number;
+  passingMarks: number;
+  maxAttempts: number;
+  assessmentDay: "Saturday";
+  timezone: string;
+  negativeMarking: boolean;
+  lateSubmissionAllowed: boolean;
+  lateSubmissionGraceMinutes: number;
+  eligiblePlanCodes: WeeklyAssessmentPlanCode[];
+}
+
+interface DomainRecord {
+  name: string;
+  domain: string;
+  key: string;
+  domainKey: string;
+  isActive: true;
+  enabled: boolean;
+  eligiblePlanCodes: WeeklyAssessmentPlanCode[];
+  planCodes: WeeklyAssessmentPlanCode[];
+}
+
+interface LegacyDomainOverride extends LegacySettings {
+  domain: string;
+  domainKey: string;
+  enabled: boolean;
+  updatedAt: Date;
+}
+
+interface McqDomainOverride extends McqSettings {
+  domain: string;
+  domainKey: string;
+  updatedAt: Date;
+}
+
+interface ConfigurationRecord {
+  configKey: string;
+  globalDefaults: LegacySettings;
+  domainOverrides: LegacyDomainOverride[];
+  mcqDefaults?: McqSettings;
+  mcqDomainOverrides?: McqDomainOverride[];
+  schemaVersion?: number;
+  version: number;
+  updatedByAdminId: string;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+const LEGACY_DEFAULTS: LegacySettings = {
   totalMarks: 100,
   passingMarks: 40,
   maxAttempts: 1,
@@ -24,26 +121,40 @@ const DEFAULTS = {
   submissionFormat: "zip",
   lateSubmissionAllowed: false,
   lateSubmissionGraceMinutes: 0,
-  timezone: "Asia/Kolkata",
+  timezone: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
 };
 
-type AnyRecord = Record<string, unknown>;
-type DomainRecord = {
-  name: string;
-  key: string;
-  isActive: true;
-};
-
-type AuthenticatedAdmin = {
-  id: string;
-  identifier: string;
+const MCQ_DEFAULTS: McqSettings = {
+  assessmentType: "mcq",
+  enabled: true,
+  questionCount: WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT,
+  optionsPerQuestion:
+    WEEKLY_ASSESSMENT_LIMITS.OPTIONS_PER_QUESTION,
+  durationMinutes:
+    WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES,
+  durationSeconds:
+    WEEKLY_ASSESSMENT_LIMITS.DURATION_SECONDS,
+  marksPerQuestion: 1,
+  totalMarks: 30,
+  passingMarks: 12,
+  maxAttempts: 1,
+  assessmentDay: "Saturday",
+  timezone: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
+  negativeMarking: false,
+  lateSubmissionAllowed: false,
+  lateSubmissionGraceMinutes: 0,
+  eligiblePlanCodes: [...WEEKLY_ASSESSMENT_PLAN_CODES],
 };
 
 class RouteError extends Error {
-  status: number;
-  code: string;
+  readonly status: number;
+  readonly code: string;
 
-  constructor(message: string, status = 400, code = "INVALID_CONFIGURATION") {
+  constructor(
+    message: string,
+    status = 400,
+    code = "INVALID_CONFIGURATION",
+  ) {
     super(message);
     this.name = "RouteError";
     this.status = status;
@@ -51,209 +162,281 @@ class RouteError extends Error {
   }
 }
 
-const configurationSchema = new Schema(
-  {
-    configKey: { type: String, required: true, unique: true, default: "weekly-assessment-defaults" },
-    globalDefaults: {
-      totalMarks: { type: Number, required: true, min: 1, max: 10000, default: DEFAULTS.totalMarks },
-      passingMarks: { type: Number, required: true, min: 0, max: 10000, default: DEFAULTS.passingMarks },
-      maxAttempts: { type: Number, required: true, min: 1, max: 10, default: DEFAULTS.maxAttempts },
-      submissionWindowDays: { type: Number, required: true, min: 1, max: 90, default: DEFAULTS.submissionWindowDays },
-      submissionFormat: { type: String, required: true, enum: [...ALLOWED_FORMATS], default: DEFAULTS.submissionFormat },
-      lateSubmissionAllowed: { type: Boolean, default: false },
-      lateSubmissionGraceMinutes: { type: Number, min: 0, max: 10080, default: 0 },
-      timezone: { type: String, required: true, trim: true, maxlength: 80, default: DEFAULTS.timezone },
-    },
-    domainOverrides: {
-      type: [{
-        domain: { type: String, required: true, trim: true, maxlength: 150 },
-        domainKey: { type: String, required: true, trim: true, lowercase: true, maxlength: 160 },
-        enabled: { type: Boolean, default: true },
-        totalMarks: { type: Number, min: 1, max: 10000, required: true },
-        passingMarks: { type: Number, min: 0, max: 10000, required: true },
-        maxAttempts: { type: Number, min: 1, max: 10, required: true },
-        submissionWindowDays: { type: Number, min: 1, max: 90, required: true },
-        submissionFormat: { type: String, enum: [...ALLOWED_FORMATS], required: true },
-        lateSubmissionAllowed: { type: Boolean, default: false },
-        lateSubmissionGraceMinutes: { type: Number, min: 0, max: 10080, default: 0 },
-        timezone: { type: String, required: true, trim: true, maxlength: 80 },
-        updatedAt: { type: Date, default: Date.now },
-      }],
-      default: [],
-      validate: {
-        validator: (items: unknown[]) => Array.isArray(items) && items.length <= MAX_DOMAIN_OVERRIDES,
-        message: "Too many domain overrides.",
-      },
-    },
-    version: { type: Number, min: 1, default: 1 },
-    updatedByAdminId: { type: String, required: true, trim: true, maxlength: 150 },
-  },
-  {
-    timestamps: true,
-    strict: "throw",
-    versionKey: false,
-    collection: COLLECTION_NAME,
-    minimize: false,
-    autoIndex: process.env.NODE_ENV !== "production",
-  },
-);
-
-
-async function getConfigurationModel(): Promise<Model<any>> {
-  const connection = (await connectStudentDB()) as Connection;
-  const existing = connection.models.WeeklyAssessmentConfiguration as Model<any> | undefined;
-  if (existing) return existing;
-  return connection.model("WeeklyAssessmentConfiguration", configurationSchema, COLLECTION_NAME);
-}
-
-function cleanString(value: unknown, maximum = 200): string {
-  return typeof value === "string" ? value.trim().slice(0, maximum) : "";
-}
-
 function isRecord(value: unknown): value is AnyRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
 }
 
-function normalizeKey(value: string): string {
-  return value.normalize("NFKC").trim().toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 160);
+function cleanString(
+  value: unknown,
+  maximum = 200,
+): string {
+  return typeof value === "string"
+    ? value.trim().slice(0, maximum)
+    : "";
 }
 
-function secure(response: NextResponse, requestId: string): NextResponse {
-  response.headers.set("Cache-Control", "private, no-store, no-cache, must-revalidate");
-  response.headers.set("Pragma", "no-cache");
-  response.headers.set("Expires", "0");
-  response.headers.set("Vary", "Cookie");
-  response.headers.set("X-Content-Type-Options", "nosniff");
-  response.headers.set("X-Frame-Options", "DENY");
-  response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  response.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-  response.headers.set("X-Request-Id", requestId);
-  return response;
+function strictString(
+  value: unknown,
+  label: string,
+  minimum: number,
+  maximum: number,
+): string {
+  if (typeof value !== "string") {
+    throw new RouteError(`${label} must be text.`);
+  }
+
+  const result = value.trim();
+
+  if (
+    result.length < minimum ||
+    result.length > maximum ||
+    result.includes("\u0000")
+  ) {
+    throw new RouteError(`${label} is invalid.`);
+  }
+
+  return result;
 }
 
-function json(requestId: string, body: unknown, status = 200): NextResponse {
-  return secure(NextResponse.json(body, { status }), requestId);
+function integer(
+  value: unknown,
+  minimum: number,
+  maximum: number,
+  label: string,
+): number {
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" &&
+          /^\d+$/.test(value.trim())
+        ? Number(value)
+        : NaN;
+
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < minimum ||
+    parsed > maximum
+  ) {
+    throw new RouteError(
+      `${label} must be an integer between ${minimum} and ${maximum}.`,
+    );
+  }
+
+  return parsed;
 }
 
-function failure(requestId: string, status: number, code: string, message: string): NextResponse {
-  return json(requestId, { success: false, code, message, requestId }, status);
+function booleanValue(
+  value: unknown,
+  fallback: boolean,
+  label: string,
+): boolean {
+  if (value === undefined) {
+    return fallback;
+  }
+
+  if (typeof value !== "boolean") {
+    throw new RouteError(
+      `${label} must be a boolean.`,
+    );
+  }
+
+  return value;
 }
 
-function requestIdFor(request: NextRequest): string {
-  const candidate = cleanString(request.headers.get("x-request-id"), 100);
-  return candidate && /^[a-zA-Z0-9._:-]+$/.test(candidate) ? candidate : randomUUID();
+function validDate(
+  value: unknown,
+): value is Date {
+  return (
+    value instanceof Date &&
+    Number.isFinite(value.getTime())
+  );
 }
 
-function sameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin");
-  if (!origin) return true;
+function isoDate(
+  value: unknown,
+): string | null {
+  return validDate(value)
+    ? value.toISOString()
+    : null;
+}
+
+function validAdminIdentifier(
+  value: unknown,
+): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,149}$/.test(
+      value,
+    )
+  );
+}
+
+function getAdminIdentifier(
+  administrator: AuthenticatedAdmin,
+): string {
+  const id =
+    administrator.adminId ||
+    administrator.id;
+
+  if (!validAdminIdentifier(id)) {
+    throw new RouteError(
+      "Authenticated administrator identity is invalid.",
+      403,
+      "INVALID_ADMIN_IDENTITY",
+    );
+  }
+
+  return id;
+}
+
+function validateTimezone(
+  value: unknown,
+): string {
+  const timezone = strictString(
+    value,
+    "Timezone",
+    1,
+    80,
+  );
+
   try {
-    const expected = new URL(request.url);
-    const actual = new URL(origin);
-    return expected.protocol === actual.protocol && expected.host === actual.host;
+    new Intl.DateTimeFormat("en-IN", {
+      timeZone: timezone,
+    });
   } catch {
-    return false;
-  }
-}
-
-function validBodySize(request: NextRequest): boolean {
-  const raw = request.headers.get("content-length");
-  if (!raw) return true;
-  const size = Number(raw);
-  return Number.isSafeInteger(size) && size >= 0 && size <= MAX_BODY_BYTES;
-}
-
-async function authenticate(request: NextRequest, requestId: string): Promise<
-  { admin: AuthenticatedAdmin } | { response: NextResponse }
-> {
-  const token = request.cookies.get(STUDENT_ADMIN_AUTH_COOKIE_NAME)?.value?.trim();
-  if (!token) {
-    return { response: failure(requestId, 401, "UNAUTHORIZED", "Student Operations Admin login is required.") };
+    throw new RouteError(
+      "The selected timezone is invalid.",
+    );
   }
 
-  try {
-    const verified = await verifyAuthToken(token);
-    if (
-      !verified ||
-      verified.role !== "admin" ||
-      verified.adminRole !== "Student Operations Admin" ||
-      verified.sessionType !== "student-admin"
-    ) {
-      return { response: failure(requestId, 403, "FORBIDDEN", "Only Student Operations Admin can manage this configuration.") };
+  return timezone;
+}
+
+function parsePlanCodes(
+  value: unknown,
+  allowed: readonly WeeklyAssessmentPlanCode[] =
+    WEEKLY_ASSESSMENT_PLAN_CODES,
+): WeeklyAssessmentPlanCode[] {
+  const raw =
+    value === undefined ||
+    value === "all"
+      ? [...allowed]
+      : Array.isArray(value)
+        ? value
+        : typeof value === "string"
+          ? [value]
+          : null;
+
+  if (
+    !raw ||
+    raw.length < 1 ||
+    raw.length > 3
+  ) {
+    throw new RouteError(
+      "Select between one and three eligible internship plans.",
+    );
+  }
+
+  const result: WeeklyAssessmentPlanCode[] = [];
+
+  for (const item of raw) {
+    const code =
+      normalizeWeeklyAssessmentPlanCode(item);
+
+    if (!code || !allowed.includes(code)) {
+      throw new RouteError(
+        "An internship plan is invalid or unavailable for the selected domain.",
+        422,
+        "INVALID_PLAN",
+      );
     }
 
-    const id = cleanString(verified.id, 150);
-    if (!id) {
-      return { response: failure(requestId, 401, "INVALID_ADMIN_ID", "Administrator identity is invalid.") };
+    if (result.includes(code)) {
+      throw new RouteError(
+        "Duplicate internship plans are not allowed.",
+      );
     }
 
-    return { admin: { id, identifier: cleanString(verified.identifier, 254) } };
-  } catch (error) {
-    console.error("[WEEKLY_ASSESSMENT_CONFIG_AUTH]", { requestId, error });
-    return { response: failure(requestId, 401, "INVALID_SESSION", "Your session is invalid or expired. Please sign in again.") };
+    result.push(code);
   }
+
+  return WEEKLY_ASSESSMENT_PLAN_CODES.filter(
+    (code) => result.includes(code),
+  );
 }
 
-async function getActiveDomains(): Promise<DomainRecord[]> {
-  await connectDB();
-  const records = await InternshipModel.find({
-    status: "active",
-    domain: { $type: "string", $ne: "" },
-  })
-    .select("domain assessmentDomain status")
-    .lean()
-    .exec() as unknown as AnyRecord[];
+function parseLegacySettings(
+  value: unknown,
+  fallback: LegacySettings = LEGACY_DEFAULTS,
+): LegacySettings {
+  if (!isRecord(value)) {
+    throw new RouteError(
+      "Legacy assessment settings are invalid.",
+    );
+  }
 
-  const unique = new Map<string, DomainRecord>();
-  for (const record of records) {
-    for (const candidate of [record.domain, record.assessmentDomain]) {
-      const name = cleanString(candidate, 150);
-      const key = normalizeKey(name);
-      if (!name || !key) continue;
-      const normalized = name.toLowerCase();
-      if (!unique.has(normalized)) unique.set(normalized, { name, key, isActive: true });
-    }
-  }
-  return [...unique.values()].sort((a, b) => a.name.localeCompare(b.name, "en"));
-}
+  const totalMarks = integer(
+    value.totalMarks ?? fallback.totalMarks,
+    1,
+    10000,
+    "Total marks",
+  );
 
-function parseSettings(value: unknown) {
-  if (!isRecord(value)) throw new RouteError("Settings payload is invalid.");
-  const totalMarks = Number(value.totalMarks);
-  const passingMarks = Number(value.passingMarks);
-  const maxAttempts = Number(value.maxAttempts);
-  const submissionWindowDays = Number(value.submissionWindowDays);
-  const submissionFormat = cleanString(value.submissionFormat, 20);
-  const lateSubmissionAllowed = value.lateSubmissionAllowed === true;
-  const lateSubmissionGraceMinutes = Number(value.lateSubmissionGraceMinutes);
-  const timezone = cleanString(value.timezone, 80);
+  const passingMarks = integer(
+    value.passingMarks ?? fallback.passingMarks,
+    0,
+    totalMarks,
+    "Passing marks",
+  );
 
-  if (!Number.isInteger(totalMarks) || totalMarks < 1 || totalMarks > 10000) {
-    throw new RouteError("Total marks must be an integer between 1 and 10000.");
-  }
-  if (!Number.isInteger(passingMarks) || passingMarks < 0 || passingMarks > totalMarks) {
-    throw new RouteError("Passing marks must be between zero and total marks.");
-  }
-  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) {
-    throw new RouteError("Maximum attempts must be between 1 and 10.");
-  }
-  if (!Number.isInteger(submissionWindowDays) || submissionWindowDays < 1 || submissionWindowDays > 90) {
-    throw new RouteError("Submission window must be between 1 and 90 days.");
-  }
-  if (!ALLOWED_FORMATS.has(submissionFormat)) {
-    throw new RouteError("Select a supported submission format.");
-  }
-  if (!Number.isInteger(lateSubmissionGraceMinutes) || lateSubmissionGraceMinutes < 0 || lateSubmissionGraceMinutes > 10080) {
-    throw new RouteError("Late submission grace must be between 0 and 10080 minutes.");
-  }
-  if (!timezone || timezone.length > 80) throw new RouteError("A valid timezone is required.");
+  const maxAttempts = integer(
+    value.maxAttempts ?? fallback.maxAttempts,
+    1,
+    10,
+    "Maximum attempts",
+  );
 
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
-  } catch {
-    throw new RouteError("Timezone is not recognized.");
+  const submissionWindowDays = integer(
+    value.submissionWindowDays ??
+      fallback.submissionWindowDays,
+    1,
+    90,
+    "Submission window",
+  );
+
+  const submissionFormat = strictString(
+    value.submissionFormat ??
+      fallback.submissionFormat,
+    "Submission format",
+    1,
+    20,
+  ) as SubmissionFormat;
+
+  if (
+    !ALLOWED_FORMATS.includes(submissionFormat)
+  ) {
+    throw new RouteError(
+      "Select a supported submission format.",
+    );
   }
+
+  const lateSubmissionAllowed = booleanValue(
+    value.lateSubmissionAllowed,
+    fallback.lateSubmissionAllowed,
+    "Late submission",
+  );
+
+  const grace = integer(
+    value.lateSubmissionGraceMinutes ??
+      fallback.lateSubmissionGraceMinutes,
+    0,
+    10080,
+    "Late submission grace",
+  );
 
   return {
     totalMarks,
@@ -262,175 +445,2470 @@ function parseSettings(value: unknown) {
     submissionWindowDays,
     submissionFormat,
     lateSubmissionAllowed,
-    lateSubmissionGraceMinutes: lateSubmissionAllowed ? lateSubmissionGraceMinutes : 0,
-    timezone,
+    lateSubmissionGraceMinutes:
+      lateSubmissionAllowed ? grace : 0,
+    timezone: validateTimezone(
+      value.timezone ?? fallback.timezone,
+    ),
   };
 }
 
-function serializeConfiguration(record: AnyRecord | null, domains: DomainRecord[]) {
-  const defaults = isRecord(record?.globalDefaults)
-    ? { ...DEFAULTS, ...record.globalDefaults }
-    : { ...DEFAULTS };
-  const activeKeys = new Set(domains.map((domain) => domain.key));
-  const storedOverrides = Array.isArray(record?.domainOverrides) ? record.domainOverrides : [];
-  const overrides = storedOverrides
-    .filter((item): item is AnyRecord => isRecord(item) && activeKeys.has(cleanString(item.domainKey, 160)))
-    .map((item) => ({
-      domain: cleanString(item.domain, 150),
-      domainKey: cleanString(item.domainKey, 160),
-      enabled: item.enabled !== false,
-      ...parseStoredSettings(item),
-      updatedAt: item.updatedAt instanceof Date ? item.updatedAt.toISOString() : item.updatedAt ?? null,
-    }));
+function assertFixedValue(
+  value: unknown,
+  expected: string | number | boolean,
+  label: string,
+): void {
+  if (value === undefined) {
+    return;
+  }
+
+  const normalized =
+    typeof expected === "number" &&
+    typeof value === "string" &&
+    /^\d+$/.test(value.trim())
+      ? Number(value)
+      : value;
+
+  if (normalized !== expected) {
+    throw new RouteError(
+      `${label} is controlled by the mandatory examination policy.`,
+      422,
+      "IMMUTABLE_EXAMINATION_POLICY",
+    );
+  }
+}
+
+function validateSecurityPolicy(
+  value: unknown,
+): void {
+  if (value === undefined) {
+    return;
+  }
+
+  if (!isRecord(value)) {
+    throw new RouteError(
+      "Examination security policy is invalid.",
+    );
+  }
+
+  for (const [key, expected] of Object.entries(
+    WEEKLY_ASSESSMENT_SECURITY_POLICY,
+  )) {
+    assertFixedValue(
+      value[key],
+      expected,
+      key,
+    );
+  }
+}
+
+function parseMcqSettings(
+  value: unknown,
+  fallback: McqSettings = MCQ_DEFAULTS,
+  allowedPlans: readonly WeeklyAssessmentPlanCode[] =
+    WEEKLY_ASSESSMENT_PLAN_CODES,
+): McqSettings {
+  if (!isRecord(value)) {
+    throw new RouteError(
+      "MCQ assessment settings are invalid.",
+    );
+  }
+
+  assertFixedValue(
+    value.assessmentType,
+    "mcq",
+    "Assessment type",
+  );
+
+  assertFixedValue(
+    value.questionCount,
+    WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT,
+    "Question count",
+  );
+
+  assertFixedValue(
+    value.optionsPerQuestion,
+    WEEKLY_ASSESSMENT_LIMITS.OPTIONS_PER_QUESTION,
+    "Options per question",
+  );
+
+  assertFixedValue(
+    value.durationMinutes,
+    WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES,
+    "Assessment duration",
+  );
+
+  assertFixedValue(
+    value.durationSeconds,
+    WEEKLY_ASSESSMENT_LIMITS.DURATION_SECONDS,
+    "Assessment duration in seconds",
+  );
+
+  assertFixedValue(
+    value.maxAttempts,
+    1,
+    "Maximum attempts",
+  );
+
+  assertFixedValue(
+    value.assessmentDay,
+    "Saturday",
+    "Assessment day",
+  );
+
+  assertFixedValue(
+    value.timezone,
+    WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
+    "Assessment timezone",
+  );
+
+  assertFixedValue(
+    value.negativeMarking,
+    false,
+    "Negative marking",
+  );
+
+  assertFixedValue(
+    value.lateSubmissionAllowed,
+    false,
+    "Late submission",
+  );
+
+  assertFixedValue(
+    value.lateSubmissionGraceMinutes,
+    0,
+    "Late submission grace",
+  );
+
+  validateSecurityPolicy(value.securityPolicy);
+
+  for (const [key, expected] of Object.entries(
+    WEEKLY_ASSESSMENT_SECURITY_POLICY,
+  )) {
+    assertFixedValue(
+      value[key],
+      expected,
+      key,
+    );
+  }
+
+  const marksPerQuestion = integer(
+    value.marksPerQuestion ??
+      fallback.marksPerQuestion,
+    1,
+    100,
+    "Marks per question",
+  );
+
+  const totalMarks =
+    marksPerQuestion *
+    WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT;
+
+  if (value.totalMarks !== undefined) {
+    const suppliedTotal = integer(
+      value.totalMarks,
+      30,
+      3000,
+      "Total marks",
+    );
+
+    if (suppliedTotal !== totalMarks) {
+      throw new RouteError(
+        "Total marks must equal thirty multiplied by marks per question.",
+      );
+    }
+  }
+
+  const fallbackPassingMarks = Math.min(
+    totalMarks,
+    Math.max(
+      1,
+      Math.ceil(
+        (fallback.passingMarks /
+          fallback.totalMarks) *
+          totalMarks,
+      ),
+    ),
+  );
+
+  const passingMarks = integer(
+    value.passingMarks ??
+      fallbackPassingMarks,
+    1,
+    totalMarks,
+    "Passing marks",
+  );
+
+  const fallbackPlans =
+    fallback.eligiblePlanCodes.filter(
+      (code) => allowedPlans.includes(code),
+    );
+
+  const eligiblePlanCodes = parsePlanCodes(
+    value.eligiblePlanCodes ??
+      value.planCodes ??
+      (
+        fallbackPlans.length
+          ? fallbackPlans
+          : allowedPlans
+      ),
+    allowedPlans,
+  );
 
   return {
-    globalDefaults: defaults,
-    domainOverrides: overrides,
-    domains,
-    version: Number(record?.version ?? 1),
-    updatedAt: record?.updatedAt instanceof Date ? record.updatedAt.toISOString() : record?.updatedAt ?? null,
-    updatedByAdminId: cleanString(record?.updatedByAdminId, 150),
+    ...MCQ_DEFAULTS,
+    enabled: booleanValue(
+      value.enabled,
+      fallback.enabled,
+      "MCQ assessment availability",
+    ),
+    marksPerQuestion,
+    totalMarks,
+    passingMarks,
+    eligiblePlanCodes,
   };
 }
 
-function parseStoredSettings(value: AnyRecord) {
-  return {
-    totalMarks: Number(value.totalMarks ?? DEFAULTS.totalMarks),
-    passingMarks: Number(value.passingMarks ?? DEFAULTS.passingMarks),
-    maxAttempts: Number(value.maxAttempts ?? DEFAULTS.maxAttempts),
-    submissionWindowDays: Number(value.submissionWindowDays ?? DEFAULTS.submissionWindowDays),
-    submissionFormat: cleanString(value.submissionFormat, 20) || DEFAULTS.submissionFormat,
-    lateSubmissionAllowed: value.lateSubmissionAllowed === true,
-    lateSubmissionGraceMinutes: Number(value.lateSubmissionGraceMinutes ?? 0),
-    timezone: cleanString(value.timezone, 80) || DEFAULTS.timezone,
-  };
+const legacySettingsFields = {
+  totalMarks: {
+    type: Number,
+    required: true,
+    min: 1,
+    max: 10000,
+    default: LEGACY_DEFAULTS.totalMarks,
+  },
+  passingMarks: {
+    type: Number,
+    required: true,
+    min: 0,
+    max: 10000,
+    default: LEGACY_DEFAULTS.passingMarks,
+  },
+  maxAttempts: {
+    type: Number,
+    required: true,
+    min: 1,
+    max: 10,
+    default: LEGACY_DEFAULTS.maxAttempts,
+  },
+  submissionWindowDays: {
+    type: Number,
+    required: true,
+    min: 1,
+    max: 90,
+    default: LEGACY_DEFAULTS.submissionWindowDays,
+  },
+  submissionFormat: {
+    type: String,
+    required: true,
+    enum: ALLOWED_FORMATS,
+    default: LEGACY_DEFAULTS.submissionFormat,
+  },
+  lateSubmissionAllowed: {
+    type: Boolean,
+    default: false,
+  },
+  lateSubmissionGraceMinutes: {
+    type: Number,
+    min: 0,
+    max: 10080,
+    default: 0,
+  },
+  timezone: {
+    type: String,
+    required: true,
+    trim: true,
+    maxlength: 80,
+    default: LEGACY_DEFAULTS.timezone,
+  },
+};
+
+const mcqSettingsFields = {
+  assessmentType: {
+    type: String,
+    enum: ["mcq"],
+    default: "mcq",
+    required: true,
+  },
+  enabled: {
+    type: Boolean,
+    default: true,
+  },
+  questionCount: {
+    type: Number,
+    required: true,
+    enum: [30],
+    default: 30,
+  },
+  optionsPerQuestion: {
+    type: Number,
+    required: true,
+    enum: [4],
+    default: 4,
+  },
+  durationMinutes: {
+    type: Number,
+    required: true,
+    enum: [15],
+    default: 15,
+  },
+  durationSeconds: {
+    type: Number,
+    required: true,
+    enum: [900],
+    default: 900,
+  },
+  marksPerQuestion: {
+    type: Number,
+    required: true,
+    min: 1,
+    max: 100,
+    default: 1,
+    validate: {
+      validator: (value: number) =>
+        Number.isSafeInteger(value),
+      message: "Marks per question are invalid.",
+    },
+  },
+  totalMarks: {
+    type: Number,
+    required: true,
+    min: 30,
+    max: 3000,
+    default: 30,
+  },
+  passingMarks: {
+    type: Number,
+    required: true,
+    min: 1,
+    max: 3000,
+    default: 12,
+  },
+  maxAttempts: {
+    type: Number,
+    required: true,
+    enum: [1],
+    default: 1,
+  },
+  assessmentDay: {
+    type: String,
+    enum: ["Saturday"],
+    default: "Saturday",
+    required: true,
+  },
+  timezone: {
+    type: String,
+    enum: [WEEKLY_ASSESSMENT_LIMITS.TIMEZONE],
+    default: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
+    required: true,
+  },
+  negativeMarking: {
+    type: Boolean,
+    default: false,
+    validate: {
+      validator: (value: boolean) =>
+        value === false,
+      message: "Negative marking is disabled.",
+    },
+  },
+  lateSubmissionAllowed: {
+    type: Boolean,
+    default: false,
+    validate: {
+      validator: (value: boolean) =>
+        value === false,
+      message: "Late submissions are disabled.",
+    },
+  },
+  lateSubmissionGraceMinutes: {
+    type: Number,
+    enum: [0],
+    default: 0,
+  },
+  eligiblePlanCodes: {
+    type: [String],
+    enum: WEEKLY_ASSESSMENT_PLAN_CODES,
+    default: () => [
+      ...WEEKLY_ASSESSMENT_PLAN_CODES,
+    ],
+    validate: {
+      validator: (values: string[]) =>
+        Array.isArray(values) &&
+        values.length >= 1 &&
+        values.length <= 3 &&
+        new Set(values).size === values.length &&
+        values.every(
+          (value) =>
+            normalizeWeeklyAssessmentPlanCode(
+              value,
+            ) === value,
+        ),
+      message: "Eligible internship plans are invalid.",
+    },
+  },
+};
+
+const domainIdentityFields = {
+  domain: {
+    type: String,
+    required: true,
+    trim: true,
+    maxlength: 150,
+  },
+  domainKey: {
+    type: String,
+    required: true,
+    trim: true,
+    lowercase: true,
+    maxlength: 160,
+  },
+  updatedAt: {
+    type: Date,
+    default: Date.now,
+  },
+};
+
+const legacySettingsSchema = new Schema(
+  legacySettingsFields,
+  {
+    _id: false,
+    strict: "throw",
+  },
+);
+
+const legacyOverrideSchema = new Schema(
+  {
+    ...domainIdentityFields,
+    ...legacySettingsFields,
+    enabled: {
+      type: Boolean,
+      default: true,
+    },
+  },
+  {
+    _id: false,
+    strict: "throw",
+  },
+);
+
+const mcqSettingsSchema = new Schema(
+  mcqSettingsFields,
+  {
+    _id: false,
+    strict: "throw",
+  },
+);
+
+const mcqOverrideSchema = new Schema(
+  {
+    ...domainIdentityFields,
+    ...mcqSettingsFields,
+  },
+  {
+    _id: false,
+    strict: "throw",
+  },
+);
+
+const configurationSchema =
+  new Schema<ConfigurationRecord>(
+    {
+      configKey: {
+        type: String,
+        required: true,
+        unique: true,
+        immutable: true,
+        default: CONFIG_KEY,
+        enum: [CONFIG_KEY],
+      },
+      globalDefaults: {
+        type: legacySettingsSchema,
+        required: true,
+        default: () => ({
+          ...LEGACY_DEFAULTS,
+        }),
+      },
+      domainOverrides: {
+        type: [legacyOverrideSchema],
+        default: [],
+        validate: {
+          validator: (
+            items: LegacyDomainOverride[],
+          ) =>
+            Array.isArray(items) &&
+            items.length <= MAX_DOMAIN_OVERRIDES &&
+            new Set(
+              items.map(
+                (item) => item.domainKey,
+              ),
+            ).size === items.length,
+          message:
+            "Legacy domain overrides are invalid.",
+        },
+      },
+      mcqDefaults: {
+        type: mcqSettingsSchema,
+        default: undefined,
+      },
+      mcqDomainOverrides: {
+        type: [mcqOverrideSchema],
+        default: [],
+        validate: {
+          validator: (
+            items: McqDomainOverride[],
+          ) =>
+            Array.isArray(items) &&
+            items.length <= MAX_DOMAIN_OVERRIDES &&
+            new Set(
+              items.map(
+                (item) => item.domainKey,
+              ),
+            ).size === items.length,
+          message:
+            "MCQ domain overrides are invalid.",
+        },
+      },
+      schemaVersion: {
+        type: Number,
+        min: 1,
+        max: SCHEMA_VERSION,
+        default: SCHEMA_VERSION,
+      },
+      version: {
+        type: Number,
+        required: true,
+        min: 1,
+        default: 1,
+        validate: {
+          validator: (value: number) =>
+            Number.isSafeInteger(value),
+          message:
+            "Configuration version is invalid.",
+        },
+      },
+      updatedByAdminId: {
+        type: String,
+        required: true,
+        trim: true,
+        maxlength: 150,
+        validate: {
+          validator: validAdminIdentifier,
+          message:
+            "Administrator identity is invalid.",
+        },
+      },
+    },
+    {
+      timestamps: true,
+      strict: "throw",
+      versionKey: false,
+      collection: COLLECTION_NAME,
+      minimize: false,
+      autoIndex:
+        process.env.NODE_ENV !== "production",
+    },
+  );
+
+configurationSchema.pre(
+  "validate",
+  function validateConfiguration() {
+    try {
+      parseLegacySettings(
+        this.globalDefaults,
+      );
+
+      for (const override of
+        this.domainOverrides ?? []) {
+        parseLegacySettings(override);
+
+        if (
+          normalizeWeeklyAssessmentDomain(
+            override.domain,
+          ) !== override.domainKey
+        ) {
+          this.invalidate(
+            "domainOverrides",
+            "Legacy domain identity is invalid.",
+          );
+        }
+      }
+
+      if (this.mcqDefaults) {
+        parseMcqSettings(
+          this.mcqDefaults,
+        );
+      }
+
+      for (const override of
+        this.mcqDomainOverrides ?? []) {
+        parseMcqSettings(override);
+
+        if (
+          normalizeWeeklyAssessmentDomain(
+            override.domain,
+          ) !== override.domainKey
+        ) {
+          this.invalidate(
+            "mcqDomainOverrides",
+            "MCQ domain identity is invalid.",
+          );
+        }
+      }
+    } catch (error) {
+      this.invalidate(
+        "configKey",
+        error instanceof Error
+          ? error.message
+          : "Configuration validation failed.",
+      );
+    }
+  },
+);
+
+const modelRegistry = new WeakMap<
+  Connection,
+  Model<ConfigurationRecord>
+>();
+
+async function getConfigurationModel(): Promise<
+  Model<ConfigurationRecord>
+> {
+  const connection =
+    await connectStudentDB();
+
+  const cached =
+    modelRegistry.get(connection);
+
+  if (cached) {
+    return cached;
+  }
+
+  const existing = connection.models[
+    MODEL_NAME
+  ] as
+    | Model<ConfigurationRecord>
+    | undefined;
+
+  if (existing) {
+    modelRegistry.set(
+      connection,
+      existing,
+    );
+
+    return existing;
+  }
+
+  const model =
+    connection.model<ConfigurationRecord>(
+      MODEL_NAME,
+      configurationSchema,
+      COLLECTION_NAME,
+    );
+
+  modelRegistry.set(
+    connection,
+    model,
+  );
+
+  return model;
 }
 
-export async function GET(request: NextRequest): Promise<NextResponse> {
-  const requestId = requestIdFor(request);
-  const auth = await authenticate(request, requestId);
-  if ("response" in auth) return auth.response;
+function secure(
+  response: NextResponse,
+  requestId: string,
+): NextResponse {
+  response.headers.set(
+    "Cache-Control",
+    "private, no-store, no-cache, must-revalidate, max-age=0",
+  );
 
-  try {
-    const [domains, Configuration] = await Promise.all([
-      getActiveDomains(),
-      getConfigurationModel(),
-    ]);
-    const record = await Configuration.findOne({ configKey: "weekly-assessment-defaults" }).lean().exec() as AnyRecord | null;
-    const data = serializeConfiguration(record, domains);
-    return json(requestId, {
-      success: true,
-      message: "Weekly assessment configuration loaded.",
-      data,
+  response.headers.set("Pragma", "no-cache");
+  response.headers.set("Expires", "0");
+  response.headers.set("Vary", "Cookie");
+
+  response.headers.set(
+    "X-Content-Type-Options",
+    "nosniff",
+  );
+
+  response.headers.set(
+    "X-Frame-Options",
+    "DENY",
+  );
+
+  response.headers.set(
+    "Referrer-Policy",
+    "no-referrer",
+  );
+
+  response.headers.set(
+    "X-Robots-Tag",
+    "noindex, nofollow, noarchive",
+  );
+
+  response.headers.set(
+    "Cross-Origin-Resource-Policy",
+    "same-origin",
+  );
+
+  response.headers.set(
+    "X-Request-Id",
+    requestId,
+  );
+
+  return response;
+}
+
+function json(
+  requestId: string,
+  body: unknown,
+  status = 200,
+): NextResponse {
+  return secure(
+    NextResponse.json(body, {
+      status,
+    }),
+    requestId,
+  );
+}
+
+function failure(
+  requestId: string,
+  status: number,
+  code: string,
+  message: string,
+): NextResponse {
+  return json(
+    requestId,
+    {
+      success: false,
+      code,
+      message,
+      requestId,
+    },
+    status,
+  );
+}
+
+function handleError(
+  error: unknown,
+  requestId: string,
+): NextResponse {
+  if (isStudentAdminAuthError(error)) {
+    return secure(
+      createStudentAdminAuthErrorResponse(
+        error,
+        requestId,
+      ),
+      requestId,
+    );
+  }
+
+  if (error instanceof RouteError) {
+    return failure(
+      requestId,
+      error.status,
+      error.code,
+      error.message,
+    );
+  }
+
+  if (isRecord(error)) {
+    if (
+      error.code === 11000 ||
+      error.name === "VersionError" ||
+      error.name === "DocumentNotFoundError"
+    ) {
+      return failure(
+        requestId,
+        409,
+        "CONFIGURATION_CONFLICT",
+        "Configuration changed in another session. Refresh before saving.",
+      );
+    }
+
+    if (
+      error.name === "ValidationError" ||
+      error.name === "CastError" ||
+      error.name === "StrictModeError"
+    ) {
+      return failure(
+        requestId,
+        422,
+        "CONFIGURATION_VALIDATION_FAILED",
+        "The configuration does not satisfy the required examination policy.",
+      );
+    }
+
+    if (
+      error.code === 50 ||
+      error.name === "MongoServerSelectionError" ||
+      error.name === "MongoNetworkError" ||
+      error.name === "MongooseServerSelectionError"
+    ) {
+      return failure(
+        requestId,
+        503,
+        "CONFIGURATION_SERVICE_UNAVAILABLE",
+        "The assessment configuration service is temporarily unavailable.",
+      );
+    }
+  }
+
+  console.error(
+    "[WEEKLY_ASSESSMENT_CONFIGURATION]",
+    {
+      requestId,
+      errorName:
+        error instanceof Error
+          ? error.name
+          : "UnknownError",
+    },
+  );
+
+  return failure(
+    requestId,
+    500,
+    "CONFIGURATION_INTERNAL_ERROR",
+    "Unable to complete the assessment configuration request.",
+  );
+}
+
+function assertSameOrigin(
+  request: NextRequest,
+): void {
+  const origin =
+    request.headers.get("origin");
+
+  const fetchSite =
+    request.headers.get("sec-fetch-site");
+
+  if (
+    !origin ||
+    origin === "null" ||
+    fetchSite === "cross-site"
+  ) {
+    throw new RouteError(
+      "A valid same-origin request is required.",
+      403,
+      "INVALID_ORIGIN",
+    );
+  }
+
+  const allowedOrigins =
+    new Set<string>();
+
+  for (const configuredUrl of [
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+  ]) {
+    if (!configuredUrl) {
+      continue;
+    }
+
+    try {
+      const url =
+        new URL(configuredUrl);
+
+      if (
+        url.protocol === "https:" ||
+        (
+          process.env.NODE_ENV !==
+            "production" &&
+          url.protocol === "http:"
+        )
+      ) {
+        allowedOrigins.add(url.origin);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  const requestUrl =
+    new URL(request.url);
+
+  if (
+    process.env.NODE_ENV !==
+      "production" &&
+    [
+      "localhost",
+      "127.0.0.1",
+      "[::1]",
+    ].includes(requestUrl.hostname)
+  ) {
+    allowedOrigins.add(
+      requestUrl.origin,
+    );
+  }
+
+  if (
+    allowedOrigins.size === 0 &&
+    requestUrl.protocol === "https:"
+  ) {
+    allowedOrigins.add(
+      requestUrl.origin,
+    );
+  }
+
+  if (!allowedOrigins.has(origin)) {
+    throw new RouteError(
+      "The request origin is not authorized.",
+      403,
+      "INVALID_ORIGIN",
+    );
+  }
+}
+
+async function readBody(
+  request: NextRequest,
+): Promise<AnyRecord> {
+  const contentType = (
+    request.headers.get(
+      "content-type",
+    ) ?? ""
+  )
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  if (
+    contentType !==
+    "application/json"
+  ) {
+    throw new RouteError(
+      "Send configuration as application/json.",
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+    );
+  }
+
+  const contentLength =
+    request.headers.get(
+      "content-length",
+    );
+
+  if (contentLength !== null) {
+    if (
+      !/^\d+$/.test(contentLength)
+    ) {
+      throw new RouteError(
+        "Content length is invalid.",
+      );
+    }
+
+    const size =
+      Number(contentLength);
+
+    if (
+      !Number.isSafeInteger(size) ||
+      size > MAX_BODY_BYTES
+    ) {
+      throw new RouteError(
+        "Configuration payload is too large.",
+        413,
+        "PAYLOAD_TOO_LARGE",
+      );
+    }
+  }
+
+  if (!request.body) {
+    throw new RouteError(
+      "Configuration request body is required.",
+    );
+  }
+
+  const reader =
+    request.body.getReader();
+
+  const decoder =
+    new TextDecoder("utf-8", {
+      fatal: true,
     });
+
+  let totalBytes = 0;
+  let content = "";
+
+  try {
+    while (true) {
+      const result =
+        await reader.read();
+
+      if (result.done) {
+        break;
+      }
+
+      totalBytes +=
+        result.value.byteLength;
+
+      if (
+        totalBytes > MAX_BODY_BYTES
+      ) {
+        await reader.cancel();
+
+        throw new RouteError(
+          "Configuration payload is too large.",
+          413,
+          "PAYLOAD_TOO_LARGE",
+        );
+      }
+
+      content += decoder.decode(
+        result.value,
+        {
+          stream: true,
+        },
+      );
+    }
+
+    content += decoder.decode();
   } catch (error) {
-    console.error("[WEEKLY_ASSESSMENT_CONFIG_GET]", { requestId, error });
-    return failure(requestId, 500, "CONFIGURATION_FETCH_FAILED", "Unable to load configuration. Check Main DB and Student Operations DB connections.");
+    if (error instanceof RouteError) {
+      throw error;
+    }
+
+    throw new RouteError(
+      "Configuration request body could not be read.",
+    );
+  } finally {
+    reader.releaseLock();
   }
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    throw new RouteError(
+      "Configuration contains invalid JSON.",
+    );
+  }
+
+  if (!isRecord(parsed)) {
+    throw new RouteError(
+      "Configuration must be a JSON object.",
+    );
+  }
+
+  return parsed;
 }
 
-export async function PUT(request: NextRequest): Promise<NextResponse> {
-  const requestId = requestIdFor(request);
+async function authenticate(
+  request: NextRequest,
+  write = false,
+): Promise<AuthenticatedAdmin> {
+  if (write) {
+    return requireStudentAdminPermissions(
+      request,
+      [
+        "internships",
+        "manageInternshipTasks",
+        "settings",
+      ],
+    );
+  }
 
-  if (!sameOrigin(request)) return failure(requestId, 403, "INVALID_ORIGIN", "Request origin is not allowed.");
-  if (!validBodySize(request)) return failure(requestId, 413, "PAYLOAD_TOO_LARGE", "Configuration payload is too large.");
+  return requireStudentAdminPermissions(
+    request,
+    [
+      "internships",
+      "manageInternshipTasks",
+    ],
+  );
+}
 
-  const auth = await authenticate(request, requestId);
-  if ("response" in auth) return auth.response;
+async function getActiveDomains(): Promise<
+  DomainRecord[]
+> {
+  await connectDB();
 
-  if (!(request.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
-    return failure(requestId, 415, "UNSUPPORTED_MEDIA_TYPE", "Send configuration as JSON.");
+  const records =
+    await InternshipModel.find({
+      status: "active",
+      domain: {
+        $type: "string",
+        $ne: "",
+      },
+    })
+      .select(
+        "domain assessmentDomain planCode status",
+      )
+      .maxTimeMS(QUERY_TIMEOUT_MS)
+      .lean()
+      .exec();
+
+  const domains = new Map<
+    string,
+    DomainRecord
+  >();
+
+  for (const record of records) {
+    const raw =
+      record as unknown as AnyRecord;
+
+    const planCode =
+      normalizeWeeklyAssessmentPlanCode(
+        raw.planCode,
+      );
+
+    if (!planCode) {
+      continue;
+    }
+
+    for (const candidate of [
+      raw.domain,
+      raw.assessmentDomain,
+    ]) {
+      if (
+        typeof candidate !== "string" ||
+        candidate.trim().length < 2 ||
+        candidate.trim().length > 120
+      ) {
+        continue;
+      }
+
+      const name =
+        candidate.trim();
+
+      const key =
+        normalizeWeeklyAssessmentDomain(
+          name,
+        );
+
+      if (!key) {
+        continue;
+      }
+
+      const existing =
+        domains.get(key);
+
+      if (existing) {
+        if (
+          !existing.eligiblePlanCodes.includes(
+            planCode,
+          )
+        ) {
+          existing.eligiblePlanCodes.push(
+            planCode,
+          );
+        }
+
+        continue;
+      }
+
+      domains.set(key, {
+        name,
+        domain: name,
+        key,
+        domainKey: key,
+        isActive: true,
+        enabled: true,
+        eligiblePlanCodes: [
+          planCode,
+        ],
+        planCodes: [
+          planCode,
+        ],
+      });
+    }
+  }
+
+  return Array.from(
+    domains.values(),
+  )
+    .map((domain) => {
+      const plans =
+        WEEKLY_ASSESSMENT_PLAN_CODES.filter(
+          (code) =>
+            domain.eligiblePlanCodes.includes(
+              code,
+            ),
+        );
+
+      return {
+        ...domain,
+        eligiblePlanCodes: plans,
+        planCodes: plans,
+      };
+    })
+    .sort((a, b) =>
+      a.name.localeCompare(
+        b.name,
+        "en",
+      ),
+    );
+}
+
+function readStoredLegacySettings(
+  value: unknown,
+): LegacySettings {
+  if (!isRecord(value)) {
+    return {
+      ...LEGACY_DEFAULTS,
+    };
   }
 
   try {
-    const body: unknown = await request.json();
-    if (!isRecord(body) || !isRecord(body.globalDefaults) || !Array.isArray(body.domainOverrides)) {
-      return failure(requestId, 400, "INVALID_BODY", "Provide globalDefaults and domainOverrides.");
+    return parseLegacySettings(
+      value,
+    );
+  } catch {
+    throw new RouteError(
+      "Stored legacy configuration requires administrative review.",
+      409,
+      "INVALID_STORED_CONFIGURATION",
+    );
+  }
+}
+
+function readStoredMcqSettings(
+  value: unknown,
+): McqSettings {
+  if (
+    value === undefined ||
+    value === null
+  ) {
+    return {
+      ...MCQ_DEFAULTS,
+      eligiblePlanCodes: [
+        ...WEEKLY_ASSESSMENT_PLAN_CODES,
+      ],
+    };
+  }
+
+  try {
+    return parseMcqSettings(
+      value,
+    );
+  } catch {
+    throw new RouteError(
+      "Stored MCQ configuration requires administrative review.",
+      409,
+      "INVALID_STORED_MCQ_CONFIGURATION",
+    );
+  }
+}
+
+function readStoredLegacyOverrides(
+  value: unknown,
+): LegacyDomainOverride[] {
+  if (value === undefined) {
+    return [];
+  }
+
+  if (
+    !Array.isArray(value) ||
+    value.length >
+      MAX_DOMAIN_OVERRIDES
+  ) {
+    throw new RouteError(
+      "Stored legacy domain overrides are invalid.",
+      409,
+      "INVALID_STORED_CONFIGURATION",
+    );
+  }
+
+  const seen = new Set<string>();
+
+  return value.map((item) => {
+    if (!isRecord(item)) {
+      throw new RouteError(
+        "Stored legacy domain override is invalid.",
+        409,
+        "INVALID_STORED_CONFIGURATION",
+      );
     }
 
-    if (body.domainOverrides.length > MAX_DOMAIN_OVERRIDES) {
-      return failure(requestId, 400, "TOO_MANY_OVERRIDES", "Too many domain overrides.");
+    const domain =
+      cleanString(item.domain, 150);
+
+    const domainKey =
+      normalizeWeeklyAssessmentDomain(
+        domain,
+      );
+
+    if (
+      !domainKey ||
+      seen.has(domainKey)
+    ) {
+      throw new RouteError(
+        "Stored legacy domain identities are invalid.",
+        409,
+        "INVALID_STORED_CONFIGURATION",
+      );
     }
 
-    const [domains, Configuration] = await Promise.all([
-      getActiveDomains(),
-      getConfigurationModel(),
-    ]);
-    const activeByKey = new Map(domains.map((item) => [item.key, item]));
-    const globalDefaults = parseSettings(body.globalDefaults);
-    const seen = new Set<string>();
+    seen.add(domainKey);
 
-    const domainOverrides = body.domainOverrides.map((raw) => {
-      if (!isRecord(raw)) throw new RouteError("A domain override is invalid.");
-      const domainKey = normalizeKey(cleanString(raw.domainKey, 160));
-      const activeDomain = activeByKey.get(domainKey);
-      if (!activeDomain) throw new RouteError("A selected domain is no longer active in Main Admin internships.", 409, "DOMAIN_NOT_ACTIVE");
-      if (seen.has(domainKey)) throw new RouteError(`Duplicate override for ${activeDomain.name}.`);
-      seen.add(domainKey);
-      const settings = parseSettings(raw);
+    return {
+      domain,
+      domainKey,
+      enabled:
+        item.enabled !== false,
+      ...readStoredLegacySettings(
+        item,
+      ),
+      updatedAt: validDate(
+        item.updatedAt,
+      )
+        ? item.updatedAt
+        : new Date(0),
+    };
+  });
+}
+
+function readStoredMcqOverrides(
+  value: unknown,
+): McqDomainOverride[] {
+  if (value === undefined) {
+    return [];
+  }
+
+  if (
+    !Array.isArray(value) ||
+    value.length >
+      MAX_DOMAIN_OVERRIDES
+  ) {
+    throw new RouteError(
+      "Stored MCQ domain overrides are invalid.",
+      409,
+      "INVALID_STORED_CONFIGURATION",
+    );
+  }
+
+  const seen = new Set<string>();
+
+  return value.map((item) => {
+    if (!isRecord(item)) {
+      throw new RouteError(
+        "Stored MCQ domain override is invalid.",
+        409,
+        "INVALID_STORED_CONFIGURATION",
+      );
+    }
+
+    const domain =
+      cleanString(item.domain, 150);
+
+    const domainKey =
+      normalizeWeeklyAssessmentDomain(
+        domain,
+      );
+
+    if (
+      !domainKey ||
+      seen.has(domainKey)
+    ) {
+      throw new RouteError(
+        "Stored MCQ domain identities are invalid.",
+        409,
+        "INVALID_STORED_CONFIGURATION",
+      );
+    }
+
+    seen.add(domainKey);
+
+    return {
+      domain,
+      domainKey,
+      ...readStoredMcqSettings(
+        item,
+      ),
+      updatedAt: validDate(
+        item.updatedAt,
+      )
+        ? item.updatedAt
+        : new Date(0),
+    };
+  });
+}
+
+function parseLegacyOverrides(
+  value: unknown,
+  domains: DomainRecord[],
+  defaults: LegacySettings,
+  now: Date,
+): LegacyDomainOverride[] {
+  if (
+    !Array.isArray(value) ||
+    value.length >
+      MAX_DOMAIN_OVERRIDES
+  ) {
+    throw new RouteError(
+      "Legacy domain overrides are invalid or exceed the allowed limit.",
+    );
+  }
+
+  const activeByKey =
+    new Map(
+      domains.map(
+        (domain) => [
+          domain.key,
+          domain,
+        ],
+      ),
+    );
+
+  const seen = new Set<string>();
+
+  return value.map((item) => {
+    if (!isRecord(item)) {
+      throw new RouteError(
+        "A legacy domain override is invalid.",
+      );
+    }
+
+    const key =
+      normalizeWeeklyAssessmentDomain(
+        item.domainKey ??
+          item.domain,
+      );
+
+    const domain =
+      activeByKey.get(key);
+
+    if (!domain) {
+      throw new RouteError(
+        "A selected domain is no longer active in Main Admin internships.",
+        409,
+        "DOMAIN_NOT_ACTIVE",
+      );
+    }
+
+    if (seen.has(key)) {
+      throw new RouteError(
+        `Duplicate override for ${domain.name}.`,
+      );
+    }
+
+    seen.add(key);
+
+    return {
+      domain: domain.name,
+      domainKey: domain.key,
+      enabled: booleanValue(
+        item.enabled,
+        true,
+        "Domain override availability",
+      ),
+      ...parseLegacySettings(
+        item,
+        defaults,
+      ),
+      updatedAt: now,
+    };
+  });
+}
+
+function parseMcqOverrides(
+  value: unknown,
+  domains: DomainRecord[],
+  defaults: McqSettings,
+  now: Date,
+): McqDomainOverride[] {
+  if (
+    !Array.isArray(value) ||
+    value.length >
+      MAX_DOMAIN_OVERRIDES
+  ) {
+    throw new RouteError(
+      "MCQ domain overrides are invalid or exceed the allowed limit.",
+    );
+  }
+
+  const activeByKey =
+    new Map(
+      domains.map(
+        (domain) => [
+          domain.key,
+          domain,
+        ],
+      ),
+    );
+
+  const seen = new Set<string>();
+
+  return value.map((item) => {
+    if (!isRecord(item)) {
+      throw new RouteError(
+        "An MCQ domain override is invalid.",
+      );
+    }
+
+    const key =
+      normalizeWeeklyAssessmentDomain(
+        item.domainKey ??
+          item.domain,
+      );
+
+    const domain =
+      activeByKey.get(key);
+
+    if (!domain) {
+      throw new RouteError(
+        "A selected MCQ domain is no longer active.",
+        409,
+        "DOMAIN_NOT_ACTIVE",
+      );
+    }
+
+    if (seen.has(key)) {
+      throw new RouteError(
+        `Duplicate MCQ override for ${domain.name}.`,
+      );
+    }
+
+    seen.add(key);
+
+    const allowedPlans =
+      domain.eligiblePlanCodes.filter(
+        (code) =>
+          defaults.eligiblePlanCodes.includes(
+            code,
+          ),
+      );
+
+    if (
+      allowedPlans.length === 0
+    ) {
+      throw new RouteError(
+        `No eligible internship plans are enabled for ${domain.name}.`,
+        422,
+        "NO_ELIGIBLE_DOMAIN_PLANS",
+      );
+    }
+
+    return {
+      domain: domain.name,
+      domainKey: domain.key,
+      ...parseMcqSettings(
+        item,
+        defaults,
+        allowedPlans,
+      ),
+      updatedAt: now,
+    };
+  });
+}
+
+function preserveInactiveOverrides<
+  T extends {
+    domainKey: string;
+  },
+>(
+  current: T[],
+  updated: T[],
+  domains: DomainRecord[],
+): T[] {
+  const activeKeys =
+    new Set(
+      domains.map(
+        (domain) => domain.key,
+      ),
+    );
+
+  const result = [
+    ...current.filter(
+      (item) =>
+        !activeKeys.has(
+          item.domainKey,
+        ),
+    ),
+    ...updated,
+  ];
+
+  if (
+    result.length >
+    MAX_DOMAIN_OVERRIDES
+  ) {
+    throw new RouteError(
+      "The total number of stored domain overrides exceeds the allowed limit.",
+      409,
+      "DOMAIN_OVERRIDE_LIMIT",
+    );
+  }
+
+  return result;
+}
+
+function serializeMcqSettings(
+  settings: McqSettings,
+) {
+  return {
+    ...settings,
+    type: "mcq",
+    mode: "mcq",
+    format: "mcq",
+    assessmentFormat: "mcq",
+    mcqEnabled: settings.enabled,
+    numberOfQuestions:
+      settings.questionCount,
+    questionsPerAssessment:
+      settings.questionCount,
+    duration:
+      settings.durationMinutes,
+    timeLimitMinutes:
+      settings.durationMinutes,
+    timeLimitSeconds:
+      settings.durationSeconds,
+    planCodes: [
+      ...settings.eligiblePlanCodes,
+    ],
+    passingPercentage:
+      Math.round(
+        (
+          settings.passingMarks /
+          settings.totalMarks
+        ) *
+          10000,
+      ) / 100,
+    securityPolicy: {
+      ...WEEKLY_ASSESSMENT_SECURITY_POLICY,
+    },
+    ...WEEKLY_ASSESSMENT_SECURITY_POLICY,
+  };
+}
+
+function getPlanCatalog() {
+  return WEEKLY_ASSESSMENT_PLAN_CODES.map(
+    (code) => {
+      const plan =
+        WEEKLY_ASSESSMENT_PLAN_CONFIG[
+          code
+        ];
+
       return {
-        domain: activeDomain.name,
-        domainKey: activeDomain.key,
-        enabled: raw.enabled !== false,
-        ...settings,
-        updatedAt: new Date(),
+        ...plan,
+        planCode: code,
+        name:
+          plan.durationMonths === 1
+            ? "1 Month Internship"
+            : `${plan.durationMonths} Months Internship`,
+        price: plan.amount,
+        priceInPaise:
+          plan.amountInPaise,
+        currency: "INR",
+        assessmentDay: "Saturday",
+        questionCount:
+          WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT,
+        durationMinutes:
+          WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES,
+        maxAttempts: 1,
+        finalAssessmentRequired: true,
+      };
+    },
+  );
+}
+
+function getCapabilities() {
+  return {
+    mcq: true,
+    supportsMCQ: true,
+    supportsMcq: true,
+    supportsMCQAssessments: true,
+    supportsMcqAssessments: true,
+    mcqSupported: true,
+    mcqCreation: true,
+    supportsTaskAssessments: true,
+    legacyTaskReadSupported: true,
+    legacyTaskCreationSupported: false,
+    domainWiseAssessments: true,
+    planBasedEligibility: true,
+    scheduledAssessments: true,
+    saturdayScheduling: true,
+    draftCreation: true,
+    publishOnCreation: true,
+    fixedQuestionCount: true,
+    fixedDuration: true,
+    securityPolicySupported: true,
+    fullscreenPolicySupported: true,
+    autoSubmitPolicySupported: true,
+    singleAttemptPolicySupported: true,
+    studentAttemptEnforcementVerified: false,
+    fullscreenEnforcementVerified: false,
+    automaticSubmissionVerified: false,
+    studentDashboardIntegrationVerified: false,
+  };
+}
+
+function serializeConfiguration(
+  record: ConfigurationRecord | null,
+  domains: DomainRecord[],
+  administrator: AuthenticatedAdmin,
+) {
+  const legacyDefaults =
+    readStoredLegacySettings(
+      record?.globalDefaults,
+    );
+
+  const legacyOverrides =
+    readStoredLegacyOverrides(
+      record?.domainOverrides,
+    );
+
+  const mcqDefaults =
+    readStoredMcqSettings(
+      record?.mcqDefaults,
+    );
+
+  const mcqOverrides =
+    readStoredMcqOverrides(
+      record?.mcqDomainOverrides,
+    );
+
+  const activeKeys = new Set(
+    domains.map(
+      (domain) => domain.key,
+    ),
+  );
+
+  const overrideByKey =
+    new Map(
+      mcqOverrides.map(
+        (item) => [
+          item.domainKey,
+          item,
+        ],
+      ),
+    );
+
+  const effectiveDomains =
+    domains.map((domain) => {
+      const override =
+        overrideByKey.get(
+          domain.key,
+        );
+
+      const settings =
+        override ??
+        mcqDefaults;
+
+      const eligiblePlanCodes =
+        domain.eligiblePlanCodes.filter(
+          (code) =>
+            mcqDefaults.eligiblePlanCodes.includes(
+              code,
+            ) &&
+            settings.eligiblePlanCodes.includes(
+              code,
+            ),
+        );
+
+      const enabled =
+        mcqDefaults.enabled &&
+        settings.enabled &&
+        eligiblePlanCodes.length > 0;
+
+      return {
+        ...domain,
+        enabled,
+        mcqEnabled: enabled,
+        eligiblePlanCodes,
+        planCodes:
+          eligiblePlanCodes,
+        hasOverride:
+          Boolean(override),
+        effectiveSettings:
+          serializeMcqSettings({
+            ...settings,
+            enabled,
+            eligiblePlanCodes,
+          }),
       };
     });
 
-    const current = await Configuration.findOne({ configKey: "weekly-assessment-defaults" }).lean().exec() as AnyRecord | null;
-    const expectedVersion = Number(body.version ?? 0);
-    const currentVersion = Number(current?.version ?? 0);
+  const canManage =
+    administrator.mainAdminApproved ===
+      true &&
+    administrator.effectivePermissions
+      .internships === true &&
+    administrator.effectivePermissions
+      .manageInternshipTasks === true;
 
-    if (current && expectedVersion !== currentVersion) {
-      return failure(requestId, 409, "CONFIGURATION_CONFLICT", "Configuration changed in another session. Refresh before saving.");
+  const canManageConfiguration =
+    canManage &&
+    administrator.effectivePermissions
+      .settings === true;
+
+  const hasAvailableDomain =
+    effectiveDomains.some(
+      (domain) => domain.enabled,
+    );
+
+  const capabilities =
+    getCapabilities();
+
+  const configuration =
+    serializeMcqSettings(
+      mcqDefaults,
+    );
+
+  const plans =
+    getPlanCatalog();
+
+  const now =
+    new Date().toISOString();
+
+  return {
+    configKey: CONFIG_KEY,
+    schemaVersion: SCHEMA_VERSION,
+    configurationVersion:
+      record?.version ?? 1,
+    version:
+      record?.version ?? 1,
+    exists:
+      record !== null,
+    isPersisted:
+      record !== null,
+    isConfigured: true,
+    assessmentType: "mcq",
+    assessmentMode: "mcq",
+    assessmentFormat: "mcq",
+    format: "mcq",
+    supportedAssessmentTypes: [
+      "mcq",
+      "task",
+    ],
+    supportedTypes: [
+      "mcq",
+      "task",
+    ],
+    supportedFormats: [
+      "mcq",
+      "task",
+    ],
+    supportedCreationTypes: [
+      "mcq",
+    ],
+    supportsMCQ: true,
+    supportsMcq: true,
+    supportsMCQAssessments: true,
+    supportsMcqAssessments: true,
+    mcqSupported: true,
+    mcqEnabled:
+      mcqDefaults.enabled,
+    enabled:
+      mcqDefaults.enabled,
+    canCreateAssessment:
+      canManage &&
+      mcqDefaults.enabled &&
+      hasAvailableDomain,
+    canManageAssessments:
+      canManage,
+    canManageConfiguration,
+    questionCount:
+      configuration.questionCount,
+    optionsPerQuestion:
+      configuration.optionsPerQuestion,
+    durationMinutes:
+      configuration.durationMinutes,
+    durationSeconds:
+      configuration.durationSeconds,
+    timeLimitMinutes:
+      configuration.durationMinutes,
+    assessmentDay: "Saturday",
+    timezone:
+      WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
+    totalMarks:
+      configuration.totalMarks,
+    passingMarks:
+      configuration.passingMarks,
+    negativeMarking: false,
+    lateSubmissionAllowed: false,
+    lateSubmissionGraceMinutes: 0,
+    securityPolicy: {
+      ...WEEKLY_ASSESSMENT_SECURITY_POLICY,
+    },
+    ...WEEKLY_ASSESSMENT_SECURITY_POLICY,
+    maxAttempts: 1,
+    capabilities,
+    features: capabilities,
+    supportedFeatures:
+      capabilities,
+    configuration: {
+      ...configuration,
+      supportsMCQ: true,
+      supportsMcq: true,
+      mcqSupported: true,
+      capabilities,
+    },
+    assessmentPolicy: {
+      ...configuration,
+      supportsMCQ: true,
+      supportsMcq: true,
+      mcqSupported: true,
+      capabilities,
+    },
+    mcq: configuration,
+    mcqConfiguration:
+      configuration,
+    mcqDefaults:
+      configuration,
+    defaults:
+      configuration,
+    globalDefaults:
+      legacyDefaults,
+    legacyDefaults,
+    domainOverrides:
+      legacyOverrides
+        .filter(
+          (item) =>
+            activeKeys.has(
+              item.domainKey,
+            ),
+        )
+        .map((item) => ({
+          ...item,
+          updatedAt:
+            item.updatedAt.getTime() === 0
+              ? null
+              : isoDate(item.updatedAt),
+        })),
+    mcqDomainOverrides:
+      mcqOverrides
+        .filter(
+          (item) =>
+            activeKeys.has(
+              item.domainKey,
+            ),
+        )
+        .map((item) => ({
+          ...serializeMcqSettings(
+            item,
+          ),
+          domain: item.domain,
+          domainKey: item.domainKey,
+          updatedAt:
+            item.updatedAt.getTime() === 0
+              ? null
+              : isoDate(item.updatedAt),
+        })),
+    inactiveOverrideCount:
+      legacyOverrides.filter(
+        (item) =>
+          !activeKeys.has(
+            item.domainKey,
+          ),
+      ).length +
+      mcqOverrides.filter(
+        (item) =>
+          !activeKeys.has(
+            item.domainKey,
+          ),
+      ).length,
+    domains:
+      effectiveDomains,
+    activeDomains:
+      effectiveDomains,
+    availableDomains:
+      effectiveDomains.filter(
+        (domain) =>
+          domain.enabled,
+      ),
+    domainNames:
+      effectiveDomains.map(
+        (domain) => domain.name,
+      ),
+    totalDomains:
+      effectiveDomains.length,
+    enabledDomains:
+      effectiveDomains.filter(
+        (domain) =>
+          domain.enabled,
+      ).length,
+    plans,
+    internshipPlans:
+      plans,
+    planCodes: [
+      ...WEEKLY_ASSESSMENT_PLAN_CODES,
+    ],
+    eligiblePlanCodes: [
+      ...mcqDefaults.eligiblePlanCodes,
+    ],
+    limits: {
+      questionCount: 30,
+      optionsPerQuestion: 4,
+      durationMinutes: 15,
+      durationSeconds: 900,
+      maxAttempts: 1,
+      maximumWeekNumber: 26,
+      maxDomainOverrides:
+        MAX_DOMAIN_OVERRIDES,
+      maxTopics:
+        WEEKLY_ASSESSMENT_LIMITS.MAX_TOPICS,
+      maxQuestionLength:
+        WEEKLY_ASSESSMENT_LIMITS.MAX_QUESTION_LENGTH,
+      maxOptionLength:
+        WEEKLY_ASSESSMENT_LIMITS.MAX_OPTION_LENGTH,
+    },
+    permissions:
+      administrator.effectivePermissions,
+    viewer: {
+      id: administrator.id,
+      adminId:
+        administrator.adminId,
+      identifier:
+        administrator.identifier,
+      role:
+        administrator.adminRole,
+      mainAdminApproved:
+        administrator.mainAdminApproved,
+      permissions:
+        administrator.effectivePermissions,
+    },
+    enforcement: {
+      configurationPolicy: true,
+      creationPolicy:
+        "assessment-api",
+      attemptPolicy:
+        "student-assessment-api",
+      configurationOverridesEnforcementVerified:
+        false,
+      studentAttemptEnforcementVerified:
+        false,
+      fullscreenEnforcementVerified:
+        false,
+      automaticSubmissionVerified:
+        false,
+    },
+    updatedByAdminId:
+      record?.updatedByAdminId ??
+      "",
+    createdAt:
+      isoDate(record?.createdAt),
+    updatedAt:
+      isoDate(record?.updatedAt),
+    generatedAt: now,
+    serverTime: now,
+  };
+}
+
+function configurationResponse(
+  requestId: string,
+  message: string,
+  data: ReturnType<
+    typeof serializeConfiguration
+  >,
+): NextResponse {
+  return json(requestId, {
+    success: true,
+    message,
+    supportsMCQ: true,
+    supportsMcq: true,
+    mcqSupported: true,
+    mcqEnabled:
+      data.mcqEnabled,
+    capabilities:
+      data.capabilities,
+    features:
+      data.features,
+    configuration:
+      data.configuration,
+    data,
+    requestId,
+  });
+}
+
+export async function GET(
+  request: NextRequest,
+): Promise<NextResponse> {
+  const requestId =
+    randomUUID();
+
+  try {
+    const administrator =
+      await authenticate(
+        request,
+      );
+
+    const [
+      domains,
+      Configuration,
+    ] = await Promise.all([
+      getActiveDomains(),
+      getConfigurationModel(),
+    ]);
+
+    const record =
+      await Configuration.findOne({
+        configKey: CONFIG_KEY,
+      })
+        .maxTimeMS(
+          QUERY_TIMEOUT_MS,
+        )
+        .lean()
+        .exec();
+
+    const data =
+      serializeConfiguration(
+        record,
+        domains,
+        administrator,
+      );
+
+    return configurationResponse(
+      requestId,
+      "Weekly assessment configuration loaded successfully.",
+      data,
+    );
+  } catch (error) {
+    return handleError(
+      error,
+      requestId,
+    );
+  }
+}
+
+export async function PUT(
+  request: NextRequest,
+): Promise<NextResponse> {
+  const requestId =
+    randomUUID();
+
+  try {
+    assertSameOrigin(
+      request,
+    );
+
+    const administrator =
+      await authenticate(
+        request,
+        true,
+      );
+
+    const administratorId =
+      getAdminIdentifier(
+        administrator,
+      );
+
+    const body =
+      await readBody(request);
+
+    const expectedVersion =
+      integer(
+        body.version ??
+          body.configurationVersion,
+        0,
+        Number.MAX_SAFE_INTEGER - 1,
+        "Configuration version",
+      );
+
+    const [
+      domains,
+      Configuration,
+    ] = await Promise.all([
+      getActiveDomains(),
+      getConfigurationModel(),
+    ]);
+
+    const current =
+      await Configuration.findOne({
+        configKey: CONFIG_KEY,
+      })
+        .maxTimeMS(
+          QUERY_TIMEOUT_MS,
+        )
+        .lean()
+        .exec();
+
+    const currentVersion =
+      current?.version ?? 0;
+
+    if (
+      current &&
+      expectedVersion !==
+        currentVersion
+    ) {
+      throw new RouteError(
+        "Configuration changed in another session. Refresh before saving.",
+        409,
+        "CONFIGURATION_CONFLICT",
+      );
     }
+
+    if (
+      !current &&
+      expectedVersion !== 0 &&
+      expectedVersion !== 1
+    ) {
+      throw new RouteError(
+        "The initial configuration version is invalid.",
+        409,
+        "CONFIGURATION_CONFLICT",
+      );
+    }
+
+    const now = new Date();
+
+    const currentLegacyDefaults =
+      readStoredLegacySettings(
+        current?.globalDefaults,
+      );
+
+    const currentLegacyOverrides =
+      readStoredLegacyOverrides(
+        current?.domainOverrides,
+      );
+
+    const currentMcqDefaults =
+      readStoredMcqSettings(
+        current?.mcqDefaults,
+      );
+
+    const currentMcqOverrides =
+      readStoredMcqOverrides(
+        current?.mcqDomainOverrides,
+      );
+
+    const isMcqGlobalPayload =
+      isRecord(
+        body.globalDefaults,
+      ) &&
+      (
+        body.globalDefaults
+          .assessmentType === "mcq" ||
+        body.globalDefaults
+          .questionCount !== undefined ||
+        body.globalDefaults
+          .durationMinutes !== undefined
+      );
+
+    const legacyDefaultsPayload =
+      body.legacyDefaults ??
+      (
+        isMcqGlobalPayload
+          ? undefined
+          : body.globalDefaults
+      );
+
+    const mcqDefaultsPayload =
+      body.mcqDefaults ??
+      body.mcqConfiguration ??
+      body.mcq ??
+      (
+        isMcqGlobalPayload
+          ? body.globalDefaults
+          : undefined
+      );
+
+    const legacyOverridesPayload =
+      body.legacyDomainOverrides ??
+      (
+        isMcqGlobalPayload
+          ? undefined
+          : body.domainOverrides
+      );
+
+    const mcqOverridesPayload =
+      body.mcqDomainOverrides ??
+      (
+        isMcqGlobalPayload
+          ? body.domainOverrides
+          : undefined
+      );
+
+    if (
+      legacyDefaultsPayload === undefined &&
+      legacyOverridesPayload === undefined &&
+      mcqDefaultsPayload === undefined &&
+      mcqOverridesPayload === undefined
+    ) {
+      throw new RouteError(
+        "Provide at least one supported configuration section.",
+      );
+    }
+
+    validateSecurityPolicy(
+      body.securityPolicy,
+    );
+
+    const globalDefaults =
+      legacyDefaultsPayload === undefined
+        ? currentLegacyDefaults
+        : parseLegacySettings(
+            legacyDefaultsPayload,
+            currentLegacyDefaults,
+          );
+
+    const mcqDefaults =
+      mcqDefaultsPayload === undefined
+        ? currentMcqDefaults
+        : parseMcqSettings(
+            mcqDefaultsPayload,
+            currentMcqDefaults,
+          );
+
+    const domainOverrides =
+      legacyOverridesPayload === undefined
+        ? currentLegacyOverrides
+        : preserveInactiveOverrides(
+            currentLegacyOverrides,
+            parseLegacyOverrides(
+              legacyOverridesPayload,
+              domains,
+              globalDefaults,
+              now,
+            ),
+            domains,
+          );
+
+    const mcqDomainOverrides =
+      mcqOverridesPayload === undefined
+        ? currentMcqOverrides
+        : preserveInactiveOverrides(
+            currentMcqOverrides,
+            parseMcqOverrides(
+              mcqOverridesPayload,
+              domains,
+              mcqDefaults,
+              now,
+            ),
+            domains,
+          );
+
+    const nextVersion =
+      currentVersion + 1;
 
     const update = {
       globalDefaults,
       domainOverrides,
-      version: currentVersion + 1,
-      updatedByAdminId: auth.admin.id,
+      mcqDefaults,
+      mcqDomainOverrides,
+      schemaVersion:
+        SCHEMA_VERSION,
+      version:
+        nextVersion,
+      updatedByAdminId:
+        administratorId,
     };
 
-    const saved = await Configuration.findOneAndUpdate(
-      { configKey: "weekly-assessment-defaults", version: currentVersion },
-      { $set: update, $setOnInsert: { configKey: "weekly-assessment-defaults" } },
-      { new: true, upsert: !current, runValidators: true, setDefaultsOnInsert: true },
-    ).lean().exec() as AnyRecord | null;
+    const validationDocument =
+      new Configuration({
+        configKey: CONFIG_KEY,
+        ...update,
+      });
+
+    await validationDocument.validate();
+
+    let saved: ConfigurationRecord | null;
+
+    if (!current) {
+      const created =
+        await Configuration.create({
+          configKey: CONFIG_KEY,
+          ...update,
+        });
+
+      saved =
+        created.toObject();
+    } else {
+      saved =
+        await Configuration.findOneAndUpdate(
+          {
+            configKey:
+              CONFIG_KEY,
+            version:
+              currentVersion,
+          },
+          {
+            $set: update,
+          },
+          {
+            new: true,
+            upsert: false,
+            runValidators: true,
+            maxTimeMS:
+              QUERY_TIMEOUT_MS,
+          },
+        )
+          .lean()
+          .exec();
+    }
 
     if (!saved) {
-      return failure(requestId, 409, "CONFIGURATION_CONFLICT", "Configuration changed while saving. Refresh and try again.");
+      throw new RouteError(
+        "Configuration changed while saving. Refresh and try again.",
+        409,
+        "CONFIGURATION_CONFLICT",
+      );
     }
 
-    return json(requestId, {
-      success: true,
-      message: "Global defaults and domain overrides saved successfully.",
-      data: serializeConfiguration(saved, domains),
-    });
+    const data =
+      serializeConfiguration(
+        saved,
+        domains,
+        administrator,
+      );
+
+    return configurationResponse(
+      requestId,
+      "Weekly assessment configuration saved successfully.",
+      data,
+    );
   } catch (error) {
-    if (error instanceof RouteError) {
-      return failure(requestId, error.status, error.code, error.message);
-    }
-    if (isRecord(error) && error.code === 11000) {
-      return failure(requestId, 409, "CONFIGURATION_CONFLICT", "Configuration already exists. Refresh and try again.");
-    }
-    console.error("[WEEKLY_ASSESSMENT_CONFIG_PUT]", { requestId, error });
-    return failure(requestId, 500, "CONFIGURATION_SAVE_FAILED", "Unable to save configuration. Check the Student Operations database connection.");
+    return handleError(
+      error,
+      requestId,
+    );
   }
 }
 
-export async function OPTIONS(request: NextRequest): Promise<NextResponse> {
-  const requestId = requestIdFor(request);
-  return json(requestId, { success: true, methods: ["GET", "PUT", "OPTIONS"] });
+export async function PATCH(
+  request: NextRequest,
+): Promise<NextResponse> {
+  return PUT(request);
+}
+
+function methodNotAllowed(): NextResponse {
+  const requestId =
+    randomUUID();
+
+  const response =
+    failure(
+      requestId,
+      405,
+      "METHOD_NOT_ALLOWED",
+      "This endpoint supports GET, PUT and PATCH requests.",
+    );
+
+  response.headers.set(
+    "Allow",
+    "GET, PUT, PATCH, OPTIONS",
+  );
+
+  return response;
+}
+
+export async function POST(): Promise<NextResponse> {
+  return methodNotAllowed();
+}
+
+export async function DELETE(): Promise<NextResponse> {
+  return methodNotAllowed();
 }
 
 export async function HEAD(): Promise<NextResponse> {
-  return new NextResponse(null, {
-    status: 405,
-    headers: {
-      Allow: "GET, PUT, OPTIONS",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+  return secure(
+    new NextResponse(null, {
+      status: 405,
+      headers: {
+        Allow:
+          "GET, PUT, PATCH, OPTIONS",
+      },
+    }),
+    randomUUID(),
+  );
+}
+
+export async function OPTIONS(): Promise<NextResponse> {
+  return secure(
+    new NextResponse(null, {
+      status: 204,
+      headers: {
+        Allow:
+          "GET, PUT, PATCH, OPTIONS",
+      },
+    }),
+    randomUUID(),
+  );
 }

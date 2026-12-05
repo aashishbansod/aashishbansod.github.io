@@ -1,9 +1,10 @@
 import "server-only";
 
-import mongoose, { Types } from "mongoose";
+import { Types } from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import {
+  AUTH_COOKIE_NAME,
   STUDENT_AUTH_COOKIE_NAME,
   verifyAuthToken,
 } from "@/lib/auth";
@@ -12,6 +13,7 @@ import getAssessmentAttemptModel from "@/models/AssessmentAttempt";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 
 const MAX_BODY_BYTES = 4 * 1024;
 const MAX_COUNTER = 1000;
@@ -105,7 +107,12 @@ function sameOrigin(request: NextRequest): boolean {
     }
   }
 
-  return true;
+  return Boolean(origin || referer || request.headers.get("sec-fetch-site") === "same-origin");
+}
+
+function validAttemptId(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return /^[A-Za-z0-9_-]{16,100}$/.test(value) ? value : "";
 }
 
 async function authenticateStudent(
@@ -114,7 +121,7 @@ async function authenticateStudent(
   | { valid: true; studentId: Types.ObjectId }
   | { valid: false; response: NextResponse }
 > {
-  const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value;
+  const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value ?? request.cookies.get(AUTH_COOKIE_NAME)?.value;
 
   if (!token) {
     return {
@@ -129,7 +136,7 @@ async function authenticateStudent(
     !user ||
     user.role !== "student" ||
     user.sessionType !== "student" ||
-    !mongoose.isValidObjectId(user.id)
+    !/^[a-f0-9]{24}$/i.test(user.id)
   ) {
     return {
       valid: false,
@@ -140,7 +147,7 @@ async function authenticateStudent(
   await connectDB();
 
   const student = await StudentModel.findById(user.id)
-    .select("_id loginEnabled credentialsGenerated accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus")
+    .select("_id loginEnabled credentialsGenerated accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus emailVerified isActive")
     .lean()
     .exec() as unknown as AnyRecord | null;
 
@@ -156,11 +163,15 @@ async function authenticateStudent(
   const credentialsExpiresAt = safeDate(student.credentialsExpiresAt);
   const journeyExpiresAt = safeDate(student.journeyExpiresAt);
 
-  if (student.loginEnabled !== true) {
+  if (student.loginEnabled !== true || student.isActive === false) {
     return {
       valid: false,
       response: fail("Your student account is not enabled.", "STUDENT_LOGIN_DISABLED", 403),
     };
+  }
+
+  if (student.emailVerified !== true) {
+    return { valid: false, response: fail("Verify your email before accessing the assessment.", "EMAIL_NOT_VERIFIED", 403) };
   }
 
   if (student.credentialsGenerated !== true) {
@@ -187,14 +198,14 @@ async function authenticateStudent(
     };
   }
 
-  if (credentialsExpiresAt && credentialsExpiresAt <= now) {
+  if ((student.credentialsExpiresAt && !credentialsExpiresAt) || (credentialsExpiresAt && credentialsExpiresAt <= now)) {
     return {
       valid: false,
       response: fail("Your student credentials have expired.", "STUDENT_CREDENTIALS_EXPIRED", 403),
     };
   }
 
-  if (student.journeyExpired === true || (journeyExpiresAt && journeyExpiresAt <= now)) {
+  if (student.journeyExpired === true || (student.journeyExpiresAt && !journeyExpiresAt) || (journeyExpiresAt && journeyExpiresAt <= now)) {
     return {
       valid: false,
       response: fail("Your application journey has expired.", "STUDENT_JOURNEY_EXPIRED", 403),
@@ -208,7 +219,18 @@ async function authenticateStudent(
 }
 
 function serializeAttempt(attempt: AnyRecord): AnyRecord {
+  const now = new Date();
+  const deadline = safeDate(attempt.finalDeadline);
+  const remainingSeconds = deadline ? Math.max(0, Math.ceil((deadline.getTime() - now.getTime()) / 1000)) : 0;
+  const active = attempt.status === ACTIVE_STATUS && remainingSeconds > 0;
+  const finalized = attempt.status === "passed" || attempt.status === "failed";
   return {
+    serverTime: now.toISOString(),
+    remainingSeconds: active ? remainingSeconds : 0,
+    active,
+    expired: attempt.status === "expired" || (attempt.status === ACTIVE_STATUS && remainingSeconds === 0),
+    resultFinalized: finalized,
+    resultEndpoint: finalized ? `/api/assessment/result?attemptId=${encodeURIComponent(String(attempt.attemptId))}` : null,
     attemptId: cleanText(attempt.attemptId, 100),
     status: cleanText(attempt.status, 40),
     currentPhase: cleanText(attempt.currentPhase, 30),
@@ -247,13 +269,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const auth = await authenticateStudent(request);
     if (!auth.valid) return auth.response;
 
-    const attemptId = cleanText(request.nextUrl.searchParams.get("attemptId"), 100);
+    const attemptId = validAttemptId(request.nextUrl.searchParams.get("attemptId"));
 
     if (!attemptId) {
       return fail("A valid attemptId query parameter is required.", "ATTEMPT_ID_REQUIRED", 400);
     }
-
-    await connectDB();
 
     const attempt = await findStudentAttempt(attemptId, auth.studentId);
 
@@ -281,7 +301,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
 
     const contentType = request.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("application/json")) {
+    if (contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
       return fail("Content-Type must be application/json.", "UNSUPPORTED_CONTENT_TYPE", 415);
     }
 
@@ -295,14 +315,30 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return fail("Request body is too large.", "REQUEST_TOO_LARGE", 413);
     }
 
-    const rawBody = await request.text();
-    if (new TextEncoder().encode(rawBody).byteLength > MAX_BODY_BYTES) {
-      return fail("Request body is too large.", "REQUEST_TOO_LARGE", 413);
-    }
+    const auth = await authenticateStudent(request);
+    if (!auth.valid) return auth.response;
 
+    if (!request.body) return fail("A JSON body is required.", "INVALID_BODY", 400);
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return fail("Request body is too large.", "REQUEST_TOO_LARGE", 413);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
     let body: unknown;
     try {
-      body = JSON.parse(rawBody);
+      body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
     } catch {
       return fail("A valid JSON request body is required.", "INVALID_JSON", 400);
     }
@@ -316,8 +352,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return fail("The request contains unsupported fields.", "UNSUPPORTED_PAYLOAD", 400);
     }
 
-    const attemptId = cleanText(body.attemptId, 100);
-    const event = cleanText(body.event, 40).toLowerCase() as EventType;
+    const attemptId = validAttemptId(body.attemptId);
+    const event = (typeof body.event === "string" ? body.event : "") as EventType;
 
     if (!attemptId || attemptId.length < 16) {
       return fail("A valid attemptId is required.", "ATTEMPT_ID_REQUIRED", 400);
@@ -326,9 +362,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (!Object.prototype.hasOwnProperty.call(EVENT_FIELDS, event)) {
       return fail("Event must be tab-switch, fullscreen-exit, copy, paste or shortcut.", "INVALID_EVENT", 400);
     }
-
-    const auth = await authenticateStudent(request);
-    if (!auth.valid) return auth.response;
 
     const Attempt = await getAssessmentAttemptModel();
     const field = EVENT_FIELDS[event];
@@ -344,7 +377,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       },
       {
         $inc: { [field]: 1 },
-        $set: { lastActivityAt: now },
+        $max: { lastActivityAt: now },
       },
       {
         new: true,
@@ -390,4 +423,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     });
     return fail("Unable to record assessment activity. Please try again.", "ATTEMPT_ACTIVITY_FAILED", 500);
   }
+}
+
+export function PUT(): NextResponse {
+  return fail("Method not allowed.", "METHOD_NOT_ALLOWED", 405);
+}
+
+export const PATCH = PUT;
+export const DELETE = PUT;
+
+export function OPTIONS(): NextResponse {
+  return new NextResponse(null, { status: 204, headers: { Allow: "GET, POST, OPTIONS", "Cache-Control": "no-store" } });
 }

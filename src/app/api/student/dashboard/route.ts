@@ -3,8 +3,13 @@ import "server-only";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { isValidObjectId } from "mongoose";
+import { randomUUID } from "node:crypto";
 import connectDB from "@/lib/db";
 import StudentModel from "@/models/Student";
+import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/models/StudentOperations";
+import Payment, {
+  hasVerifiedPaymentEvidence,
+} from "@/models/Payment";
 import {
   STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
   verifyAccessToken,
@@ -13,326 +18,2429 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
+export const fetchCache = "force-no-store";
+
+type SafeRecord = Record<string, unknown>;
+
+type PlanCode =
+  | "ONE_MONTH"
+  | "THREE_MONTHS"
+  | "SIX_MONTHS";
+
+const DAY_MS = 86_400_000;
+
+const TIME_ZONE = "Asia/Kolkata";
+
+const PLAN_CONFIG = {
+  ONE_MONTH: {
+    code: "ONE_MONTH",
+    name: "1 Month",
+    durationDays: 30,
+    durationMonths: 1,
+    amount: 499,
+    amountInPaise: 49900,
+    currency: "INR",
+  },
+  THREE_MONTHS: {
+    code: "THREE_MONTHS",
+    name: "3 Months",
+    durationDays: 90,
+    durationMonths: 3,
+    amount: 999,
+    amountInPaise: 99900,
+    currency: "INR",
+  },
+  SIX_MONTHS: {
+    code: "SIX_MONTHS",
+    name: "6 Months",
+    durationDays: 180,
+    durationMonths: 6,
+    amount: 1699,
+    amountInPaise: 169900,
+    currency: "INR",
+  },
+} as const;
 
 const NO_STORE_HEADERS = {
-  "Cache-Control": "private, no-store, no-cache, max-age=0, must-revalidate",
+  "Cache-Control":
+    "private, no-store, no-cache, max-age=0, must-revalidate",
   Pragma: "no-cache",
+  Expires: "0",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "X-Frame-Options": "DENY",
-  Vary: "Cookie",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  Vary: "Cookie, Origin, Sec-Fetch-Site",
 };
 
-type RouteFailure = {
-  status: number;
-  code: string;
-  message: string;
-};
+const STUDENT_PROJECTION = [
+  "_id",
+  "studentId",
+  "applicationId",
+  "dashboardStudentId",
+  "internId",
+  "permanentInternId",
+  "fullName",
+  "email",
+  "phone",
+  "profileImage",
+  "collegeName",
+  "university",
+  "course",
+  "branchStream",
+  "year",
+  "semester",
+  "applicationStatus",
+  "adminApprovalStatus",
+  "assessmentStatus",
+  "resultStatus",
+  "paymentStatus",
+  "paymentAmount",
+  "paymentCurrency",
+  "paymentVerifiedAt",
+  "paymentVerificationSource",
+  "paymentReconciliationRequired",
+  "paymentRefundAmount",
+  "totalRefundedAmount",
+  "razorpayOrderId",
+  "razorpayPaymentId",
+  "paymentId",
+  "studentOpsApprovalStatus",
+  "studentOpsStatus",
+  "studentOpsApprovedAt",
+  "dashboardStatus",
+  "dashboardLoginEnabled",
+  "dashboardCredentialsGenerated",
+  "dashboardCredentialsExpiresAt",
+  "dashboardMustChangePassword",
+  "dashboardAccountLocked",
+  "dashboardLockedUntil",
+  "dashboardDeactivatedAt",
+  "dashboardLastLoginAt",
+  "dashboardActivatedAt",
+  "internshipTrack",
+  "selectedInternshipDomain",
+  "internshipDomain",
+  "internshipPlan",
+  "internshipPlanCode",
+  "internshipDurationDays",
+  "internshipDurationMonths",
+  "internshipStartedAt",
+  "internshipEndsAt",
+  "internshipCompletedAt",
+  "internshipStatus",
+  "taskCompletionPercentage",
+  "learningProgressPercentage",
+  "projectCompletionPercentage",
+  "overallProgressPercentage",
+  "completedLearningDays",
+  "currentLearningDay",
+  "totalTasksAssigned",
+  "totalTasksSubmitted",
+  "totalTasksApproved",
+  "attendancePercentage",
+  "attendancePresentDays",
+  "attendanceAbsentDays",
+  "attendanceTotalDays",
+  "attendanceDaysPresent",
+  "attendanceDaysAbsent",
+  "lastAttendanceAt",
+  "lastAttendanceMarkedAt",
+  "lastAttendanceDate",
+  "todayAttendanceStatus",
+  "totalCodingProblemsAssigned",
+  "totalCodingProblemsApproved",
+  "totalRequiredWeeklyAssessments",
+  "totalPassedWeeklyAssessments",
+  "weeklyAssessmentStatus",
+  "projectStatus",
+  "certificateStatus",
+  "certificateId",
+  "certificateGeneratedAt",
+  "dashboardCertificateUnlocked",
+  "learningStatus",
+  "permissions",
+  "capabilities",
+  "todayTasks",
+  "isActive",
+  "loginEnabled",
+  "sessionVersion",
+  "dashboardSessionVersion",
+  "tokenVersion",
+  "passwordChangedAt",
+  "updatedAt",
+].join(" ");
 
-function json(
-  body: Record<string, unknown>,
-  status = 200,
-): NextResponse {
-  return NextResponse.json(body, {
-    status,
-    headers: NO_STORE_HEADERS,
-  });
+class DashboardError extends Error {
+  readonly status: number;
+
+  readonly code: string;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+  ) {
+    super(message);
+
+    this.name = "DashboardError";
+    this.status = status;
+    this.code = code;
+  }
 }
 
-function fail(status: number, code: string, message: string): RouteFailure {
-  return { status, code, message };
+function asRecord(value: unknown): SafeRecord {
+  return value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+    ? (value as SafeRecord)
+    : {};
 }
 
-function dateValue(value: unknown): Date | null {
-  if (value instanceof Date && Number.isFinite(value.getTime())) return value;
-  if (typeof value !== "string" && typeof value !== "number") return null;
+function safeString(
+  value: unknown,
+  max = 250,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+
+  return value
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, max);
+}
+
+function firstString(
+  ...values: unknown[]
+): string {
+  for (const value of values) {
+    const result = safeString(value);
+
+    if (result) {
+      return result;
+    }
+  }
+
+  return "";
+}
+
+function statusValue(value: unknown): string {
+  return safeString(value, 60)
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
+}
+
+function numberValue(
+  value: unknown,
+): number | null {
+  if (
+    typeof value !== "number" &&
+    typeof value !== "string"
+  ) {
+    return null;
+  }
+
+  if (
+    typeof value === "string" &&
+    value.trim() === ""
+  ) {
+    return null;
+  }
+
+  const result = Number(value);
+
+  return Number.isFinite(result) &&
+    result >= 0
+    ? result
+    : null;
+}
+
+function integerValue(
+  value: unknown,
+): number | null {
+  const result = numberValue(value);
+
+  return result !== null &&
+    Number.isSafeInteger(result)
+    ? result
+    : null;
+}
+
+function percentage(
+  value: unknown,
+): number | null {
+  const result = numberValue(value);
+
+  return result !== null &&
+    result <= 100
+    ? result
+    : null;
+}
+
+function dateValue(
+  value: unknown,
+): Date | null {
+  if (
+    value instanceof Date &&
+    Number.isFinite(value.getTime())
+  ) {
+    return value;
+  }
+
+  if (
+    typeof value !== "string" &&
+    typeof value !== "number"
+  ) {
+    return null;
+  }
+
+  if (value === "") {
+    return null;
+  }
+
   const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date : null;
+
+  return Number.isFinite(date.getTime())
+    ? date
+    : null;
 }
 
 function iso(value: unknown): string | null {
   return dateValue(value)?.toISOString() ?? null;
 }
 
-function safeString(value: unknown, max = 200): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, max);
+function timestamp(
+  value: unknown,
+): number | null {
+  return dateValue(value)?.getTime() ?? null;
 }
 
-function safeNumber(value: unknown, fallback = 0): number {
-  const number = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(number) ? number : fallback;
+function istDate(date: Date): string {
+  const parts = new Intl.DateTimeFormat(
+    "en-GB",
+    {
+      timeZone: TIME_ZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    },
+  ).formatToParts(date);
+
+  const year = parts.find(
+    (part) => part.type === "year",
+  )?.value;
+
+  const month = parts.find(
+    (part) => part.type === "month",
+  )?.value;
+
+  const day = parts.find(
+    (part) => part.type === "day",
+  )?.value;
+
+  return `${year}-${month}-${day}`;
 }
 
-function percentage(value: unknown): number {
-  return Math.min(100, Math.max(0, safeNumber(value)));
+function istDayStart(date: Date): Date {
+  return new Date(
+    `${istDate(date)}T00:00:00+05:30`,
+  );
 }
 
-function buildProfile(student: Record<string, unknown>, now: Date) {
-  const internshipStart = dateValue(student.internshipStartedAt);
-  const internshipEnd = dateValue(student.internshipEndsAt);
-  const credentialEnd = dateValue(student.dashboardCredentialsExpiresAt);
-  const effectiveEnd =
-    internshipEnd && credentialEnd
-      ? new Date(Math.min(internshipEnd.getTime(), credentialEnd.getTime()))
-      : internshipEnd ?? credentialEnd;
-  const remainingMs = effectiveEnd
-    ? Math.max(0, effectiveEnd.getTime() - now.getTime())
-    : null;
-  const durationDays = Math.max(0, Math.floor(safeNumber(student.internshipDurationDays)));
-  const totalDays = internshipStart && effectiveEnd
-    ? Math.max(1, Math.ceil((effectiveEnd.getTime() - internshipStart.getTime()) / 86400000))
-    : durationDays;
+function nextSaturday(now: Date) {
+  const today = istDayStart(now);
 
-  const taskProgress = percentage(student.taskCompletionPercentage);
-  const learningProgress = percentage(student.learningProgressPercentage);
-  const projectProgress = percentage(student.projectCompletionPercentage);
-  const overallProgress = percentage(
-    safeNumber(student.overallProgressPercentage,
-      Math.round((taskProgress + learningProgress + projectProgress) / 3)),
+  const weekday = new Date(
+    today.getTime() + 330 * 60_000,
+  ).getUTCDay();
+
+  const daysUntilSaturday =
+    (6 - weekday + 7) % 7;
+
+  const saturday = new Date(
+    today.getTime() +
+      daysUntilSaturday * DAY_MS,
   );
 
   return {
-    id: safeString(String(student._id ?? ""), 64),
-    studentId: safeString(student.studentId, 60),
-    dashboardStudentId: safeString(student.dashboardStudentId, 60),
-    fullName: safeString(student.fullName, 120),
-    email: safeString(student.email, 254).toLowerCase(),
-    phone: safeString(student.phone, 20),
-    profileImage: safeString(student.profileImage, 2048),
-    education: {
-      collegeName: safeString(student.collegeName, 180),
-      university: safeString(student.university, 180),
-      course: safeString(student.course, 160),
-      branchStream: safeString(student.branchStream, 160),
-      year: safeString(student.year, 40),
-      semester: safeString(student.semester, 40),
-    },
-    internship: {
-      track: safeString(student.internshipTrack, 160),
-      plan: safeString(student.internshipPlan, 60),
-      durationDays,
-      startedAt: iso(internshipStart),
-      endsAt: iso(internshipEnd),
-      status: safeString(student.internshipStatus, 40),
-      daysRemaining: remainingMs === null ? null : Math.ceil(remainingMs / 86400000),
-      totalDays,
-    },
-    workflow: {
-      applicationStatus: safeString(student.applicationStatus, 40),
-      assessmentStatus: safeString(student.assessmentStatus, 40),
-      resultStatus: safeString(student.resultStatus, 40),
-      paymentStatus: safeString(student.paymentStatus, 40),
-      studentOpsApprovalStatus: safeString(student.studentOpsApprovalStatus, 40),
-      studentOpsStatus: safeString(student.studentOpsStatus, 40),
-      dashboardStatus: safeString(student.dashboardStatus, 40),
-      mustChangePassword: student.dashboardMustChangePassword === true,
-    },
-    progress: {
-      overall: overallProgress,
-      tasks: taskProgress,
-      learning: learningProgress,
-      projects: projectProgress,
-      completedLearningDays: Math.max(0, safeNumber(student.completedLearningDays)),
-      currentLearningDay: Math.max(0, safeNumber(student.currentLearningDay)),
-      totalLearningDays: durationDays,
-    },
-    attendance: {
-      percentage: percentage(student.attendancePercentage),
-      presentDays: Math.max(0, safeNumber(student.attendancePresentDays)),
-      absentDays: Math.max(0, safeNumber(student.attendanceAbsentDays)),
-      totalDays: Math.max(0, safeNumber(student.attendanceTotalDays)),
-      lastMarkedAt: iso(student.lastAttendanceAt),
-    },
-    certificate: {
-      status: safeString(student.certificateStatus, 40) || "not-eligible",
-      certificateId: safeString(student.certificateId, 100),
-      generatedAt: iso(student.certificateGeneratedAt),
-    },
-    account: {
-      lastLoginAt: iso(student.dashboardLastLoginAt),
-      credentialsExpiresAt: iso(credentialEnd),
-      internshipEndsAt: iso(internshipEnd),
-    },
+    date: istDate(saturday),
+    startsAt: saturday.toISOString(),
+    endsAt: new Date(
+      saturday.getTime() + DAY_MS,
+    ).toISOString(),
+    isSaturday: weekday === 6,
+    daysRemaining: daysUntilSaturday,
+    timeZone: TIME_ZONE,
   };
 }
 
-async function authenticateDashboardStudent():
-  Promise<{ student: Record<string, unknown> } | { failure: RouteFailure }> {
+function normalizePlanCode(
+  value: unknown,
+): PlanCode | null {
+  const normalized = safeString(value)
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+
+  const aliases: Record<string, PlanCode> = {
+    ONE_MONTH: "ONE_MONTH",
+    "1_MONTH": "ONE_MONTH",
+    "1_MONTHS": "ONE_MONTH",
+    "30_DAYS": "ONE_MONTH",
+    THREE_MONTHS: "THREE_MONTHS",
+    THREE_MONTH: "THREE_MONTHS",
+    "3_MONTH": "THREE_MONTHS",
+    "3_MONTHS": "THREE_MONTHS",
+    "90_DAYS": "THREE_MONTHS",
+    SIX_MONTHS: "SIX_MONTHS",
+    SIX_MONTH: "SIX_MONTHS",
+    "6_MONTH": "SIX_MONTHS",
+    "6_MONTHS": "SIX_MONTHS",
+    "180_DAYS": "SIX_MONTHS",
+  };
+
+  return Object.prototype.hasOwnProperty.call(
+    aliases,
+    normalized,
+  )
+    ? aliases[normalized]
+    : null;
+}
+
+function resolvePlan(student: SafeRecord) {
+  const explicitCode = safeString(
+    student.internshipPlanCode,
+  );
+
+  const primary = normalizePlanCode(
+    explicitCode,
+  );
+
+  const legacy = normalizePlanCode(
+    student.internshipPlan,
+  );
+
+  if (
+    explicitCode &&
+    primary === null
+  ) {
+    throw new DashboardError(
+      409,
+      "INVALID_PLAN_CODE",
+      "Your internship plan requires verification.",
+    );
+  }
+
+  if (
+    primary &&
+    legacy &&
+    primary !== legacy
+  ) {
+    throw new DashboardError(
+      409,
+      "PLAN_CONFIGURATION_CONFLICT",
+      "Your internship plan configuration is inconsistent.",
+    );
+  }
+
+  const code = primary ?? legacy;
+
+  if (!code) {
+    throw new DashboardError(
+      409,
+      "PLAN_NOT_CONFIGURED",
+      "Your internship plan is not configured.",
+    );
+  }
+
+  const plan = PLAN_CONFIG[code];
+
+  if (
+    integerValue(
+      student.internshipDurationDays,
+    ) !== plan.durationDays
+  ) {
+    throw new DashboardError(
+      409,
+      "PLAN_DURATION_MISMATCH",
+      "Your internship duration requires verification.",
+    );
+  }
+
+  const months = integerValue(
+    student.internshipDurationMonths,
+  );
+
+  if (
+    months !== null &&
+    months !== plan.durationMonths
+  ) {
+    throw new DashboardError(
+      409,
+      "PLAN_MONTHS_MISMATCH",
+      "Your internship plan requires verification.",
+    );
+  }
+
+  return plan;
+}
+
+function json(
+  body: SafeRecord,
+  status = 200,
+  requestId: string = randomUUID(),
+  extraHeaders: Record<string, string> = {},
+): NextResponse {
+  return NextResponse.json(
+    {
+      ...body,
+      requestId,
+    },
+    {
+      status,
+      headers: {
+        ...NO_STORE_HEADERS,
+        "X-Request-Id": requestId,
+        ...extraHeaders,
+      },
+    },
+  );
+}
+
+function errorResponse(
+  error: unknown,
+  requestId: string,
+): NextResponse {
+  if (error instanceof DashboardError) {
+    return json(
+      {
+        success: false,
+        code: error.code,
+        message: error.message,
+        requiresLogin: error.status === 401,
+        retryable: error.status >= 500,
+      },
+      error.status,
+      requestId,
+      error.status >= 500
+        ? {
+            "Retry-After": "5",
+          }
+        : {},
+    );
+  }
+
+  const source = asRecord(error);
+
+  console.error("[Student Dashboard]", {
+    requestId,
+    name:
+      error instanceof Error
+        ? error.name
+        : "UnknownError",
+    code:
+      typeof source.code === "string" ||
+      typeof source.code === "number"
+        ? String(source.code)
+        : undefined,
+  });
+
+  return json(
+    {
+      success: false,
+      code: "DASHBOARD_SERVICE_UNAVAILABLE",
+      message:
+        "Your internship workspace is temporarily unavailable. Please try again.",
+      retryable: true,
+    },
+    503,
+    requestId,
+    {
+      "Retry-After": "5",
+    },
+  );
+}
+
+function assertOrigin(
+  request: Request,
+  mutation = false,
+): void {
+  const fetchSite = request.headers.get(
+    "sec-fetch-site",
+  );
+
+  if (
+    fetchSite === "cross-site" ||
+    fetchSite === "same-site"
+  ) {
+    throw new DashboardError(
+      403,
+      "INVALID_REQUEST_ORIGIN",
+      "Request origin could not be verified.",
+    );
+  }
+
+  const origin = request.headers.get(
+    "origin",
+  );
+
+  if (!origin) {
+    if (mutation) {
+      throw new DashboardError(
+        403,
+        "REQUEST_ORIGIN_REQUIRED",
+        "A verified request origin is required.",
+      );
+    }
+
+    return;
+  }
+
+  const allowed = new Set<string>();
+
+  for (const value of [
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+  ]) {
+    if (!value) {
+      continue;
+    }
+
+    try {
+      const url = new URL(value);
+
+      if (
+        url.protocol === "https:" ||
+        (
+          process.env.NODE_ENV !== "production" &&
+          url.protocol === "http:" &&
+          ["localhost", "127.0.0.1"].includes(
+            url.hostname,
+          )
+        )
+      ) {
+        allowed.add(url.origin);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (
+    process.env.NODE_ENV !== "production"
+  ) {
+    const url = new URL(request.url);
+
+    if (
+      ["localhost", "127.0.0.1"].includes(
+        url.hostname,
+      )
+    ) {
+      allowed.add(url.origin);
+    }
+  }
+
+  if (!allowed.has(origin)) {
+    throw new DashboardError(
+      403,
+      "INVALID_REQUEST_ORIGIN",
+      "Request origin could not be verified.",
+    );
+  }
+}
+
+async function authenticateDashboardStudent() {
   const cookieStore = await cookies();
-  const token = cookieStore.get(STUDENT_DASHBOARD_AUTH_COOKIE_NAME)?.value;
+
+  const token = cookieStore.get(
+    STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
+  )?.value;
 
   if (!token) {
-    return {
-      failure: fail(401, "DASHBOARD_AUTH_REQUIRED", "Please sign in to your student dashboard."),
-    };
+    throw new DashboardError(
+      401,
+      "DASHBOARD_AUTH_REQUIRED",
+      "Please sign in to your student dashboard.",
+    );
   }
 
-  const payload = verifyAccessToken(token);
+  let payload: ReturnType<
+    typeof verifyAccessToken
+  >;
 
-  if (!payload || !isStudentDashboardSession({
-    id: payload.sub,
-    identifier: payload.identifier,
-    role: payload.role,
-    adminRole: payload.adminRole,
-    sessionType: payload.sessionType,
-    sessionId: payload.jti,
-  })) {
-    return {
-      failure: fail(401, "INVALID_DASHBOARD_SESSION", "Your dashboard session is invalid or expired."),
-    };
+  try {
+    payload = verifyAccessToken(token);
+  } catch {
+    throw new DashboardError(
+      401,
+      "INVALID_DASHBOARD_SESSION",
+      "Your dashboard session is invalid or expired.",
+    );
   }
 
-  if (!isValidObjectId(payload.sub)) {
-    return {
-      failure: fail(401, "INVALID_DASHBOARD_IDENTITY", "Your dashboard session is invalid."),
-    };
+  if (
+    !payload ||
+    !isStudentDashboardSession({
+      id: payload.sub,
+      identifier: payload.identifier,
+      role: payload.role,
+      adminRole: payload.adminRole,
+      sessionType: payload.sessionType,
+      sessionId: payload.jti,
+    })
+  ) {
+    throw new DashboardError(
+      401,
+      "INVALID_DASHBOARD_SESSION",
+      "Your dashboard session is invalid or expired.",
+    );
+  }
+
+  if (
+    !payload.sub ||
+    !isValidObjectId(payload.sub)
+  ) {
+    throw new DashboardError(
+      401,
+      "INVALID_DASHBOARD_IDENTITY",
+      "Your dashboard identity is invalid.",
+    );
   }
 
   await connectDB();
 
-  const student = await StudentModel.findById(payload.sub)
-    .select([
-      "_id studentId dashboardStudentId fullName email phone profileImage",
-      "collegeName university course branchStream year semester",
-      "applicationStatus assessmentStatus resultStatus paymentStatus",
-      "studentOpsApprovalStatus studentOpsStatus",
-      "dashboardStatus dashboardLoginEnabled dashboardCredentialsGenerated",
-      "dashboardCredentialsExpiresAt dashboardMustChangePassword",
-      "dashboardAccountLocked dashboardLockedUntil dashboardDeactivatedAt",
-      "dashboardLastLoginAt dashboardDeactivationReason",
-      "internshipTrack internshipPlan internshipDurationDays",
-      "internshipStartedAt internshipEndsAt internshipStatus",
-      "taskCompletionPercentage learningProgressPercentage",
-      "projectCompletionPercentage overallProgressPercentage",
-      "completedLearningDays currentLearningDay",
-      "attendancePercentage attendancePresentDays attendanceAbsentDays",
-      "attendanceTotalDays lastAttendanceAt",
-      "certificateStatus certificateId certificateGeneratedAt",
-      "isActive",
-    ].join(" "))
+  const student = await StudentModel.findById(
+    payload.sub,
+  )
+    .select(STUDENT_PROJECTION)
     .lean()
-    .exec() as Record<string, unknown> | null;
+    .maxTimeMS(8000)
+    .exec();
 
   if (!student) {
-    return {
-      failure: fail(401, "STUDENT_ACCOUNT_NOT_FOUND", "Student account was not found."),
-    };
+    throw new DashboardError(
+      401,
+      "STUDENT_ACCOUNT_NOT_FOUND",
+      "Your student account was not found.",
+    );
   }
 
-  const now = new Date();
-  const credentialExpiry = dateValue(student.dashboardCredentialsExpiresAt);
-  const internshipExpiry = dateValue(student.internshipEndsAt);
-  const lockedUntil = dateValue(student.dashboardLockedUntil);
+  const record = asRecord(student);
 
-  if (student.isActive === false) {
-    return {
-      failure: fail(403, "STUDENT_ACCOUNT_DISABLED", "Your student account is inactive."),
-    };
+  const claims = asRecord(payload);
+
+  const now = Date.now();
+
+  if (
+    String(record._id ?? "") !== payload.sub
+  ) {
+    throw new DashboardError(
+      403,
+      "STUDENT_IDENTITY_MISMATCH",
+      "Your student identity could not be verified.",
+    );
   }
 
-  if (student.dashboardLoginEnabled !== true ||
-      student.dashboardCredentialsGenerated !== true ||
-      student.studentOpsApprovalStatus !== "approved" ||
-      !["active", "completed"].includes(String(student.dashboardStatus)) ||
-      !["active", "completed"].includes(String(student.studentOpsStatus))) {
-    return {
-      failure: fail(403, "DASHBOARD_NOT_ACTIVE", "Your student dashboard is not active. Please contact Student Operations."),
-    };
+  if (
+    record.isActive === false ||
+    record.loginEnabled === false
+  ) {
+    throw new DashboardError(
+      403,
+      "STUDENT_ACCOUNT_DISABLED",
+      "Your student account is inactive.",
+    );
   }
 
-  if (student.dashboardDeactivatedAt) {
-    return {
-      failure: fail(403, "DASHBOARD_DEACTIVATED", "Your student dashboard has been deactivated."),
-    };
+  for (const field of [
+    "tokenVersion",
+  ]) {
+    const stored = integerValue(
+      record[field],
+    );
+
+    const provided = integerValue(
+      claims[field],
+    );
+
+    if (
+      stored !== null &&
+      (
+        (
+          provided !== null &&
+          provided !== stored
+        ) ||
+        (
+          stored > 0 &&
+          provided === null
+        )
+      )
+    ) {
+      throw new DashboardError(
+        401,
+        "DASHBOARD_SESSION_REVOKED",
+        "Please sign in again to renew your session.",
+      );
+    }
   }
 
-  if (student.dashboardAccountLocked === true &&
-      (!lockedUntil || lockedUntil.getTime() > now.getTime())) {
-    return {
-      failure: fail(423, "DASHBOARD_ACCOUNT_LOCKED", "Your dashboard account is temporarily locked."),
-    };
+  const issuedAt = integerValue(
+    claims.iat,
+  );
+
+  const expiresAt = integerValue(
+    claims.exp,
+  );
+
+  if (
+    issuedAt === null ||
+    expiresAt === null ||
+    issuedAt * 1000 > now + 30_000 ||
+    expiresAt * 1000 <= now
+  ) {
+    throw new DashboardError(
+      401,
+      "DASHBOARD_SESSION_EXPIRED",
+      "Your dashboard session has expired.",
+    );
   }
 
-  if ((credentialExpiry && credentialExpiry.getTime() <= now.getTime()) ||
-      (internshipExpiry && internshipExpiry.getTime() <= now.getTime())) {
-    return {
-      failure: fail(403, "INTERNSHIP_EXPIRED", "Your internship access period has ended."),
-    };
+  const passwordChangedAt = timestamp(
+    record.passwordChangedAt,
+  );
+
+  if (
+    passwordChangedAt !== null &&
+    issuedAt * 1000 + 999 <
+      passwordChangedAt
+  ) {
+    throw new DashboardError(
+      401,
+      "DASHBOARD_SESSION_REVOKED",
+      "Please sign in again after your password change.",
+    );
   }
 
-  if (!credentialExpiry || !internshipExpiry) {
-    return {
-      failure: fail(403, "DASHBOARD_EXPIRY_NOT_CONFIGURED", "Dashboard access expiry is not configured. Please contact Student Operations."),
-    };
+  const lockedUntil = timestamp(
+    record.dashboardLockedUntil,
+  );
+
+  if (
+    record.dashboardAccountLocked === true &&
+    (
+      lockedUntil === null ||
+      lockedUntil > now
+    )
+  ) {
+    throw new DashboardError(
+      423,
+      "DASHBOARD_ACCOUNT_LOCKED",
+      "Your dashboard account is temporarily locked.",
+    );
   }
 
-  if (student.applicationStatus !== "approved") {
-    return {
-      failure: fail(403, "APPLICATION_NOT_APPROVED", "Your application is not approved."),
-    };
+  if (
+    record.dashboardDeactivatedAt
+  ) {
+    throw new DashboardError(
+      403,
+      "DASHBOARD_DEACTIVATED",
+      "Your internship workspace has been deactivated.",
+    );
   }
 
-  if (!["passed", "evaluated"].includes(String(student.assessmentStatus)) ||
-      student.resultStatus !== "passed") {
-    return {
-      failure: fail(403, "ASSESSMENT_NOT_PASSED", "You must pass the required assessment before accessing the internship dashboard."),
-    };
+  if (
+    record.dashboardLoginEnabled !== true ||
+    record.dashboardCredentialsGenerated !== true
+  ) {
+    throw new DashboardError(
+      403,
+      "DASHBOARD_NOT_ACTIVATED",
+      "Your internship workspace is not activated.",
+    );
   }
 
-  if (!["approved", "active", "completed"].includes(String(student.internshipStatus))) {
-    return {
-      failure: fail(403, "INTERNSHIP_NOT_APPROVED", "Your internship has not been approved for dashboard access."),
-    };
-  }
+  if (
+    record.dashboardMustChangePassword === true
+  ) {
+    const credentialExpiry = timestamp(
+      record.dashboardCredentialsExpiresAt,
+    );
 
-  if (student.paymentStatus !== "paid") {
-    return {
-      failure: fail(403, "PAYMENT_NOT_VERIFIED", "Internship payment has not been verified."),
-    };
-  }
-
-  return { student };
-}
-
-export async function GET() {
-  try {
-    const auth = await authenticateDashboardStudent();
-
-    if ("failure" in auth) {
-      return json({
-        success: false,
-        message: auth.failure.message,
-        code: auth.failure.code,
-      }, auth.failure.status);
+    if (
+      credentialExpiry === null ||
+      credentialExpiry <= now
+    ) {
+      throw new DashboardError(
+        403,
+        "INITIAL_CREDENTIALS_EXPIRED",
+        "Your initial credentials have expired. Contact Student Operations.",
+      );
     }
 
-    const now = new Date();
-    const profile = buildProfile(auth.student, now);
+    throw new DashboardError(
+      403,
+      "PASSWORD_CHANGE_REQUIRED",
+      "Change your initial password before accessing training.",
+    );
+  }
 
+  const model = await getStudentOperationsModel();
+  const operationsRecords = await model.find({ mainStudentId: payload.sub })
+    .limit(2).maxTimeMS(8000).lean().exec();
+  const operations = operationsRecords[0];
+  const version = integerValue(claims.sessionVersion);
+
+  if (
+    operationsRecords.length !== 1 ||
+    !operations ||
+    version === null ||
+    !isStudentOperationsSessionValid(operations, version, new Date(issuedAt * 1000), new Date()) ||
+    operations.dashboardMustChangePassword !== false ||
+    timestamp(operations.dashboardPasswordChangedAt) === null ||
+    (timestamp(operations.dashboardPasswordChangedAt) ?? Infinity) > issuedAt * 1000 + 999 ||
+    !safeString(record.dashboardStudentId) ||
+    operations.dashboardStudentId !== record.dashboardStudentId ||
+    safeString(operations.email, 254).toLowerCase() !== safeString(record.email, 254).toLowerCase() ||
+    operations.internshipPlanCode !== resolvePlan(record).code ||
+    operations.razorpayOrderId !== record.razorpayOrderId ||
+    operations.razorpayPaymentId !== record.razorpayPaymentId ||
+    timestamp(operations.internshipStartedAt) !== timestamp(record.internshipStartedAt) ||
+    timestamp(operations.internshipEndsAt) !== timestamp(record.internshipEndsAt) ||
+    safeString(operations.internshipTrack).toLowerCase() !== firstString(record.selectedInternshipDomain, record.internshipDomain, record.internshipTrack).toLowerCase() ||
+    (record.dashboardSessionVersion !== undefined && record.dashboardSessionVersion !== version)
+  ) {
+    throw new DashboardError(403, "OPERATIONS_AUTHORIZATION_REQUIRED", "Your internship authorization requires verification.");
+  }
+
+  const source = asRecord(operations);
+  for (const field of [
+    "attendanceDaysPresent", "attendanceDaysAbsent", "attendancePercentage",
+    "lastAttendanceAt", "lastAttendanceDate", "attendanceLoginDates",
+    "learningStatus", "learningProgressPercentage", "taskCompletionPercentage",
+    "currentLearningDay", "completedLearningDays", "totalTasksAssigned",
+    "totalTasksSubmitted", "totalTasksApproved", "weeklyAssessmentStatus",
+    "projectStatus", "certificateStatus", "certificateId", "certificateGeneratedAt"
+  ]) {
+    record[field] = source[field];
+  }
+
+  return {
+    student: record,
+    userId: payload.sub,
+    sessionExpiresAt: new Date(
+      expiresAt * 1000,
+    ).toISOString(),
+  };
+}
+
+async function verifyPaymentLedger(
+  student: SafeRecord,
+  plan: ReturnType<typeof resolvePlan>,
+) {
+  const orderId = safeString(
+    student.razorpayOrderId,
+  );
+
+  const paymentId = firstString(
+    student.razorpayPaymentId,
+    student.paymentId,
+  );
+
+  const email = safeString(
+    student.email,
+    254,
+  ).toLowerCase();
+
+  const studentId = safeString(
+    student.studentId,
+  );
+
+  const applicationId = safeString(
+    student.applicationId,
+  );
+
+  if (
+    !orderId ||
+    !paymentId ||
+    !email
+  ) {
+    throw new DashboardError(
+      403,
+      "PAYMENT_EVIDENCE_REQUIRED",
+      "Your enrollment verification is incomplete.",
+    );
+  }
+
+  const records = await Payment.find({
+    orderId,
+    paymentId,
+  })
+    .limit(2)
+    .maxTimeMS(8000)
+    .exec();
+
+  if (records.length !== 1) {
+    throw new DashboardError(
+      403,
+      "PAYMENT_RECONCILIATION_REQUIRED",
+      "Your enrollment requires verification by Student Operations.",
+    );
+  }
+
+  const payment = records[0];
+
+  const record = asRecord(
+    payment.toObject(),
+  );
+
+  const owner = String(
+    record.studentId ?? "",
+  );
+
+  const ownerMatches =
+    owner === String(student._id ?? "") ||
+    (
+      studentId !== "" &&
+      owner === studentId
+    );
+
+  const applicationMatches =
+    !safeString(record.applicationId) ||
+    (
+      applicationId !== "" &&
+      safeString(record.applicationId) ===
+        applicationId
+    );
+
+  const emailMatches =
+    safeString(record.email, 254)
+      .toLowerCase() === email;
+
+  const planMatches =
+    normalizePlanCode(record.planCode) ===
+      plan.code &&
+    integerValue(record.planDurationDays) ===
+      plan.durationDays &&
+    numberValue(record.amount) ===
+      plan.amount &&
+    safeString(record.currency)
+      .toUpperCase() === "INR";
+
+  const reconciliationRequired =
+    record.reconciliationRequired === true ||
+    student.paymentReconciliationRequired === true ||
+    [
+      "pending",
+      "processing",
+      "failed",
+    ].includes(
+      statusValue(
+        record.reconciliationStatus,
+      ),
+    );
+
+  const refunded =
+    statusValue(record.status) ===
+      "refunded" ||
+    (numberValue(
+      record.totalRefundedAmount,
+    ) ?? 0) > 0 ||
+    (numberValue(
+      record.totalRefundedAmountInPaise,
+    ) ?? 0) > 0 ||
+    (numberValue(
+      student.paymentRefundAmount,
+    ) ?? 0) > 0 ||
+    (numberValue(
+      student.totalRefundedAmount,
+    ) ?? 0) > 0;
+
+  if (
+    !ownerMatches ||
+    !applicationMatches ||
+    !emailMatches ||
+    !planMatches ||
+    reconciliationRequired ||
+    refunded ||
+    record.archivedAt ||
+    statusValue(record.status) !==
+      "success" ||
+    statusValue(
+      record.adminReviewStatus,
+    ) === "rejected" ||
+    !hasVerifiedPaymentEvidence(payment)
+  ) {
+    throw new DashboardError(
+      403,
+      "ENROLLMENT_VERIFICATION_REQUIRED",
+      "Your internship enrollment requires verification.",
+    );
+  }
+
+  return {
+    verified: true,
+    verifiedAt: iso(record.verifiedAt),
+    verificationSource: safeString(
+      record.verificationSource,
+    ),
+  };
+}
+
+async function authorizeWorkspace(
+  student: SafeRecord,
+  now: Date,
+) {
+  const plan = resolvePlan(student);
+
+  const applicationApproved =
+    statusValue(
+      student.applicationStatus,
+    ) === "approved";
+
+  const explicitAdminStatus = statusValue(
+    student.adminApprovalStatus,
+  );
+
+  if (
+    !applicationApproved ||
+    (
+      explicitAdminStatus !== "approved"
+    )
+  ) {
+    throw new DashboardError(
+      403,
+      "MAIN_ADMIN_APPROVAL_REQUIRED",
+      "Your application requires Main Admin approval.",
+    );
+  }
+
+  if (
+    !["passed", "evaluated"].includes(
+      statusValue(student.assessmentStatus),
+    ) ||
+    statusValue(student.resultStatus) !==
+      "passed"
+  ) {
+    throw new DashboardError(
+      403,
+      "ASSESSMENT_NOT_PASSED",
+      "Your qualifying assessment is incomplete.",
+    );
+  }
+
+  if (
+    statusValue(
+      student.studentOpsApprovalStatus,
+    ) !== "approved"
+  ) {
+    throw new DashboardError(
+      403,
+      "OPERATIONS_APPROVAL_REQUIRED",
+      "Your internship requires Student Operations approval.",
+    );
+  }
+
+  const internshipStatus = statusValue(
+    student.internshipStatus,
+  );
+
+  const dashboardStatus = statusValue(
+    student.dashboardStatus,
+  );
+
+  const operationsStatus = statusValue(
+    student.studentOpsStatus,
+  );
+
+  if (
+    !["active", "completed"].includes(
+      internshipStatus,
+    ) ||
+    !["active", "completed"].includes(
+      dashboardStatus,
+    ) ||
+    !["active", "completed"].includes(
+      operationsStatus,
+    )
+  ) {
+    throw new DashboardError(
+      403,
+      "WORKSPACE_NOT_ACTIVE",
+      "Your internship workspace is not currently active.",
+    );
+  }
+
+  const domain = firstString(
+    student.selectedInternshipDomain,
+    student.internshipDomain,
+    student.internshipTrack,
+  );
+
+  const internId = firstString(
+    student.dashboardStudentId,
+    student.internId,
+    student.permanentInternId,
+  );
+
+  if (!domain || !internId) {
+    throw new DashboardError(
+      409,
+      "WORKSPACE_CONFIGURATION_REQUIRED",
+      "Your internship domain or Intern ID requires configuration.",
+    );
+  }
+
+  const start = dateValue(
+    student.internshipStartedAt,
+  );
+
+  const end = dateValue(
+    student.internshipEndsAt,
+  );
+
+  if (
+    !start ||
+    !end ||
+    end.getTime() - start.getTime() !==
+      plan.durationDays * DAY_MS
+  ) {
+    throw new DashboardError(
+      409,
+      "INVALID_INTERNSHIP_PERIOD",
+      "Your internship period requires verification.",
+    );
+  }
+
+  if (
+    now.getTime() < start.getTime()
+  ) {
+    throw new DashboardError(
+      403,
+      "INTERNSHIP_NOT_STARTED",
+      "Your internship has not started yet.",
+    );
+  }
+
+  const completed =
+    internshipStatus === "completed" &&
+    operationsStatus === "completed";
+
+  if (
+    !completed &&
+    now.getTime() >= end.getTime()
+  ) {
+    throw new DashboardError(
+      403,
+      "INTERNSHIP_EXPIRED",
+      "Your internship access period has ended.",
+    );
+  }
+
+  const active =
+    !completed &&
+    internshipStatus === "active" &&
+    dashboardStatus === "active" &&
+    operationsStatus === "active" &&
+    now.getTime() < end.getTime();
+
+  if (!active && !completed) {
+    throw new DashboardError(
+      409,
+      "WORKSPACE_STATUS_CONFLICT",
+      "Your internship status requires synchronization.",
+    );
+  }
+
+  const payment = await verifyPaymentLedger(
+    student,
+    plan,
+  );
+
+  const currentDay = Math.min(
+    plan.durationDays,
+    Math.max(
+      1,
+      Math.floor(
+        (
+          now.getTime() -
+          start.getTime()
+        ) / DAY_MS,
+      ) + 1,
+    ),
+  );
+
+  return {
+    plan,
+    domain,
+    internId,
+    start,
+    end,
+    active,
+    completed,
+    currentDay,
+    payment,
+    internshipStatus,
+    dashboardStatus,
+    operationsStatus,
+    daysRemaining: completed
+      ? 0
+      : Math.max(
+          0,
+          Math.ceil(
+            (
+              end.getTime() -
+              now.getTime()
+            ) / DAY_MS,
+          ),
+        ),
+  };
+}
+
+type Workspace = Awaited<
+  ReturnType<typeof authorizeWorkspace>
+>;
+
+function buildAttendance(student: SafeRecord, workspace: Workspace, now: Date) {
+  const date = istDate(now);
+  const lastMarkedAt = dateValue(student.lastAttendanceAt);
+  const dates = Array.isArray(student.attendanceLoginDates)
+    ? student.attendanceLoginDates : [];
+  const presentDays = integerValue(student.attendanceDaysPresent);
+  const absentDays = integerValue(student.attendanceDaysAbsent);
+  const totalDays = presentDays !== null && absentDays !== null
+    ? presentDays + absentDays : null;
+  const validCounts = totalDays !== null && totalDays <= workspace.plan.durationDays &&
+    presentDays !== null && dates.length <= presentDays &&
+    new Set(dates).size === dates.length &&
+    dates.every((value) => typeof value === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(value) && value <= date);
+  const markedToday = validCounts && dates.includes(date) &&
+    student.lastAttendanceDate === date && lastMarkedAt !== null &&
+    lastMarkedAt.getTime() <= now.getTime() && istDate(lastMarkedAt) === date;
+  const conflicting = dates.includes(date) || student.lastAttendanceDate === date ||
+    (lastMarkedAt !== null && istDate(lastMarkedAt) === date);
+  return {
+    percentage: validCounts && totalDays && presentDays !== null
+      ? Math.round(presentDays / totalDays * 10000) / 100 : null,
+    presentDays: validCounts ? presentDays : null,
+    absentDays: validCounts ? absentDays : null,
+    totalDays: validCounts ? totalDays : null,
+    lastMarkedAt: iso(lastMarkedAt),
+    reconciliationRequired: !validCounts || (conflicting && !markedToday),
+    today: {
+      date,
+      status: markedToday ? "present" : !validCounts || conflicting ? "unavailable" : "not-marked",
+      persisted: markedToday,
+      saved: markedToday,
+      markedAt: markedToday ? iso(lastMarkedAt) : null,
+      canMark: false,
+    },
+    timeZone: TIME_ZONE,
+    source: "student-operations",
+  };
+}
+
+function buildPermissions(
+  student: SafeRecord,
+  workspace: Workspace,
+) {
+  const stored = asRecord(
+    student.permissions,
+  );
+
+  const capabilities = asRecord(
+    student.capabilities,
+  );
+
+  const readable =
+    workspace.active ||
+    workspace.completed;
+
+  const certificateUnlocked =
+    workspace.completed &&
+    percentage(
+      student.overallProgressPercentage,
+    ) === 100 &&
+    student.dashboardCertificateUnlocked ===
+      true;
+
+  return {
+    dashboard: readable,
+
+    profile: readable,
+
+    progress: readable,
+
+    tasks:
+      readable &&
+      stored.tasks !== false,
+
+    attendance:
+      workspace.active &&
+      stored.attendance !== false,
+
+    coding:
+      readable &&
+      stored.coding === true &&
+      capabilities.codingWorkspace === true,
+
+    assessments:
+      readable &&
+      stored.assessments === true &&
+      capabilities.weeklyAssessmentWorkspace ===
+        true,
+
+    projects:
+      readable &&
+      stored.projects === true &&
+      capabilities.projectWorkspace === true,
+
+    placement:
+      readable &&
+      stored.placement === true &&
+      capabilities.placementWorkspace === true,
+
+    certificates:
+      certificateUnlocked &&
+      stored.certificates !== false,
+  };
+}
+
+function sanitizeTasks(
+  value: unknown,
+  workspace: Workspace,
+): SafeRecord[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+
+  const tasks: SafeRecord[] = [];
+
+  const seen = new Set<string>();
+
+  for (const item of value.slice(0, 100)) {
+    const source = asRecord(item);
+
+    const id = firstString(
+      source.id,
+      source.taskId,
+      source._id,
+    );
+
+    const title = safeString(
+      source.title,
+      250,
+    );
+
+    const domain = firstString(
+      source.domain,
+      source.track,
+      source.internshipDomain,
+    );
+
+    const planCode = normalizePlanCode(
+      source.planCode,
+    );
+
+    const dayNumber = integerValue(
+      source.dayNumber,
+    );
+
+    if (
+      !id ||
+      !title ||
+      seen.has(id) ||
+      !domain ||
+      domain.toLowerCase() !==
+        workspace.domain.toLowerCase() ||
+      planCode !== workspace.plan.code ||
+      dayNumber === null ||
+      dayNumber < 1 ||
+      dayNumber > workspace.currentDay
+    ) {
+      continue;
+    }
+
+    if (
+      ![
+        "assigned",
+        "available",
+        "pending",
+        "in-progress",
+        "submitted",
+        "approved",
+        "revision-required",
+        "completed",
+      ].includes(
+        statusValue(source.status),
+      )
+    ) {
+      continue;
+    }
+
+    seen.add(id);
+
+    tasks.push({
+      id,
+      title,
+      description: safeString(
+        source.description,
+        3000,
+      ),
+      domain,
+      planCode,
+      dayNumber,
+      status: statusValue(
+        source.status,
+      ),
+      difficulty: safeString(
+        source.difficulty,
+        40,
+      ),
+      estimatedMinutes: integerValue(
+        source.estimatedMinutes,
+      ),
+      dueAt: iso(source.dueAt),
+    });
+  }
+
+  return tasks;
+}
+
+function buildProfile(
+  student: SafeRecord,
+  workspace: Workspace,
+  now: Date,
+  sessionExpiresAt: string,
+) {
+  const permissions = buildPermissions(
+    student,
+    workspace,
+  );
+
+  const attendance = buildAttendance(
+    student,
+    workspace,
+    now,
+  );
+
+  const overallProgress = percentage(
+    student.overallProgressPercentage,
+  );
+
+  const taskProgress = percentage(
+    student.taskCompletionPercentage,
+  );
+
+  const learningProgress = percentage(
+    student.learningProgressPercentage,
+  );
+
+  const projectProgress = percentage(
+    student.projectCompletionPercentage,
+  );
+
+  const totalTasksAssigned = integerValue(
+    student.totalTasksAssigned,
+  );
+
+  const totalTasksSubmitted = integerValue(
+    student.totalTasksSubmitted,
+  );
+
+  const totalTasksApproved = integerValue(
+    student.totalTasksApproved,
+  );
+
+  const completedLearningDays = integerValue(
+    student.completedLearningDays,
+  );
+
+  const storedLearningDay = integerValue(
+    student.currentLearningDay,
+  );
+
+  const currentLearningDay =
+    storedLearningDay !== null &&
+    storedLearningDay >= 1 &&
+    storedLearningDay <=
+      workspace.plan.durationDays
+      ? storedLearningDay
+      : null;
+
+  const weeklySchedule = nextSaturday(now);
+
+  const tasks = permissions.tasks
+    ? sanitizeTasks(
+        student.todayTasks,
+        workspace,
+      )
+    : null;
+
+  const todayTasks = tasks?.filter(
+    (task) =>
+      task.dayNumber ===
+      workspace.currentDay,
+  ) ?? null;
+
+  const codingAssigned = integerValue(
+    student.totalCodingProblemsAssigned,
+  );
+
+  const codingApproved = integerValue(
+    student.totalCodingProblemsApproved,
+  );
+
+  const weeklyRequired = integerValue(
+    student.totalRequiredWeeklyAssessments,
+  );
+
+  const weeklyPassed = integerValue(
+    student.totalPassedWeeklyAssessments,
+  );
+
+  const certificateStatus =
+    statusValue(student.certificateStatus) ||
+    "not-eligible";
+
+  return {
+    id: String(student._id ?? ""),
+
+    studentId: safeString(
+      student.studentId,
+      100,
+    ),
+
+    dashboardStudentId:
+      workspace.internId,
+
+    internId:
+      workspace.internId,
+
+    permanentInternId:
+      workspace.internId,
+
+    fullName:
+      safeString(student.fullName, 150) ||
+      "Student",
+
+    email: safeString(
+      student.email,
+      254,
+    ).toLowerCase(),
+
+    phone: safeString(
+      student.phone,
+      25,
+    ),
+
+    profileImage: safeString(
+      student.profileImage,
+      2048,
+    ),
+
+    internshipDomain:
+      workspace.domain,
+
+    selectedInternshipDomain:
+      workspace.domain,
+
+    internshipTrack:
+      workspace.domain,
+
+    internshipPlan:
+      workspace.plan.name,
+
+    internshipPlanCode:
+      workspace.plan.code,
+
+    internshipDurationDays:
+      workspace.plan.durationDays,
+
+    internshipDurationMonths:
+      workspace.plan.durationMonths,
+
+    internshipStartedAt:
+      workspace.start.toISOString(),
+
+    internshipEndsAt:
+      workspace.end.toISOString(),
+
+    internshipStatus:
+      workspace.internshipStatus,
+
+    dashboardStatus:
+      workspace.dashboardStatus,
+
+    studentOpsStatus:
+      workspace.operationsStatus,
+
+    studentOpsApprovalStatus:
+      "approved",
+
+    workspaceActive:
+      workspace.active,
+
+    workspaceCompleted:
+      workspace.completed,
+
+    dashboardLoginEnabled:
+      true,
+
+    dashboardAccountLocked:
+      false,
+
+    dashboardMustChangePassword:
+      false,
+
+    mainAdminApproved:
+      true,
+
+    assessmentPassed:
+      true,
+
+    studentOperationsApproved:
+      true,
+
+    paymentVerified:
+      true,
+
+    paymentStatus:
+      "paid",
+
+    paymentVerifiedAt:
+      workspace.payment.verifiedAt,
+
+    paymentReconciliationRequired:
+      false,
+
+    calendarDay:
+      workspace.currentDay,
+
+    currentLearningDay,
+
+    completedLearningDays,
+
+    learningProgressPercentage:
+      learningProgress,
+
+    overallProgressPercentage:
+      overallProgress,
+
+    taskCompletionPercentage:
+      taskProgress,
+
+    projectCompletionPercentage:
+      projectProgress,
+
+    attendancePercentage:
+      attendance.percentage,
+
+    attendanceDaysPresent:
+      attendance.presentDays,
+
+    attendanceDaysAbsent:
+      attendance.absentDays,
+
+    totalTasksAssigned,
+
+    totalTasksSubmitted,
+
+    totalTasksApproved,
+
+    totalCodingProblemsAssigned:
+      codingAssigned,
+
+    totalCodingProblemsApproved:
+      codingApproved,
+
+    totalRequiredWeeklyAssessments:
+      weeklyRequired,
+
+    totalPassedWeeklyAssessments:
+      weeklyPassed,
+
+    projectStatus:
+      statusValue(student.projectStatus),
+
+    certificateStatus,
+
+    dashboardCertificateUnlocked:
+      permissions.certificates,
+
+    education: {
+      collegeName: safeString(
+        student.collegeName,
+        200,
+      ),
+
+      university: safeString(
+        student.university,
+        200,
+      ),
+
+      course: safeString(
+        student.course,
+        160,
+      ),
+
+      branchStream: safeString(
+        student.branchStream,
+        160,
+      ),
+
+      year: safeString(
+        student.year,
+        40,
+      ),
+
+      semester: safeString(
+        student.semester,
+        40,
+      ),
+    },
+
+    internship: {
+      track:
+        workspace.domain,
+
+      domain:
+        workspace.domain,
+
+      plan:
+        workspace.plan.name,
+
+      planCode:
+        workspace.plan.code,
+
+      durationDays:
+        workspace.plan.durationDays,
+
+      durationMonths:
+        workspace.plan.durationMonths,
+
+      startedAt:
+        workspace.start.toISOString(),
+
+      endsAt:
+        workspace.end.toISOString(),
+
+      status:
+        workspace.internshipStatus,
+
+      daysRemaining:
+        workspace.daysRemaining,
+
+      currentDay:
+        workspace.currentDay,
+
+      totalDays:
+        workspace.plan.durationDays,
+
+      active:
+        workspace.active,
+
+      completed:
+        workspace.completed,
+    },
+
+    workflow: {
+      applicationStatus:
+        statusValue(
+          student.applicationStatus,
+        ),
+
+      assessmentStatus:
+        statusValue(
+          student.assessmentStatus,
+        ),
+
+      resultStatus:
+        statusValue(
+          student.resultStatus,
+        ),
+
+      paymentStatus:
+        "paid",
+
+      studentOpsApprovalStatus:
+        "approved",
+
+      studentOpsStatus:
+        workspace.operationsStatus,
+
+      dashboardStatus:
+        workspace.dashboardStatus,
+
+      mustChangePassword:
+        false,
+    },
+
+    progress: {
+      overall:
+        overallProgress,
+
+      tasks:
+        taskProgress,
+
+      learning:
+        learningProgress,
+
+      projects:
+        projectProgress,
+
+      overallProgressPercentage:
+        overallProgress,
+
+      learningProgressPercentage:
+        learningProgress,
+
+      taskCompletionPercentage:
+        taskProgress,
+
+      projectCompletionPercentage:
+        projectProgress,
+
+      completedLearningDays,
+
+      currentLearningDay,
+
+      totalLearningDays:
+        workspace.plan.durationDays,
+
+      totalTasksAssigned,
+
+      totalTasksSubmitted,
+
+      totalTasksApproved,
+
+      learningStatus:
+        statusValue(
+          student.learningStatus,
+        ),
+    },
+
+    attendance,
+
+    todayAttendance:
+      attendance.today,
+
+    lastAttendanceDate:
+      attendance.today.persisted
+        ? attendance.today.date
+        : null,
+
+    todayAttendanceStatus:
+      attendance.today.status,
+
+    lastAttendanceMarkedAt:
+      attendance.lastMarkedAt,
+
+    tasks: {
+      available:
+        permissions.tasks,
+
+      assigned:
+        totalTasksAssigned,
+
+      submitted:
+        totalTasksSubmitted,
+
+      approved:
+        totalTasksApproved,
+
+      today:
+        todayTasks,
+
+      records:
+        tasks,
+
+      feedAvailable:
+        tasks !== null,
+    },
+
+    todayTasks,
+
+    coding: {
+      available:
+        permissions.coding,
+
+      assigned:
+        codingAssigned,
+
+      approved:
+        codingApproved,
+
+      executionAvailable:
+        false,
+    },
+
+    weeklyAssessments: {
+      available:
+        permissions.assessments,
+
+      assigned:
+        weeklyRequired,
+
+      passed:
+        weeklyPassed,
+
+      status:
+        statusValue(
+          student.weeklyAssessmentStatus,
+        ),
+
+      assessmentDay:
+        "Saturday",
+
+      nextAssessmentDate:
+        weeklySchedule.date,
+
+      schedule:
+        weeklySchedule,
+
+      attemptAvailable:
+        false,
+
+      timeZone:
+        TIME_ZONE,
+    },
+
+    project: {
+      available:
+        permissions.projects,
+
+      status:
+        statusValue(
+          student.projectStatus,
+        ),
+
+      progressPercentage:
+        projectProgress,
+    },
+
+    placement: {
+      available:
+        permissions.placement,
+    },
+
+    certificate: {
+      status:
+        certificateStatus,
+
+      unlocked:
+        permissions.certificates,
+
+      certificateId:
+        safeString(
+          student.certificateId,
+          100,
+        ) || null,
+
+      generatedAt:
+        iso(
+          student.certificateGeneratedAt,
+        ),
+    },
+
+    account: {
+      lastLoginAt:
+        iso(
+          student.dashboardLastLoginAt,
+        ),
+
+      credentialsExpiresAt:
+        iso(
+          student.dashboardCredentialsExpiresAt,
+        ),
+
+      initialCredentialsRequired:
+        false,
+
+      internshipEndsAt:
+        workspace.end.toISOString(),
+
+      sessionExpiresAt,
+    },
+
+    permissions,
+
+    capabilities: {
+      liveProgress:
+        true,
+
+      attendanceRead:
+        true,
+
+      automaticAttendance:
+        permissions.attendance,
+
+      attendanceEndpoint: null,
+
+      attendanceMethod: null,
+
+      attendanceAction: null,
+
+      dailyTaskWorkspace:
+        permissions.tasks,
+
+      codingWorkspace:
+        permissions.coding,
+
+      codeExecution:
+        false,
+
+      weeklyAssessmentWorkspace:
+        permissions.assessments,
+
+      weeklyAssessmentAttempts:
+        false,
+
+      projectWorkspace:
+        permissions.projects,
+
+      placementWorkspace:
+        permissions.placement,
+
+      certificateWorkspace:
+        permissions.certificates,
+
+      taskFeedAvailable:
+        tasks !== null,
+    },
+
+    authorization: {
+      mainAdminApproved:
+        true,
+
+      assessmentPassed:
+        true,
+
+      paymentVerified:
+        true,
+
+      studentOperationsApproved:
+        true,
+
+      active:
+        workspace.active,
+
+      completed:
+        workspace.completed,
+
+      restricted:
+        false,
+
+      blockers:
+        [],
+    },
+
+    serverTime:
+      now.toISOString(),
+
+    generatedAt:
+      now.toISOString(),
+
+    timeZone:
+      TIME_ZONE,
+  };
+}
+
+async function readAction(
+  request: Request,
+): Promise<string> {
+  const contentType = request.headers
+    .get("content-type")
+    ?.split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  if (
+    contentType !== "application/json"
+  ) {
+    throw new DashboardError(
+      415,
+      "UNSUPPORTED_CONTENT_TYPE",
+      "Content-Type must be application/json.",
+    );
+  }
+
+  const maxBytes = 1024;
+
+  const contentLength =
+    request.headers.get("content-length");
+
+  if (
+    contentLength !== null &&
+    (
+      !/^\d+$/.test(contentLength) ||
+      Number(contentLength) > maxBytes
+    )
+  ) {
+    throw new DashboardError(
+      413,
+      "REQUEST_TOO_LARGE",
+      "Request body is too large.",
+    );
+  }
+
+  if (!request.body) {
+    throw new DashboardError(
+      400,
+      "REQUEST_BODY_REQUIRED",
+      "Request body is required.",
+    );
+  }
+
+  const reader = request.body.getReader();
+
+  const chunks: Uint8Array[] = [];
+
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } =
+        await reader.read();
+
+      if (done) {
+        break;
+      }
+
+      total += value.byteLength;
+
+      if (total > maxBytes) {
+        await reader.cancel();
+
+        throw new DashboardError(
+          413,
+          "REQUEST_TOO_LARGE",
+          "Request body is too large.",
+        );
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(total);
+
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+
+    offset += chunk.byteLength;
+  }
+
+  let payload: unknown;
+
+  try {
+    payload = JSON.parse(
+      new TextDecoder("utf-8", {
+        fatal: true,
+      }).decode(bytes),
+    );
+  } catch {
+    throw new DashboardError(
+      400,
+      "INVALID_JSON",
+      "Request body must contain valid JSON.",
+    );
+  }
+
+  const source = asRecord(payload);
+
+  if (
+    Object.keys(source).length !== 1 ||
+    source.action !== "mark-attendance"
+  ) {
+    throw new DashboardError(
+      400,
+      "INVALID_DASHBOARD_ACTION",
+      "The requested dashboard action is not supported.",
+    );
+  }
+
+  return "mark-attendance";
+}
+
+export async function GET(
+  request: Request,
+) {
+  const requestId = randomUUID();
+
+  try {
+    assertOrigin(request);
+
+    const auth =
+      await authenticateDashboardStudent();
+
+    const now = new Date();
+
+    const workspace =
+      await authorizeWorkspace(
+        auth.student,
+        now,
+      );
+
+    const profile = buildProfile(
+      auth.student,
+      workspace,
+      now,
+      auth.sessionExpiresAt,
+    );
+
+    return json(
+      {
+        success: true,
+
+        message:
+          "Student dashboard loaded successfully.",
+
+        data:
+          profile,
+
+        meta: {
+          serverTime:
+            now.toISOString(),
+
+          timezone:
+            TIME_ZONE,
+
+          timeZone:
+            TIME_ZONE,
+
+          accessExpiresAt:
+            auth.sessionExpiresAt,
+
+          internshipEndsAt:
+            workspace.end.toISOString(),
+
+          planCode:
+            workspace.plan.code,
+
+          durationDays:
+            workspace.plan.durationDays,
+
+          attendanceMutationRequired:
+            profile.attendance.today.canMark,
+
+          attendanceEndpoint: null,
+
+          attendanceMethod: null,
+
+          attendanceAction: null,
+
+          recommendedRefreshSeconds:
+            60,
+        },
+      },
+      200,
+      requestId,
+    );
+  } catch (error) {
+    return errorResponse(
+      error,
+      requestId,
+    );
+  }
+}
+
+export async function POST(
+  request: Request,
+) {
+  const requestId = randomUUID();
+
+  try {
+    assertOrigin(
+      request,
+      true,
+    );
+
+    await readAction(request);
+
+    const auth =
+      await authenticateDashboardStudent();
+
+    const workspace =
+      await authorizeWorkspace(
+        auth.student,
+        new Date(),
+      );
+
+    const now = new Date();
+    const profile = buildProfile(auth.student, workspace, now, auth.sessionExpiresAt);
+    if (!profile.attendance.today.persisted) {
+      throw new DashboardError(409, "LOGIN_ATTENDANCE_NOT_RECORDED", "Sign in again to record today's attendance or contact Student Operations.");
+    }
     return json({
       success: true,
-      message: "Student dashboard loaded successfully.",
+      code: "ATTENDANCE_ALREADY_MARKED",
+      message: "Today's login attendance is already recorded.",
+      alreadyMarked: true,
+      attendance: profile.attendance,
       data: profile,
-      meta: {
-        serverTime: now.toISOString(),
-        timezone: "UTC",
-        accessExpiresAt: profile.account.credentialsExpiresAt,
-      },
-    });
+    }, 200, requestId);
   } catch (error) {
-    const value = error as { name?: unknown; code?: unknown };
-    console.error("[STUDENT DASHBOARD GET]", {
-      name: typeof value?.name === "string" ? value.name : "Error",
-      code: typeof value?.code === "string" || typeof value?.code === "number"
-        ? String(value.code)
-        : undefined,
-    });
-
-    return json({
-      success: false,
-      message: "Unable to load the student dashboard right now.",
-      code: "STUDENT_DASHBOARD_LOAD_FAILED",
-    }, 500);
+    return errorResponse(
+      error,
+      requestId,
+    );
   }
+}
+
+export async function HEAD(
+  request: Request,
+) {
+  const result = await GET(request);
+
+  return new NextResponse(null, {
+    status: result.status,
+    headers: result.headers,
+  });
+}
+
+export async function OPTIONS() {
+  return new NextResponse(null, {
+    status: 204,
+    headers: {
+      ...NO_STORE_HEADERS,
+      Allow: "GET, HEAD, POST, OPTIONS",
+    },
+  });
+}
+
+function methodNotAllowed() {
+  return json(
+    {
+      success: false,
+
+      code:
+        "METHOD_NOT_ALLOWED",
+
+      message:
+        "Use GET to load your dashboard or POST to confirm existing login attendance.",
+    },
+    405,
+    randomUUID(),
+    {
+      Allow: "GET, HEAD, POST, OPTIONS",
+    },
+  );
+}
+
+export async function PUT() {
+  return methodNotAllowed();
+}
+
+export async function PATCH() {
+  return methodNotAllowed();
+}
+
+export async function DELETE() {
+  return methodNotAllowed();
 }

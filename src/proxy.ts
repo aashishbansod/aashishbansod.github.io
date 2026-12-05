@@ -1,598 +1,966 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  AUTH_COOKIE_NAME,
+  ADMIN_AUTH_COOKIE_NAME,
+  STUDENT_ADMIN_AUTH_COOKIE_NAME,
+  STUDENT_AUTH_COOKIE_NAME,
+  STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
+  verifyAccessToken,
+  type AuthPayload,
+} from "@/lib/auth";
+type Portal =
+  | "admin"
+  | "student-admin"
+  | "student"
+  | "student-dashboard";
+type Policy = readonly Portal[];
+type SessionResult =
+  | {
+      status: "authenticated";
+      portal: Portal;
+      payload: AuthPayload;
+    }
+  | {
+      status: "unauthenticated";
+    };
+const COOKIE_NAMES: Readonly<Record<Portal, string>> =
+  Object.freeze({
+    admin: ADMIN_AUTH_COOKIE_NAME,
+    "student-admin": STUDENT_ADMIN_AUTH_COOKIE_NAME,
+    student: STUDENT_AUTH_COOKIE_NAME,
+    "student-dashboard": STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
+  });
+const PUBLIC_PAGE_PATHS = new Set([
+  "/admin/login",
 
-const LOGIN_PATH = "/login";
-const AUTH_SECRET = process.env.AUTH_SECRET || process.env.JWT_SECRET || "";
-
+]);
+const PUBLIC_REGISTRATION_API_PATHS = new Set([
+  "/api/student-admin/register",
+  "/api/student-admin/verify-otp",
+  "/api/student-admin/resend-otp",
+]);
+const PUBLIC_AUTH_API_PATHS = new Set([
+  "/api/auth/login",
+  "/api/auth/logout",
+]);
+const SESSION_API_PATH = "/api/auth/me";
+const INVITATION_API_PATH =
+  "/api/student-admin/invitations";
+const LEARNING_PATHS = [
+  "/student/dashboard",
+  "/student/tasks",
+  "/student/progress",
+  "/student/certificates",
+  "/api/student/dashboard",
+  "/api/student/tasks",
+  "/api/student/progress",
+  "/api/student/certificates",
+] as const;
+const SHARED_STUDENT_PATHS = [
+  "/student/profile",
+  "/api/student/profile",
+] as const;
+const PAYMENT_PATHS = new Set([
+  "/api/payment/create-order",
+  "/api/payment/verify",
+]);
 const MAX_TOKEN_LENGTH = 8192;
-const CLOCK_SKEW_SECONDS = 60;
-const MAX_TOKEN_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
-
-const ADMIN_COOKIE = "cybernet_admin_auth_token";
-const STUDENT_COOKIE = "cybernet_student_auth_token";
-const DASHBOARD_COOKIE = "cybernet_student_dashboard_token";
-const LEGACY_COOKIE = "cybernet_auth_token";
-
-type SessionType = "legacy" | "admin" | "student" | "student-dashboard";
-
-type JwtHeader = {
-  alg?: unknown;
-  typ?: unknown;
-};
-
-type JwtPayload = {
-  sub?: unknown;
-  userId?: unknown;
-  studentId?: unknown;
-  email?: unknown;
-  identifier?: unknown;
-  role?: unknown;
-  userType?: unknown;
-  type?: unknown;
-  adminRole?: unknown;
-  sessionType?: unknown;
-  session?: unknown;
-  jti?: unknown;
-  iat?: unknown;
-  exp?: unknown;
-};
-
-type VerifiedSession = {
-  payload: JwtPayload;
-  sessionType: SessionType;
-  cookieName: string;
-};
-
-function getRequestId(request: NextRequest): string {
-  const incoming = request.headers.get("x-request-id");
-
-  if (incoming && /^[a-zA-Z0-9._:-]{8,128}$/.test(incoming)) {
-    return incoming;
-  }
-
-  return crypto.randomUUID();
-}
-
-function applySecurityHeaders(
-  response: NextResponse,
-  requestId?: string,
-): NextResponse {
-  response.headers.set(
-    "Cache-Control",
-    "private, no-store, no-cache, must-revalidate",
+const MAX_REDIRECT_LENGTH = 2048;
+const MAX_UNSUBSCRIBE_TOKEN_LENGTH = 129;
+const UNSUBSCRIBE_TOKEN_PATTERN =
+  /^[a-f0-9]{64}\.[a-f0-9]{64}$/;
+const JWT_PATTERN =
+  /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const SECURITY_HEADERS = Object.freeze({
+  "Cache-Control":
+    "private, no-store, no-cache, max-age=0, must-revalidate",
+  "CDN-Cache-Control": "no-store",
+  "Vercel-CDN-Cache-Control": "no-store",
+  "Surrogate-Control": "no-store",
+  Pragma: "no-cache",
+  Expires: "0",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "X-Robots-Tag": "noindex, nofollow, noarchive",
+});
+const UNTRUSTED_IDENTITY_HEADERS = [
+  "x-user-id",
+  "x-user-role",
+  "x-admin-id",
+  "x-admin-role",
+  "x-student-id",
+  "x-intern-id",
+  "x-session-id",
+  "x-session-type",
+  "x-session-version",
+  "x-permissions-version",
+  "x-user-permissions",
+  "x-authenticated-user",
+  "x-authenticated-role",
+  "x-authenticated",
+  "x-main-admin-approved",
+  "x-student-admin-id",
+  "x-payment-verified",
+  "x-internship-approved",
+] as const;
+function within(
+  pathname: string,
+  root: string,
+): boolean {
+  return (
+    pathname === root ||
+    pathname.startsWith(`${root}/`)
   );
-  response.headers.set("Pragma", "no-cache");
-  response.headers.set("Expires", "0");
-  response.headers.set("X-Content-Type-Options", "nosniff");
-  response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  response.headers.set("Cross-Origin-Resource-Policy", "same-origin");
-
-  if (requestId) {
-    response.headers.set("X-Request-ID", requestId);
-  }
-
-  return response;
 }
-
-function base64UrlToString(value: string): string | null {
+function normalizePathname(
+  pathname: string,
+): string {
+  return pathname.replace(/\/+$/, "") || "/";
+}
+function isApiPath(
+  pathname: string,
+): boolean {
+  return within(pathname, "/api");
+}
+function isReadMethod(
+  method: string,
+): boolean {
+  return (
+    method === "GET" ||
+    method === "HEAD"
+  );
+}
+function isValidVersion(
+  value: unknown,
+  minimum = 0,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= minimum
+  );
+}
+function isValidPathname(
+  pathname: string,
+): boolean {
+  if (
+    !pathname.startsWith("/") ||
+    pathname.startsWith("//") ||
+    /[\\\u0000-\u001f\u007f]/.test(pathname) ||
+    /%(?:2f|5c|00|0a|0d|25)/i.test(pathname)
+  ) {
+    return false;
+  }
   try {
-    if (!value || value.length > MAX_TOKEN_LENGTH) {
+    const decoded = decodeURIComponent(pathname);
+    if (
+      decoded.startsWith("//") ||
+      /[\\\u0000-\u001f\u007f]/.test(decoded)
+    ) {
+      return false;
+    }
+    return !decoded
+      .split("/")
+      .some(
+        (segment) =>
+          segment === "." ||
+          segment === "..",
+      );
+  } catch {
+    return false;
+  }
+}
+function isPublicPage(
+  pathname: string,
+  method: string,
+): boolean {
+  return (
+    isReadMethod(method) &&
+    PUBLIC_PAGE_PATHS.has(pathname)
+  );
+}
+function isPublicRegistrationApi(
+  pathname: string,
+  method: string,
+): boolean {
+  return (
+    method === "POST" &&
+    PUBLIC_REGISTRATION_API_PATHS.has(pathname)
+  );
+}
+function isPublicAuthApi(
+  pathname: string,
+  method: string,
+): boolean {
+  return (
+    method === "POST" &&
+    PUBLIC_AUTH_API_PATHS.has(pathname)
+  );
+}
+function isSessionApi(
+  pathname: string,
+): boolean {
+  return pathname === SESSION_API_PATH;
+}
+function isUnsubscribeAction(
+  request: NextRequest,
+  pathname: string,
+): boolean {
+  if (
+    pathname !== INVITATION_API_PATH ||
+    (
+      request.method !== "GET" &&
+      request.method !== "POST"
+    )
+  ) {
+    return false;
+  }
+  const actions =
+    request.nextUrl.searchParams.getAll("action");
+  return (
+    actions.length === 1 &&
+    actions[0] === "unsubscribe"
+  );
+}
+function hasValidUnsubscribeTokenFormat(
+  request: NextRequest,
+): boolean {
+  const tokens =
+    request.nextUrl.searchParams.getAll("token");
+  if (tokens.length !== 1) {
+    return false;
+  }
+  const token = tokens[0];
+  return (
+    token.length === MAX_UNSUBSCRIBE_TOKEN_LENGTH &&
+    UNSUBSCRIBE_TOKEN_PATTERN.test(token)
+  );
+}
+function getPolicy(
+  pathname: string,
+): Policy | null {
+  if (
+    within(pathname, "/student-admin") ||
+    within(pathname, "/api/student-admin")
+  ) {
+    return ["student-admin"];
+  }
+  if (
+    within(pathname, "/admin") ||
+    within(pathname, "/api/admin")
+  ) {
+    return ["admin"];
+  }
+  if (
+    LEARNING_PATHS.some(
+      (root) => within(pathname, root),
+    )
+  ) {
+    return ["student-dashboard"];
+  }
+  if (
+    SHARED_STUDENT_PATHS.some(
+      (root) => within(pathname, root),
+    )
+  ) {
+    return [
+      "student-dashboard",
+      "student",
+    ];
+  }
+  if (
+    within(pathname, "/student") ||
+    within(pathname, "/api/student")
+  ) {
+    return ["student"];
+  }
+  if (pathname === "/api/proctoring/signal") {
+    return ["student", "admin"];
+  }
+  if (within(pathname, "/api/proctoring") ||
+      pathname === "/api/assessment/start" ||
+      pathname === "/api/assessment/submit" ||
+      pathname === "/api/assessment/result") {
+    return ["student"];
+  }
+  if (PAYMENT_PATHS.has(pathname)) {
+    return ["student"];
+  }
+  return null;
+}
+function readToken(
+  request: NextRequest,
+  cookieName: string,
+): AuthPayload | null {
+  const cookies =
+    request.cookies.getAll(cookieName);
+  if (cookies.length !== 1) {
+    return null;
+  }
+  const token = cookies[0].value;
+  if (
+    !token ||
+    token.length > MAX_TOKEN_LENGTH ||
+    !JWT_PATTERN.test(token)
+  ) {
+    return null;
+  }
+  try {
+    const payload =
+      verifyAccessToken(token);
+    if (
+      !payload ||
+      typeof payload !== "object"
+    ) {
       return null;
     }
-
-    const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
-    const remainder = normalized.length % 4;
-    const padding = remainder === 0 ? "" : "=".repeat(4 - remainder);
-
-    return atob(normalized + padding);
+    return payload;
   } catch {
     return null;
   }
 }
-
-function base64UrlToBytes(value: string): Uint8Array | null {
-  const decoded = base64UrlToString(value);
-
-  if (decoded === null) {
-    return null;
-  }
-
-  const bytes = new Uint8Array(decoded.length);
-
-  for (let index = 0; index < decoded.length; index += 1) {
-    bytes[index] = decoded.charCodeAt(index);
-  }
-
-  return bytes;
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
-}
-
-function parseJson<T>(value: string): T | null {
-  try {
-    return JSON.parse(value) as T;
-  } catch {
-    return null;
-  }
-}
-
-async function verifySignature(
-  unsignedToken: string,
-  signature: string,
-): Promise<boolean> {
-  try {
-    if (!AUTH_SECRET || AUTH_SECRET.length < 32) {
+function matchesPortal(
+  payload: AuthPayload,
+  portal: Portal,
+): boolean {
+  switch (portal) {
+    case "admin":
+      return (
+        payload.role === "admin" &&
+        payload.adminRole !==
+          "Student Operations Admin" &&
+        (
+          payload.sessionType === "admin" ||
+          payload.sessionType === "legacy"
+        )
+      );
+    case "student-admin":
+      return (
+        payload.role === "admin" &&
+        payload.adminRole ===
+          "Student Operations Admin" &&
+        payload.sessionType === "student-admin" &&
+        isValidVersion(
+          payload.sessionVersion,
+        ) &&
+        isValidVersion(
+          payload.permissionsVersion,
+          1,
+        )
+      );
+    case "student":
+      return (
+        payload.role === "student" &&
+        payload.sessionType === "student"
+      );
+    case "student-dashboard":
+      return (
+        payload.role === "student" &&
+        payload.sessionType === "student-dashboard"
+      );
+    default:
       return false;
+  }
+}
+function supportsLegacyCookie(
+  portal: Portal,
+): boolean {
+  return (
+    portal === "admin" ||
+    portal === "student"
+  );
+}
+function getSession(
+  request: NextRequest,
+  policy: Policy,
+): SessionResult {
+  const tokenCache =
+    new Map<string, AuthPayload | null>();
+  const readCachedToken = (
+    cookieName: string,
+  ): AuthPayload | null => {
+    if (tokenCache.has(cookieName)) {
+      return tokenCache.get(cookieName) ?? null;
     }
-
-    const signatureBytes = base64UrlToBytes(signature);
-
-    if (!signatureBytes) {
-      return false;
-    }
-
-    const key = await crypto.subtle.importKey(
-      "raw",
-      toArrayBuffer(new TextEncoder().encode(AUTH_SECRET)),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["verify"],
+    const payload = readToken(
+      request,
+      cookieName,
     );
-
-    return crypto.subtle.verify(
-      "HMAC",
-      key,
-      toArrayBuffer(signatureBytes),
-      toArrayBuffer(new TextEncoder().encode(unsignedToken)),
+    tokenCache.set(
+      cookieName,
+      payload,
+    );
+    return payload;
+  };
+  for (const portal of policy) {
+    const cookieName =
+      COOKIE_NAMES[portal];
+    if (request.cookies.has(cookieName)) {
+      const payload =
+        readCachedToken(cookieName);
+      if (
+        payload &&
+        matchesPortal(payload, portal)
+      ) {
+        return {
+          status: "authenticated",
+          portal,
+          payload,
+        };
+      }
+      continue;
+    }
+    if (
+      supportsLegacyCookie(portal) &&
+      cookieName !== AUTH_COOKIE_NAME
+    ) {
+      const payload =
+        readCachedToken(AUTH_COOKIE_NAME);
+      if (
+        payload &&
+        matchesPortal(payload, portal)
+      ) {
+        return {
+          status: "authenticated",
+          portal,
+          payload,
+        };
+      }
+    }
+  }
+  return {
+    status: "unauthenticated",
+  };
+}
+function appendVary(
+  headers: Headers,
+  values: readonly string[],
+): void {
+  const existing =
+    headers.get("Vary") ?? "";
+  if (existing.trim() === "*") {
+    return;
+  }
+  const entries =
+    new Map<string, string>();
+  for (const value of existing.split(",")) {
+    const normalized = value.trim();
+    if (normalized) {
+      entries.set(
+        normalized.toLowerCase(),
+        normalized,
+      );
+    }
+  }
+  for (const value of values) {
+    entries.set(
+      value.toLowerCase(),
+      value,
+    );
+  }
+  headers.set(
+    "Vary",
+    Array.from(entries.values()).join(", "),
+  );
+}
+function secureResponse(
+  response: NextResponse,
+  requestId: string,
+  unsubscribe = false,
+): NextResponse {
+  for (
+    const [name, value] of
+    Object.entries(SECURITY_HEADERS)
+  ) {
+    response.headers.set(
+      name,
+      value,
+    );
+  }
+  appendVary(
+    response.headers,
+    [
+      "Cookie",
+      "Origin",
+      "Sec-Fetch-Site",
+    ],
+  );
+  response.headers.set(
+    "X-Request-ID",
+    requestId,
+  );
+  if (unsubscribe) {
+    response.headers.set(
+      "Referrer-Policy",
+      "no-referrer",
+    );
+  }
+  return response;
+}
+function getForwardHeaders(
+  request: NextRequest,
+  requestId: string,
+): Headers {
+  const headers =
+    new Headers(request.headers);
+  for (
+    const header of
+    UNTRUSTED_IDENTITY_HEADERS
+  ) {
+    headers.delete(header);
+  }
+  headers.set(
+    "x-request-id",
+    requestId,
+  );
+  return headers;
+}
+function forward(
+  request: NextRequest,
+  requestId: string,
+  secure = true,
+  unsubscribe = false,
+): NextResponse {
+  const response = NextResponse.next({
+    request: {
+      headers: getForwardHeaders(
+        request,
+        requestId,
+      ),
+    },
+  });
+  if (!secure) {
+    response.headers.set(
+      "X-Request-ID",
+      requestId,
+    );
+    return response;
+  }
+  return secureResponse(
+    response,
+    requestId,
+    unsubscribe,
+  );
+}
+function createErrorResponse(
+  request: NextRequest,
+  requestId: string,
+  status: number,
+  code: string,
+  message: string,
+  additionalData: Record<string, unknown> = {},
+  unsubscribe = false,
+): NextResponse {
+  const body = {
+    success: false,
+    code,
+    message,
+    ...additionalData,
+    requestId,
+  };
+  const response =
+    request.method === "HEAD"
+      ? new NextResponse(null, {
+          status,
+        })
+      : NextResponse.json(body, {
+          status,
+        });
+  return secureResponse(
+    response,
+    requestId,
+    unsubscribe,
+  );
+}
+function invalidUnsubscribeResponse(
+  request: NextRequest,
+  requestId: string,
+): NextResponse {
+  return createErrorResponse(
+    request,
+    requestId,
+    400,
+    "INVALID_UNSUBSCRIBE_TOKEN",
+    "The internship invitation unsubscribe link is invalid.",
+    {
+      requiresLogin: false,
+      retryable: false,
+    },
+    true,
+  );
+}
+function invalidPathResponse(
+  request: NextRequest,
+  requestId: string,
+): NextResponse {
+  return createErrorResponse(
+    request,
+    requestId,
+    400,
+    "INVALID_REQUEST_PATH",
+    "The requested path is invalid.",
+    {
+      requiresLogin: false,
+      retryable: false,
+    },
+  );
+}
+function isCrossOriginMutation(
+  request: NextRequest,
+): boolean {
+  const method =
+    request.method.toUpperCase();
+  if (
+    isReadMethod(method) ||
+    method === "OPTIONS"
+  ) {
+    return false;
+  }
+  const fetchSite =
+    request.headers
+      .get("sec-fetch-site")
+      ?.trim()
+      .toLowerCase();
+  if (fetchSite === "cross-site" || fetchSite === "same-site") return true;
+  const origin = request.headers.get("origin");
+  if (origin !== null && origin !== request.nextUrl.origin) return true;
+  const referer = request.headers.get("referer");
+  if (origin === null && referer) {
+    try { return new URL(referer).origin !== request.nextUrl.origin; } catch { return true; }
+  }
+  return false;
+}
+function invalidOriginResponse(
+  request: NextRequest,
+  requestId: string,
+): NextResponse {
+  return createErrorResponse(
+    request,
+    requestId,
+    403,
+    "INVALID_REQUEST_ORIGIN",
+    "Cross-origin requests are not permitted for this operation.",
+    {
+      requiresLogin: false,
+      retryable: false,
+    },
+  );
+}
+function isSafeRedirectPath(
+  value: string,
+  portal: Portal,
+): boolean {
+  if (
+    !value ||
+    value.length > MAX_REDIRECT_LENGTH ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    /[\\\u0000-\u001f\u007f]/.test(value)
+  ) {
+    return false;
+  }
+  try {
+    const base =
+      "https://internal.invalid";
+    const parsed = new URL(
+      value,
+      base,
+    );
+    if (
+      parsed.origin !== base ||
+      parsed.username ||
+      parsed.password ||
+      parsed.hash
+    ) {
+      return false;
+    }
+    if (
+      !isValidPathname(
+        parsed.pathname,
+      )
+    ) {
+      return false;
+    }
+    const decodedPath =
+      decodeURIComponent(
+        parsed.pathname,
+      );
+    if (
+      within(decodedPath, "/api") ||
+      within(decodedPath, "/login") ||
+      PUBLIC_PAGE_PATHS.has(decodedPath)
+    ) {
+      return false;
+    }
+    const policy = getPolicy(
+      normalizePathname(decodedPath),
+    );
+    return Boolean(
+      policy?.includes(portal),
     );
   } catch {
     return false;
   }
 }
-
-async function verifyToken(token: string): Promise<JwtPayload | null> {
-  try {
-    if (!AUTH_SECRET || AUTH_SECRET.length < 32) {
-      return null;
-    }
-
-    if (!token || token.length > MAX_TOKEN_LENGTH) {
-      return null;
-    }
-
-    const parts = token.split(".");
-
-    if (parts.length !== 3) {
-      return null;
-    }
-
-    const [encodedHeader, encodedPayload, encodedSignature] = parts;
-
-    if (!encodedHeader || !encodedPayload || !encodedSignature) {
-      return null;
-    }
-
-    const headerText = base64UrlToString(encodedHeader);
-    const payloadText = base64UrlToString(encodedPayload);
-
-    if (!headerText || !payloadText) {
-      return null;
-    }
-
-    const header = parseJson<JwtHeader>(headerText);
-    const payload = parseJson<JwtPayload>(payloadText);
-
-    if (!header || !payload || header.alg !== "HS256") {
-      return null;
-    }
-
-    if (header.typ !== undefined && header.typ !== "JWT") {
-      return null;
-    }
-
-    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
-      return null;
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-
-    if (payload.exp <= now) {
-      return null;
-    }
-
-    if (payload.iat !== undefined) {
-      if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat)) {
-        return null;
-      }
-
-      if (payload.iat > now + CLOCK_SKEW_SECONDS) {
-        return null;
-      }
-
-      if (payload.exp <= payload.iat) {
-        return null;
-      }
-
-      if (payload.exp - payload.iat > MAX_TOKEN_LIFETIME_SECONDS) {
-        return null;
-      }
-    }
-
-    const valid = await verifySignature(
-      `${encodedHeader}.${encodedPayload}`,
-      encodedSignature,
-    );
-
-    return valid ? payload : null;
-  } catch {
-    return null;
-  }
-}
-
-function isAdminPayload(payload: JwtPayload): boolean {
-  return (
-    payload.sessionType === "admin" ||
-    payload.role === "admin" ||
-    payload.userType === "admin" ||
-    payload.type === "admin" ||
-    payload.adminRole === "Super Admin" ||
-    payload.adminRole === "Admin" ||
-    payload.adminRole === "HR" ||
-    payload.adminRole === "Assessment Manager" ||
-    payload.adminRole === "Support" ||
-    payload.adminRole === "Student Operations Admin"
-  );
-}
-
-function isStudentPayload(payload: JwtPayload): boolean {
-  return (
-    payload.sessionType === "student" ||
-    payload.sessionType === "student-dashboard" ||
-    payload.role === "student" ||
-    payload.userType === "student" ||
-    payload.type === "student"
-  );
-}
-
-function getPayloadSessionType(payload: JwtPayload): SessionType | null {
-  const raw = payload.sessionType ?? payload.session;
-
-  if (typeof raw !== "string") {
-    return null;
-  }
-
-  const value = raw.trim().toLowerCase();
-
-  if (value === "admin") return "admin";
-  if (value === "student") return "student";
-  if (value === "student-dashboard" || value === "dashboard") {
-    return "student-dashboard";
-  }
-  if (value === "legacy") return "legacy";
-
-  return null;
-}
-
-function getCookie(request: NextRequest, name: string): string | null {
-  const value = request.cookies.get(name)?.value;
-
-  return value && value.length <= MAX_TOKEN_LENGTH ? value : null;
-}
-
-function cookieForSession(type: SessionType): string {
-  switch (type) {
-    case "admin":
-      return ADMIN_COOKIE;
-    case "student":
-      return STUDENT_COOKIE;
-    case "student-dashboard":
-      return DASHBOARD_COOKIE;
-    case "legacy":
-    default:
-      return LEGACY_COOKIE;
-  }
-}
-
-async function verifyCookieSession(
+function authenticationRequired(
   request: NextRequest,
-  sessionType: SessionType,
-): Promise<VerifiedSession | null> {
-  const cookieName = cookieForSession(sessionType);
-  const token = getCookie(request, cookieName);
-
-  if (!token) {
-    return null;
-  }
-
-  const payload = await verifyToken(token);
-
-  if (!payload) {
-    return null;
-  }
-
-  const payloadType = getPayloadSessionType(payload);
-
-  if (sessionType === "admin") {
-    if (!isAdminPayload(payload)) {
-      return null;
-    }
-
-    if (payloadType !== null && payloadType !== "admin") {
-      return null;
-    }
-  }
-
-  if (sessionType === "student") {
-    if (!isStudentPayload(payload) || isAdminPayload(payload)) {
-      return null;
-    }
-
-    if (payloadType !== null && payloadType !== "student") {
-      return null;
-    }
-  }
-
-  if (sessionType === "student-dashboard") {
-    if (!isStudentPayload(payload) || isAdminPayload(payload)) {
-      return null;
-    }
-
-    if (payloadType !== "student-dashboard") {
-      return null;
-    }
-  }
-
-  if (sessionType === "legacy") {
-    if (
-      payloadType !== null &&
-      payloadType !== "legacy" &&
-      !isAdminPayload(payload) &&
-      !isStudentPayload(payload)
-    ) {
-      return null;
-    }
-  }
-
-  return { payload, sessionType, cookieName };
-}
-
-async function getVerifiedSession(
-  request: NextRequest,
-  preferredTypes: readonly SessionType[],
-): Promise<VerifiedSession | null> {
-  for (const sessionType of preferredTypes) {
-    const session = await verifyCookieSession(request, sessionType);
-
-    if (session) {
-      return session;
-    }
-  }
-
-  return null;
-}
-
-function clearCookie(response: NextResponse, cookieName: string): void {
-  response.cookies.set(cookieName, "", {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    path: "/",
-    maxAge: 0,
-    expires: new Date(0),
-  });
-}
-
-function clearCookies(
-  response: NextResponse,
-  cookieNames: readonly string[],
-): void {
-  for (const cookieName of cookieNames) {
-    clearCookie(response, cookieName);
-  }
-}
-
-function isAdminPage(pathname: string): boolean {
-  return pathname === "/admin" || pathname.startsWith("/admin/");
-}
-
-function isAdminApi(pathname: string): boolean {
-  return pathname === "/api/admin" || pathname.startsWith("/api/admin/");
-}
-
-function isStudentDashboardPage(pathname: string): boolean {
-  return (
-    pathname === "/student/dashboard" ||
-    pathname.startsWith("/student/dashboard/")
-  );
-}
-
-function isStudentDashboardApi(pathname: string): boolean {
-  return (
-    pathname === "/api/student/dashboard" ||
-    pathname.startsWith("/api/student/dashboard/")
-  );
-}
-
-function isStudentPage(pathname: string): boolean {
-  return pathname === "/student" || pathname.startsWith("/student/");
-}
-
-function isStudentApi(pathname: string): boolean {
-  return pathname === "/api/student" || pathname.startsWith("/api/student/");
-}
-
-function isPublicAuthApi(pathname: string): boolean {
-  return pathname === "/api/auth" || pathname.startsWith("/api/auth/");
-}
-
-function isPublicAdminSetup(pathname: string): boolean {
-  return pathname === "/admin/setup" || pathname.startsWith("/admin/setup/");
-}
-
-function isPublicPage(pathname: string): boolean {
-  return (
-    pathname === LOGIN_PATH ||
-    pathname.startsWith(`${LOGIN_PATH}/`) ||
-    pathname === "/apply" ||
-    pathname.startsWith("/apply/") ||
-    pathname === "/internships" ||
-    pathname.startsWith("/internships/") ||
-    pathname === "/contact" ||
-    pathname.startsWith("/contact/") ||
-    pathname === "/certificate" ||
-    pathname.startsWith("/certificate/") ||
-    pathname === "/privacy-policy" ||
-    pathname === "/terms-and-conditions"
-  );
-}
-
-function apiError(
   requestId: string,
-  status: 401 | 403,
-  cookiesToClear: readonly string[] = [],
+  portal: Portal,
 ): NextResponse {
-  const response = NextResponse.json(
-    {
-      success: false,
-      message:
-        status === 401
-          ? "Authentication required."
-          : "You are not authorized to access this resource.",
-      code: status === 401 ? "AUTHENTICATION_REQUIRED" : "FORBIDDEN",
+  if (
+    isApiPath(request.nextUrl.pathname) ||
+    !isReadMethod(
+      request.method.toUpperCase(),
+    )
+  ) {
+    return createErrorResponse(
+      request,
       requestId,
-    },
-    {
-      status,
-      headers: { "Content-Type": "application/json" },
-    },
+      401,
+      "AUTHENTICATION_REQUIRED",
+      "A valid session for this portal is required. Please sign in again.",
+      {
+        authenticated: false,
+        requiresLogin: true,
+        retryable: false,
+        sessionType: portal,
+      },
+    );
+  }
+  const loginUrl =
+    request.nextUrl.clone();
+  loginUrl.pathname = "/login";
+  loginUrl.search = "";
+  loginUrl.hash = "";
+  loginUrl.searchParams.set(
+    "mode",
+    portal,
   );
-
-  applySecurityHeaders(response, requestId);
-  clearCookies(response, cookiesToClear);
-
-  return response;
+  const nextPath =
+    `${request.nextUrl.pathname}${request.nextUrl.search}`;
+  if (
+    isSafeRedirectPath(
+      nextPath,
+      portal,
+    )
+  ) {
+    loginUrl.searchParams.set(
+      "next",
+      nextPath,
+    );
+  }
+  return secureResponse(
+    NextResponse.redirect(
+      loginUrl,
+      303,
+    ),
+    requestId,
+  );
 }
-
-function redirectToLogin(
+function isValidSessionSelection(
   request: NextRequest,
-  clearCookieNames: readonly string[] = [],
+): boolean {
+  const params =
+    request.nextUrl.searchParams;
+  const modes =
+    params.getAll("mode");
+  const sessionTypes =
+    params.getAll("sessionType");
+  if (
+    modes.length > 1 ||
+    sessionTypes.length > 1
+  ) {
+    return false;
+  }
+  if (
+    modes.length === 1 &&
+    modes[0].trim().toLowerCase() !==
+      "student-admin"
+  ) {
+    return false;
+  }
+  if (
+    sessionTypes.length === 1 &&
+    sessionTypes[0].trim().toLowerCase() !==
+      "student-admin"
+  ) {
+    return false;
+  }
+  return true;
+}
+function handleSessionApi(
+  request: NextRequest,
+  requestId: string,
 ): NextResponse {
-  const loginUrl = new URL(LOGIN_PATH, request.url);
-  const nextPath = `${request.nextUrl.pathname}${request.nextUrl.search}`;
-
-  if (nextPath.startsWith("/") && !nextPath.startsWith("//")) {
-    loginUrl.searchParams.set("next", nextPath);
+  const method =
+    request.method.toUpperCase();
+  if (
+    isReadMethod(method) &&
+    !isValidSessionSelection(request)
+  ) {
+    return createErrorResponse(
+      request,
+      requestId,
+      400,
+      "INVALID_SESSION",
+      "This endpoint requires a Student Operations Admin session.",
+      {
+        requiresLogin: false,
+        retryable: false,
+      },
+    );
   }
-
-  const response = NextResponse.redirect(loginUrl);
-
-  applySecurityHeaders(response);
-  clearCookies(response, clearCookieNames);
-
+  return forward(
+    request,
+    requestId,
+    true,
+  );
+}
+export function proxy(
+  request: NextRequest,
+): NextResponse {
+  const requestId =
+    crypto.randomUUID();
+  const rawPathname =
+    request.nextUrl.pathname;
+  if (
+    !isValidPathname(rawPathname)
+  ) {
+    return invalidPathResponse(
+      request,
+      requestId,
+    );
+  }
+  const pathname =
+    normalizePathname(decodeURIComponent(rawPathname));
+  const method =
+    request.method.toUpperCase();
+  if (
+    isUnsubscribeAction(
+      request,
+      pathname,
+    )
+  ) {
+    if (
+      !hasValidUnsubscribeTokenFormat(
+        request,
+      )
+    ) {
+      return invalidUnsubscribeResponse(
+        request,
+        requestId,
+      );
+    }
+    return forward(
+      request,
+      requestId,
+      true,
+      true,
+    );
+  }
+  if (
+    isSessionApi(pathname)
+  ) {
+    if (isCrossOriginMutation(request)) return invalidOriginResponse(request, requestId);
+    return handleSessionApi(
+      request,
+      requestId,
+    );
+  }
+  if (
+    isPublicPage(
+      pathname,
+      method,
+    )
+  ) {
+    return forward(
+      request,
+      requestId,
+      true,
+    );
+  }
+  if (
+    isCrossOriginMutation(request)
+  ) {
+    return invalidOriginResponse(
+      request,
+      requestId,
+    );
+  }
+  if (
+    isPublicRegistrationApi(
+      pathname,
+      method,
+    ) ||
+    isPublicAuthApi(
+      pathname,
+      method,
+    )
+  ) {
+    return forward(
+      request,
+      requestId,
+      true,
+    );
+  }
+  const policy =
+    getPolicy(pathname);
+  if (!policy) {
+    return forward(
+      request,
+      requestId,
+      false,
+    );
+  }
+  const session =
+    getSession(
+      request,
+      policy,
+    );
+  if (
+    session.status !== "authenticated"
+  ) {
+    return authenticationRequired(
+      request,
+      requestId,
+      policy[0],
+    );
+  }
+  if (within(pathname, "/admin/proctoring") || within(pathname, "/api/admin/proctoring")) {
+    if (session.payload.sessionType !== "admin" ||
+        (session.payload.adminRole !== "Super Admin" && session.payload.adminRole !== "Assessment Manager")) {
+      return createErrorResponse(request, requestId, 403, "FORBIDDEN", "Live monitoring access is restricted.");
+    }
+  }
+  const monitoring = within(pathname, "/api/proctoring") || within(pathname, "/api/admin/proctoring");
+  if (monitoring && !isReadMethod(method) && method !== "OPTIONS") {
+    const origin = request.headers.get("origin");
+    if (!origin || origin !== request.nextUrl.origin) return invalidOriginResponse(request, requestId);
+  }
+  const response = forward(request, requestId, true);
+  if (within(pathname, "/student/assessment")) {
+    response.headers.set("Permissions-Policy", "camera=(self), microphone=(), display-capture=()");
+  }
   return response;
 }
-
-function protectedResponse(requestId: string): NextResponse {
-  return applySecurityHeaders(NextResponse.next(), requestId);
-}
-
-async function authorizeAdmin(
-  request: NextRequest,
-  requestId: string,
-): Promise<NextResponse> {
-  const session = await getVerifiedSession(request, ["admin", "legacy"]);
-
-  if (!session) {
-    const cookiesToClear = [ADMIN_COOKIE, LEGACY_COOKIE];
-
-    return isAdminApi(request.nextUrl.pathname)
-      ? apiError(requestId, 401, cookiesToClear)
-      : redirectToLogin(request, cookiesToClear);
-  }
-
-  if (!isAdminPayload(session.payload)) {
-    const cookiesToClear = [ADMIN_COOKIE, LEGACY_COOKIE];
-
-    return isAdminApi(request.nextUrl.pathname)
-      ? apiError(requestId, 403, cookiesToClear)
-      : redirectToLogin(request, cookiesToClear);
-  }
-
-  return protectedResponse(requestId);
-}
-
-async function authorizeStudent(
-  request: NextRequest,
-  requestId: string,
-  dashboardOnly: boolean,
-): Promise<NextResponse> {
-  const preferredTypes: readonly SessionType[] = dashboardOnly
-    ? ["student-dashboard"]
-    : ["student", "legacy"];
-
-  const session = await getVerifiedSession(request, preferredTypes);
-
-  if (!session) {
-    const cookiesToClear = dashboardOnly
-      ? [DASHBOARD_COOKIE, LEGACY_COOKIE]
-      : [STUDENT_COOKIE, LEGACY_COOKIE];
-
-    return isStudentApi(request.nextUrl.pathname)
-      ? apiError(requestId, 401, cookiesToClear)
-      : redirectToLogin(request, cookiesToClear);
-  }
-
-  if (!isStudentPayload(session.payload) || isAdminPayload(session.payload)) {
-    const cookiesToClear = dashboardOnly
-      ? [DASHBOARD_COOKIE, LEGACY_COOKIE]
-      : [STUDENT_COOKIE, LEGACY_COOKIE];
-
-    return isStudentApi(request.nextUrl.pathname)
-      ? apiError(requestId, 403, cookiesToClear)
-      : redirectToLogin(request, cookiesToClear);
-  }
-
-  if (dashboardOnly && session.sessionType !== "student-dashboard") {
-    return isStudentApi(request.nextUrl.pathname)
-      ? apiError(requestId, 403)
-      : redirectToLogin(request);
-  }
-
-  return protectedResponse(requestId);
-}
-
-export async function proxy(request: NextRequest): Promise<NextResponse> {
-  const pathname = request.nextUrl.pathname;
-  const requestId = getRequestId(request);
-
-  if (isPublicAuthApi(pathname) || isPublicAdminSetup(pathname)) {
-    return applySecurityHeaders(NextResponse.next(), requestId);
-  }
-
-  if (isAdminApi(pathname) || isAdminPage(pathname)) {
-    return authorizeAdmin(request, requestId);
-  }
-
-  if (isStudentDashboardApi(pathname) || isStudentDashboardPage(pathname)) {
-    return authorizeStudent(request, requestId, true);
-  }
-
-  if (isStudentApi(pathname) || isStudentPage(pathname)) {
-    return authorizeStudent(request, requestId, false);
-  }
-
-  if (isPublicPage(pathname)) {
-    return applySecurityHeaders(NextResponse.next(), requestId);
-  }
-
-  return applySecurityHeaders(NextResponse.next(), requestId);
-}
-
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|css|js|map|txt|woff|woff2|ttf|eot)$).*)",
+    "/admin/:path*",
+    "/student-admin/:path*",
+    "/student/:path*",
+    "/api/admin/:path*",
+    "/api/student-admin/:path*",
+    "/api/student/:path*",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/auth/me",
+    "/api/payment/create-order",
+    "/api/payment/verify",
+    "/api/proctoring/:path*",
+    "/api/assessment/start",
+    "/api/assessment/submit",
+    "/api/assessment/result",
   ],
 };

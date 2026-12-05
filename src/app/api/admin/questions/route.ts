@@ -1,8 +1,10 @@
+import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 
 import connectDB from "@/lib/db";
 import AdminModel from "@/models/Admin";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel } from "@/models/AssessmentAttempt";
 import Assessment from "@/models/Assessment";
 import Question, {
   generateQuestionId,
@@ -22,14 +24,14 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const REQUIRED_PER_SECTION = 30;
+const REQUIRED_PER_SECTION = ASSESSMENT_CONSTANTS.EASY_COUNT;
 const MAX_LIMIT = 100;
 const MAX_SEARCH_LENGTH = 100;
 const MAX_QUESTION_LENGTH = 10000;
 const MAX_OPTION_LENGTH = 1000;
 
 type AnyRecord = Record<string, unknown>;
-type MongoFilter = Record<string, any>;
+type MongoFilter = Record<string, unknown>;
 type UiStatus = "draft" | "active" | "inactive";
 type DbStatus = "draft" | "published" | "archived";
 type OptionId = "A" | "B" | "C" | "D";
@@ -44,6 +46,7 @@ type AdminContext = AuthUser & {
   adminRole?: string;
   designation?: string;
   persistedRole?: string;
+  assessmentPermission?: boolean;
 };
 
 type ValidationResult =
@@ -79,7 +82,8 @@ function verifyMutationOrigin(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
 
-  if (!origin && !referer) return true;
+  if (!origin && !referer) return false;
+  if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "")) return false;
 
   try {
     const expected = request.nextUrl.origin;
@@ -100,9 +104,28 @@ async function readJsonBody(
     throw new Error("REQUEST_BODY_TOO_LARGE");
   }
 
-  const raw = await request.text();
-  if (!raw || new TextEncoder().encode(raw).byteLength > maximumBytes) return null;
-
+  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") throw new Error("UNSUPPORTED_MEDIA_TYPE");
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let raw = "";
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maximumBytes) {
+        await reader.cancel();
+        throw new Error("REQUEST_BODY_TOO_LARGE");
+      }
+      raw += decoder.decode(value, { stream: true });
+    }
+    raw += decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+  if (!raw) return null;
   const parsed: unknown = JSON.parse(raw);
   return isRecord(parsed) ? parsed : null;
 }
@@ -128,7 +151,7 @@ function normalizedRole(value: unknown): string {
 function toObjectId(value: unknown): mongoose.Types.ObjectId | null {
   if (value instanceof mongoose.Types.ObjectId) return value;
   const valueText = text(value, 100);
-  if (!valueText || !mongoose.isValidObjectId(valueText)) return null;
+  if (!valueText || !/^[a-f0-9]{24}$/i.test(valueText)) return null;
   return new mongoose.Types.ObjectId(valueText);
 }
 
@@ -182,14 +205,7 @@ async function authenticateAdmin(
     const user = await verifyAuthToken(token);
     if (!user || user.role !== "admin" || !user.id) return null;
 
-    if (dedicatedToken && user.sessionType !== "admin") return null;
-    if (
-      !dedicatedToken &&
-      user.sessionType &&
-      !["admin", "legacy"].includes(user.sessionType)
-    ) {
-      return null;
-    }
+    if (user.sessionType !== "admin") return null;
 
     await connectDB();
 
@@ -197,12 +213,12 @@ async function authenticateAdmin(
     if (!adminId) return null;
 
     const admin = await AdminModel.findById(adminId)
-      .select("_id role isActive adminRole designation isEmailVerified security")
+      .select("_id role isActive adminRole designation isEmailVerified security permissions")
       .lean()
       .exec() as unknown as AnyRecord | null;
 
-    if (!admin || admin.isActive === false) return null;
-    if (admin.isEmailVerified === false) return null;
+    if (!admin || admin.isActive !== true) return null;
+    if (admin.isEmailVerified !== true) return null;
 
     const security = isRecord(admin.security) ? admin.security : {};
     if (security.accountLocked === true) return null;
@@ -213,29 +229,11 @@ async function authenticateAdmin(
       }
     }
 
-    const persistedRoles = [
-      admin.adminRole,
-      admin.designation,
-      admin.role,
-    ].map(normalizedRole).filter(Boolean);
-
-    const isSuperAdmin = persistedRoles.includes("superadmin");
-    const isAssessmentManager = persistedRoles.includes("assessmentmanager");
-    const isAdmin = persistedRoles.includes("admin");
-
-    const effectiveRole = isSuperAdmin
-      ? "Super Admin"
-      : isAssessmentManager
-        ? "Assessment Manager"
-        : isAdmin
-          ? "Admin"
-          : text(admin.adminRole ?? admin.designation ?? admin.role, 100) || "Admin";
-
+    const permissions = isRecord(admin.permissions) ? admin.permissions : {};
     return {
       ...user,
-      adminRole: effectiveRole,
-      designation: text(admin.designation, 100),
       persistedRole: text(admin.role, 100),
+      assessmentPermission: permissions.assessment === true,
     } as AdminContext;
   } catch (error) {
     console.error("[admin/questions] authentication error", error);
@@ -244,27 +242,12 @@ async function authenticateAdmin(
 }
 
 function hasPermission(admin: AdminContext, permission: AdminPermission): boolean {
-  const assignedRoles = [admin.adminRole, admin.designation]
-    .map(normalizedRole)
-    .filter(Boolean);
-  const roles = (assignedRoles.length > 0
-    ? assignedRoles
-    : [admin.persistedRole].map(normalizedRole));
-
-  const isSuperAdmin = roles.includes("superadmin");
-  const isAssessmentManager = roles.includes("assessmentmanager");
-  const isAdmin = roles.includes("admin");
-
-  if (permission === "read") {
-    return isSuperAdmin || isAssessmentManager || isAdmin ||
-      roles.includes("hr") || roles.includes("support");
-  }
-
-  if (permission === "manage") {
-    return isSuperAdmin || isAssessmentManager || isAdmin;
-  }
-
-  return isSuperAdmin;
+  const role = normalizedRole(admin.persistedRole);
+  if (role === "superadmin") return true;
+  if (!admin.assessmentPermission) return false;
+  if (permission === "delete") return false;
+  if (permission === "manage") return ["admin", "assessmentmanager"].includes(role);
+  return ["admin", "assessmentmanager", "hr", "support"].includes(role);
 }
 
 function assessmentDomain(assessment: AnyRecord): string {
@@ -279,7 +262,7 @@ function assessmentDomainKey(assessment: AnyRecord): string {
 
 function assessmentIsLocked(assessment: AnyRecord): boolean {
   const status = text(assessment.status, 30).toLowerCase();
-  return status === "published" || status === "archived";
+  return status !== "draft";
 }
 
 async function findAssessment(
@@ -545,10 +528,11 @@ async function getStats(assessmentId: mongoose.Types.ObjectId): Promise<AnyRecor
     draftTotal: stats.easy.draft + stats.medium.draft + stats.hard.draft,
     archivedTotal: stats.easy.archived + stats.medium.archived + stats.hard.archived,
     requiredPerSection: REQUIRED_PER_SECTION,
-    requiredTotal: 90,
+    requiredTotal: ASSESSMENT_CONSTANTS.MCQ_COUNT,
     totalMarks: activeTotal,
-    passingPercentage: 40,
-    passingMarks: 36,
+    passingPercentage: ASSESSMENT_CONSTANTS.PASSING_PERCENTAGE,
+    passingMarks: ASSESSMENT_CONSTANTS.PASSING_MARKS,
+    selectionWindowHours: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
     complete,
     activeComplete,
     readiness: activeComplete ? "ready" : "incomplete",
@@ -577,6 +561,8 @@ function jsonError(error: unknown, fallback: string, code: string): NextResponse
     return fail("Request body exceeds the allowed size.", "REQUEST_BODY_TOO_LARGE", 413);
   }
 
+  if (error instanceof Error && error.message === "UNSUPPORTED_MEDIA_TYPE") return fail("JSON content type required.", "UNSUPPORTED_MEDIA_TYPE", 415);
+  if (error instanceof mongoose.Error.DocumentNotFoundError) return fail("Question changed. Refresh and retry.", "QUESTION_STATE_CHANGED", 409);
   if (error instanceof mongoose.Error.ValidationError) {
     const message = Object.values(error.errors)
       .map((item) => item.message)
@@ -706,7 +692,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const mongoFilter = filter as MongoFilter;
     const [documents, total, stats] = await Promise.all([
       Question.find(mongoFilter)
-        .select("+correctOption")
+        .select(hasPermission(admin, "manage") ? "+correctOption" : "-correctOption")
         .sort({ [sortField]: direction, _id: 1 })
         .skip((page - 1) * limit)
         .limit(limit)
@@ -765,7 +751,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     const assessment = await findAssessment(assessmentId);
     if (!assessment) return fail("Assessment not found.", "ASSESSMENT_NOT_FOUND", 404);
-    if (assessmentIsLocked(assessment)) {
+    const Attempt = await getAssessmentAttemptModel();
+    if (assessmentIsLocked(assessment) || await Attempt.exists({ assessmentId: String(assessmentId) })) {
       return fail("Published or archived assessments are locked.", "ASSESSMENT_LOCKED", 409);
     }
 
@@ -857,7 +844,8 @@ async function updateQuestion(
 
     const assessment = await findAssessment(assessmentId);
     if (!assessment) return fail("Parent assessment not found.", "ASSESSMENT_NOT_FOUND", 404);
-    if (assessmentIsLocked(assessment)) {
+    const Attempt = await getAssessmentAttemptModel();
+    if (assessmentIsLocked(assessment) || await Attempt.exists({ assessmentId: String(assessmentId) })) {
       return fail(
         "Published or archived assessments are locked. Create a new assessment version to make changes.",
         "ASSESSMENT_LOCKED",
@@ -870,6 +858,7 @@ async function updateQuestion(
       Object.keys(parsed).every((key) => allowedStatusKeys.includes(key));
 
     const requestedStatus = text(parsed.status, 30).toLowerCase();
+    if (typeof parsed.isActive === "boolean" && requestedStatus && parsed.isActive !== (requestedStatus === "active")) return fail("Conflicting status values.", "STATUS_CONFLICT", 400);
 
     if (requestedStatus && !isValidStatus(requestedStatus)) {
       return fail(
@@ -892,7 +881,7 @@ async function updateQuestion(
       }
 
       const nextDbStatus = toDbStatus(nextStatus);
-      if (nextDbStatus === "published") {
+      if (nextDbStatus !== "archived") {
         const count = await countSectionQuestions(
           assessmentId,
           existing.section as QuestionSection,
@@ -910,6 +899,7 @@ async function updateQuestion(
       existing.status = nextDbStatus as QuestionStatus;
       existing.isActive = nextStatus === "active";
       existing.updatedBy = toObjectId(admin.id) ?? undefined;
+      existing.$where = { updatedAt: existing.get("updatedAt") };
       await existing.save();
 
       const question = serializeQuestion(existing.toObject());
@@ -982,7 +972,7 @@ async function updateQuestion(
         : "archived" as QuestionStatus;
     }
 
-    if (existing.status === "published" && existing.isActive !== false) {
+    if (existing.status !== "archived") {
       const count = await countSectionQuestions(assessmentId, nextSection, existing._id);
       if (count >= REQUIRED_PER_SECTION) {
         return fail(
@@ -993,7 +983,8 @@ async function updateQuestion(
       }
     }
 
-    await existing.save();
+    existing.$where = { updatedAt: existing.get("updatedAt") };
+      await existing.save();
 
     const question = serializeQuestion(existing.toObject());
     return ok({
@@ -1037,7 +1028,8 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
 
     const assessment = await findAssessment(assessmentId);
     if (!assessment) return fail("Parent assessment not found.", "ASSESSMENT_NOT_FOUND", 404);
-    if (assessmentIsLocked(assessment)) {
+    const Attempt = await getAssessmentAttemptModel();
+    if (assessmentIsLocked(assessment) || await Attempt.exists({ assessmentId: String(assessmentId) })) {
       return fail(
         "Questions belonging to a published or archived assessment cannot be deleted.",
         "ASSESSMENT_LOCKED",
@@ -1082,7 +1074,9 @@ export async function OPTIONS(): Promise<NextResponse> {
   });
 }
 
-export async function HEAD(): Promise<NextResponse> {
+export async function HEAD(request: NextRequest): Promise<NextResponse> {
+  const admin = await authenticateAdmin(request);
+  if (!admin || !hasPermission(admin, "read")) return new NextResponse(null, { status: admin ? 403 : 401, headers: { "Cache-Control": "no-store" } });
   return new NextResponse(null, {
     status: 204,
     headers: {

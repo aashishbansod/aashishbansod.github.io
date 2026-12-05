@@ -1,7 +1,5 @@
 "use client";
 
-
-
 import Link from "next/link";
 
 import {
@@ -30,7 +28,6 @@ import {
 
   ShieldCheck,
 
-  Trash2,
 
   X,
 
@@ -54,8 +51,6 @@ import {
 
 } from "react";
 
-
-
 const API = "/api/admin/assessments";
 
 const FORMAT = {
@@ -69,8 +64,6 @@ const FORMAT = {
   questionsPerSection: 30,
   minutesPerSection: 30,
 } as const;
-
-
 
 type AssessmentStatus = "draft" | "published" | "archived";
 
@@ -110,11 +103,9 @@ type Assessment = {
 
   publishedAt?: string;
 
-  questionStats?: { mcq?: number; coding?: number; total?: number };
+  questionStats?: { total?: number; activeTotal?: number; activeEasy?: number; activeMedium?: number; activeHard?: number; activeComplete: boolean };
 
 };
-
-
 
 type ApiPayload = {
 
@@ -135,20 +126,17 @@ type ApiPayload = {
   stats?: Record<string, unknown>;
 
   requiresConfirmation?: boolean;
+  pagination?: { totalPages?: number };
+  configuration?: { planFlow?: { selectionWindowHours?: number; plans?: { durationMonths: number; amount: number; currency: string }[] } };
+  meta?: { authenticated?: boolean };
 
 };
-
-
 
 type AssessmentForm = { title: string; domain: string; description: string };
 
 type Notice = { kind: "success" | "error" | "info"; message: string };
 
-
-
 const EMPTY_FORM: AssessmentForm = { title: "", domain: "", description: "" };
-
-
 
 function asText(value: unknown): string {
 
@@ -159,8 +147,6 @@ function asText(value: unknown): string {
   return "";
 
 }
-
-
 
 function getApiMessage(payload: ApiPayload | null, fallback: string): string {
 
@@ -178,15 +164,11 @@ function getApiMessage(payload: ApiPayload | null, fallback: string): string {
 
 }
 
-
-
 function normalizeStatus(value: unknown): AssessmentStatus {
 
   return value === "published" || value === "archived" ? value : "draft";
 
 }
-
-
 
 function normalizeAssessment(value: unknown): Assessment | null {
 
@@ -196,7 +178,7 @@ function normalizeAssessment(value: unknown): Assessment | null {
 
   const id = asText(row._id) || asText(row.id);
 
-  if (!id) return null;
+  if (!/^[a-f0-9]{24}$/i.test(id) || !["draft", "published", "archived"].includes(asText(row.status))) return null;
 
   const questionStats = row.questionStats && typeof row.questionStats === "object"
 
@@ -222,7 +204,7 @@ function normalizeAssessment(value: unknown): Assessment | null {
 
     status: normalizeStatus(row.status),
 
-    isActive: row.isActive !== false,
+    isActive: row.isActive === true,
 
     isSelectable: row.isSelectable === true,
 
@@ -242,19 +224,18 @@ function normalizeAssessment(value: unknown): Assessment | null {
 
     questionStats: {
 
-      mcq: numberOrUndefined(questionStats.mcq) ?? 0,
-
-      coding: numberOrUndefined(questionStats.coding) ?? 0,
-
-      total: numberOrUndefined(questionStats.total) ?? 0,
+      total: numberOrUndefined(questionStats.total),
+      activeTotal: numberOrUndefined(questionStats.activeTotal),
+      activeEasy: numberOrUndefined(questionStats.activeEasy),
+      activeMedium: numberOrUndefined(questionStats.activeMedium),
+      activeHard: numberOrUndefined(questionStats.activeHard),
+      activeComplete: questionStats.activeComplete === true,
 
     },
 
   };
 
 }
-
-
 
 function numberOrUndefined(value: unknown): number | undefined {
 
@@ -265,8 +246,6 @@ function numberOrUndefined(value: unknown): number | undefined {
   return undefined;
 
 }
-
-
 
 function extractAssessments(payload: ApiPayload | null): Assessment[] {
 
@@ -300,8 +279,6 @@ function extractAssessments(payload: ApiPayload | null): Assessment[] {
 
 }
 
-
-
 function formatDate(value?: string): string {
 
   if (!value) return "—";
@@ -314,8 +291,6 @@ function formatDate(value?: string): string {
 
 }
 
-
-
 function statusClasses(status: AssessmentStatus): string {
 
   if (status === "published") return "border-emerald-200 bg-emerald-50 text-emerald-700";
@@ -325,8 +300,6 @@ function statusClasses(status: AssessmentStatus): string {
   return "border-amber-200 bg-amber-50 text-amber-800";
 
 }
-
-
 
 export default function AdminAssessmentsPage() {
 
@@ -346,7 +319,14 @@ export default function AdminAssessmentsPage() {
 
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
 
-  const [deleting, setDeleting] = useState(false);
+  const mutationRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(0);
+  const [authorized, setAuthorized] = useState(false);
+  const [query, setQuery] = useState("");
+  const [editId, setEditId] = useState("");
+  const [policy, setPolicy] = useState<{ hours: number; plans: { durationMonths: number; amount: number }[] } | null>(null);
 
   const [modalMode, setModalMode] = useState<"create" | "edit" | null>(null);
 
@@ -360,8 +340,6 @@ export default function AdminAssessmentsPage() {
 
   const requestCounter = useRef(0);
 
-
-
   const selected = useMemo(
 
     () => assessments.find((item) => item._id === selectedId) ?? null,
@@ -370,29 +348,15 @@ export default function AdminAssessmentsPage() {
 
   );
 
-
-
-  const filtered = useMemo(() => {
-
-    const query = search.trim().toLowerCase();
-
-    return assessments.filter((item) => {
-
-      const statusMatches = statusFilter === "all" || item.status === statusFilter;
-
-      const searchMatches = !query || `${item.title} ${item.domain} ${item.assessmentId ?? ""} ${item.description ?? ""}`.toLowerCase().includes(query);
-
-      return statusMatches && searchMatches;
-
-    });
-
-  }, [assessments, search, statusFilter]);
-
-
+  const filtered = assessments;
 
   const loadAssessments = useCallback(async (quiet = false, preferredId?: string) => {
 
     const requestId = ++requestCounter.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 20000);
 
     if (quiet) setRefreshing(true);
 
@@ -402,11 +366,11 @@ export default function AdminAssessmentsPage() {
 
     try {
 
-      const params = new URLSearchParams({ page: "1", limit: "100" });
+      const params = new URLSearchParams({ page: String(page), limit: "50" });
 
       if (statusFilter !== "all") params.set("status", statusFilter);
 
-      if (search.trim()) params.set("search", search.trim());
+      if (query) params.set("search", query);
 
       const response = await fetch(`${API}?${params.toString()}`, {
 
@@ -417,12 +381,20 @@ export default function AdminAssessmentsPage() {
         cache: "no-store",
 
         headers: { Accept: "application/json" },
+        signal: controller.signal,
 
       });
 
       const payload = await response.json().catch(() => null) as ApiPayload | null;
 
-      if (!response.ok) throw new Error(getApiMessage(payload, `Unable to load assessments (HTTP ${response.status}).`));
+      if (requestId !== requestCounter.current) return;
+      if (response.status === 401) { window.location.replace("/admin/login"); throw new Error("Admin session expired."); }
+      if (!response.ok || payload?.success !== true || payload.meta?.authenticated !== true || !Array.isArray(payload.data)) throw new Error(getApiMessage(payload, `Unable to load assessments (HTTP ${response.status}).`));
+      const flow = payload.configuration?.planFlow;
+      if (flow?.selectionWindowHours !== 72 || !Array.isArray(flow.plans) || flow.plans.length !== 3 || ![1,3,6].every(month => flow.plans!.some(plan => plan.durationMonths === month && plan.currency === "INR" && Number.isSafeInteger(plan.amount) && plan.amount > 0))) throw new Error("Invalid internship policy response.");
+      setPolicy({ hours: flow.selectionWindowHours, plans: flow.plans });
+      setTotalPages(Math.min(10000, Math.max(0, Number.isSafeInteger(payload.pagination?.totalPages) ? payload.pagination!.totalPages! : 0)));
+      setAuthorized(true);
 
       const rows = extractAssessments(payload);
 
@@ -444,13 +416,19 @@ export default function AdminAssessmentsPage() {
 
       if (requestId === requestCounter.current) {
 
-        console.error("[ADMIN ASSESSMENTS] load failed", error);
+        setAuthorized(false);
+        setAssessments([]);
+        setSelectedId("");
+        setPolicy(null);
+        setModalMode(null);
 
         setPageError(error instanceof Error ? error.message : "Unable to load assessments.");
 
       }
 
     } finally {
+
+      window.clearTimeout(timeout);
 
       if (requestId === requestCounter.current) {
 
@@ -462,13 +440,18 @@ export default function AdminAssessmentsPage() {
 
     }
 
-  }, [search, statusFilter]);
+  }, [query, statusFilter, page]);
 
-
-
-  useEffect(() => { void loadAssessments(); }, [loadAssessments]);
-
-
+  useEffect(() => {
+    const requestCounterRef = requestCounter;
+    const timer = window.setTimeout(() => { void loadAssessments(); }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      ++requestCounterRef.current;
+      abortRef.current?.abort();
+    };
+  }, [loadAssessments]);
+  useEffect(() => { const timer = window.setTimeout(() => { setPage(1); setQuery(search.trim()); }, 350); return () => window.clearTimeout(timer); }, [search]);
 
   useEffect(() => {
 
@@ -480,10 +463,9 @@ export default function AdminAssessmentsPage() {
 
   }, [notice]);
 
-
-
   function openCreate() {
 
+    if (!authorized || mutationRef.current) return;
     setForm(EMPTY_FORM);
 
     setFormError("");
@@ -492,11 +474,10 @@ export default function AdminAssessmentsPage() {
 
   }
 
-
-
   function openEdit(item: Assessment) {
 
-    if (item.status !== "draft") return;
+    if (!authorized || mutationRef.current || item.status !== "draft") return;
+    setEditId(item._id);
 
     setForm({ title: item.title, domain: item.domain, description: item.description ?? "" });
 
@@ -506,11 +487,10 @@ export default function AdminAssessmentsPage() {
 
   }
 
-
-
   async function saveAssessment(event: FormEvent<HTMLFormElement>) {
 
     event.preventDefault();
+    if (!authorized || mutationRef.current || !modalMode) return;
 
     const title = form.title.trim();
 
@@ -542,7 +522,7 @@ export default function AdminAssessmentsPage() {
 
     }
 
-    if (modalMode === "edit" && selected?.status !== "draft") {
+    if (modalMode === "edit" && (selected?.status !== "draft" || selected._id !== editId)) {
 
       setFormError("Only draft assessments can be edited.");
 
@@ -550,6 +530,7 @@ export default function AdminAssessmentsPage() {
 
     }
 
+    mutationRef.current = true;
     setSaving(true);
 
     setFormError("");
@@ -580,7 +561,8 @@ export default function AdminAssessmentsPage() {
 
       const payload = await response.json().catch(() => null) as ApiPayload | null;
 
-      if (!response.ok) throw new Error(getApiMessage(payload, `Unable to ${isEdit ? "update" : "create"} assessment.`));
+      if (response.status === 401) { setAuthorized(false); window.location.replace("/admin/login"); }
+      if (!response.ok || payload?.success !== true) throw new Error(getApiMessage(payload, `Unable to ${isEdit ? "update" : "create"} assessment.`));
 
       const record = normalizeAssessment(payload?.data);
 
@@ -596,25 +578,23 @@ export default function AdminAssessmentsPage() {
 
     } finally {
 
+      mutationRef.current = false;
       setSaving(false);
 
     }
 
   }
 
-
-
   async function changeLifecycle(action: "publish" | "archive" | "return_to_draft") {
 
-    if (!selected || lifecycleBusy) return;
+    if (!authorized || !selected || mutationRef.current) return;
+    if (action === "publish" && !selected.questionStats?.activeComplete) return;
 
     if (action === "return_to_draft" && selected.status !== "published") return;
 
     if (action === "archive" && selected.status !== "published") return;
 
     if (action === "publish" && selected.status !== "draft") return;
-
-
 
     const label = action === "publish" ? "publish" : action === "archive" ? "archive" : "unpublish and return to draft";
 
@@ -630,8 +610,7 @@ export default function AdminAssessmentsPage() {
 
     if (!window.confirm(warning)) return;
 
-
-
+    mutationRef.current = true;
     setLifecycleBusy(true);
 
     try {
@@ -660,7 +639,8 @@ export default function AdminAssessmentsPage() {
 
       const payload = await response.json().catch(() => null) as ApiPayload | null;
 
-      if (!response.ok) throw new Error(getApiMessage(payload, `Unable to ${label}.`));
+      if (response.status === 401) { setAuthorized(false); window.location.replace("/admin/login"); }
+      if (!response.ok || payload?.success !== true) throw new Error(getApiMessage(payload, `Unable to ${label}.`));
 
       setNotice({ kind: "success", message: getApiMessage(payload, `Assessment ${label} successful.`) });
 
@@ -672,56 +652,12 @@ export default function AdminAssessmentsPage() {
 
     } finally {
 
+      mutationRef.current = false;
       setLifecycleBusy(false);
 
     }
 
   }
-
-
-
-  async function deleteDraft() {
-
-    if (!selected || selected.status !== "draft" || deleting) return;
-
-    if (!window.confirm(`Permanently delete draft “${selected.title}” and its question bank? This cannot be undone.`)) return;
-
-    setDeleting(true);
-
-    try {
-
-      const response = await fetch(`${API}?id=${encodeURIComponent(selected._id)}`, {
-
-        method: "DELETE",
-
-        credentials: "include",
-
-        cache: "no-store",
-
-        headers: { Accept: "application/json" },
-
-      });
-
-      const payload = await response.json().catch(() => null) as ApiPayload | null;
-
-      if (!response.ok) throw new Error(getApiMessage(payload, "Unable to delete draft assessment."));
-
-      setNotice({ kind: "success", message: getApiMessage(payload, "Draft assessment deleted successfully.") });
-
-      await loadAssessments(true);
-
-    } catch (error) {
-
-      setNotice({ kind: "error", message: error instanceof Error ? error.message : "Unable to delete draft assessment." });
-
-    } finally {
-
-      setDeleting(false);
-
-    }
-
-  }
-
 
 
   const totalDraft = assessments.filter((item) => item.status === "draft").length;
@@ -732,15 +668,13 @@ export default function AdminAssessmentsPage() {
 
   const stats = selected?.questionStats;
 
-
-
   return (
 
     <main className="min-h-screen bg-slate-50 px-3 py-5 text-slate-900 sm:px-6 lg:px-8">
 
       <div className="mx-auto max-w-[1480px] space-y-5">
 
-        <header className="flex flex-col justify-between gap-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7 lg:flex-row lg:items-center">
+        <header className="flex flex-col justify-between gap-4 rounded-3xl border border-slate-200 bg-slate-950 text-white p-5 shadow-xl sm:p-7 lg:flex-row lg:items-center">
 
           <div>
 
@@ -752,19 +686,19 @@ export default function AdminAssessmentsPage() {
 
             <h1 className="mt-3 text-2xl font-black tracking-tight sm:text-3xl">Assessment Management</h1>
 
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">Create and manage assessment records. Add and maintain questions in the separate Questions section.</p>
+            <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">Manage assessment eligibility, question readiness and the internship admission lifecycle.</p>
 
           </div>
 
           <div className="flex flex-wrap gap-2">
 
-            <button type="button" onClick={() => void loadAssessments(true)} disabled={refreshing || loading} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60">
+            <button type="button" onClick={() => void loadAssessments(true)} disabled={refreshing || loading || saving || lifecycleBusy || Boolean(modalMode)} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60">
 
               <RefreshCw size={15} className={refreshing ? "animate-spin" : ""} /> Refresh
 
             </button>
 
-            <button type="button" onClick={openCreate} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-blue-700">
+            <button type="button" onClick={openCreate} disabled={!authorized || saving || lifecycleBusy} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-blue-700">
 
               <Plus size={16} /> Create assessment
 
@@ -774,14 +708,11 @@ export default function AdminAssessmentsPage() {
 
         </header>
 
-
-
         {pageError && <NoticeBanner kind="error" message={pageError} onClose={() => setPageError("")} />}
 
         {notice && <NoticeBanner kind={notice.kind} message={notice.message} onClose={() => setNotice(null)} />}
 
-
-
+        {policy && authorized && <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm"><h2 className="text-lg font-black">Internship admission policy</h2><p className="mt-2 text-sm text-slate-600">90 MCQs · 90 minutes · 36/90 to pass · Coding disabled</p><p className="mt-2 text-sm text-slate-600">Declared pass → {policy.hours}-hour plan selection → verified payment → Student Operations approval → dashboard activation.</p><div className="mt-4 grid gap-3 sm:grid-cols-3">{[...policy.plans].sort((a,b) => a.durationMonths-b.durationMonths).map(plan => <InfoTile key={plan.durationMonths} label={`${plan.durationMonths} month plan`} value={new Intl.NumberFormat("en-IN", {style:"currency",currency:"INR",maximumFractionDigits:0}).format(plan.amount)} detail="Server-provided price" />)}</div></section>}
         <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
 
           <Metric label="Total records loaded" value={assessments.length} detail="Live API results" icon={<BookOpen size={18} />} />
@@ -794,8 +725,6 @@ export default function AdminAssessmentsPage() {
 
         </section>
 
-
-
         <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
 
           <div className="flex flex-col gap-3 border-b border-slate-200 p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
@@ -804,7 +733,7 @@ export default function AdminAssessmentsPage() {
 
               <h2 className="text-lg font-black">Assessments</h2>
 
-              <p className="mt-1 text-xs text-slate-500">Search and filter live records. Only draft assessments can be edited or deleted.</p>
+              <p className="mt-1 text-xs text-slate-500">Search and filter live records. Only draft assessments can be edited; permanent deletion is disabled.</p>
 
             </div>
 
@@ -816,11 +745,11 @@ export default function AdminAssessmentsPage() {
 
                 <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
 
-                <input value={search} onChange={(event) => setSearch(event.target.value)} maxLength={120} placeholder="Search title, domain or ID" className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-9 pr-3 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" />
+                <input value={search} disabled={saving || lifecycleBusy || Boolean(modalMode)} onChange={(event) => setSearch(event.target.value)} maxLength={120} placeholder="Search title, domain or ID" className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-9 pr-3 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" />
 
               </label>
 
-              <select aria-label="Filter assessment status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as "all" | AssessmentStatus)} className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100">
+              <select aria-label="Filter assessment status" value={statusFilter} disabled={saving || lifecycleBusy || Boolean(modalMode)} onChange={(event) => { setPage(1); setStatusFilter(event.target.value as "all" | AssessmentStatus); }} className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100">
 
                 <option value="all">All statuses</option>
 
@@ -836,8 +765,6 @@ export default function AdminAssessmentsPage() {
 
           </div>
 
-
-
           {loading ? (
 
             <div className="flex items-center justify-center gap-3 px-6 py-16 text-sm font-semibold text-slate-500"><Loader2 size={20} className="animate-spin" /> Loading assessments…</div>
@@ -852,7 +779,7 @@ export default function AdminAssessmentsPage() {
 
               <p className="mt-1 text-sm text-slate-500">Try another filter or create a new assessment draft.</p>
 
-              <button type="button" onClick={openCreate} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-blue-700"><Plus size={15} /> Create assessment</button>
+              <button type="button" onClick={openCreate} disabled={!authorized || saving || lifecycleBusy} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-blue-700"><Plus size={15} /> Create assessment</button>
 
             </div>
 
@@ -870,7 +797,7 @@ export default function AdminAssessmentsPage() {
 
                     return (
 
-                      <button key={item._id} type="button" onClick={() => setSelectedId(item._id)} className={`w-full rounded-2xl border p-4 text-left transition ${active ? "border-blue-300 bg-blue-50/70 ring-1 ring-blue-100" : "border-slate-200 bg-white hover:border-blue-200 hover:bg-slate-50"}`}>
+                      <button key={item._id} type="button" disabled={saving || lifecycleBusy || Boolean(modalMode)} onClick={() => setSelectedId(item._id)} className={`w-full rounded-2xl border p-4 text-left transition ${active ? "border-blue-300 bg-blue-50/70 ring-1 ring-blue-100" : "border-slate-200 bg-white hover:border-blue-200 hover:bg-slate-50"}`}>
 
                         <div className="flex items-start justify-between gap-3">
 
@@ -902,11 +829,10 @@ export default function AdminAssessmentsPage() {
 
                 </div>
 
-                <p className="px-1 pt-3 text-[11px] text-slate-400">Showing up to 100 records from the API. Use search and status filters to narrow the list.</p>
+                <p className="px-1 pt-3 text-[11px] text-slate-400">Page {page} of {Math.max(1, totalPages)} · Up to 50 records per page.</p>
 
+                <div className="mt-3 flex gap-2"><button type="button" disabled={page <= 1 || loading || saving || lifecycleBusy} onClick={() => setPage(p => p - 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Previous</button><button type="button" disabled={page >= totalPages || loading || saving || lifecycleBusy} onClick={() => setPage(p => p + 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Next</button></div>
               </div>
-
-
 
               <div className="min-w-0 p-4 sm:p-6">
 
@@ -940,18 +866,14 @@ export default function AdminAssessmentsPage() {
 
                     <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-600">{selected.description || "No description provided."}</p>
 
-
-
                     <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
 
-                      <InfoTile label="MCQ questions" value={`${stats?.mcq ?? stats?.total ?? 0} / ${FORMAT.mcqCount}`} detail="1 mark per question" />
+                      <InfoTile label="MCQ questions" value={`${stats?.activeTotal ?? "—"} / ${FORMAT.mcqCount}`} detail="1 mark per question" />
                       <InfoTile label="Total duration" value={`${selected.totalDurationMinutes ?? FORMAT.durationMinutes} min`} detail="90 minutes overall" />
                       <InfoTile label="Passing score" value={`${selected.passingScore ?? FORMAT.passingScore}%`} detail={`${FORMAT.passingMarks} of 90 marks`} />
                       <InfoTile label="Difficulty levels" value={`${FORMAT.sectionCount} levels`} detail="Easy · Medium · Hard" />
 
                     </div>
-
-
 
                     <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-4">
 
@@ -960,8 +882,6 @@ export default function AdminAssessmentsPage() {
                       <p className="mt-2 text-xs leading-5 text-slate-600">90 MCQs × 1 mark = 90 marks in 90 minutes. The assessment is divided into three timed difficulty levels: Easy (30 questions / 30 minutes), Medium (30 questions / 30 minutes) and Hard (30 questions / 30 minutes). Questions and options are randomized per the assessment configuration. The server validates the complete question bank before publishing.</p>
 
                     </div>
-
-
 
                     <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
                       <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-3">
@@ -985,15 +905,14 @@ export default function AdminAssessmentsPage() {
 
                       <Link href={`/admin/questions?assessmentId=${encodeURIComponent(selected._id)}`} className="inline-flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-sm font-bold text-blue-700 hover:bg-blue-100"><FileQuestion size={15} /> Manage questions</Link>
 
-                      {selected.status === "draft" && <button type="button" onClick={() => openEdit(selected)} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50"><Pencil size={15} /> Edit draft</button>}
+                      {selected.status === "draft" && <button type="button" onClick={() => openEdit(selected)} disabled={!authorized || saving || lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50"><Pencil size={15} /> Edit draft</button>}
 
-                      {selected.status === "draft" && <button type="button" onClick={() => void changeLifecycle("publish")} disabled={lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-3.5 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60">{lifecycleBusy ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />} Publish</button>}
+                      {selected.status === "draft" && <button type="button" onClick={() => void changeLifecycle("publish")} disabled={!authorized || saving || lifecycleBusy || !stats?.activeComplete} className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-3.5 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60">{lifecycleBusy ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />} Publish</button>}
 
-                      {selected.status === "published" && <button type="button" onClick={() => void changeLifecycle("archive")} disabled={lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-60">{lifecycleBusy ? <Loader2 size={15} className="animate-spin" /> : <Archive size={15} />} Archive</button>}
+                      {selected.status === "published" && <button type="button" onClick={() => void changeLifecycle("archive")} disabled={!authorized || saving || lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-60">{lifecycleBusy ? <Loader2 size={15} className="animate-spin" /> : <Archive size={15} />} Archive</button>}
 
-                      {selected.status === "published" && <button type="button" onClick={() => void changeLifecycle("return_to_draft")} disabled={lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-60">Unpublish to draft</button>}
+                      {selected.status === "published" && <button type="button" onClick={() => void changeLifecycle("return_to_draft")} disabled={!authorized || saving || lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-60">Unpublish to draft</button>}
 
-                      {selected.status === "draft" && <button type="button" onClick={() => void deleteDraft()} disabled={deleting} className="inline-flex items-center gap-2 rounded-xl border border-red-200 bg-white px-3.5 py-2.5 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-60">{deleting ? <Loader2 size={15} className="animate-spin" /> : <Trash2 size={15} />} Delete draft</button>}
 
                     </div>
 
@@ -1012,8 +931,6 @@ export default function AdminAssessmentsPage() {
         </section>
 
       </div>
-
-
 
       {modalMode && (
 
@@ -1063,23 +980,17 @@ export default function AdminAssessmentsPage() {
 
 }
 
-
-
 function Metric({ label, value, detail, icon }: { label: string; value: string | number; detail: string; icon: ReactNode }) {
 
   return <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"><div className="flex items-center justify-between gap-3"><span className="text-xs font-bold text-slate-500">{label}</span><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 text-blue-700">{icon}</span></div><p className="mt-3 text-2xl font-black tabular-nums text-slate-950">{value}</p><p className="mt-1 text-[11px] text-slate-400">{detail}</p></div>;
 
 }
 
-
-
 function InfoTile({ label, value, detail }: { label: string; value: string; detail: string }) {
 
   return <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3"><p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">{label}</p><p className="mt-1 break-words text-sm font-black text-slate-900">{value}</p><p className="mt-1 text-[10px] leading-4 text-slate-500">{detail}</p></div>;
 
 }
-
-
 
 function NoticeBanner({ kind, message, onClose }: { kind: Notice["kind"]; message: string; onClose: () => void }) {
 

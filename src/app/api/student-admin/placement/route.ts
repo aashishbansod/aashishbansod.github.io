@@ -1,54 +1,197 @@
+import { createHash, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import mongoose, { type Connection, type Model, Schema } from "mongoose";
+import { Schema, Types, type Model } from "mongoose";
+import connectDB, { connectStudentDB } from "@/lib/db";
+import Internship from "@/models/Internship";
 import {
-  ADMIN_AUTH_COOKIE_NAME,
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  verifyAccessToken,
-} from "@/lib/auth";
-import { connectStudentDB } from "@/lib/student-db";
+  requireStudentAdminPermissions,
+  createStudentAdminAuthErrorResponse,
+  isStudentAdminAuthError,
+  type AuthenticatedStudentAdmin,
+} from "@/lib/student-admin-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const COLLECTION_NAME = "placement_companies";
-const MAX_BODY_BYTES = 16 * 1024;
-const MAX_SEARCH_LENGTH = 120;
+const COLLECTION_NAME = "placement_interview_questions";
+const MODEL_NAME = "PlacementInterviewQuestion";
+
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_PAGE = 10000;
 const MAX_LIMIT = 100;
-const MAX_PAGE = 100000;
-const COMPANY_STATUSES = ["active", "inactive"] as const;
+const DEFAULT_LIMIT = 12;
+const QUERY_TIMEOUT_MS = 15000;
 
-type CompanyStatus = (typeof COMPANY_STATUSES)[number];
+const PLAN_CONFIG = {
+  ONE_MONTH: {
+    code: "ONE_MONTH",
+    name: "1 Month",
+    durationDays: 30,
+    durationMonths: 1,
+    amount: 499,
+    amountInPaise: 49900,
+    currency: "INR",
+  },
+  THREE_MONTHS: {
+    code: "THREE_MONTHS",
+    name: "3 Months",
+    durationDays: 90,
+    durationMonths: 3,
+    amount: 999,
+    amountInPaise: 99900,
+    currency: "INR",
+  },
+  SIX_MONTHS: {
+    code: "SIX_MONTHS",
+    name: "6 Months",
+    durationDays: 180,
+    durationMonths: 6,
+    amount: 1699,
+    amountInPaise: 169900,
+    currency: "INR",
+  },
+} as const;
 
-type PlacementCompanyRecord = {
-  name: string;
-  normalizedName: string;
-  website: string;
-  industry: string;
-  location: string;
-  description: string;
-  contactName: string;
-  contactEmail: string;
-  contactPhone: string;
-  status: CompanyStatus;
-  isArchived: boolean;
+const PLAN_CODES = [
+  "ONE_MONTH",
+  "THREE_MONTHS",
+  "SIX_MONTHS",
+] as const;
+
+const CATEGORIES = [
+  "PERSONAL",
+  "HR",
+  "TECHNICAL",
+  "BEHAVIORAL",
+  "SITUATIONAL",
+  "PROJECT_BASED",
+  "MANAGERIAL",
+] as const;
+
+const DIFFICULTIES = [
+  "BEGINNER",
+  "INTERMEDIATE",
+  "ADVANCED",
+] as const;
+
+const STATUSES = [
+  "draft",
+  "published",
+  "archived",
+] as const;
+
+const AUDIT_ACTIONS = [
+  "created",
+  "updated",
+  "published",
+  "archived",
+] as const;
+
+const ALLOWED_QUERY_FIELDS = new Set([
+  "page",
+  "limit",
+  "search",
+  "domain",
+  "category",
+  "difficulty",
+  "status",
+  "planCode",
+]);
+
+const QUESTION_FIELDS = new Set([
+  "question",
+  "answer",
+  "answeringTips",
+  "exampleAnswer",
+  "commonMistakes",
+  "domain",
+  "topic",
+  "category",
+  "difficulty",
+  "eligiblePlanCodes",
+]);
+
+const READ_PERMISSIONS = [
+  "internships",
+  "manageInternshipTasks",
+] as const;
+
+const PUBLICATION_PERMISSIONS = [
+  "internships",
+  "manageInternshipTasks",
+  "settings",
+] as const;
+
+type PlanCode = (typeof PLAN_CODES)[number];
+type Category = (typeof CATEGORIES)[number];
+type Difficulty = (typeof DIFFICULTIES)[number];
+type QuestionStatus = (typeof STATUSES)[number];
+type AuditAction = (typeof AUDIT_ACTIONS)[number];
+type JsonRecord = Record<string, unknown>;
+
+interface QuestionInput {
+  question: string;
+  answer: string;
+  answeringTips: string;
+  exampleAnswer: string;
+  commonMistakes: string;
+  domain: string;
+  topic: string;
+  category: Category;
+  difficulty: Difficulty;
+  eligiblePlanCodes: PlanCode[];
+}
+
+interface QuestionAudit {
+  action: AuditAction;
+  actorId: string;
+  actorRole: string;
+  requestId: string;
+  occurredAt: Date;
+  previousStatus: QuestionStatus | "";
+  nextStatus: QuestionStatus;
+}
+
+interface PlacementQuestion extends QuestionInput {
+  domainKey: string;
+  topicKey: string;
+  questionFingerprint: string;
+  status: QuestionStatus;
+  revision: number;
   createdBy: string;
   createdByRole: string;
-  createdAt?: Date;
-  updatedAt?: Date;
-};
+  updatedBy: string;
+  publishedBy: string;
+  publishedAt: Date | null;
+  archivedBy: string;
+  archivedAt: Date | null;
+  auditHistory: QuestionAudit[];
+  createdAt: Date;
+  updatedAt: Date;
+}
 
-type Actor = {
-  id: string;
-  role: string;
-  identifier: string;
-};
+interface CatalogDomain {
+  name: string;
+  key: string;
+  plans: PlanCode[];
+}
+
+interface Pagination {
+  page: number;
+  limit: number;
+  skip: number;
+}
 
 class RouteError extends Error {
-  status: number;
-  code: string;
+  readonly status: number;
+  readonly code: string;
 
-  constructor(message: string, status: number, code: string) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+  ) {
     super(message);
     this.name = "RouteError";
     this.status = status;
@@ -56,561 +199,2731 @@ class RouteError extends Error {
   }
 }
 
-const PlacementCompanySchema = new Schema<PlacementCompanyRecord>(
+function fail(
+  message: string,
+  status = 400,
+  code = "INVALID_REQUEST",
+): never {
+  throw new RouteError(message, status, code);
+}
+
+const AuditSchema = new Schema<QuestionAudit>(
   {
-    name: {
+    action: {
       type: String,
-      required: [true, "Company name is required."],
-      trim: true,
-      minlength: [2, "Company name must contain at least 2 characters."],
-      maxlength: [120, "Company name cannot exceed 120 characters."],
-    },
-    normalizedName: {
-      type: String,
-      required: true,
-      trim: true,
-      lowercase: true,
-      maxlength: 120,
-    },
-    website: {
-      type: String,
-      trim: true,
-      maxlength: 300,
-      default: "",
-    },
-    industry: {
-      type: String,
-      trim: true,
-      maxlength: 100,
-      default: "",
-    },
-    location: {
-      type: String,
-      trim: true,
-      maxlength: 160,
-      default: "",
-    },
-    description: {
-      type: String,
-      trim: true,
-      maxlength: 2000,
-      default: "",
-    },
-    contactName: {
-      type: String,
-      trim: true,
-      maxlength: 120,
-      default: "",
-    },
-    contactEmail: {
-      type: String,
-      trim: true,
-      lowercase: true,
-      maxlength: 254,
-      default: "",
-    },
-    contactPhone: {
-      type: String,
-      trim: true,
-      maxlength: 30,
-      default: "",
-    },
-    status: {
-      type: String,
-      enum: COMPANY_STATUSES,
-      default: "active",
+      enum: AUDIT_ACTIONS,
       required: true,
     },
-    isArchived: {
-      type: Boolean,
-      default: false,
-      index: true,
-    },
-    createdBy: {
+    actorId: {
       type: String,
       required: true,
       maxlength: 150,
     },
-    createdByRole: {
+    actorRole: {
       type: String,
       required: true,
       maxlength: 100,
     },
+    requestId: {
+      type: String,
+      required: true,
+      maxlength: 100,
+    },
+    occurredAt: {
+      type: Date,
+      required: true,
+    },
+    previousStatus: {
+      type: String,
+      enum: ["", ...STATUSES],
+      default: "",
+    },
+    nextStatus: {
+      type: String,
+      enum: STATUSES,
+      required: true,
+    },
   },
   {
-    timestamps: true,
-    collection: COLLECTION_NAME,
+    _id: false,
+    id: false,
     strict: "throw",
-    versionKey: false,
-    minimize: true,
-    autoIndex: process.env.NODE_ENV !== "production",
   },
 );
 
-PlacementCompanySchema.index(
-  { normalizedName: 1 },
+const PlacementQuestionSchema =
+  new Schema<PlacementQuestion>(
+    {
+      question: {
+        type: String,
+        required: true,
+        trim: true,
+        minlength: 10,
+        maxlength: 1000,
+      },
+      answer: {
+        type: String,
+        required: true,
+        trim: true,
+        minlength: 20,
+        maxlength: 12000,
+      },
+      answeringTips: {
+        type: String,
+        trim: true,
+        maxlength: 5000,
+        default: "",
+      },
+      exampleAnswer: {
+        type: String,
+        trim: true,
+        maxlength: 8000,
+        default: "",
+      },
+      commonMistakes: {
+        type: String,
+        trim: true,
+        maxlength: 5000,
+        default: "",
+      },
+      domain: {
+        type: String,
+        required: true,
+        trim: true,
+        maxlength: 150,
+      },
+      domainKey: {
+        type: String,
+        required: true,
+        maxlength: 300,
+      },
+      topic: {
+        type: String,
+        required: true,
+        trim: true,
+        minlength: 2,
+        maxlength: 150,
+      },
+      topicKey: {
+        type: String,
+        required: true,
+        maxlength: 300,
+      },
+      category: {
+        type: String,
+        enum: CATEGORIES,
+        required: true,
+      },
+      difficulty: {
+        type: String,
+        enum: DIFFICULTIES,
+        required: true,
+      },
+      eligiblePlanCodes: {
+        type: [
+          {
+            type: String,
+            enum: PLAN_CODES,
+          },
+        ],
+        required: true,
+        validate: {
+          validator(value: string[]) {
+            return (
+              Array.isArray(value) &&
+              value.length >= 1 &&
+              value.length <= 3 &&
+              new Set(value).size === value.length
+            );
+          },
+          message: "Invalid eligible internship plans.",
+        },
+      },
+      questionFingerprint: {
+        type: String,
+        required: true,
+        maxlength: 64,
+        match: /^[a-f0-9]{64}$/,
+      },
+      status: {
+        type: String,
+        enum: STATUSES,
+        required: true,
+        default: "draft",
+      },
+      revision: {
+        type: Number,
+        required: true,
+        default: 1,
+        min: 1,
+        validate: {
+          validator: Number.isSafeInteger,
+          message: "Invalid record revision.",
+        },
+      },
+      createdBy: {
+        type: String,
+        required: true,
+        immutable: true,
+        maxlength: 150,
+      },
+      createdByRole: {
+        type: String,
+        required: true,
+        immutable: true,
+        maxlength: 100,
+      },
+      updatedBy: {
+        type: String,
+        required: true,
+        maxlength: 150,
+      },
+      publishedBy: {
+        type: String,
+        default: "",
+        maxlength: 150,
+      },
+      publishedAt: {
+        type: Date,
+        default: null,
+      },
+      archivedBy: {
+        type: String,
+        default: "",
+        maxlength: 150,
+      },
+      archivedAt: {
+        type: Date,
+        default: null,
+      },
+      auditHistory: {
+        type: [AuditSchema],
+        default: [],
+        select: false,
+        validate: {
+          validator(value: QuestionAudit[]) {
+            return value.length <= 100;
+          },
+          message: "Audit history limit exceeded.",
+        },
+      },
+    },
+    {
+      timestamps: true,
+      collection: COLLECTION_NAME,
+      strict: "throw",
+      minimize: true,
+      optimisticConcurrency: true,
+      autoIndex: false,
+      versionKey: "__v",
+    },
+  );
+
+PlacementQuestionSchema.index(
+  {
+    domainKey: 1,
+    questionFingerprint: 1,
+  },
   {
     unique: true,
-    partialFilterExpression: { isArchived: false },
+    name: "placement_unique_domain_question",
   },
 );
-PlacementCompanySchema.index({ status: 1, isArchived: 1, createdAt: -1 });
-PlacementCompanySchema.index({ industry: 1, status: 1 });
 
-function json(data: unknown, status = 200) {
-  return NextResponse.json(data, {
-    status,
-    headers: {
-      "Cache-Control": "private, no-store, no-cache, must-revalidate",
-      Pragma: "no-cache",
-      Expires: "0",
-      Vary: "Cookie, Origin",
-      "X-Content-Type-Options": "nosniff",
-      "X-Frame-Options": "DENY",
-      "Referrer-Policy": "no-referrer",
-      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
-    },
-  });
-}
+PlacementQuestionSchema.index(
+  {
+    domainKey: 1,
+    status: 1,
+    eligiblePlanCodes: 1,
+    createdAt: -1,
+    _id: -1,
+  },
+  {
+    name: "placement_student_eligibility",
+  },
+);
 
-function clean(value: unknown, maxLength = 200): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxLength);
-}
+PlacementQuestionSchema.index(
+  {
+    status: 1,
+    createdAt: -1,
+    _id: -1,
+  },
+  {
+    name: "placement_status_created",
+  },
+);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+PlacementQuestionSchema.index(
+  {
+    category: 1,
+    difficulty: 1,
+    status: 1,
+  },
+  {
+    name: "placement_category_difficulty",
+  },
+);
 
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+PlacementQuestionSchema.index(
+  {
+    domainKey: 1,
+    topicKey: 1,
+    status: 1,
+  },
+  {
+    name: "placement_domain_topic",
+  },
+);
 
-function trustedOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin");
-  if (!origin) return false;
-
-  try {
-    return new URL(origin).origin === new URL(request.url).origin;
-  } catch {
-    return false;
-  }
-}
-
-async function authenticate(request: NextRequest): Promise<Actor> {
-  const tokens = [
-    request.cookies.get(STUDENT_ADMIN_AUTH_COOKIE_NAME)?.value,
-    request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value,
-  ].filter((token): token is string => Boolean(token?.trim()));
-
-  for (const token of tokens) {
-    const payload = verifyAccessToken(token.trim());
-    if (!payload) continue;
-
-    const isStudentOperationsAdmin =
-      payload.role === "admin" &&
-      payload.adminRole === "Student Operations Admin" &&
-      payload.sessionType === "student-admin";
-
-    const isSuperAdmin =
-      payload.role === "admin" &&
-      payload.adminRole === "Super Admin" &&
-      payload.sessionType === "admin";
-
-    if (isStudentOperationsAdmin || isSuperAdmin) {
-      return {
-        id: clean(payload.sub, 150),
-        role: payload.adminRole || "Admin",
-        identifier: clean(payload.identifier, 254),
-      };
+PlacementQuestionSchema.pre(
+  "validate",
+  function validateLifecycle() {
+    if (
+      this.status === "published" &&
+      (!this.publishedAt || !this.publishedBy)
+    ) {
+      this.invalidate(
+        "status",
+        "Published questions require publication evidence.",
+      );
     }
-  }
 
-  throw new RouteError(
-    "A valid Student Operations Admin or Super Admin session is required.",
-    401,
-    "UNAUTHORIZED",
-  );
-}
+    if (
+      this.status === "draft" &&
+      (this.publishedAt || this.publishedBy)
+    ) {
+      this.invalidate(
+        "status",
+        "Draft questions cannot contain publication evidence.",
+      );
+    }
 
-async function getCompanyModel(): Promise<Model<PlacementCompanyRecord>> {
-  const connection: Connection = await connectStudentDB();
+    if (
+      this.status === "archived" &&
+      (!this.archivedAt || !this.archivedBy)
+    ) {
+      this.invalidate(
+        "status",
+        "Archived questions require archive evidence.",
+      );
+    }
 
-  if (connection.readyState !== 1 || !connection.db) {
-    throw new RouteError(
+    if (
+      this.status !== "archived" &&
+      (this.archivedAt || this.archivedBy)
+    ) {
+      this.invalidate(
+        "status",
+        "Active questions cannot contain archive evidence.",
+      );
+    }
+
+    if (
+      this.publishedAt &&
+      this.publishedAt.getTime() > Date.now()
+    ) {
+      this.invalidate(
+        "publishedAt",
+        "Publication date cannot be in the future.",
+      );
+    }
+
+    if (
+      this.archivedAt &&
+      this.archivedAt.getTime() > Date.now()
+    ) {
+      this.invalidate(
+        "archivedAt",
+        "Archive date cannot be in the future.",
+      );
+    }
+  },
+);
+
+const indexRegistry = new WeakMap<
+  Model<PlacementQuestion>,
+  Promise<void>
+>();
+
+async function getQuestionModel(): Promise<
+  Model<PlacementQuestion>
+> {
+  const connection = await connectStudentDB();
+
+  if (
+    connection.readyState !== 1 ||
+    !connection.db
+  ) {
+    fail(
       "Student Operations database is unavailable.",
       503,
-      "STUDENT_OPERATIONS_DATABASE_UNAVAILABLE",
+      "DATABASE_UNAVAILABLE",
     );
   }
 
-  const existing = connection.models.PlacementCompany as
-    | Model<PlacementCompanyRecord>
+  const existing = connection.models[MODEL_NAME] as
+    | Model<PlacementQuestion>
     | undefined;
 
-  if (existing) return existing;
+  if (existing) {
+    return existing;
+  }
 
-  return connection.model<PlacementCompanyRecord>(
-    "PlacementCompany",
-    PlacementCompanySchema,
+  return connection.model<PlacementQuestion>(
+    MODEL_NAME,
+    PlacementQuestionSchema,
     COLLECTION_NAME,
   );
 }
 
-async function readJson(request: NextRequest): Promise<Record<string, unknown>> {
-  const contentType = request.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().includes("application/json")) {
-    throw new RouteError(
+async function ensureIndexes(
+  model: Model<PlacementQuestion>,
+): Promise<void> {
+  let pending = indexRegistry.get(model);
+
+  if (!pending) {
+    pending = model
+      .createIndexes()
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        indexRegistry.delete(model);
+        throw error;
+      });
+
+    indexRegistry.set(model, pending);
+  }
+
+  try {
+    await pending;
+  } catch {
+    fail(
+      "Placement database indexes are unavailable. Contact the administrator.",
+      503,
+      "INDEX_INITIALIZATION_FAILED",
+    );
+  }
+}
+
+function responseHeaders(
+  requestId: string,
+): Record<string, string> {
+  return {
+    "Cache-Control":
+      "private, no-store, no-cache, must-revalidate, max-age=0",
+    Pragma: "no-cache",
+    Expires: "0",
+    Vary: "Cookie, Origin",
+    "X-Request-Id": requestId,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "X-Robots-Tag": "noindex, nofollow, noarchive",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy":
+      "camera=(), microphone=(), geolocation=()",
+  };
+}
+
+function json(
+  payload: JsonRecord,
+  requestId: string,
+  status = 200,
+) {
+  return NextResponse.json(
+    {
+      ...payload,
+      requestId,
+    },
+    {
+      status,
+      headers: responseHeaders(requestId),
+    },
+  );
+}
+
+function asRecord(value: unknown): JsonRecord {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value)
+  ) {
+    return {};
+  }
+
+  return value as JsonRecord;
+}
+
+function requireRecord(
+  value: unknown,
+  label: string,
+): JsonRecord {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value)
+  ) {
+    fail(
+      `${label} must be a JSON object.`,
+      400,
+      "INVALID_OBJECT",
+    );
+  }
+
+  return value as JsonRecord;
+}
+
+function assertAllowedFields(
+  value: JsonRecord,
+  allowed: ReadonlySet<string>,
+): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      fail(
+        "The request contains unsupported fields.",
+        400,
+        "UNSUPPORTED_FIELD",
+      );
+    }
+  }
+}
+
+function text(value: unknown): string {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function normalizedKey(value: string): string {
+  return value
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function fingerprint(value: string): string {
+  return createHash("sha256")
+    .update(normalizedKey(value), "utf8")
+    .digest("hex");
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&",
+  );
+}
+
+function readText(
+  value: unknown,
+  label: string,
+  minLength: number,
+  maxLength: number,
+  optional = false,
+): string {
+  if (
+    optional &&
+    (value === undefined || value === null)
+  ) {
+    return "";
+  }
+
+  if (typeof value !== "string") {
+    fail(
+      `${label} must be a string.`,
+      400,
+      "INVALID_TEXT",
+    );
+  }
+
+  const result = value
+    .replace(/\r\n?/g, "\n")
+    .trim();
+
+  if (
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(
+      result,
+    )
+  ) {
+    fail(
+      `${label} contains unsupported control characters.`,
+      400,
+      "INVALID_TEXT",
+    );
+  }
+
+  if (
+    result.length < minLength ||
+    result.length > maxLength
+  ) {
+    fail(
+      `${label} must contain between ${minLength} and ${maxLength} characters.`,
+      400,
+      "INVALID_TEXT_LENGTH",
+    );
+  }
+
+  return result;
+}
+
+function isPlanCode(
+  value: unknown,
+): value is PlanCode {
+  return PLAN_CODES.some(
+    (code) => code === value,
+  );
+}
+
+function isCategory(
+  value: unknown,
+): value is Category {
+  return CATEGORIES.some(
+    (category) => category === value,
+  );
+}
+
+function isDifficulty(
+  value: unknown,
+): value is Difficulty {
+  return DIFFICULTIES.some(
+    (difficulty) => difficulty === value,
+  );
+}
+
+function isStatus(
+  value: unknown,
+): value is QuestionStatus {
+  return STATUSES.some(
+    (status) => status === value,
+  );
+}
+
+function readPlanCodes(
+  value: unknown,
+): PlanCode[] {
+  if (
+    !Array.isArray(value) ||
+    value.length < 1 ||
+    value.length > PLAN_CODES.length ||
+    !value.every(isPlanCode)
+  ) {
+    fail(
+      "Select at least one valid internship plan.",
+      400,
+      "INVALID_PLAN_CODES",
+    );
+  }
+
+  const unique = [...new Set(value)];
+
+  if (unique.length !== value.length) {
+    fail(
+      "Duplicate internship plans are not allowed.",
+      400,
+      "DUPLICATE_PLAN_CODES",
+    );
+  }
+
+  return PLAN_CODES.filter(
+    (code) => unique.includes(code),
+  );
+}
+
+function readObjectId(
+  value: unknown,
+): Types.ObjectId {
+  const id = text(value);
+
+  if (!/^[a-fA-F0-9]{24}$/.test(id)) {
+    fail(
+      "A valid question ID is required.",
+      400,
+      "INVALID_QUESTION_ID",
+    );
+  }
+
+  return new Types.ObjectId(id);
+}
+
+function readExpectedUpdatedAt(
+  value: unknown,
+): Date {
+  if (
+    typeof value !== "string" ||
+    value.length > 40
+  ) {
+    fail(
+      "A valid record version is required. Refresh the question directory.",
+      400,
+      "INVALID_RECORD_VERSION",
+    );
+  }
+
+  const date = new Date(value);
+
+  if (
+    !Number.isFinite(date.getTime()) ||
+    date.toISOString() !== value
+  ) {
+    fail(
+      "The supplied record version is invalid.",
+      400,
+      "INVALID_RECORD_VERSION",
+    );
+  }
+
+  return date;
+}
+
+function isoDate(value: unknown): string {
+  if (
+    value instanceof Date &&
+    Number.isFinite(value.getTime())
+  ) {
+    return value.toISOString();
+  }
+
+  if (typeof value === "string") {
+    const date = new Date(value);
+
+    if (Number.isFinite(date.getTime())) {
+      return date.toISOString();
+    }
+  }
+
+  return "";
+}
+
+function assertTrustedOrigin(
+  request: NextRequest,
+): void {
+  const origin = request.headers.get("origin");
+
+  const fetchSite = request.headers.get(
+    "sec-fetch-site",
+  );
+
+  if (fetchSite === "cross-site" || !origin) {
+    fail(
+      "Cross-origin requests are not allowed.",
+      403,
+      "INVALID_ORIGIN",
+    );
+  }
+
+  let parsedOrigin: URL;
+
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    fail(
+      "Invalid request origin.",
+      403,
+      "INVALID_ORIGIN",
+    );
+  }
+
+  const allowedOrigins = new Set<string>();
+
+  const configuredOrigins = [
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+    process.env.INVITATION_PUBLIC_ORIGIN,
+  ];
+
+  for (const value of configuredOrigins) {
+    if (!value) {
+      continue;
+    }
+
+    try {
+      const url = new URL(value);
+
+      if (
+        url.protocol === "https:" &&
+        !url.username &&
+        !url.password
+      ) {
+        allowedOrigins.add(url.origin);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    const requestUrl = new URL(request.url);
+
+    if (
+      [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+      ].includes(requestUrl.hostname)
+    ) {
+      allowedOrigins.add(requestUrl.origin);
+    }
+  }
+
+  if (
+    origin !== parsedOrigin.origin ||
+    !allowedOrigins.has(parsedOrigin.origin)
+  ) {
+    fail(
+      "The request origin is not authorized.",
+      403,
+      "INVALID_ORIGIN",
+    );
+  }
+}
+
+async function readJson(
+  request: NextRequest,
+): Promise<JsonRecord> {
+  const contentType = (
+    request.headers.get("content-type") ?? ""
+  )
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  if (contentType !== "application/json") {
+    fail(
       "Content-Type must be application/json.",
       415,
       "INVALID_CONTENT_TYPE",
     );
   }
 
-  const contentLength = Number(request.headers.get("content-length") || 0);
-  if (contentLength > MAX_BODY_BYTES) {
-    throw new RouteError("Request body is too large.", 413, "REQUEST_TOO_LARGE");
+  const encoding = request.headers.get(
+    "content-encoding",
+  );
+
+  if (
+    encoding &&
+    encoding.toLowerCase() !== "identity"
+  ) {
+    fail(
+      "Compressed request bodies are not supported.",
+      415,
+      "UNSUPPORTED_ENCODING",
+    );
+  }
+
+  const contentLength = request.headers.get(
+    "content-length",
+  );
+
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) {
+      fail(
+        "Invalid content length.",
+        400,
+        "INVALID_CONTENT_LENGTH",
+      );
+    }
+
+    if (
+      Number(contentLength) > MAX_BODY_BYTES
+    ) {
+      fail(
+        "Request body is too large.",
+        413,
+        "REQUEST_TOO_LARGE",
+      );
+    }
   }
 
   if (!request.body) {
-    throw new RouteError("Request body is required.", 400, "EMPTY_BODY");
+    fail(
+      "Request body is required.",
+      400,
+      "EMPTY_BODY",
+    );
   }
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
+
   let total = 0;
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_BODY_BYTES) {
-        await reader.cancel();
-        throw new RouteError("Request body is too large.", 413, "REQUEST_TOO_LARGE");
+      const { done, value } =
+        await reader.read();
+
+      if (done) {
+        break;
       }
+
+      total += value.byteLength;
+
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel().catch(
+          () => undefined,
+        );
+
+        fail(
+          "Request body is too large.",
+          413,
+          "REQUEST_TOO_LARGE",
+        );
+      }
+
       chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
 
-  let text: string;
-  try {
-    const combined = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      combined.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
-  } catch {
-    throw new RouteError("Request body is not valid UTF-8.", 400, "INVALID_ENCODING");
+  if (total === 0) {
+    fail(
+      "Request body is empty.",
+      400,
+      "EMPTY_BODY",
+    );
+  }
+
+  const bytes = new Uint8Array(total);
+
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
   }
 
   let parsed: unknown;
+
   try {
-    parsed = JSON.parse(text);
+    const decoded = new TextDecoder(
+      "utf-8",
+      { fatal: true },
+    ).decode(bytes);
+
+    parsed = JSON.parse(decoded);
   } catch {
-    throw new RouteError("Request body contains invalid JSON.", 400, "INVALID_JSON");
+    fail(
+      "Request body contains invalid JSON.",
+      400,
+      "INVALID_JSON",
+    );
   }
 
-  if (!isPlainObject(parsed)) {
-    throw new RouteError("Request body must be a JSON object.", 400, "INVALID_BODY");
-  }
-
-  return parsed;
+  return requireRecord(
+    parsed,
+    "Request body",
+  );
 }
 
-function validateCompany(input: unknown, partial = false): Partial<PlacementCompanyRecord> {
-  if (!isPlainObject(input)) {
-    throw new RouteError("Company details are required.", 400, "INVALID_COMPANY");
-  }
+function validateQuery(url: URL): void {
+  const seen = new Set<string>();
 
-  const allowedKeys = new Set([
-    "name",
-    "website",
-    "industry",
-    "location",
-    "description",
-    "contactName",
-    "contactEmail",
-    "contactPhone",
-    "status",
-  ]);
-
-  for (const key of Object.keys(input)) {
-    if (!allowedKeys.has(key)) {
-      throw new RouteError(`Unsupported company field: ${key}.`, 400, "UNKNOWN_FIELD");
+  for (const key of url.searchParams.keys()) {
+    if (!ALLOWED_QUERY_FIELDS.has(key)) {
+      fail(
+        "Unsupported query parameter.",
+        400,
+        "UNSUPPORTED_QUERY_PARAMETER",
+      );
     }
-  }
 
-  const output: Partial<PlacementCompanyRecord> = {};
-
-  if (!partial || "name" in input) {
-    const name = clean(input.name, 120);
-    if (name.length < 2) {
-      throw new RouteError("Company name must contain at least 2 characters.", 400, "INVALID_COMPANY_NAME");
+    if (seen.has(key)) {
+      fail(
+        "Duplicate query parameters are not allowed.",
+        400,
+        "DUPLICATE_QUERY_PARAMETER",
+      );
     }
-    output.name = name;
-    output.normalizedName = name.toLowerCase();
+
+    seen.add(key);
   }
-
-  const fields = [
-    ["website", 300],
-    ["industry", 100],
-    ["location", 160],
-    ["description", 2000],
-    ["contactName", 120],
-    ["contactPhone", 30],
-  ] as const;
-
-  for (const [key, maxLength] of fields) {
-    if (!partial || key in input) {
-      output[key] = clean(input[key], maxLength);
-    }
-  }
-
-  if (!partial || "contactEmail" in input) {
-    const email = clean(input.contactEmail, 254).toLowerCase();
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      throw new RouteError("Enter a valid contact email address.", 400, "INVALID_CONTACT_EMAIL");
-    }
-    output.contactEmail = email;
-  }
-
-  if (!partial || "status" in input) {
-    const status = clean(input.status || "active", 20).toLowerCase();
-    if (!COMPANY_STATUSES.includes(status as CompanyStatus)) {
-      throw new RouteError("Company status must be active or inactive.", 400, "INVALID_STATUS");
-    }
-    output.status = status as CompanyStatus;
-  }
-
-  return output;
 }
 
-function serializeCompany(record: Record<string, unknown>) {
+function queryText(
+  url: URL,
+  key: string,
+  maximum: number,
+): string {
+  const value = url.searchParams.get(key);
+
+  if (value === null) {
+    return "";
+  }
+
+  return readText(
+    value,
+    key,
+    0,
+    maximum,
+  );
+}
+
+function queryInteger(
+  url: URL,
+  key: string,
+  fallback: number,
+  maximum: number,
+): number {
+  const value = url.searchParams.get(key);
+
+  if (value === null) {
+    return fallback;
+  }
+
+  if (!/^[1-9]\d*$/.test(value)) {
+    fail(
+      `Invalid ${key} parameter.`,
+      400,
+      "INVALID_PAGINATION",
+    );
+  }
+
+  const number = Number(value);
+
+  if (
+    !Number.isSafeInteger(number) ||
+    number < 1 ||
+    number > maximum
+  ) {
+    fail(
+      `${key} must be between 1 and ${maximum}.`,
+      400,
+      "INVALID_PAGINATION",
+    );
+  }
+
+  return number;
+}
+
+function parsePagination(
+  url: URL,
+): Pagination {
+  const page = queryInteger(
+    url,
+    "page",
+    1,
+    MAX_PAGE,
+  );
+
+  const limit = queryInteger(
+    url,
+    "limit",
+    DEFAULT_LIMIT,
+    MAX_LIMIT,
+  );
+
   return {
-    id: String(record._id),
-    name: clean(record.name, 120),
-    website: clean(record.website, 300),
-    industry: clean(record.industry, 100),
-    location: clean(record.location, 160),
-    description: clean(record.description, 2000),
-    contactName: clean(record.contactName, 120),
-    contactEmail: clean(record.contactEmail, 254),
-    contactPhone: clean(record.contactPhone, 30),
-    status: clean(record.status, 20),
-    createdAt: record.createdAt instanceof Date ? record.createdAt.toISOString() : null,
-    updatedAt: record.updatedAt instanceof Date ? record.updatedAt.toISOString() : null,
+    page,
+    limit,
+    skip: (page - 1) * limit,
   };
 }
 
-function handleError(error: unknown, operation: string) {
+async function authenticate(
+  request: NextRequest,
+  publication = false,
+): Promise<AuthenticatedStudentAdmin> {
+  return requireStudentAdminPermissions(
+    request,
+    publication
+      ? PUBLICATION_PERMISSIONS
+      : READ_PERMISSIONS,
+  );
+}
+
+function permissionsOf(
+  actor: AuthenticatedStudentAdmin,
+) {
+  return {
+    internships:
+      actor.effectivePermissions.internships ===
+      true,
+
+    manageInternshipTasks:
+      actor.effectivePermissions
+        .manageInternshipTasks === true,
+
+    settings:
+      actor.effectivePermissions.settings ===
+      true,
+
+    reports:
+      actor.effectivePermissions.reports ===
+      true,
+
+    viewAuditHistory:
+      actor.effectivePermissions
+        .viewAuditHistory === true,
+  };
+}
+
+function capabilitiesOf(
+  actor: AuthenticatedStudentAdmin,
+) {
+  const permissions = permissionsOf(actor);
+
+  const authorized =
+    permissions.internships &&
+    permissions.manageInternshipTasks;
+
+  return {
+    createQuestion: authorized,
+    updateQuestion: authorized,
+    publishQuestion:
+      authorized && permissions.settings,
+    archiveQuestion:
+      authorized && permissions.settings,
+    studentDashboard: false,
+    domainWiseQuestions: true,
+    planWiseQuestions: true,
+    personalInterview: true,
+    technicalInterview: true,
+    behavioralInterview: true,
+    situationalInterview: true,
+    modelAnswers: true,
+    answeringTips: true,
+    exampleAnswers: true,
+    commonMistakes: true,
+    optimisticConcurrency: true,
+    softArchive: true,
+    auditHistory: true,
+  };
+}
+
+function actorIdentifier(
+  actor: AuthenticatedStudentAdmin,
+): string {
+  const id = text(actor.id);
+
+  if (!id || id.length > 150) {
+    fail(
+      "The administrator identity is invalid.",
+      403,
+      "INVALID_ADMINISTRATOR",
+    );
+  }
+
+  return id;
+}
+
+function createAudit(
+  actor: AuthenticatedStudentAdmin,
+  requestId: string,
+  action: AuditAction,
+  previousStatus: QuestionStatus | "",
+  nextStatus: QuestionStatus,
+  occurredAt = new Date(),
+): QuestionAudit {
+  return {
+    action,
+    actorId: actorIdentifier(actor),
+    actorRole: actor.adminRole,
+    requestId,
+    occurredAt,
+    previousStatus,
+    nextStatus,
+  };
+}
+
+async function loadCatalog(): Promise<
+  CatalogDomain[]
+> {
+  await connectDB();
+
+  const records = await Internship.find({
+    status: "active",
+    planCode: {
+      $in: [...PLAN_CODES],
+    },
+  })
+    .select(
+      [
+        "domain",
+        "status",
+        "planCode",
+        "durationDays",
+        "durationMonths",
+        "price",
+        "priceInPaise",
+        "currency",
+      ].join(" "),
+    )
+    .limit(10001)
+    .maxTimeMS(QUERY_TIMEOUT_MS)
+    .lean()
+    .exec();
+
+  if (records.length > 10000) {
+    fail(
+      "The active internship catalog exceeds the supported directory size.",
+      503,
+      "CATALOG_LIMIT_EXCEEDED",
+    );
+  }
+
+  const domains = new Map<
+    string,
+    CatalogDomain
+  >();
+
+  for (const record of records) {
+    const row = asRecord(record);
+
+    if (!isPlanCode(row.planCode)) {
+      continue;
+    }
+
+    const plan = PLAN_CONFIG[row.planCode];
+    const domain = text(row.domain);
+
+    if (
+      !domain ||
+      domain.length > 150 ||
+      row.status !== "active" ||
+      row.price !== plan.amount ||
+      row.priceInPaise !== plan.amountInPaise ||
+      row.currency !== "INR" ||
+      row.durationMonths !== plan.durationMonths
+    ) {
+      continue;
+    }
+
+    if (
+      row.durationDays !== undefined &&
+      row.durationDays !== null &&
+      row.durationDays !== plan.durationDays
+    ) {
+      continue;
+    }
+
+    const key = normalizedKey(domain);
+
+    if (!key || key.length > 300) {
+      continue;
+    }
+
+    const existing = domains.get(key) ?? {
+      name: domain,
+      key,
+      plans: [],
+    };
+
+    if (!existing.plans.includes(plan.code)) {
+      existing.plans.push(plan.code);
+    }
+
+    domains.set(key, existing);
+  }
+
+  return [...domains.values()]
+    .map((domain) => ({
+      ...domain,
+      plans: PLAN_CODES.filter(
+        (code) => domain.plans.includes(code),
+      ),
+    }))
+    .sort((first, second) =>
+      first.name.localeCompare(second.name),
+    );
+}
+
+function validateQuestion(
+  value: unknown,
+): QuestionInput {
+  const input = requireRecord(
+    value,
+    "Question",
+  );
+
+  assertAllowedFields(
+    input,
+    QUESTION_FIELDS,
+  );
+
+  if (!isCategory(input.category)) {
+    fail(
+      "Select a valid interview category.",
+      400,
+      "INVALID_CATEGORY",
+    );
+  }
+
+  if (!isDifficulty(input.difficulty)) {
+    fail(
+      "Select a valid difficulty level.",
+      400,
+      "INVALID_DIFFICULTY",
+    );
+  }
+
+  const domain = readText(
+    input.domain,
+    "Internship domain",
+    1,
+    150,
+  );
+
+  const topic = readText(
+    input.topic,
+    "Interview topic",
+    2,
+    150,
+  );
+
+  if (
+    normalizedKey(domain).length > 300 ||
+    normalizedKey(topic).length > 300
+  ) {
+    fail(
+      "Domain or topic normalization exceeds the supported length.",
+      400,
+      "INVALID_NORMALIZED_LENGTH",
+    );
+  }
+
+  return {
+    question: readText(
+      input.question,
+      "Interview question",
+      10,
+      1000,
+    ),
+
+    answer: readText(
+      input.answer,
+      "Model answer",
+      20,
+      12000,
+    ),
+
+    answeringTips: readText(
+      input.answeringTips,
+      "Answering tips",
+      0,
+      5000,
+      true,
+    ),
+
+    exampleAnswer: readText(
+      input.exampleAnswer,
+      "Example answer",
+      0,
+      8000,
+      true,
+    ),
+
+    commonMistakes: readText(
+      input.commonMistakes,
+      "Common mistakes",
+      0,
+      5000,
+      true,
+    ),
+
+    domain,
+    topic,
+    category: input.category,
+    difficulty: input.difficulty,
+
+    eligiblePlanCodes: readPlanCodes(
+      input.eligiblePlanCodes,
+    ),
+  };
+}
+
+async function validateCatalogEligibility(
+  input: QuestionInput,
+): Promise<QuestionInput> {
+  const catalog = await loadCatalog();
+
+  const domain = catalog.find(
+    (item) =>
+      item.key === normalizedKey(input.domain),
+  );
+
+  if (!domain) {
+    fail(
+      "The selected internship domain is not active.",
+      422,
+      "INACTIVE_INTERNSHIP_DOMAIN",
+    );
+  }
+
+  if (
+    input.eligiblePlanCodes.some(
+      (code) => !domain.plans.includes(code),
+    )
+  ) {
+    fail(
+      "One or more selected plans are unavailable for this internship domain.",
+      422,
+      "INELIGIBLE_INTERNSHIP_PLAN",
+    );
+  }
+
+  return {
+    ...input,
+    domain: domain.name,
+    eligiblePlanCodes: PLAN_CODES.filter(
+      (code) =>
+        input.eligiblePlanCodes.includes(code),
+    ),
+  };
+}
+
+function serializeQuestion(
+  value: unknown,
+) {
+  const row = asRecord(value);
+
+  const plans = Array.isArray(
+    row.eligiblePlanCodes,
+  )
+    ? row.eligiblePlanCodes.filter(isPlanCode)
+    : [];
+
+  return {
+    id: String(row._id ?? ""),
+    question: text(row.question),
+    answer: text(row.answer),
+    answeringTips: text(row.answeringTips),
+    exampleAnswer: text(row.exampleAnswer),
+    commonMistakes: text(row.commonMistakes),
+    domain: text(row.domain),
+    topic: text(row.topic),
+    category: row.category,
+    difficulty: row.difficulty,
+    eligiblePlanCodes: plans,
+    status: row.status,
+    revision: row.revision,
+    createdAt: isoDate(row.createdAt),
+    updatedAt: isoDate(row.updatedAt),
+    publishedAt:
+      isoDate(row.publishedAt) || null,
+    archivedAt:
+      isoDate(row.archivedAt) || null,
+
+    eligiblePlans: plans.map((code) => ({
+      ...PLAN_CONFIG[code],
+    })),
+  };
+}
+
+function responseMetadata(
+  actor: AuthenticatedStudentAdmin,
+) {
+  return {
+    permissions: permissionsOf(actor),
+    capabilities: capabilitiesOf(actor),
+
+    viewer: {
+      id: actorIdentifier(actor),
+      role: actor.role,
+      adminRole: actor.adminRole,
+      effectivePermissions:
+        permissionsOf(actor),
+    },
+
+    plans: PLAN_CODES.map((code) => ({
+      ...PLAN_CONFIG[code],
+    })),
+
+    categories: [...CATEGORIES],
+    difficulties: [...DIFFICULTIES],
+    statuses: [...STATUSES],
+
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+function handleError(
+  error: unknown,
+  operation: string,
+  requestId: string,
+) {
+  if (isStudentAdminAuthError(error)) {
+    return createStudentAdminAuthErrorResponse(
+      error,
+      requestId,
+    );
+  }
+
   if (error instanceof RouteError) {
     return json(
-      { success: false, message: error.message, code: error.code },
+      {
+        success: false,
+        message: error.message,
+        code: error.code,
+      },
+      requestId,
       error.status,
     );
   }
 
-  const value = error as { code?: unknown; name?: unknown } | null;
-  const code = value?.code === 11000 ? "DUPLICATE_COMPANY" : "PLACEMENT_REQUEST_FAILED";
+  const row = asRecord(error);
 
-  console.error(`[STUDENT ADMIN PLACEMENT ${operation}]`, {
-    name: typeof value?.name === "string" ? value.name : "Error",
-    code: value?.code === undefined ? undefined : String(value.code),
-  });
-
-  if (value?.code === 11000) {
+  if (row.code === 11000) {
     return json(
-      { success: false, message: "A company with this name already exists.", code },
+      {
+        success: false,
+        message:
+          "This interview question already exists for the selected domain.",
+        code: "DUPLICATE_QUESTION",
+      },
+      requestId,
       409,
     );
   }
 
+  if (
+    row.name === "VersionError" ||
+    row.name === "DocumentNotFoundError"
+  ) {
+    return json(
+      {
+        success: false,
+        message:
+          "The question has changed. Refresh before retrying.",
+        code: "RECORD_VERSION_CONFLICT",
+      },
+      requestId,
+      409,
+    );
+  }
+
+  if (
+    row.name === "ValidationError" ||
+    row.name === "CastError" ||
+    row.name === "StrictModeError"
+  ) {
+    return json(
+      {
+        success: false,
+        message:
+          "The question failed database validation.",
+        code: "DATABASE_VALIDATION_FAILED",
+      },
+      requestId,
+      422,
+    );
+  }
+
+  if (
+    row.name === "MongoServerSelectionError" ||
+    row.name === "MongoNetworkError" ||
+    row.name === "MongoNetworkTimeoutError" ||
+    row.name === "MongooseServerSelectionError" ||
+    row.code === 50
+  ) {
+    return json(
+      {
+        success: false,
+        message:
+          "The placement database is temporarily unavailable.",
+        code: "DATABASE_UNAVAILABLE",
+      },
+      requestId,
+      503,
+    );
+  }
+
+  console.error(
+    "[STUDENT_ADMIN_PLACEMENT]",
+    {
+      operation,
+      requestId,
+      name:
+        error instanceof Error
+          ? error.name
+          : "UnknownError",
+      code:
+        typeof row.code === "number" ||
+        typeof row.code === "string"
+          ? String(row.code)
+          : undefined,
+    },
+  );
+
   return json(
-    { success: false, message: "Unable to process placement request.", code },
+    {
+      success: false,
+      message:
+        "Unable to process the placement request.",
+      code: "PLACEMENT_REQUEST_FAILED",
+    },
+    requestId,
     500,
   );
 }
 
-export async function GET(request: NextRequest) {
-  try {
-    await authenticate(request);
+function buildFilters(url: URL) {
+  const search = queryText(
+    url,
+    "search",
+    120,
+  );
 
-    const { searchParams } = new URL(request.url);
-    const search = clean(searchParams.get("search"), MAX_SEARCH_LENGTH);
-    const status = clean(searchParams.get("status"), 20).toLowerCase();
-    const pageValue = Number(searchParams.get("page") || 1);
-    const limitValue = Number(searchParams.get("limit") || 20);
+  const domain = queryText(
+    url,
+    "domain",
+    150,
+  );
 
-    const page = Number.isSafeInteger(pageValue) && pageValue > 0
-      ? Math.min(pageValue, MAX_PAGE)
-      : 1;
-    const limit = Number.isSafeInteger(limitValue) && limitValue > 0
-      ? Math.min(limitValue, MAX_LIMIT)
-      : 20;
+  const category = queryText(
+    url,
+    "category",
+    30,
+  );
 
-    if (status && status !== "all" && !COMPANY_STATUSES.includes(status as CompanyStatus)) {
-      throw new RouteError("Invalid company status filter.", 400, "INVALID_STATUS");
-    }
+  const difficulty = queryText(
+    url,
+    "difficulty",
+    30,
+  );
 
-    const Company = await getCompanyModel();
-    const filter: Record<string, unknown> = { isArchived: false };
+  const status = queryText(
+    url,
+    "status",
+    20,
+  );
 
-    if (status && status !== "all") filter.status = status;
+  const planCode = queryText(
+    url,
+    "planCode",
+    30,
+  );
 
-    if (search) {
-      const regex = new RegExp(escapeRegex(search), "i");
-      filter.$or = [
-        { name: regex },
-        { industry: regex },
-        { location: regex },
-        { contactName: regex },
-        { contactEmail: regex },
-      ];
-    }
+  const filter: JsonRecord = {};
 
-    const skip = (page - 1) * limit;
-    const [documents, total, active, inactive] = await Promise.all([
-      Company.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit).lean().exec(),
-      Company.countDocuments(filter).exec(),
-      Company.countDocuments({ isArchived: false, status: "active" }).exec(),
-      Company.countDocuments({ isArchived: false, status: "inactive" }).exec(),
-    ]);
-
-    const data = documents.map((item) =>
-      serializeCompany(item as unknown as Record<string, unknown>),
-    );
-    const pages = Math.ceil(total / limit);
-
-    return json({
-      success: true,
-      message: "Placement companies loaded successfully.",
-      data,
-      total,
-      page,
-      limit,
-      pages,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: pages,
-        hasNextPage: page < pages,
-        hasPreviousPage: page > 1,
-      },
-      stats: { total: active + inactive, active, inactive },
-      meta: { source: "student_operations", generatedAt: new Date().toISOString() },
-    });
-  } catch (error) {
-    return handleError(error, "GET");
+  if (domain) {
+    filter.domainKey = normalizedKey(domain);
   }
+
+  if (category) {
+    if (!isCategory(category)) {
+      fail(
+        "Invalid interview category filter.",
+        400,
+        "INVALID_CATEGORY",
+      );
+    }
+
+    filter.category = category;
+  }
+
+  if (difficulty) {
+    if (!isDifficulty(difficulty)) {
+      fail(
+        "Invalid difficulty filter.",
+        400,
+        "INVALID_DIFFICULTY",
+      );
+    }
+
+    filter.difficulty = difficulty;
+  }
+
+  if (status) {
+    if (!isStatus(status)) {
+      fail(
+        "Invalid question status filter.",
+        400,
+        "INVALID_STATUS",
+      );
+    }
+
+    filter.status = status;
+  }
+
+  if (planCode) {
+    if (!isPlanCode(planCode)) {
+      fail(
+        "Invalid internship plan filter.",
+        400,
+        "INVALID_PLAN_CODE",
+      );
+    }
+
+    filter.eligiblePlanCodes = planCode;
+  }
+
+  if (search) {
+    const regex = new RegExp(
+      escapeRegex(search),
+      "i",
+    );
+
+    filter.$or = [
+      { question: regex },
+      { topic: regex },
+      { domain: regex },
+    ];
+  }
+
+  return {
+    filter,
+    selected: {
+      search,
+      domain,
+      category,
+      difficulty,
+      status,
+      planCode,
+    },
+  };
 }
 
-export async function POST(request: NextRequest) {
+async function loadStatistics(
+  Question: Model<PlacementQuestion>,
+) {
+  const rows = await Question.aggregate<{
+    _id: QuestionStatus;
+    count: number;
+  }>([
+    {
+      $group: {
+        _id: "$status",
+        count: {
+          $sum: 1,
+        },
+      },
+    },
+  ])
+    .option({
+      maxTimeMS: QUERY_TIMEOUT_MS,
+    })
+    .exec();
+
+  const statistics = {
+    total: 0,
+    published: 0,
+    draft: 0,
+    archived: 0,
+  };
+
+  for (const row of rows) {
+    if (
+      isStatus(row._id) &&
+      Number.isSafeInteger(row.count) &&
+      row.count >= 0
+    ) {
+      statistics[row._id] = row.count;
+      statistics.total += row.count;
+    }
+  }
+
+  return statistics;
+}
+
+async function loadPlanStatistics(
+  Question: Model<PlacementQuestion>,
+) {
+  const rows = await Question.aggregate<{
+    _id: {
+      planCode: PlanCode;
+      status: QuestionStatus;
+    };
+    count: number;
+  }>([
+    {
+      $unwind: "$eligiblePlanCodes",
+    },
+    {
+      $group: {
+        _id: {
+          planCode: "$eligiblePlanCodes",
+          status: "$status",
+        },
+        count: {
+          $sum: 1,
+        },
+      },
+    },
+  ])
+    .option({
+      maxTimeMS: QUERY_TIMEOUT_MS,
+    })
+    .exec();
+
+  return PLAN_CODES.map((code) => {
+    const statistics = {
+      total: 0,
+      published: 0,
+      draft: 0,
+      archived: 0,
+    };
+
+    for (const row of rows) {
+      if (
+        row._id.planCode === code &&
+        isStatus(row._id.status) &&
+        Number.isSafeInteger(row.count) &&
+        row.count >= 0
+      ) {
+        statistics[row._id.status] += row.count;
+        statistics.total += row.count;
+      }
+    }
+
+    return {
+      ...PLAN_CONFIG[code],
+      ...statistics,
+    };
+  });
+}
+
+async function loadCategoryStatistics(
+  Question: Model<PlacementQuestion>,
+) {
+  const rows = await Question.aggregate<{
+    _id: Category;
+    count: number;
+  }>([
+    {
+      $match: {
+        status: {
+          $in: ["draft", "published"],
+        },
+      },
+    },
+    {
+      $group: {
+        _id: "$category",
+        count: {
+          $sum: 1,
+        },
+      },
+    },
+  ])
+    .option({
+      maxTimeMS: QUERY_TIMEOUT_MS,
+    })
+    .exec();
+
+  return CATEGORIES.map((category) => ({
+    category,
+    total:
+      rows.find(
+        (row) => row._id === category,
+      )?.count ?? 0,
+  }));
+}
+
+async function findCurrentQuestion(
+  Question: Model<PlacementQuestion>,
+  id: Types.ObjectId,
+  expectedUpdatedAt: Date,
+) {
+  const current = await Question.findById(id)
+    .select("+auditHistory")
+    .maxTimeMS(QUERY_TIMEOUT_MS)
+    .exec();
+
+  if (!current) {
+    fail(
+      "Interview question was not found.",
+      404,
+      "QUESTION_NOT_FOUND",
+    );
+  }
+
+  if (
+    current.updatedAt.getTime() !==
+    expectedUpdatedAt.getTime()
+  ) {
+    fail(
+      "This question has changed. Refresh the directory before retrying.",
+      409,
+      "RECORD_VERSION_CONFLICT",
+    );
+  }
+
+  if (current.status === "archived") {
+    fail(
+      "Archived questions cannot be modified.",
+      409,
+      "QUESTION_ARCHIVED",
+    );
+  }
+
+  return current;
+}
+
+function nextTimestamp(
+  previous: Date,
+): Date {
+  return new Date(
+    Math.max(
+      Date.now(),
+      previous.getTime() + 1,
+    ),
+  );
+}
+
+export async function GET(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
   try {
     const actor = await authenticate(request);
 
-    if (!trustedOrigin(request)) {
-      throw new RouteError("Cross-origin requests are not allowed.", 403, "INVALID_ORIGIN");
-    }
+    const url = new URL(request.url);
 
-    const body = await readJson(request);
-    const companyInput = validateCompany(body.company ?? body);
-    const Company = await getCompanyModel();
+    validateQuery(url);
 
-    const created = await Company.create({
-      ...companyInput,
-      createdBy: actor.id,
-      createdByRole: actor.role,
-    });
+    const pagination =
+      parsePagination(url);
 
-    return json({
-      success: true,
-      message: "Placement company created successfully.",
-      data: serializeCompany(created.toObject() as unknown as Record<string, unknown>),
-    }, 201);
+    const { filter, selected } =
+      buildFilters(url);
+
+    const Question =
+      await getQuestionModel();
+
+    const [
+      documents,
+      total,
+      statistics,
+      planStatistics,
+      categoryStatistics,
+    ] = await Promise.all([
+      Question.find(filter)
+        .select(
+          [
+            "_id",
+            "question",
+            "answer",
+            "answeringTips",
+            "exampleAnswer",
+            "commonMistakes",
+            "domain",
+            "topic",
+            "category",
+            "difficulty",
+            "eligiblePlanCodes",
+            "status",
+            "revision",
+            "createdAt",
+            "updatedAt",
+            "publishedAt",
+            "archivedAt",
+          ].join(" "),
+        )
+        .sort({
+          createdAt: -1,
+          _id: -1,
+        })
+        .skip(pagination.skip)
+        .limit(pagination.limit)
+        .maxTimeMS(QUERY_TIMEOUT_MS)
+        .lean()
+        .exec(),
+
+      Question.countDocuments(filter)
+        .maxTimeMS(QUERY_TIMEOUT_MS)
+        .exec(),
+
+      loadStatistics(Question),
+
+      loadPlanStatistics(Question),
+
+      loadCategoryStatistics(Question),
+    ]);
+
+    const totalPages = Math.ceil(
+      total / pagination.limit,
+    );
+
+    const questions = documents.map(
+      serializeQuestion,
+    );
+
+    return json(
+      {
+        success: true,
+        message:
+          "Interview questions loaded successfully.",
+
+        data: {
+          questions,
+          records: questions,
+          total,
+
+          pagination: {
+            page: pagination.page,
+            limit: pagination.limit,
+            total,
+            totalPages,
+            hasMore:
+              pagination.page < totalPages,
+            hasNextPage:
+              pagination.page < totalPages,
+            hasPreviousPage:
+              pagination.page > 1,
+          },
+
+          statistics,
+          stats: statistics,
+          planStatistics,
+          categoryStatistics,
+          filters: selected,
+
+          ...responseMetadata(actor),
+        },
+      },
+      requestId,
+    );
   } catch (error) {
-    return handleError(error, "POST");
+    return handleError(
+      error,
+      "GET",
+      requestId,
+    );
   }
 }
 
-export async function PATCH(request: NextRequest) {
-  try {
-    await authenticate(request);
+export async function POST(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
 
-    if (!trustedOrigin(request)) {
-      throw new RouteError("Cross-origin requests are not allowed.", 403, "INVALID_ORIGIN");
-    }
+  try {
+    const actor = await authenticate(request);
+
+    assertTrustedOrigin(request);
 
     const body = await readJson(request);
-    const companyId = clean(body.companyId ?? body.id, 64);
 
-    if (!mongoose.Types.ObjectId.isValid(companyId)) {
-      throw new RouteError("A valid company ID is required.", 400, "INVALID_COMPANY_ID");
+    assertAllowedFields(
+      body,
+      new Set([
+        "action",
+        "question",
+      ]),
+    );
+
+    if (body.action !== "create-question") {
+      fail(
+        "Unsupported placement action.",
+        400,
+        "INVALID_ACTION",
+      );
     }
 
-    const updates = validateCompany(body.company, true);
-    if (Object.keys(updates).length === 0) {
-      throw new RouteError("At least one company field is required.", 400, "EMPTY_UPDATE");
+    const validated = validateQuestion(
+      body.question,
+    );
+
+    const input =
+      await validateCatalogEligibility(
+        validated,
+      );
+
+    const Question =
+      await getQuestionModel();
+
+    await ensureIndexes(Question);
+
+    const domainKey = normalizedKey(
+      input.domain,
+    );
+
+    const questionFingerprint =
+      fingerprint(input.question);
+
+    const existing = await Question.exists({
+      domainKey,
+      questionFingerprint,
+    })
+      .maxTimeMS(QUERY_TIMEOUT_MS)
+      .exec();
+
+    if (existing) {
+      fail(
+        "This interview question already exists for the selected domain.",
+        409,
+        "DUPLICATE_QUESTION",
+      );
     }
 
-    const Company = await getCompanyModel();
-    const updated = await Company.findOneAndUpdate(
-      { _id: new mongoose.Types.ObjectId(companyId), isArchived: false },
-      { $set: updates },
-      { new: true, runValidators: true, context: "query" },
-    ).lean().exec();
+    const currentActor =
+      await authenticate(request);
 
-    if (!updated) {
-      throw new RouteError("Placement company was not found.", 404, "COMPANY_NOT_FOUND");
+    const actorId =
+      actorIdentifier(currentActor);
+
+    if (
+      actorId !== actorIdentifier(actor)
+    ) {
+      fail(
+        "The administrator session has changed.",
+        403,
+        "SESSION_CHANGED",
+      );
     }
 
-    return json({
-      success: true,
-      message: "Placement company updated successfully.",
-      data: serializeCompany(updated as unknown as Record<string, unknown>),
+    const now = new Date();
+
+    const created = await Question.create({
+      ...input,
+
+      domainKey,
+
+      topicKey: normalizedKey(input.topic),
+
+      questionFingerprint,
+
+      status: "draft",
+
+      revision: 1,
+
+      createdBy: actorId,
+
+      createdByRole: currentActor.adminRole,
+
+      updatedBy: actorId,
+
+      publishedBy: "",
+
+      publishedAt: null,
+
+      archivedBy: "",
+
+      archivedAt: null,
+
+      auditHistory: [
+        createAudit(
+          currentActor,
+          requestId,
+          "created",
+          "",
+          "draft",
+          now,
+        ),
+      ],
     });
+
+    return json(
+      {
+        success: true,
+        message:
+          "Interview question created successfully as a draft.",
+
+        data: {
+          question: serializeQuestion(
+            created.toObject(),
+          ),
+
+          ...responseMetadata(currentActor),
+        },
+      },
+      requestId,
+      201,
+    );
   } catch (error) {
-    return handleError(error, "PATCH");
+    return handleError(
+      error,
+      "POST",
+      requestId,
+    );
   }
 }
 
-export async function DELETE(request: NextRequest) {
-  try {
-    await authenticate(request);
+async function updateQuestion(
+  request: NextRequest,
+  requestId: string,
+  body: JsonRecord,
+  actor: AuthenticatedStudentAdmin,
+) {
+  assertAllowedFields(
+    body,
+    new Set([
+      "action",
+      "questionId",
+      "expectedUpdatedAt",
+      "question",
+    ]),
+  );
 
-    if (!trustedOrigin(request)) {
-      throw new RouteError("Cross-origin requests are not allowed.", 403, "INVALID_ORIGIN");
-    }
+  const id = readObjectId(
+    body.questionId,
+  );
+
+  const expectedUpdatedAt =
+    readExpectedUpdatedAt(
+      body.expectedUpdatedAt,
+    );
+
+  const input =
+    await validateCatalogEligibility(
+      validateQuestion(body.question),
+    );
+
+  const Question =
+    await getQuestionModel();
+
+  await ensureIndexes(Question);
+
+  const current =
+    await findCurrentQuestion(
+      Question,
+      id,
+      expectedUpdatedAt,
+    );
+
+  const currentActor =
+    await authenticate(
+      request,
+      current.status === "published",
+    );
+
+  if (
+    actorIdentifier(currentActor) !==
+    actorIdentifier(actor)
+  ) {
+    fail(
+      "The administrator session has changed.",
+      403,
+      "SESSION_CHANGED",
+    );
+  }
+
+  const domainKey = normalizedKey(
+    input.domain,
+  );
+
+  const questionFingerprint =
+    fingerprint(input.question);
+
+  const duplicate = await Question.exists({
+    _id: {
+      $ne: id,
+    },
+    domainKey,
+    questionFingerprint,
+  })
+    .maxTimeMS(QUERY_TIMEOUT_MS)
+    .exec();
+
+  if (duplicate) {
+    fail(
+      "Another interview question already uses this question in the selected domain.",
+      409,
+      "DUPLICATE_QUESTION",
+    );
+  }
+
+  const now = nextTimestamp(
+    current.updatedAt,
+  );
+
+  const nextStatus: QuestionStatus =
+    "draft";
+
+  const audit = createAudit(
+    currentActor,
+    requestId,
+    "updated",
+    current.status,
+    nextStatus,
+    now,
+  );
+
+  const updated =
+    await Question.findOneAndUpdate(
+      {
+        _id: id,
+        updatedAt: expectedUpdatedAt,
+        revision: current.revision,
+        status: current.status,
+      },
+      {
+        $set: {
+          ...input,
+          domainKey,
+          topicKey: normalizedKey(
+            input.topic,
+          ),
+          questionFingerprint,
+          updatedBy:
+            actorIdentifier(currentActor),
+          status: nextStatus,
+          publishedAt: null,
+          publishedBy: "",
+          updatedAt: now,
+        },
+
+        $inc: {
+          revision: 1,
+        },
+
+        $push: {
+          auditHistory: {
+            $each: [audit],
+            $slice: -100,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+        timestamps: false,
+      },
+    )
+      .maxTimeMS(QUERY_TIMEOUT_MS)
+      .lean()
+      .exec();
+
+  if (!updated) {
+    fail(
+      "The question changed during the update. Refresh before retrying.",
+      409,
+      "RECORD_VERSION_CONFLICT",
+    );
+  }
+
+  return json(
+    {
+      success: true,
+
+      message:
+        current.status === "published"
+          ? "Question updated and returned to draft for publication review."
+          : "Interview question updated successfully.",
+
+      data: {
+        question: serializeQuestion(updated),
+
+        ...responseMetadata(currentActor),
+      },
+    },
+    requestId,
+  );
+}
+
+async function publishQuestion(
+  request: NextRequest,
+  requestId: string,
+  body: JsonRecord,
+) {
+  const actor = await authenticate(
+    request,
+    true,
+  );
+
+  assertAllowedFields(
+    body,
+    new Set([
+      "action",
+      "questionId",
+      "expectedUpdatedAt",
+    ]),
+  );
+
+  const id = readObjectId(
+    body.questionId,
+  );
+
+  const expectedUpdatedAt =
+    readExpectedUpdatedAt(
+      body.expectedUpdatedAt,
+    );
+
+  const Question =
+    await getQuestionModel();
+
+  await ensureIndexes(Question);
+
+  const current =
+    await findCurrentQuestion(
+      Question,
+      id,
+      expectedUpdatedAt,
+    );
+
+  if (current.status !== "draft") {
+    fail(
+      "Only draft interview questions can be published.",
+      409,
+      "INVALID_STATUS_TRANSITION",
+    );
+  }
+
+  const input = validateQuestion({
+    question: current.question,
+    answer: current.answer,
+    answeringTips: current.answeringTips,
+    exampleAnswer: current.exampleAnswer,
+    commonMistakes: current.commonMistakes,
+    domain: current.domain,
+    topic: current.topic,
+    category: current.category,
+    difficulty: current.difficulty,
+    eligiblePlanCodes:
+      current.eligiblePlanCodes,
+  });
+
+  const validated =
+    await validateCatalogEligibility(input);
+
+  const currentActor =
+    await authenticate(request, true);
+
+  if (
+    actorIdentifier(currentActor) !==
+    actorIdentifier(actor)
+  ) {
+    fail(
+      "The administrator session has changed.",
+      403,
+      "SESSION_CHANGED",
+    );
+  }
+
+  const now = nextTimestamp(
+    current.updatedAt,
+  );
+
+  const audit = createAudit(
+    currentActor,
+    requestId,
+    "published",
+    "draft",
+    "published",
+    now,
+  );
+
+  const updated =
+    await Question.findOneAndUpdate(
+      {
+        _id: id,
+        status: "draft",
+        updatedAt: expectedUpdatedAt,
+        revision: current.revision,
+      },
+      {
+        $set: {
+          domain: validated.domain,
+          domainKey: normalizedKey(
+            validated.domain,
+          ),
+          eligiblePlanCodes:
+            validated.eligiblePlanCodes,
+          status: "published",
+          publishedAt: now,
+          publishedBy:
+            actorIdentifier(currentActor),
+          updatedBy:
+            actorIdentifier(currentActor),
+          updatedAt: now,
+        },
+
+        $inc: {
+          revision: 1,
+        },
+
+        $push: {
+          auditHistory: {
+            $each: [audit],
+            $slice: -100,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+        timestamps: false,
+      },
+    )
+      .maxTimeMS(QUERY_TIMEOUT_MS)
+      .lean()
+      .exec();
+
+  if (!updated) {
+    fail(
+      "The question changed during publication. Refresh before retrying.",
+      409,
+      "RECORD_VERSION_CONFLICT",
+    );
+  }
+
+  return json(
+    {
+      success: true,
+
+      message:
+        "Interview question published successfully.",
+
+      data: {
+        question: serializeQuestion(updated),
+
+        ...responseMetadata(currentActor),
+      },
+    },
+    requestId,
+  );
+}
+
+async function archiveQuestion(
+  request: NextRequest,
+  requestId: string,
+  body: JsonRecord,
+) {
+  const actor = await authenticate(
+    request,
+    true,
+  );
+
+  assertAllowedFields(
+    body,
+    new Set([
+      "action",
+      "questionId",
+      "expectedUpdatedAt",
+    ]),
+  );
+
+  const id = readObjectId(
+    body.questionId,
+  );
+
+  const expectedUpdatedAt =
+    readExpectedUpdatedAt(
+      body.expectedUpdatedAt,
+    );
+
+  const Question =
+    await getQuestionModel();
+
+  const current =
+    await findCurrentQuestion(
+      Question,
+      id,
+      expectedUpdatedAt,
+    );
+
+  const currentActor =
+    await authenticate(request, true);
+
+  if (
+    actorIdentifier(currentActor) !==
+    actorIdentifier(actor)
+  ) {
+    fail(
+      "The administrator session has changed.",
+      403,
+      "SESSION_CHANGED",
+    );
+  }
+
+  const now = nextTimestamp(
+    current.updatedAt,
+  );
+
+  const audit = createAudit(
+    currentActor,
+    requestId,
+    "archived",
+    current.status,
+    "archived",
+    now,
+  );
+
+  const archived =
+    await Question.findOneAndUpdate(
+      {
+        _id: id,
+        status: current.status,
+        updatedAt: expectedUpdatedAt,
+        revision: current.revision,
+      },
+      {
+        $set: {
+          status: "archived",
+          archivedAt: now,
+          archivedBy:
+            actorIdentifier(currentActor),
+          updatedBy:
+            actorIdentifier(currentActor),
+          updatedAt: now,
+        },
+
+        $inc: {
+          revision: 1,
+        },
+
+        $push: {
+          auditHistory: {
+            $each: [audit],
+            $slice: -100,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+        timestamps: false,
+      },
+    )
+      .maxTimeMS(QUERY_TIMEOUT_MS)
+      .lean()
+      .exec();
+
+  if (!archived) {
+    fail(
+      "The question changed during archiving. Refresh before retrying.",
+      409,
+      "RECORD_VERSION_CONFLICT",
+    );
+  }
+
+  return json(
+    {
+      success: true,
+
+      message:
+        "Interview question archived successfully.",
+
+      data: {
+        question: serializeQuestion(archived),
+
+        ...responseMetadata(currentActor),
+      },
+    },
+    requestId,
+  );
+}
+
+export async function PATCH(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
+  try {
+    const actor = await authenticate(request);
+
+    assertTrustedOrigin(request);
 
     const body = await readJson(request);
-    const companyId = clean(body.companyId ?? body.id, 64);
 
-    if (!mongoose.Types.ObjectId.isValid(companyId)) {
-      throw new RouteError("A valid company ID is required.", 400, "INVALID_COMPANY_ID");
+    switch (body.action) {
+      case "update-question":
+        return await updateQuestion(
+          request,
+          requestId,
+          body,
+          actor,
+        );
+
+      case "publish-question":
+        return await publishQuestion(
+          request,
+          requestId,
+          body,
+        );
+
+      case "archive-question":
+        return await archiveQuestion(
+          request,
+          requestId,
+          body,
+        );
+
+      default:
+        fail(
+          "Unsupported placement action.",
+          400,
+          "INVALID_ACTION",
+        );
     }
-
-    const Company = await getCompanyModel();
-    const archived = await Company.findOneAndUpdate(
-      { _id: new mongoose.Types.ObjectId(companyId), isArchived: false },
-      { $set: { isArchived: true, status: "inactive" } },
-      { new: true },
-    ).lean().exec();
-
-    if (!archived) {
-      throw new RouteError("Placement company was not found.", 404, "COMPANY_NOT_FOUND");
-    }
-
-    return json({
-      success: true,
-      message: "Placement company archived successfully.",
-      data: { id: String(archived._id) },
-    });
   } catch (error) {
-    return handleError(error, "DELETE");
+    return handleError(
+      error,
+      "PATCH",
+      requestId,
+    );
   }
+}
+
+export async function DELETE(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
+  try {
+    await authenticate(request, true);
+
+    assertTrustedOrigin(request);
+
+    const body = await readJson(request);
+
+    assertAllowedFields(
+      body,
+      new Set([
+        "questionId",
+        "expectedUpdatedAt",
+      ]),
+    );
+
+    return await archiveQuestion(
+      request,
+      requestId,
+      {
+        action: "archive-question",
+        questionId: body.questionId,
+        expectedUpdatedAt:
+          body.expectedUpdatedAt,
+      },
+    );
+  } catch (error) {
+    return handleError(
+      error,
+      "DELETE",
+      requestId,
+    );
+  }
+}
+
+export async function OPTIONS() {
+  const requestId = randomUUID();
+
+  return new NextResponse(null, {
+    status: 204,
+
+    headers: {
+      ...responseHeaders(requestId),
+
+      Allow:
+        "GET, POST, PATCH, DELETE, OPTIONS",
+    },
+  });
+}
+
+export async function PUT() {
+  const requestId = randomUUID();
+
+  return NextResponse.json(
+    {
+      success: false,
+
+      message:
+        "Use PATCH to update an interview question.",
+
+      code: "METHOD_NOT_ALLOWED",
+
+      requestId,
+    },
+    {
+      status: 405,
+
+      headers: {
+        ...responseHeaders(requestId),
+
+        Allow:
+          "GET, POST, PATCH, DELETE, OPTIONS",
+      },
+    },
+  );
 }

@@ -1,12 +1,240 @@
-import mongoose, {
+import {
   Schema,
   type Connection,
   type InferSchemaType,
   type Model,
 } from "mongoose";
+import { randomUUID } from "node:crypto";
 import { connectStudentDB } from "@/lib/db";
 
 const COLLECTION_NAME = "weekly_assessments";
+
+export const WEEKLY_ASSESSMENT_PLAN_CODES = [
+  "ONE_MONTH",
+  "THREE_MONTHS",
+  "SIX_MONTHS",
+] as const;
+
+export type WeeklyAssessmentPlanCode =
+  (typeof WEEKLY_ASSESSMENT_PLAN_CODES)[number];
+
+export const WEEKLY_ASSESSMENT_STATUSES = [
+  "draft",
+  "published",
+  "locked",
+  "archived",
+] as const;
+
+export type WeeklyAssessmentStatus =
+  (typeof WEEKLY_ASSESSMENT_STATUSES)[number];
+
+export const WEEKLY_ASSESSMENT_TYPES = [
+  "task",
+  "mcq",
+] as const;
+
+export type WeeklyAssessmentType =
+  (typeof WEEKLY_ASSESSMENT_TYPES)[number];
+
+export const WEEKLY_ASSESSMENT_PLAN_CONFIG = Object.freeze({
+  ONE_MONTH: Object.freeze({
+    code: "ONE_MONTH",
+    durationDays: 30,
+    durationMonths: 1,
+    amount: 499,
+    amountInPaise: 49900,
+    maximumWeekNumber: 5,
+  }),
+  THREE_MONTHS: Object.freeze({
+    code: "THREE_MONTHS",
+    durationDays: 90,
+    durationMonths: 3,
+    amount: 999,
+    amountInPaise: 99900,
+    maximumWeekNumber: 13,
+  }),
+  SIX_MONTHS: Object.freeze({
+    code: "SIX_MONTHS",
+    durationDays: 180,
+    durationMonths: 6,
+    amount: 1699,
+    amountInPaise: 169900,
+    maximumWeekNumber: 26,
+  }),
+});
+
+export const WEEKLY_ASSESSMENT_LIMITS = Object.freeze({
+  QUESTION_COUNT: 30,
+  OPTIONS_PER_QUESTION: 4,
+  DURATION_MINUTES: 15,
+  DURATION_SECONDS: 900,
+  DURATION_MS: 900000,
+  MAX_ATTEMPTS: 1,
+  MAX_WEEK_NUMBER: 26,
+  MAX_LEGACY_WEEK_NUMBER: 104,
+  MAX_TOPICS: 40,
+  MAX_TASKS: 30,
+  MAX_TOTAL_MARKS: 10000,
+  MAX_QUESTION_LENGTH: 4000,
+  MAX_OPTION_LENGTH: 1000,
+  MAX_VIOLATIONS: 100,
+  TIMEZONE: "Asia/Kolkata",
+  ASSESSMENT_DAY: "Saturday",
+});
+
+export const WEEKLY_ASSESSMENT_SECURITY_POLICY = Object.freeze({
+  fullscreenRequired: true,
+  autoSubmit: true,
+  autoSubmitOnTimeout: true,
+  shuffleQuestions: true,
+  shuffleOptions: true,
+  preventCopyPaste: true,
+  preventContextMenu: true,
+  detectTabSwitch: true,
+  detectFullscreenExit: true,
+  trackViolations: true,
+  allowRetake: false,
+  maxAttempts: 1,
+  revealCorrectAnswers: false,
+});
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function cleanString(
+  value: unknown,
+  maximum = 500,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+
+  return value.trim().slice(0, maximum);
+}
+
+function validInteger(
+  value: unknown,
+  minimum: number,
+  maximum: number,
+): boolean {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= minimum &&
+    value <= maximum
+  );
+}
+
+function validDate(value: unknown): value is Date {
+  return (
+    value instanceof Date &&
+    Number.isFinite(value.getTime())
+  );
+}
+
+function normalizeText(value: string): string {
+  return value
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function uniqueStrings(values: readonly string[]): boolean {
+  return new Set(values.map(normalizeText)).size === values.length;
+}
+
+function validIdentifier(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,149}$/.test(value)
+  );
+}
+
+export function normalizeWeeklyAssessmentDomain(
+  value: unknown,
+): string {
+  return cleanString(value, 140)
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+export function normalizeWeeklyAssessmentPlanCode(
+  value: unknown,
+): WeeklyAssessmentPlanCode | null {
+  const normalized = cleanString(value, 80)
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+
+  switch (normalized) {
+    case "ONE_MONTH":
+    case "ONE_MONTHS":
+    case "1_MONTH":
+    case "1_MONTHS":
+    case "1M":
+      return "ONE_MONTH";
+
+    case "THREE_MONTHS":
+    case "THREE_MONTH":
+    case "3_MONTH":
+    case "3_MONTHS":
+    case "3M":
+      return "THREE_MONTHS";
+
+    case "SIX_MONTHS":
+    case "SIX_MONTH":
+    case "6_MONTH":
+    case "6_MONTHS":
+    case "6M":
+      return "SIX_MONTHS";
+
+    default:
+      return null;
+  }
+}
+
+export function getWeeklyAssessmentPlanConfig(
+  value: unknown,
+) {
+  const code = normalizeWeeklyAssessmentPlanCode(value);
+
+  return code
+    ? WEEKLY_ASSESSMENT_PLAN_CONFIG[code]
+    : null;
+}
+
+export function isWeeklyAssessmentSaturday(
+  value: unknown,
+): boolean {
+  if (!validDate(value)) {
+    return false;
+  }
+
+  return (
+    new Intl.DateTimeFormat("en-IN", {
+      weekday: "long",
+      timeZone: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
+    }).format(value) === "Saturday"
+  );
+}
+
+function getLocalDateKey(value: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    timeZone: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
+  }).format(value);
+}
 
 const taskSchema = new Schema(
   {
@@ -15,6 +243,11 @@ const taskSchema = new Schema(
       required: true,
       trim: true,
       maxlength: 80,
+      default: () => randomUUID(),
+      validate: {
+        validator: validIdentifier,
+        message: "Task identifier is invalid.",
+      },
     },
     title: {
       type: String,
@@ -46,12 +279,24 @@ const taskSchema = new Schema(
     marks: {
       type: Number,
       required: true,
-      min: [1, "Each task must have at least one mark."],
-      max: [1000, "Task marks cannot exceed 1000."],
+      min: 1,
+      max: 1000,
+      validate: {
+        validator: (value: number) =>
+          Number.isFinite(value),
+        message: "Task marks are invalid.",
+      },
     },
     submissionType: {
       type: String,
-      enum: ["text", "file", "link", "code", "text-or-file", "any"],
+      enum: [
+        "text",
+        "file",
+        "link",
+        "code",
+        "text-or-file",
+        "any",
+      ],
       default: "text-or-file",
     },
     allowedFileTypes: {
@@ -61,8 +306,13 @@ const taskSchema = new Schema(
         validator: (values: string[]) =>
           Array.isArray(values) &&
           values.length <= 12 &&
-          values.every((value) => typeof value === "string" && value.trim().length > 0 && value.length <= 20),
-        message: "Allowed file types must contain at most 12 valid entries.",
+          values.every(
+            (value) =>
+              typeof value === "string" &&
+              /^[a-zA-Z0-9]{1,20}$/.test(value),
+          ) &&
+          uniqueStrings(values),
+        message: "Allowed file types are invalid.",
       },
     },
     maxFileSizeMB: {
@@ -74,11 +324,186 @@ const taskSchema = new Schema(
     position: {
       type: Number,
       min: 0,
+      max: 29,
       default: 0,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 0, 29),
+        message: "Task position is invalid.",
+      },
     },
     isRequired: {
       type: Boolean,
       default: true,
+    },
+  },
+  {
+    _id: false,
+    strict: "throw",
+  },
+);
+
+const questionSchema = new Schema(
+  {
+    questionId: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 80,
+      default: () => randomUUID(),
+      validate: {
+        validator: validIdentifier,
+        message: "Question identifier is invalid.",
+      },
+    },
+    question: {
+      type: String,
+      required: true,
+      trim: true,
+      minlength: 5,
+      maxlength: WEEKLY_ASSESSMENT_LIMITS.MAX_QUESTION_LENGTH,
+    },
+    options: {
+      type: [String],
+      required: true,
+      default: undefined,
+      validate: {
+        validator: (values: string[]) =>
+          Array.isArray(values) &&
+          values.length ===
+            WEEKLY_ASSESSMENT_LIMITS.OPTIONS_PER_QUESTION &&
+          values.every(
+            (value) =>
+              typeof value === "string" &&
+              value.trim().length >= 1 &&
+              value.length <=
+                WEEKLY_ASSESSMENT_LIMITS.MAX_OPTION_LENGTH,
+          ) &&
+          uniqueStrings(values),
+        message:
+          "Each question must contain exactly four distinct options.",
+      },
+    },
+    correctOptionIndex: {
+      type: Number,
+      required: true,
+      select: false,
+      min: 0,
+      max: 3,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 0, 3),
+        message:
+          "Correct option index must be between zero and three.",
+      },
+    },
+    explanation: {
+      type: String,
+      trim: true,
+      maxlength: 4000,
+      default: "",
+      select: false,
+    },
+    topic: {
+      type: String,
+      trim: true,
+      maxlength: 160,
+      default: "",
+    },
+    difficulty: {
+      type: String,
+      enum: ["easy", "medium", "hard"],
+      default: "medium",
+    },
+    marks: {
+      type: Number,
+      required: true,
+      default: 1,
+      min: 1,
+      max: 100,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 1, 100),
+        message: "Question marks must be a valid integer.",
+      },
+    },
+    position: {
+      type: Number,
+      min: 0,
+      max: 29,
+      default: 0,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 0, 29),
+        message: "Question position is invalid.",
+      },
+    },
+    isRequired: {
+      type: Boolean,
+      default: true,
+    },
+  },
+  {
+    _id: false,
+    strict: "throw",
+  },
+);
+
+const securityPolicySchema = new Schema(
+  {
+    fullscreenRequired: {
+      type: Boolean,
+      default: true,
+    },
+    autoSubmit: {
+      type: Boolean,
+      default: true,
+    },
+    autoSubmitOnTimeout: {
+      type: Boolean,
+      default: true,
+    },
+    shuffleQuestions: {
+      type: Boolean,
+      default: true,
+    },
+    shuffleOptions: {
+      type: Boolean,
+      default: true,
+    },
+    preventCopyPaste: {
+      type: Boolean,
+      default: true,
+    },
+    preventContextMenu: {
+      type: Boolean,
+      default: true,
+    },
+    detectTabSwitch: {
+      type: Boolean,
+      default: true,
+    },
+    detectFullscreenExit: {
+      type: Boolean,
+      default: true,
+    },
+    trackViolations: {
+      type: Boolean,
+      default: true,
+    },
+    allowRetake: {
+      type: Boolean,
+      default: false,
+    },
+    revealCorrectAnswers: {
+      type: Boolean,
+      default: false,
+    },
+    maxAttempts: {
+      type: Number,
+      min: 1,
+      max: 1,
+      default: 1,
     },
   },
   {
@@ -95,13 +520,25 @@ const WeeklyAssessmentSchema = new Schema(
       trim: true,
       uppercase: true,
       maxlength: 40,
+      immutable: true,
+      validate: {
+        validator: (value: string) =>
+          /^[A-Z0-9][A-Z0-9_-]{2,39}$/.test(value),
+        message: "Assessment code is invalid.",
+      },
+    },
+    assessmentType: {
+      type: String,
+      enum: WEEKLY_ASSESSMENT_TYPES,
+      default: "task",
+      required: true,
     },
     title: {
       type: String,
       required: true,
       trim: true,
-      minlength: [4, "Assessment title must contain at least 4 characters."],
-      maxlength: [180, "Assessment title cannot exceed 180 characters."],
+      minlength: 4,
+      maxlength: 180,
     },
     description: {
       type: String,
@@ -134,8 +571,34 @@ const WeeklyAssessmentSchema = new Schema(
     weekNumber: {
       type: Number,
       required: true,
-      min: [1, "Week number must be at least 1."],
-      max: [104, "Week number cannot exceed 104."],
+      min: 1,
+      max: WEEKLY_ASSESSMENT_LIMITS.MAX_LEGACY_WEEK_NUMBER,
+      validate: {
+        validator: (value: number) =>
+          validInteger(
+            value,
+            1,
+            WEEKLY_ASSESSMENT_LIMITS.MAX_LEGACY_WEEK_NUMBER,
+          ),
+        message: "Assessment week number is invalid.",
+      },
+    },
+    eligiblePlanCodes: {
+      type: [String],
+      enum: WEEKLY_ASSESSMENT_PLAN_CODES,
+      default: () => [...WEEKLY_ASSESSMENT_PLAN_CODES],
+      validate: {
+        validator: (values: string[]) =>
+          Array.isArray(values) &&
+          values.length >= 1 &&
+          values.length <= 3 &&
+          uniqueStrings(values) &&
+          values.every(
+            (value) =>
+              normalizeWeeklyAssessmentPlanCode(value) === value,
+          ),
+        message: "Select valid internship plans.",
+      },
     },
     topics: {
       type: [String],
@@ -145,37 +608,78 @@ const WeeklyAssessmentSchema = new Schema(
         validator: (values: string[]) =>
           Array.isArray(values) &&
           values.length >= 1 &&
-          values.length <= 40 &&
+          values.length <=
+            WEEKLY_ASSESSMENT_LIMITS.MAX_TOPICS &&
           values.every(
             (value) =>
               typeof value === "string" &&
               value.trim().length >= 2 &&
-              value.trim().length <= 160,
-          ),
-        message: "Add between 1 and 40 valid covered topics.",
+              value.length <= 160,
+          ) &&
+          uniqueStrings(values),
+        message:
+          "Add between one and forty distinct covered topics.",
       },
     },
     tasks: {
       type: [taskSchema],
-      required: true,
       default: [],
       validate: {
         validator: (values: unknown[]) =>
-          Array.isArray(values) && values.length >= 1 && values.length <= 30,
-        message: "An assessment must contain between 1 and 30 tasks.",
+          Array.isArray(values) &&
+          values.length <=
+            WEEKLY_ASSESSMENT_LIMITS.MAX_TASKS,
+        message: "An assessment cannot contain over thirty tasks.",
+      },
+    },
+    questions: {
+      type: [questionSchema],
+      default: [],
+      validate: {
+        validator: (values: unknown[]) =>
+          Array.isArray(values) &&
+          values.length <=
+            WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT,
+        message: "An assessment cannot contain over thirty questions.",
+      },
+    },
+    questionCount: {
+      type: Number,
+      min: 0,
+      max: 30,
+      default: 0,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 0, 30),
+        message: "Question count is invalid.",
+      },
+    },
+    durationMinutes: {
+      type: Number,
+      min: 1,
+      max: 1440,
+      default: WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 1, 1440),
+        message: "Assessment duration is invalid.",
       },
     },
     totalMarks: {
       type: Number,
       required: true,
-      min: [1, "Total marks must be greater than zero."],
-      max: [10000, "Total marks cannot exceed 10000."],
+      min: 1,
+      max: WEEKLY_ASSESSMENT_LIMITS.MAX_TOTAL_MARKS,
     },
     passingMarks: {
       type: Number,
       required: true,
-      min: [0, "Passing marks cannot be negative."],
-      max: [10000, "Passing marks cannot exceed 10000."],
+      min: 0,
+      max: WEEKLY_ASSESSMENT_LIMITS.MAX_TOTAL_MARKS,
+    },
+    negativeMarking: {
+      type: Boolean,
+      default: false,
     },
     startAt: {
       type: Date,
@@ -189,12 +693,13 @@ const WeeklyAssessmentSchema = new Schema(
       type: String,
       trim: true,
       maxlength: 80,
-      default: "Asia/Kolkata",
+      default: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
     },
     status: {
       type: String,
-      enum: ["draft", "published", "locked", "archived"],
+      enum: WEEKLY_ASSESSMENT_STATUSES,
       default: "draft",
+      required: true,
       index: true,
     },
     isLocked: {
@@ -235,18 +740,38 @@ const WeeklyAssessmentSchema = new Schema(
       min: 1,
       max: 10,
       default: 1,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 1, 10),
+        message: "Maximum attempts are invalid.",
+      },
+    },
+    securityPolicy: {
+      type: securityPolicySchema,
+      default: () => ({
+        ...WEEKLY_ASSESSMENT_SECURITY_POLICY,
+      }),
     },
     createdByAdminId: {
       type: String,
       required: true,
       trim: true,
       maxlength: 150,
+      immutable: true,
+      validate: {
+        validator: validIdentifier,
+        message: "Creator administrator identity is invalid.",
+      },
     },
     updatedByAdminId: {
       type: String,
       required: true,
       trim: true,
       maxlength: 150,
+      validate: {
+        validator: validIdentifier,
+        message: "Administrator identity is invalid.",
+      },
     },
     publishedByAdminId: {
       type: String,
@@ -270,10 +795,22 @@ const WeeklyAssessmentSchema = new Schema(
       type: Number,
       min: 1,
       default: 1,
+      validate: {
+        validator: (value: number) =>
+          validInteger(value, 1, Number.MAX_SAFE_INTEGER),
+        message: "Assessment version is invalid.",
+      },
+    },
+    schemaVersion: {
+      type: Number,
+      min: 1,
+      max: 2,
+      default: 2,
     },
     metadata: {
       type: Schema.Types.Mixed,
       default: {},
+      select: false,
     },
   },
   {
@@ -283,154 +820,1663 @@ const WeeklyAssessmentSchema = new Schema(
     versionKey: false,
     minimize: true,
     autoIndex: process.env.NODE_ENV !== "production",
+    toJSON: {
+      transform: (_document, returned) => {
+        const result = returned as unknown as UnknownRecord;
+
+        delete result.metadata;
+
+        if (Array.isArray(result.questions)) {
+          result.questions = result.questions.map((value) => {
+            if (!isRecord(value)) {
+              return {};
+            }
+
+            const question = { ...value };
+
+            delete question.correctOptionIndex;
+            delete question.explanation;
+
+            return question;
+          });
+        }
+
+        return returned;
+      },
+    },
   },
 );
 
 WeeklyAssessmentSchema.index(
   { assessmentCode: 1 },
-  { unique: true, name: "weekly_assessment_code_unique" },
+  {
+    unique: true,
+    name: "weekly_assessment_code_unique",
+  },
 );
 
 WeeklyAssessmentSchema.index(
-  { domainKey: 1, weekNumber: 1, title: 1 },
-  { unique: true, name: "weekly_assessment_domain_week_title_unique" },
+  {
+    domainKey: 1,
+    weekNumber: 1,
+    title: 1,
+  },
+  {
+    unique: true,
+    name: "weekly_assessment_domain_week_title_unique",
+  },
 );
 
 WeeklyAssessmentSchema.index(
-  { domainKey: 1, status: 1, startAt: 1, dueAt: 1 },
-  { name: "weekly_assessment_domain_status_schedule" },
+  {
+    domainKey: 1,
+    status: 1,
+    startAt: 1,
+    dueAt: 1,
+  },
+  {
+    name: "weekly_assessment_domain_status_schedule",
+  },
 );
 
 WeeklyAssessmentSchema.index(
-  { status: 1, isLocked: 1, dueAt: 1 },
-  { name: "weekly_assessment_student_visibility" },
+  {
+    status: 1,
+    isLocked: 1,
+    dueAt: 1,
+  },
+  {
+    name: "weekly_assessment_student_visibility",
+  },
 );
 
 WeeklyAssessmentSchema.index(
-  { createdByAdminId: 1, createdAt: -1 },
-  { name: "weekly_assessment_creator_created" },
+  {
+    createdByAdminId: 1,
+    createdAt: -1,
+  },
+  {
+    name: "weekly_assessment_creator_created",
+  },
 );
 
-WeeklyAssessmentSchema.pre("validate", function validateWeeklyAssessment() {
-  if (typeof this.assessmentCode === "string") {
-    this.assessmentCode = this.assessmentCode.trim().toUpperCase();
-  }
+WeeklyAssessmentSchema.index(
+  {
+    assessmentType: 1,
+    domainKey: 1,
+    eligiblePlanCodes: 1,
+    status: 1,
+    weekNumber: 1,
+  },
+  {
+    name: "weekly_assessment_plan_domain_visibility",
+  },
+);
 
-  if (typeof this.title === "string") {
-    this.title = this.title.trim();
-  }
+WeeklyAssessmentSchema.index(
+  {
+    status: 1,
+    createdAt: -1,
+    _id: -1,
+  },
+  {
+    name: "weekly_assessment_admin_directory",
+  },
+);
 
-  if (typeof this.domain === "string") {
-    this.domain = this.domain.trim();
-  }
+WeeklyAssessmentSchema.index(
+  {
+    domainKey: 1,
+    assessmentType: 1,
+    startAt: 1,
+    dueAt: 1,
+  },
+  {
+    name: "weekly_assessment_domain_exam_schedule",
+  },
+);
 
-  if (typeof this.domainKey === "string") {
-    this.domainKey = this.domainKey
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "");
-  }
+WeeklyAssessmentSchema.pre(
+  "validate",
+  function validateWeeklyAssessment() {
+    this.assessmentCode = cleanString(
+      this.assessmentCode,
+      40,
+    ).toUpperCase();
 
-  if (typeof this.module === "string") {
-    this.module = this.module.trim();
-  }
+    this.title = cleanString(this.title, 180);
 
-  if (typeof this.topics !== "undefined" && Array.isArray(this.topics)) {
-    this.topics = this.topics
-      .map((topic) => (typeof topic === "string" ? topic.trim() : ""))
-      .filter(Boolean);
-  }
+    this.domain = cleanString(this.domain, 120);
 
-  if (typeof this.tasks !== "undefined" && Array.isArray(this.tasks)) {
-    this.tasks.forEach((task, index) => {
-      task.position = index;
-      if (typeof task.taskId === "string") {
-        task.taskId = task.taskId.trim();
-      }
-      if (typeof task.title === "string") {
-        task.title = task.title.trim();
-      }
-      if (typeof task.topic === "string") {
-        task.topic = task.topic.trim();
-      }
-    });
-  }
-
-  if (
-    typeof this.totalMarks === "number" &&
-    typeof this.passingMarks === "number" &&
-    this.passingMarks > this.totalMarks
-  ) {
-    this.invalidate("passingMarks", "Passing marks cannot exceed total marks.");
-  }
-
-  if (
-    typeof this.tasks !== "undefined" &&
-    Array.isArray(this.tasks) &&
-    typeof this.totalMarks === "number"
-  ) {
-    const calculatedMarks = this.tasks.reduce(
-      (total, task) => total + (Number(task.marks) || 0),
-      0,
+    this.domainKey = normalizeWeeklyAssessmentDomain(
+      this.domain,
     );
 
-    if (calculatedMarks !== this.totalMarks) {
+    this.module = cleanString(this.module, 160);
+
+    this.topics = Array.from(
+      new Set(
+        (this.topics ?? [])
+          .map((topic) => cleanString(topic, 160))
+          .filter(Boolean),
+      ),
+    );
+
+    if (
+      !Number.isFinite(this.totalMarks) ||
+      this.totalMarks < 1
+    ) {
       this.invalidate(
         "totalMarks",
-        "Total marks must equal the sum of all task marks.",
+        "Total marks must be greater than zero.",
       );
     }
-  }
 
-  if (
-    this.startAt instanceof Date &&
-    this.dueAt instanceof Date &&
-    this.startAt.getTime() >= this.dueAt.getTime()
-  ) {
-    this.invalidate("dueAt", "Submission deadline must be after the start date.");
-  }
-
-  if (this.status === "published") {
-    if (!this.tasks || this.tasks.length === 0) {
-      this.invalidate("tasks", "Add at least one task before publishing.");
+    if (
+      !Number.isFinite(this.passingMarks) ||
+      this.passingMarks < 0 ||
+      this.passingMarks > this.totalMarks
+    ) {
+      this.invalidate(
+        "passingMarks",
+        "Passing marks must be within the assessment total.",
+      );
     }
-    if (!this.topics || this.topics.length === 0) {
-      this.invalidate("topics", "Add covered topics before publishing.");
+
+    if (!validDate(this.startAt)) {
+      this.invalidate(
+        "startAt",
+        "Assessment start date is invalid.",
+      );
     }
-    this.isLocked = false;
-  }
 
-  if (this.status === "locked" || this.status === "draft" || this.status === "archived") {
-    this.isLocked = true;
-  }
+    if (!validDate(this.dueAt)) {
+      this.invalidate(
+        "dueAt",
+        "Assessment deadline is invalid.",
+      );
+    }
 
-  if (this.status === "published" && !this.publishedAt) {
-    this.publishedAt = new Date();
-  }
+    if (
+      validDate(this.startAt) &&
+      validDate(this.dueAt) &&
+      this.startAt.getTime() >= this.dueAt.getTime()
+    ) {
+      this.invalidate(
+        "dueAt",
+        "Assessment deadline must be after the start date.",
+      );
+    }
 
-  if (this.status === "locked" && !this.lockedAt) {
-    this.lockedAt = new Date();
-  }
+    if (Array.isArray(this.tasks)) {
+      this.tasks.forEach((task, index) => {
+        task.position = index;
+        task.taskId = cleanString(task.taskId, 80);
+        task.title = cleanString(task.title, 160);
+        task.topic = cleanString(task.topic, 160);
 
-  if (this.status === "archived" && !this.archivedAt) {
-    this.archivedAt = new Date();
-  }
+        task.allowedFileTypes = Array.from(
+          new Set(
+            (task.allowedFileTypes ?? []).map((value) =>
+              value.trim().toLowerCase(),
+            ),
+          ),
+        );
+      });
 
-  if (typeof this.createdByAdminId === "string") {
-    this.createdByAdminId = this.createdByAdminId.trim();
-  }
+      const taskIds = this.tasks.map(
+        (task) => task.taskId,
+      );
 
-  if (typeof this.updatedByAdminId === "string") {
-    this.updatedByAdminId = this.updatedByAdminId.trim();
-  }
-});
+      if (new Set(taskIds).size !== taskIds.length) {
+        this.invalidate(
+          "tasks",
+          "Duplicate task identifiers are not allowed.",
+        );
+      }
+    }
+
+    if (this.assessmentType === "task") {
+      if (
+        !Array.isArray(this.tasks) ||
+        this.tasks.length < 1 ||
+        this.tasks.length >
+          WEEKLY_ASSESSMENT_LIMITS.MAX_TASKS
+      ) {
+        this.invalidate(
+          "tasks",
+          "Task assessments require between one and thirty tasks.",
+        );
+      }
+
+      if (
+        Array.isArray(this.questions) &&
+        this.questions.length > 0
+      ) {
+        this.invalidate(
+          "questions",
+          "Task assessments cannot contain MCQ questions.",
+        );
+      }
+
+      const calculatedMarks = (this.tasks ?? []).reduce(
+        (total, task) => total + Number(task.marks || 0),
+        0,
+      );
+
+      if (
+        Math.abs(calculatedMarks - this.totalMarks) >
+        0.000001
+      ) {
+        this.invalidate(
+          "totalMarks",
+          "Total marks must equal the sum of task marks.",
+        );
+      }
+
+      this.questionCount = 0;
+    }
+
+    if (this.assessmentType === "mcq") {
+      this.schemaVersion = 2;
+
+      this.timezone =
+        WEEKLY_ASSESSMENT_LIMITS.TIMEZONE;
+
+      if (
+        this.durationMinutes !==
+        WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES
+      ) {
+        this.invalidate(
+          "durationMinutes",
+          "MCQ assessments must have a fifteen-minute duration.",
+        );
+      }
+
+      if (
+        this.maxAttempts !==
+        WEEKLY_ASSESSMENT_LIMITS.MAX_ATTEMPTS
+      ) {
+        this.invalidate(
+          "maxAttempts",
+          "Only one examination attempt is allowed.",
+        );
+      }
+
+      if (
+        this.lateSubmissionAllowed ||
+        this.lateSubmissionGraceMinutes !== 0
+      ) {
+        this.invalidate(
+          "lateSubmissionAllowed",
+          "MCQ assessments do not permit late submissions.",
+        );
+      }
+
+      if (this.negativeMarking) {
+        this.invalidate(
+          "negativeMarking",
+          "Negative marking is not enabled for weekly examinations.",
+        );
+      }
+
+      if (
+        Array.isArray(this.tasks) &&
+        this.tasks.length > 0
+      ) {
+        this.invalidate(
+          "tasks",
+          "MCQ assessments cannot contain file-submission tasks.",
+        );
+      }
+
+      const questions = this.questions ?? [];
+
+      this.questionCount = questions.length;
+
+      if (
+        questions.length !==
+        WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT
+      ) {
+        this.invalidate(
+          "questions",
+          "Every MCQ assessment must contain exactly thirty questions.",
+        );
+      }
+
+      const questionIds = new Set<string>();
+
+      const questionTexts = new Set<string>();
+
+      let calculatedMarks = 0;
+
+      questions.forEach((question, index) => {
+        question.position = index;
+
+        question.questionId = cleanString(
+          question.questionId,
+          80,
+        );
+
+        question.question = cleanString(
+          question.question,
+          WEEKLY_ASSESSMENT_LIMITS.MAX_QUESTION_LENGTH,
+        );
+
+        question.options = (question.options ?? []).map(
+          (option) =>
+            cleanString(
+              option,
+              WEEKLY_ASSESSMENT_LIMITS.MAX_OPTION_LENGTH,
+            ),
+        );
+
+        question.isRequired = true;
+
+        const normalizedQuestion = normalizeText(
+          question.question,
+        );
+
+        if (questionIds.has(question.questionId)) {
+          this.invalidate(
+            `questions.${index}.questionId`,
+            "Duplicate question identifiers are not allowed.",
+          );
+        }
+
+        if (questionTexts.has(normalizedQuestion)) {
+          this.invalidate(
+            `questions.${index}.question`,
+            "Duplicate examination questions are not allowed.",
+          );
+        }
+
+        questionIds.add(question.questionId);
+
+        questionTexts.add(normalizedQuestion);
+
+        if (
+          this.isNew ||
+          this.isModified("questions") ||
+          this.isModified("status")
+        ) {
+          if (
+            !validInteger(
+              question.correctOptionIndex,
+              0,
+              3,
+            )
+          ) {
+            this.invalidate(
+              `questions.${index}.correctOptionIndex`,
+              "Every question requires a valid correct answer.",
+            );
+          }
+        }
+
+        calculatedMarks += Number(question.marks || 0);
+      });
+
+      if (
+        !Number.isSafeInteger(this.totalMarks) ||
+        calculatedMarks !== this.totalMarks
+      ) {
+        this.invalidate(
+          "totalMarks",
+          "Total marks must equal the sum of all thirty question marks.",
+        );
+      }
+
+      if (
+        !Number.isSafeInteger(this.passingMarks) ||
+        this.passingMarks < 1
+      ) {
+        this.invalidate(
+          "passingMarks",
+          "MCQ passing marks must be a positive integer.",
+        );
+      }
+
+      if (
+        !validInteger(
+          this.weekNumber,
+          1,
+          WEEKLY_ASSESSMENT_LIMITS.MAX_WEEK_NUMBER,
+        )
+      ) {
+        this.invalidate(
+          "weekNumber",
+          "MCQ assessment week must be between one and twenty-six.",
+        );
+      }
+
+      for (const code of this.eligiblePlanCodes ?? []) {
+        const plan = getWeeklyAssessmentPlanConfig(code);
+
+        if (
+          !plan ||
+          this.weekNumber > plan.maximumWeekNumber
+        ) {
+          this.invalidate(
+            "eligiblePlanCodes",
+            "The selected assessment week is outside an eligible plan.",
+          );
+        }
+      }
+
+      if (
+        validDate(this.startAt) &&
+        !isWeeklyAssessmentSaturday(this.startAt)
+      ) {
+        this.invalidate(
+          "startAt",
+          "Weekly MCQ examinations must start on Saturday.",
+        );
+      }
+
+      if (
+        validDate(this.startAt) &&
+        validDate(this.dueAt)
+      ) {
+        const availableDuration =
+          this.dueAt.getTime() -
+          this.startAt.getTime();
+
+        if (
+          availableDuration <
+          WEEKLY_ASSESSMENT_LIMITS.DURATION_MS
+        ) {
+          this.invalidate(
+            "dueAt",
+            "The examination window must allow at least fifteen minutes.",
+          );
+        }
+
+        if (
+          getLocalDateKey(this.startAt) !==
+          getLocalDateKey(this.dueAt)
+        ) {
+          this.invalidate(
+            "dueAt",
+            "Weekly examinations must close on the same Saturday.",
+          );
+        }
+      }
+
+      if (!this.securityPolicy) {
+        this.set("securityPolicy", {
+          ...WEEKLY_ASSESSMENT_SECURITY_POLICY,
+        });
+      }
+
+      const policy = this.securityPolicy;
+
+      if (
+        !policy ||
+        policy.fullscreenRequired !== true ||
+        policy.autoSubmit !== true ||
+        policy.autoSubmitOnTimeout !== true ||
+        policy.shuffleQuestions !== true ||
+        policy.shuffleOptions !== true ||
+        policy.preventCopyPaste !== true ||
+        policy.preventContextMenu !== true ||
+        policy.detectTabSwitch !== true ||
+        policy.detectFullscreenExit !== true ||
+        policy.trackViolations !== true ||
+        policy.allowRetake !== false ||
+        policy.revealCorrectAnswers !== false ||
+        policy.maxAttempts !== 1
+      ) {
+        this.invalidate(
+          "securityPolicy",
+          "Mandatory examination security settings cannot be disabled.",
+        );
+      }
+    }
+
+    const now = new Date();
+
+    this.isLocked = this.status !== "published";
+
+    if (this.status === "published") {
+      if (
+        (this.isNew || this.isModified("status")) &&
+        validDate(this.dueAt) &&
+        this.dueAt.getTime() <= now.getTime()
+      ) {
+        this.invalidate(
+          "dueAt",
+          "An expired assessment cannot be published.",
+        );
+      }
+
+      if (!this.publishedAt) {
+        this.publishedAt = now;
+      }
+
+      if (
+        this.assessmentType === "mcq" &&
+        !validIdentifier(this.publishedByAdminId)
+      ) {
+        this.invalidate(
+          "publishedByAdminId",
+          "Publishing administrator identity is required.",
+        );
+      }
+    }
+
+    if (this.status === "locked") {
+      if (!this.lockedAt) {
+        this.lockedAt = now;
+      }
+
+      if (
+        this.assessmentType === "mcq" &&
+        !validIdentifier(this.lockedByAdminId)
+      ) {
+        this.invalidate(
+          "lockedByAdminId",
+          "Locking administrator identity is required.",
+        );
+      }
+    }
+
+    if (this.status === "archived") {
+      if (!this.archivedAt) {
+        this.archivedAt = now;
+      }
+
+      if (
+        this.assessmentType === "mcq" &&
+        !validIdentifier(this.archivedByAdminId)
+      ) {
+        this.invalidate(
+          "archivedByAdminId",
+          "Archiving administrator identity is required.",
+        );
+      }
+    }
+
+    if (this.status === "draft") {
+      if (this.assessmentType === "mcq" && this.publishedAt) {
+        this.invalidate(
+          "status",
+          "Previously published examinations cannot return to draft.",
+        );
+      }
+    }
+  },
+);
 
 export type WeeklyAssessmentDocument = InferSchemaType<
   typeof WeeklyAssessmentSchema
 >;
 
-const modelRegistry = new WeakMap<Connection, Model<WeeklyAssessmentDocument>>();
+export type WeeklyAssessmentQuestion = InferSchemaType<
+  typeof questionSchema
+>;
+
+export type WeeklyAssessmentTask = InferSchemaType<
+  typeof taskSchema
+>;
+
+export type WeeklyAssessmentSecurityPolicy = InferSchemaType<
+  typeof securityPolicySchema
+>;
+
+export const WEEKLY_ASSESSMENT_STATUS_TRANSITIONS = Object.freeze({
+  draft: Object.freeze(["published", "archived"]),
+  published: Object.freeze(["locked", "archived"]),
+  locked: Object.freeze(["archived"]),
+  archived: Object.freeze([] as string[]),
+});
+
+export function canTransitionWeeklyAssessmentStatus(
+  current: unknown,
+  next: unknown,
+): boolean {
+  if (
+    typeof current !== "string" ||
+    typeof next !== "string" ||
+    !WEEKLY_ASSESSMENT_STATUSES.includes(
+      current as WeeklyAssessmentStatus,
+    ) ||
+    !WEEKLY_ASSESSMENT_STATUSES.includes(
+      next as WeeklyAssessmentStatus,
+    )
+  ) {
+    return false;
+  }
+
+  if (current === next) {
+    return true;
+  }
+
+  const allowed: readonly string[] =
+    WEEKLY_ASSESSMENT_STATUS_TRANSITIONS[
+      current as WeeklyAssessmentStatus
+    ];
+
+  return allowed.includes(next);
+}
+
+WeeklyAssessmentSchema.pre(
+  "save",
+  async function protectPublishedAssessment() {
+    if (this.isNew) {
+      return;
+    }
+
+    const Model = this.constructor as Model<
+      WeeklyAssessmentDocument
+    >;
+
+    const previous = await Model.findById(this._id)
+      .select(
+        "status version assessmentType publishedAt lockedAt archivedAt",
+      )
+      .lean()
+      .exec();
+
+    if (!previous) {
+      throw new Error(
+        "The assessment no longer exists.",
+      );
+    }
+
+    if (previous.assessmentType !== "mcq") {
+      return;
+    }
+
+    if (previous.status === "archived") {
+      if (this.isModified()) {
+        throw new Error(
+          "Archived examinations cannot be modified.",
+        );
+      }
+
+      return;
+    }
+
+    if (
+      !canTransitionWeeklyAssessmentStatus(
+        previous.status,
+        this.status,
+      )
+    ) {
+      throw new Error(
+        "The requested examination status transition is not allowed.",
+      );
+    }
+
+    const protectedPaths = [
+      "assessmentType",
+      "assessmentCode",
+      "title",
+      "description",
+      "domain",
+      "domainKey",
+      "module",
+      "weekNumber",
+      "eligiblePlanCodes",
+      "topics",
+      "tasks",
+      "questions",
+      "questionCount",
+      "durationMinutes",
+      "totalMarks",
+      "passingMarks",
+      "negativeMarking",
+      "startAt",
+      "dueAt",
+      "timezone",
+      "instructions",
+      "securityPolicy",
+      "maxAttempts",
+      "lateSubmissionAllowed",
+      "lateSubmissionGraceMinutes",
+      "createdByAdminId",
+      "publishedAt",
+      "publishedByAdminId",
+    ];
+
+    if (
+      previous.status !== "draft" &&
+      protectedPaths.some((path) => this.isModified(path))
+    ) {
+      throw new Error(
+        "Published examination content and security settings are immutable.",
+      );
+    }
+
+    if (this.isModified()) {
+      const expectedVersion = Number(previous.version ?? 1);
+
+      if (Number(this.version) !== expectedVersion) {
+        throw new Error(
+          "The assessment has changed. Refresh before saving.",
+        );
+      }
+
+      this.$where = {
+        ...(this.$where ?? {}),
+        version: expectedVersion,
+        status: previous.status,
+      };
+
+      this.version = expectedVersion + 1;
+    }
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "findOneAndUpdate",
+  async function protectAssessmentQueryUpdate() {
+    const existing = await this.model
+      .findOne(this.getFilter())
+      .select("assessmentType")
+      .lean()
+      .exec();
+
+    if (existing?.assessmentType === "mcq") {
+      throw new Error(
+        "MCQ assessments must be updated through validated document saves.",
+      );
+    }
+
+    const update = this.getUpdate();
+
+    if (
+      Array.isArray(update) ||
+      (isRecord(update) &&
+        (
+          update.assessmentType === "mcq" ||
+          (
+            isRecord(update.$set) &&
+            update.$set.assessmentType === "mcq"
+          ) ||
+          (
+            isRecord(update.$setOnInsert) &&
+            update.$setOnInsert.assessmentType === "mcq"
+          )
+        ))
+    ) {
+      throw new Error(
+        "MCQ assessment creation requires document validation.",
+      );
+    }
+
+    this.setOptions({
+      runValidators: true,
+      upsert: false,
+    });
+
+    this.setQuery({
+      $and: [
+        this.getFilter(),
+        {
+          assessmentType: {
+            $ne: "mcq",
+          },
+        },
+      ],
+    });
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "updateOne",
+  { query: true, document: false },
+  function protectSingleAssessmentUpdate() {
+    const update = this.getUpdate();
+
+    if (
+      Array.isArray(update) ||
+      (
+        isRecord(update) &&
+        (
+          update.assessmentType === "mcq" ||
+          (
+            isRecord(update.$set) &&
+            update.$set.assessmentType === "mcq"
+          )
+        )
+      )
+    ) {
+      throw new Error(
+        "MCQ assessments require validated document saves.",
+      );
+    }
+
+    this.setOptions({
+      runValidators: true,
+      upsert: false,
+    });
+
+    this.setQuery({
+      $and: [
+        this.getFilter(),
+        {
+          assessmentType: {
+            $ne: "mcq",
+          },
+        },
+      ],
+    });
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "updateMany",
+  function protectBulkAssessmentUpdate() {
+    const update = this.getUpdate();
+
+    if (
+      Array.isArray(update) ||
+      (
+        isRecord(update) &&
+        (
+          update.assessmentType === "mcq" ||
+          (
+            isRecord(update.$set) &&
+            update.$set.assessmentType === "mcq"
+          )
+        )
+      )
+    ) {
+      throw new Error(
+        "Bulk MCQ assessment updates are not allowed.",
+      );
+    }
+
+    this.setOptions({
+      runValidators: true,
+      upsert: false,
+    });
+
+    this.setQuery({
+      $and: [
+        this.getFilter(),
+        {
+          assessmentType: {
+            $ne: "mcq",
+          },
+        },
+      ],
+    });
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "replaceOne",
+  function protectAssessmentReplacement() {
+    throw new Error(
+      "Assessment replacement is not allowed. Use a validated document save.",
+    );
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "findOneAndReplace",
+  function protectAssessmentFindReplacement() {
+    throw new Error(
+      "Assessment replacement is not allowed. Use a validated document save.",
+    );
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "deleteOne",
+  { document: false, query: true },
+  function protectAssessmentDeletion() {
+    this.setQuery({
+      $and: [
+        this.getFilter(),
+        {
+          assessmentType: {
+            $ne: "mcq",
+          },
+        },
+      ],
+    });
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "deleteMany",
+  function protectAssessmentBulkDeletion() {
+    this.setQuery({
+      $and: [
+        this.getFilter(),
+        {
+          assessmentType: {
+            $ne: "mcq",
+          },
+        },
+      ],
+    });
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "findOneAndDelete",
+  function protectAssessmentFindDeletion() {
+    this.setQuery({
+      $and: [
+        this.getFilter(),
+        {
+          assessmentType: {
+            $ne: "mcq",
+          },
+        },
+      ],
+    });
+  },
+);
+
+WeeklyAssessmentSchema.pre(
+  "deleteOne",
+  { document: true, query: false },
+  function protectAssessmentDocumentDeletion() {
+    if (this.assessmentType === "mcq") {
+      throw new Error(
+        "MCQ examinations must be archived instead of deleted.",
+      );
+    }
+  },
+);
+
+export type WeeklyAssessmentAvailability =
+  | "draft"
+  | "upcoming"
+  | "available"
+  | "closing"
+  | "expired"
+  | "locked"
+  | "archived"
+  | "invalid";
+
+export interface WeeklyAssessmentSchedule {
+  assessmentType?: string;
+  status?: string;
+  isLocked?: boolean;
+  startAt?: Date | null;
+  dueAt?: Date | null;
+  durationMinutes?: number;
+}
+
+export function getWeeklyAssessmentAvailability(
+  assessment: WeeklyAssessmentSchedule,
+  now: Date = new Date(),
+): WeeklyAssessmentAvailability {
+  if (!validDate(now)) {
+    return "invalid";
+  }
+
+  if (assessment.status === "archived") {
+    return "archived";
+  }
+
+  if (assessment.status === "draft") {
+    return "draft";
+  }
+
+  if (
+    assessment.status === "locked" ||
+    assessment.isLocked === true
+  ) {
+    return "locked";
+  }
+
+  if (
+    assessment.status !== "published" ||
+    !validDate(assessment.startAt) ||
+    !validDate(assessment.dueAt) ||
+    assessment.startAt.getTime() >=
+      assessment.dueAt.getTime()
+  ) {
+    return "invalid";
+  }
+
+  if (
+    now.getTime() >= assessment.dueAt.getTime()
+  ) {
+    return "expired";
+  }
+
+  if (
+    now.getTime() < assessment.startAt.getTime()
+  ) {
+    return "upcoming";
+  }
+
+  if (
+    assessment.assessmentType === "mcq" &&
+    assessment.dueAt.getTime() - now.getTime() <
+      WEEKLY_ASSESSMENT_LIMITS.DURATION_MS
+  ) {
+    return "closing";
+  }
+
+  return "available";
+}
+
+export function isWeeklyAssessmentAvailable(
+  assessment: WeeklyAssessmentSchedule,
+  now: Date = new Date(),
+): boolean {
+  return (
+    getWeeklyAssessmentAvailability(
+      assessment,
+      now,
+    ) === "available"
+  );
+}
+
+export interface WeeklyAssessmentEligibilityInput {
+  domain: string;
+  planCode: unknown;
+  internshipStartedAt: Date | null;
+  internshipEndsAt: Date | null;
+  internshipStatus: string;
+  dashboardLoginEnabled: boolean;
+  operationsApproved: boolean;
+  paymentVerified: boolean;
+  completedAttempt: boolean;
+}
+
+export interface WeeklyAssessmentEligibilityRecord
+  extends WeeklyAssessmentSchedule {
+  domainKey: string;
+  weekNumber: number;
+  eligiblePlanCodes: readonly string[];
+}
+
+export type WeeklyAssessmentEligibilityCode =
+  | "ELIGIBLE"
+  | "INVALID_DATE"
+  | "INVALID_PLAN"
+  | "PLAN_NOT_ELIGIBLE"
+  | "DOMAIN_NOT_ELIGIBLE"
+  | "PAYMENT_NOT_VERIFIED"
+  | "OPERATIONS_NOT_APPROVED"
+  | "DASHBOARD_DISABLED"
+  | "INTERNSHIP_NOT_ACTIVE"
+  | "INTERNSHIP_NOT_STARTED"
+  | "INTERNSHIP_EXPIRED"
+  | "INVALID_INTERNSHIP_PERIOD"
+  | "ASSESSMENT_OUTSIDE_INTERNSHIP"
+  | "ASSESSMENT_WEEK_NOT_REACHED"
+  | "ASSESSMENT_NOT_AVAILABLE"
+  | "ATTEMPT_ALREADY_COMPLETED";
+
+export interface WeeklyAssessmentEligibilityResult {
+  eligible: boolean;
+  code: WeeklyAssessmentEligibilityCode;
+  message: string;
+}
+
+function eligibilityFailure(
+  code: WeeklyAssessmentEligibilityCode,
+  message: string,
+): WeeklyAssessmentEligibilityResult {
+  return {
+    eligible: false,
+    code,
+    message,
+  };
+}
+
+export function getWeeklyAssessmentEligibility(
+  assessment: WeeklyAssessmentEligibilityRecord,
+  student: WeeklyAssessmentEligibilityInput,
+  now: Date = new Date(),
+): WeeklyAssessmentEligibilityResult {
+  if (!validDate(now)) {
+    return eligibilityFailure(
+      "INVALID_DATE",
+      "Assessment evaluation time is invalid.",
+    );
+  }
+
+  const plan = getWeeklyAssessmentPlanConfig(
+    student.planCode,
+  );
+
+  if (!plan) {
+    return eligibilityFailure(
+      "INVALID_PLAN",
+      "A valid internship plan is required.",
+    );
+  }
+
+  if (
+    !Array.isArray(assessment.eligiblePlanCodes) ||
+    !assessment.eligiblePlanCodes.includes(plan.code) ||
+    !validInteger(
+      assessment.weekNumber,
+      1,
+      plan.maximumWeekNumber,
+    )
+  ) {
+    return eligibilityFailure(
+      "PLAN_NOT_ELIGIBLE",
+      "This assessment is not available for the selected internship plan.",
+    );
+  }
+
+  if (
+    normalizeWeeklyAssessmentDomain(student.domain) !==
+      normalizeWeeklyAssessmentDomain(
+        assessment.domainKey,
+      ) ||
+    !normalizeWeeklyAssessmentDomain(student.domain)
+  ) {
+    return eligibilityFailure(
+      "DOMAIN_NOT_ELIGIBLE",
+      "This assessment belongs to another internship domain.",
+    );
+  }
+
+  if (student.paymentVerified !== true) {
+    return eligibilityFailure(
+      "PAYMENT_NOT_VERIFIED",
+      "Verified internship payment is required.",
+    );
+  }
+
+  if (student.operationsApproved !== true) {
+    return eligibilityFailure(
+      "OPERATIONS_NOT_APPROVED",
+      "Student Operations approval is required.",
+    );
+  }
+
+  if (student.dashboardLoginEnabled !== true) {
+    return eligibilityFailure(
+      "DASHBOARD_DISABLED",
+      "Student dashboard access is disabled.",
+    );
+  }
+
+  if (student.internshipStatus !== "active") {
+    return eligibilityFailure(
+      "INTERNSHIP_NOT_ACTIVE",
+      "An active internship is required.",
+    );
+  }
+
+  if (
+    !validDate(student.internshipStartedAt) ||
+    !validDate(student.internshipEndsAt)
+  ) {
+    return eligibilityFailure(
+      "INVALID_INTERNSHIP_PERIOD",
+      "The internship schedule is invalid.",
+    );
+  }
+
+  const internshipStart =
+    student.internshipStartedAt.getTime();
+
+  const internshipEnd =
+    student.internshipEndsAt.getTime();
+
+  const currentTime = now.getTime();
+
+  const expectedDuration =
+    plan.durationDays * 24 * 60 * 60 * 1000;
+
+  if (
+    internshipEnd - internshipStart !==
+    expectedDuration
+  ) {
+    return eligibilityFailure(
+      "INVALID_INTERNSHIP_PERIOD",
+      "Internship dates do not match the selected plan.",
+    );
+  }
+
+  if (currentTime < internshipStart) {
+    return eligibilityFailure(
+      "INTERNSHIP_NOT_STARTED",
+      "The internship has not started.",
+    );
+  }
+
+  if (currentTime >= internshipEnd) {
+    return eligibilityFailure(
+      "INTERNSHIP_EXPIRED",
+      "The internship period has ended.",
+    );
+  }
+
+  if (
+    !validDate(assessment.startAt) ||
+    !validDate(assessment.dueAt) ||
+    assessment.startAt.getTime() < internshipStart ||
+    assessment.dueAt.getTime() > internshipEnd
+  ) {
+    return eligibilityFailure(
+      "ASSESSMENT_OUTSIDE_INTERNSHIP",
+      "The examination schedule is outside the internship period.",
+    );
+  }
+
+  const elapsedDays = Math.floor(
+    (currentTime - internshipStart) /
+      (24 * 60 * 60 * 1000),
+  );
+
+  const currentWeek =
+    Math.floor(elapsedDays / 7) + 1;
+
+  if (assessment.weekNumber > currentWeek) {
+    return eligibilityFailure(
+      "ASSESSMENT_WEEK_NOT_REACHED",
+      "The assessment learning week has not been reached.",
+    );
+  }
+
+  if (student.completedAttempt === true) {
+    return eligibilityFailure(
+      "ATTEMPT_ALREADY_COMPLETED",
+      "The permitted examination attempt has already been completed.",
+    );
+  }
+
+  if (
+    !isWeeklyAssessmentAvailable(
+      assessment,
+      now,
+    )
+  ) {
+    return eligibilityFailure(
+      "ASSESSMENT_NOT_AVAILABLE",
+      "The examination is not currently available.",
+    );
+  }
+
+  return {
+    eligible: true,
+    code: "ELIGIBLE",
+    message: "The student is eligible for this assessment.",
+  };
+}
+
+export function getWeeklyAssessmentAttemptDeadline(
+  assessment: WeeklyAssessmentSchedule,
+  startedAt: Date,
+): Date | null {
+  if (
+    assessment.assessmentType !== "mcq" ||
+    !validDate(startedAt) ||
+    !validDate(assessment.startAt) ||
+    !validDate(assessment.dueAt) ||
+    assessment.durationMinutes !==
+      WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES ||
+    !isWeeklyAssessmentAvailable(
+      assessment,
+      startedAt,
+    )
+  ) {
+    return null;
+  }
+
+  const deadline = Math.min(
+    startedAt.getTime() +
+      WEEKLY_ASSESSMENT_LIMITS.DURATION_MS,
+    assessment.dueAt.getTime(),
+  );
+
+  return new Date(deadline);
+}
+
+export function getWeeklyAssessmentRemainingSeconds(
+  expiresAt: Date,
+  now: Date = new Date(),
+): number {
+  if (
+    !validDate(expiresAt) ||
+    !validDate(now)
+  ) {
+    return 0;
+  }
+
+  return Math.max(
+    0,
+    Math.min(
+      WEEKLY_ASSESSMENT_LIMITS.DURATION_SECONDS,
+      Math.ceil(
+        (expiresAt.getTime() - now.getTime()) / 1000,
+      ),
+    ),
+  );
+}
+
+export function isWeeklyAssessmentAttemptExpired(
+  expiresAt: Date,
+  now: Date = new Date(),
+): boolean {
+  return (
+    !validDate(expiresAt) ||
+    !validDate(now) ||
+    now.getTime() >= expiresAt.getTime()
+  );
+}
+
+export interface WeeklyAssessmentAnswer {
+  questionId: string;
+  selectedOptionIndex: number | null;
+}
+
+export interface WeeklyAssessmentScoringQuestion {
+  questionId: string;
+  correctOptionIndex: number;
+  marks: number;
+}
+
+export interface WeeklyAssessmentScore {
+  totalQuestions: number;
+  answeredQuestions: number;
+  unansweredQuestions: number;
+  correctAnswers: number;
+  incorrectAnswers: number;
+  totalMarks: number;
+  obtainedMarks: number;
+  passingMarks: number;
+  percentage: number;
+  passed: boolean;
+  resultStatus: "passed" | "failed";
+}
+
+export function calculateWeeklyAssessmentScore(
+  questions: readonly WeeklyAssessmentScoringQuestion[],
+  answers: readonly WeeklyAssessmentAnswer[],
+  passingMarks: number,
+): WeeklyAssessmentScore {
+  if (
+    !Array.isArray(questions) ||
+    questions.length !==
+      WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT
+  ) {
+    throw new Error(
+      "A valid thirty-question answer key is required.",
+    );
+  }
+
+  if (
+    !Array.isArray(answers) ||
+    answers.length >
+      WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT
+  ) {
+    throw new Error(
+      "The submitted examination answers are invalid.",
+    );
+  }
+
+  const questionMap = new Map<
+    string,
+    WeeklyAssessmentScoringQuestion
+  >();
+
+  let totalMarks = 0;
+
+  for (const question of questions) {
+    if (
+      !question ||
+      !validIdentifier(question.questionId) ||
+      !validInteger(
+        question.correctOptionIndex,
+        0,
+        3,
+      ) ||
+      !validInteger(question.marks, 1, 100) ||
+      questionMap.has(question.questionId)
+    ) {
+      throw new Error(
+        "The stored examination answer key is invalid.",
+      );
+    }
+
+    questionMap.set(
+      question.questionId,
+      question,
+    );
+
+    totalMarks += question.marks;
+  }
+
+  if (
+    !validInteger(
+      passingMarks,
+      1,
+      totalMarks,
+    )
+  ) {
+    throw new Error(
+      "The examination passing marks are invalid.",
+    );
+  }
+
+  const submittedAnswers = new Map<
+    string,
+    number | null
+  >();
+
+  for (const answer of answers) {
+    if (
+      !answer ||
+      !questionMap.has(answer.questionId) ||
+      submittedAnswers.has(answer.questionId) ||
+      (
+        answer.selectedOptionIndex !== null &&
+        !validInteger(
+          answer.selectedOptionIndex,
+          0,
+          3,
+        )
+      )
+    ) {
+      throw new Error(
+        "An invalid or duplicate examination answer was submitted.",
+      );
+    }
+
+    submittedAnswers.set(
+      answer.questionId,
+      answer.selectedOptionIndex,
+    );
+  }
+
+  let answeredQuestions = 0;
+
+  let correctAnswers = 0;
+
+  let incorrectAnswers = 0;
+
+  let obtainedMarks = 0;
+
+  for (const question of questions) {
+    const selected = submittedAnswers.get(
+      question.questionId,
+    );
+
+    if (
+      selected === undefined ||
+      selected === null
+    ) {
+      continue;
+    }
+
+    answeredQuestions += 1;
+
+    if (
+      selected === question.correctOptionIndex
+    ) {
+      correctAnswers += 1;
+
+      obtainedMarks += question.marks;
+    } else {
+      incorrectAnswers += 1;
+    }
+  }
+
+  const percentage =
+    Math.round(
+      (obtainedMarks / totalMarks) * 10000,
+    ) / 100;
+
+  const passed =
+    obtainedMarks >= passingMarks;
+
+  return {
+    totalQuestions: questions.length,
+    answeredQuestions,
+    unansweredQuestions:
+      questions.length - answeredQuestions,
+    correctAnswers,
+    incorrectAnswers,
+    totalMarks,
+    obtainedMarks,
+    passingMarks,
+    percentage,
+    passed,
+    resultStatus: passed ? "passed" : "failed",
+  };
+}
+
+export function serializeWeeklyAssessmentForStudent(
+  value: unknown,
+  now: Date = new Date(),
+) {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  if (
+    value.status !== "published" ||
+    value.isLocked !== false
+  ) {
+    return null;
+  }
+
+  const startAt = validDate(value.startAt)
+    ? value.startAt
+    : null;
+
+  const dueAt = validDate(value.dueAt)
+    ? value.dueAt
+    : null;
+
+  if (
+    !startAt ||
+    !dueAt ||
+    startAt.getTime() >= dueAt.getTime()
+  ) {
+    return null;
+  }
+
+  const availability =
+    getWeeklyAssessmentAvailability(
+      {
+        assessmentType: cleanString(
+          value.assessmentType,
+          20,
+        ),
+        status: "published",
+        isLocked: false,
+        startAt,
+        dueAt,
+        durationMinutes:
+          typeof value.durationMinutes === "number"
+            ? value.durationMinutes
+            : undefined,
+      },
+      now,
+    );
+
+  return {
+    id: String(value._id ?? value.id ?? ""),
+    assessmentCode: cleanString(
+      value.assessmentCode,
+      40,
+    ),
+    assessmentType: cleanString(
+      value.assessmentType || "task",
+      20,
+    ),
+    title: cleanString(value.title, 180),
+    description: cleanString(
+      value.description,
+      4000,
+    ),
+    domain: cleanString(value.domain, 120),
+    domainKey: normalizeWeeklyAssessmentDomain(
+      value.domainKey,
+    ),
+    module: cleanString(value.module, 160),
+    weekNumber: Number(value.weekNumber ?? 1),
+    week: Number(value.weekNumber ?? 1),
+    topics: Array.isArray(value.topics)
+      ? value.topics
+          .filter(
+            (topic): topic is string =>
+              typeof topic === "string",
+          )
+          .slice(0, 40)
+      : [],
+    eligiblePlanCodes: Array.isArray(
+      value.eligiblePlanCodes,
+    )
+      ? value.eligiblePlanCodes
+          .map(normalizeWeeklyAssessmentPlanCode)
+          .filter(
+            (
+              code,
+            ): code is WeeklyAssessmentPlanCode =>
+              code !== null,
+          )
+      : [],
+    questionCount: Number(
+      value.questionCount ?? 0,
+    ),
+    durationMinutes:
+      value.assessmentType === "mcq"
+        ? WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES
+        : null,
+    totalMarks: Number(value.totalMarks ?? 0),
+    passingMarks: Number(value.passingMarks ?? 0),
+    instructions: cleanString(
+      value.instructions,
+      5000,
+    ),
+    startAt: startAt.toISOString(),
+    dueAt: dueAt.toISOString(),
+    deadline: dueAt.toISOString(),
+    timezone: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
+    status: "published",
+    isLocked: false,
+    availability,
+    canStart: availability === "available",
+    maxAttempts:
+      value.assessmentType === "mcq"
+        ? 1
+        : Number(value.maxAttempts ?? 1),
+    securityPolicy:
+      value.assessmentType === "mcq"
+        ? {
+            ...WEEKLY_ASSESSMENT_SECURITY_POLICY,
+          }
+        : null,
+    serverTime: now.toISOString(),
+  };
+}
+
+const modelRegistry = new WeakMap<
+  Connection,
+  Model<WeeklyAssessmentDocument>
+>();
 
 export async function getWeeklyAssessmentModel(): Promise<
   Model<WeeklyAssessmentDocument>
@@ -443,22 +2489,31 @@ export async function getWeeklyAssessmentModel(): Promise<
     return cached;
   }
 
-  const existing = connection.models.WeeklyAssessment as
+  const existing = connection.models
+    .WeeklyAssessment as
     | Model<WeeklyAssessmentDocument>
     | undefined;
 
   if (existing) {
-    modelRegistry.set(connection, existing);
+    modelRegistry.set(
+      connection,
+      existing,
+    );
+
     return existing;
   }
 
-  const model = connection.model<WeeklyAssessmentDocument>(
-    "WeeklyAssessment",
-    WeeklyAssessmentSchema,
-    COLLECTION_NAME,
-  );
+  const model =
+    connection.model<WeeklyAssessmentDocument>(
+      "WeeklyAssessment",
+      WeeklyAssessmentSchema,
+      COLLECTION_NAME,
+    );
 
-  modelRegistry.set(connection, model);
+  modelRegistry.set(
+    connection,
+    model,
+  );
 
   return model;
 }

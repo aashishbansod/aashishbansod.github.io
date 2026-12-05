@@ -1,3 +1,4 @@
+import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import mongoose, { type SortOrder } from "mongoose";
 import connectDB from "@/lib/db";
@@ -7,7 +8,8 @@ import Internship, {
   INTERNSHIP_MODES,
   INTERNSHIP_PLAN_CODES,
 } from "@/models/Internship";
-import Application from "@/models/Application";
+import Application, { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
+import { ASSESSMENT_CONSTANTS } from "@/models/AssessmentAttempt";
 import {
   ADMIN_AUTH_COOKIE_NAME,
   verifyAuthToken,
@@ -17,6 +19,7 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const fetchCache = "force-no-store";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -45,9 +48,9 @@ const PLAN_CONFIG: Record<
   PlanCode,
   { duration: Duration; durationMonths: 1 | 3 | 6; price: number; sortOrder: 1 | 2 | 3 }
 > = {
-  ONE_MONTH: { duration: "1 Month", durationMonths: 1, price: 499, sortOrder: 1 },
-  THREE_MONTHS: { duration: "3 Months", durationMonths: 3, price: 999, sortOrder: 2 },
-  SIX_MONTHS: { duration: "6 Months", durationMonths: 6, price: 1699, sortOrder: 3 },
+  ONE_MONTH: { duration: "1 Month", durationMonths: 1, price: INTERNSHIP_PLAN_PRICES.ONE_MONTH, sortOrder: 1 },
+  THREE_MONTHS: { duration: "3 Months", durationMonths: 3, price: INTERNSHIP_PLAN_PRICES.THREE_MONTHS, sortOrder: 2 },
+  SIX_MONTHS: { duration: "6 Months", durationMonths: 6, price: INTERNSHIP_PLAN_PRICES.SIX_MONTHS, sortOrder: 3 },
 };
 
 const PLAN_BY_DURATION: Record<Duration, PlanCode> = {
@@ -188,6 +191,9 @@ function parsePlan(planValue: unknown, durationValue: unknown) {
     );
   }
 
+  if (rawDuration && rawDuration !== PLAN_CONFIG[planCode].duration) {
+    throw new RouteError("Plan and duration must match.", "PLAN_DURATION_CONFLICT");
+  }
   return { planCode, ...PLAN_CONFIG[planCode] };
 }
 
@@ -287,7 +293,7 @@ function serialize(document: unknown): RecordValue | null {
       ? text(raw.status)
       : "draft",
     isPublic: raw.isPublic === true,
-    isSelectable: raw.isSelectable === true,
+    isSelectable: raw.isSelectable === true && raw.isPublic === true && raw.status === "active" && raw.assessmentRequired === true && raw.applicationRequired === true && !!plan && raw.price === plan.price,
     applications: Math.max(0, Math.floor(numberValue(raw.applications))),
     applicants: Math.max(0, Math.floor(numberValue(raw.applicants))),
     enrolledStudents: Math.max(0, Math.floor(numberValue(raw.enrolledStudents))),
@@ -324,7 +330,7 @@ async function authenticateAdmin(
     user.role !== "admin" ||
     user.sessionType !== "admin" ||
     !user.adminRole ||
-    !mongoose.isValidObjectId(user.id)
+    !/^[a-f0-9]{24}$/i.test(user.id)
   ) {
     return {
       ok: false,
@@ -396,6 +402,7 @@ function verifyMutationOrigin(request: NextRequest): boolean {
   const referer = request.headers.get("referer");
 
   if (!origin && !referer) return false;
+  if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "")) return false;
 
   try {
     const expected = request.nextUrl.origin;
@@ -415,7 +422,7 @@ async function readBody(request: NextRequest): Promise<RecordValue> {
   }
 
   const contentType = request.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().includes("application/json")) {
+  if (contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new RouteError(
       "Content-Type must be application/json.",
       "INVALID_CONTENT_TYPE",
@@ -423,11 +430,25 @@ async function readBody(request: NextRequest): Promise<RecordValue> {
     );
   }
 
-  const raw = await request.text();
-
-  if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) {
-    throw new RouteError("Request body is too large.", "BODY_TOO_LARGE", 413);
+  const reader = request.body?.getReader();
+  if (!reader) throw new RouteError("Request body is required.", "INVALID_BODY");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY_BYTES) {
+        await reader.cancel();
+        throw new RouteError("Request body is too large.", "BODY_TOO_LARGE", 413);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
+  const raw = Buffer.concat(chunks).toString("utf8");
 
   let parsed: unknown;
 
@@ -450,11 +471,28 @@ function creatorId(user: AuthUser): mongoose.Types.ObjectId | null {
     : null;
 }
 
+function validatePolicy(body: RecordValue): void {
+  for (const field of ["assessmentRequired", "applicationRequired"]) {
+    if (body[field] !== undefined && body[field] !== true) {
+      throw new RouteError("Application and assessment are mandatory.", "MANDATORY_ENROLLMENT_POLICY");
+    }
+  }
+  for (const field of ["isPublic", "isSelectable", "featured", "certificateEligible", "createAllPlans"]) {
+    if (body[field] !== undefined && typeof body[field] !== "boolean") {
+      throw new RouteError(`${field} must be true or false.`, "INVALID_BOOLEAN");
+    }
+  }
+  if (body.assessmentDomain !== undefined && (!text(body.assessmentDomain) || text(body.assessmentDomain).length > 150)) {
+    throw new RouteError("A valid assessment domain is required.", "INVALID_DOMAIN");
+  }
+}
+
 function buildCreateData(
   body: RecordValue,
   user: AuthUser,
   durationOverride?: Duration,
 ): RecordValue {
+  validatePolicy(body);
   const title = text(body.title, text(body.name));
   const domain = text(body.domain);
 
@@ -482,7 +520,7 @@ function buildCreateData(
   const endDate = parseDate(body.endDate, "endDate");
   validateDateRange(startDate, endDate);
 
-  const maxStudents = numberValue(body.maxStudents);
+  const maxStudents = body.maxStudents === undefined ? 0 : numberValue(body.maxStudents, Number.NaN);
   if (
     !Number.isInteger(maxStudents) ||
     maxStudents < 0 ||
@@ -494,7 +532,7 @@ function buildCreateData(
     );
   }
 
-  const sortOrder = numberValue(body.sortOrder, plan.sortOrder);
+  const sortOrder = body.sortOrder === undefined ? plan.sortOrder : numberValue(body.sortOrder, Number.NaN);
   if (!Number.isInteger(sortOrder) || sortOrder < 1 || sortOrder > 100) {
     throw new RouteError(
       "Sort order must be an integer from 1 to 100.",
@@ -508,14 +546,14 @@ function buildCreateData(
     description: text(body.description).slice(0, MAX_TEXT_LENGTH),
     domain,
     assessmentDomain: text(body.assessmentDomain, domain).slice(0, 150),
-    assessmentRequired: booleanValue(body.assessmentRequired, true),
-    applicationRequired: booleanValue(body.applicationRequired, true),
+    assessmentRequired: true,
+    applicationRequired: true,
     planCode: plan.planCode,
     duration: plan.duration,
     durationMonths: plan.durationMonths,
     sortOrder,
     price: plan.price,
-    priceInPaise: plan.price * 100,
+    priceInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE[plan.planCode],
     currency: "INR",
     stipend: text(body.stipend).slice(0, 200),
     mode,
@@ -992,6 +1030,15 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       pagination,
       stats,
       domains,
+      planPolicy: {
+        currency: "INR",
+        passingMarks: ASSESSMENT_CONSTANTS.PASSING_MARKS,
+        totalMarks: ASSESSMENT_CONSTANTS.TOTAL_MARKS,
+        selectionWindowHours: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
+        applicationRequired: true, assessmentRequired: true, mainAdminApprovalRequired: true,
+        verifiedPaymentRequired: true, operationsApprovalRequired: true,
+        plans: Object.entries(PLAN_CONFIG).map(([planCode, plan]) => ({ planCode, ...plan, priceInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE[planCode as PlanCode] })),
+      },
       ...pagination,
       ...stats,
     });
@@ -1020,6 +1067,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       throw new RouteError("A valid internship domain is required.", "INVALID_DOMAIN");
     }
 
+    validatePolicy(body);
     const createAllPlans = body.createAllPlans === true;
     const durations: Duration[] = createAllPlans
       ? ["1 Month", "3 Months", "6 Months"]
@@ -1060,19 +1108,22 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    const payloads = durations.map((duration) => buildCreateData(body, auth.user, duration));
     const createdIds: mongoose.Types.ObjectId[] = [];
-
-    try {
-      for (const duration of durations) {
-        const data = buildCreateData(body, auth.user, duration);
-        const created = await Internship.create(data);
-        createdIds.push(created._id as mongoose.Types.ObjectId);
+    if (payloads.length === 1) {
+      const created = await Internship.create(payloads[0]);
+      createdIds.push(created._id as mongoose.Types.ObjectId);
+    } else {
+      const session = await Internship.db.startSession();
+      try {
+        await session.withTransaction(async () => {
+          createdIds.length = 0;
+          const created = await Internship.create(payloads, { session, ordered: true });
+          createdIds.push(...created.map((item) => item._id as mongoose.Types.ObjectId));
+        });
+      } finally {
+        await session.endSession();
       }
-    } catch (createError) {
-      if (createdIds.length) {
-        await Internship.deleteMany({ _id: { $in: createdIds } }).exec();
-      }
-      throw createError;
     }
 
     const createdDocuments = await Internship.find({ _id: { $in: createdIds } })
@@ -1123,7 +1174,7 @@ async function updateInternship(request: NextRequest): Promise<NextResponse> {
     const body = await readBody(request);
     const id = text(body.id, text(body._id, text(body.internshipId)));
 
-    if (!mongoose.isValidObjectId(id)) {
+    if (!/^[a-f0-9]{24}$/i.test(id)) {
       throw new RouteError("A valid internship ID is required.", "INVALID_INTERNSHIP_ID");
     }
 
@@ -1133,6 +1184,7 @@ async function updateInternship(request: NextRequest): Promise<NextResponse> {
       return failure("Internship not found.", "INTERNSHIP_NOT_FOUND", 404);
     }
 
+    validatePolicy(body);
     const update: RecordValue = {};
 
     for (const [field, value] of Object.entries(body)) {
@@ -1221,15 +1273,15 @@ async function updateInternship(request: NextRequest): Promise<NextResponse> {
         case "planCode":
         case "duration": {
           const plan = parsePlan(
-            body.planCode ?? existing.planCode,
-            body.duration ?? existing.duration,
+            body.planCode,
+            body.duration,
           );
           update.planCode = plan.planCode;
           update.duration = plan.duration;
           update.durationMonths = plan.durationMonths;
           update.sortOrder = plan.sortOrder;
           update.price = plan.price;
-          update.priceInPaise = plan.price * 100;
+          update.priceInPaise = INTERNSHIP_PLAN_PRICES_IN_PAISE[plan.planCode];
           update.currency = "INR";
           break;
         }
@@ -1277,6 +1329,7 @@ async function updateInternship(request: NextRequest): Promise<NextResponse> {
         throw new RouteError("Unsupported internship action.", "INVALID_ACTION");
       }
 
+      if (body.status !== undefined && parseStatus(body.status) !== nextStatus) throw new RouteError("Action and status conflict.", "STATUS_CONFLICT");
       update.status = nextStatus;
       update.isPublic = nextStatus === "active";
       update.isSelectable = nextStatus === "active";
@@ -1330,6 +1383,19 @@ async function updateInternship(request: NextRequest): Promise<NextResponse> {
       text(existing.planCode),
     ).toUpperCase();
 
+    if (resultingDomain !== text(existing.domain) || resultingPlan !== text(existing.planCode).toUpperCase() ||
+        (update.assessmentDomain !== undefined && update.assessmentDomain !== existing.assessmentDomain)) {
+      throw new RouteError("Catalog domain and plan identity cannot be changed. Close this plan and create a new one.", "IMMUTABLE_CATALOG_IDENTITY", 409);
+    }
+    update.assessmentRequired = true;
+    update.applicationRequired = true;
+    const canonical = parsePlan(resultingPlan, undefined);
+    update.price = canonical.price;
+    update.priceInPaise = INTERNSHIP_PLAN_PRICES_IN_PAISE[canonical.planCode];
+    update.duration = canonical.duration;
+    update.durationMonths = canonical.durationMonths;
+    update.currency = "INR";
+
     if ((INTERNSHIP_PLAN_CODES as readonly string[]).includes(resultingPlan)) {
       const duplicate = await findDomainPlanConflict(
         resultingDomain,
@@ -1349,16 +1415,16 @@ async function updateInternship(request: NextRequest): Promise<NextResponse> {
     update.updatedBy = creatorId(auth.user);
 
     const updated = await Internship.findOneAndUpdate(
-      { _id: new mongoose.Types.ObjectId(id) },
+      { _id: new mongoose.Types.ObjectId(id), updatedAt: existing.get("updatedAt") },
       { $set: update },
-      { new: true, runValidators: true, context: "query" },
+      { returnDocument: "after", runValidators: true, context: "query" },
     ).exec();
 
     if (!updated) {
-      return failure("Internship not found.", "INTERNSHIP_NOT_FOUND", 404);
+      return failure("Internship changed. Refresh and retry.", "UPDATE_CONFLICT", 409);
     }
 
-    const serialized = serialize(updated);
+    const serialized = serialize(updated.toObject());
 
     return success("Internship updated successfully.", {
       internship: serialized,
@@ -1394,7 +1460,7 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
       ),
     );
 
-    if (!mongoose.isValidObjectId(id)) {
+    if (!/^[a-f0-9]{24}$/i.test(id)) {
       throw new RouteError("A valid internship ID is required.", "INVALID_INTERNSHIP_ID");
     }
 
@@ -1404,109 +1470,14 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
       return failure("Internship not found.", "INTERNSHIP_NOT_FOUND", 404);
     }
 
-    const activityRows = await Application.aggregate([
-      {
-        $match: {
-          $or: [
-            { internshipId: internship._id },
-            {
-              internshipId: { $in: [null, ""] },
-              $and: [
-                {
-                  $or: [
-                    {
-                      internshipDomain: {
-                        $regex: `^${escapeRegex(text(internship.domain))}$`,
-                        $options: "i",
-                      },
-                    },
-                    {
-                      internshipTrack: {
-                        $regex: `^${escapeRegex(text(internship.domain))}$`,
-                        $options: "i",
-                      },
-                    },
-                  ],
-                },
-                {
-                  $or: [
-                    { planCode: text(internship.planCode).toUpperCase() },
-                    {
-                      $and: [
-                        { planCode: { $in: [null, ""] } },
-                        { selectedDuration: text(internship.duration) },
-                      ],
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      },
-      { $count: "total" },
-    ]).exec();
-
-    const applicationActivity = Number(activityRows[0]?.total ?? 0);
-
-    const hasActivity =
-      applicationActivity > 0 ||
-      numberValue(internship.applications) > 0 ||
-      numberValue(internship.applicants) > 0 ||
-      numberValue(internship.enrolledStudents) > 0;
-
-    if (hasActivity) {
-      const closed = await Internship.findOneAndUpdate(
-        {
-          _id: new mongoose.Types.ObjectId(id),
-          applications: internship.applications,
-          applicants: internship.applicants,
-          enrolledStudents: internship.enrolledStudents,
-        },
-        {
-          $set: {
-            status: "closed",
-            isPublic: false,
-            isSelectable: false,
-            updatedBy: creatorId(auth.user),
-          },
-        },
-        { new: true, runValidators: true },
-      ).exec();
-
-      if (!closed) {
-        return failure(
-          "Internship changed while processing. Refresh and try again.",
-          "DELETE_CONFLICT",
-          409,
-        );
-      }
-
-      return success(
-        "This internship has activity, so it was closed to preserve student and payment history.",
-        { deleted: false, closed: true, internship: serialize(closed) },
-      );
-    }
-
-    const deleted = await Internship.findOneAndDelete({
-      _id: new mongoose.Types.ObjectId(id),
-      applications: { $in: [0, null] },
-      applicants: { $in: [0, null] },
-      enrolledStudents: { $in: [0, null] },
-    }).exec();
-
-    if (!deleted) {
-      return failure(
-        "Internship activity changed before deletion. Refresh and try again.",
-        "DELETE_CONFLICT",
-        409,
-      );
-    }
-
-    return success("Internship deleted successfully.", {
-      deleted: true,
-      closed: false,
-      id,
+    const closed = await Internship.findOneAndUpdate(
+      { _id: new mongoose.Types.ObjectId(id), updatedAt: internship.get("updatedAt") },
+      { $set: { status: "closed", isPublic: false, isSelectable: false, updatedBy: creatorId(auth.user) } },
+      { returnDocument: "after", runValidators: true },
+    ).exec();
+    if (!closed) return failure("Internship changed. Refresh and retry.", "DELETE_CONFLICT", 409);
+    return success("Internship closed to preserve enrollment and payment history.", {
+      deleted: false, closed: true, internship: serialize(closed.toObject()), id,
     });
   } catch (error) {
     return handleError(error, "Unable to delete internship.", "INTERNSHIP_DELETE_FAILED");

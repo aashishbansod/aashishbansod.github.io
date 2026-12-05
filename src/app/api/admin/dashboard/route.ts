@@ -1,37 +1,27 @@
+import "server-only";
+
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import type { Db, Document } from "mongodb";
 import AdminModel from "@/models/Admin";
 import connectDB from "@/lib/db";
-import { AUTH_COOKIE_NAME, verifyAccessToken } from "@/lib/auth";
+import { ADMIN_AUTH_COOKIE_NAME, AUTH_COOKIE_NAME, getVerifiedAdminFromToken } from "@/lib/auth";
+import { STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const API_VERSION = "11.0.0";
+const API_VERSION = "12.0.0";
 const REFRESH_INTERVAL_MS = 30_000;
 const QUERY_TIMEOUT_MS = 8_000;
 const RECENT_ACTIVITY_MS = 5 * 60 * 1000;
 const EXPIRY_WARNING_MS = 3 * 24 * 60 * 60 * 1000;
 const ALLOWED_ADMIN_ROLES = new Set(["super_admin", "admin", "hr"]);
-const INACTIVE_STATUSES = new Set(["inactive", "disabled", "suspended", "blocked", "deleted"]);
 
 const PAYMENT_PAID_STATUSES = ["paid", "captured", "success", "successful", "Paid", "CAPTURED"];
 const PAYMENT_PENDING_STATUSES = ["pending", "created", "Pending", "PENDING"];
 const PAYMENT_FAILED_STATUSES = ["failed", "cancelled", "canceled", "Failed", "FAILED"];
-
- type AuthPayload = {
-  userId?: string;
-  id?: string;
-  sub?: string;
-  role?: string;
-  adminRole?: string;
-  userType?: string;
-  type?: string;
-  sessionType?: string;
-  authenticationMode?: string;
-};
 
 type AdminDto = {
   id: string;
@@ -53,6 +43,7 @@ type DatabaseUsage = {
   collections: number;
   objects: number;
   refreshedAt: string;
+  metricsAvailable: boolean;
 };
 
 type DashboardStats = {
@@ -127,6 +118,7 @@ function jsonResponse(body: unknown, status = 200): NextResponse {
       "X-Robots-Tag": "noindex, nofollow, noarchive",
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
       Vary: "Cookie, Authorization",
+      Allow: "GET, HEAD, OPTIONS",
     },
   });
 }
@@ -146,19 +138,6 @@ function numberOf(value: unknown): number {
 
 function normalize(value: unknown): string {
   return textOf(value).toLowerCase().replace(/[\s-]+/g, "_");
-}
-
-function idString(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (value && typeof value === "object" && "toString" in value) {
-    const output = String(value);
-    return output === "[object Object]" ? "" : output;
-  }
-  return "";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isDatabaseUnavailable(error: unknown): boolean {
@@ -182,65 +161,33 @@ function isDatabaseUnavailable(error: unknown): boolean {
   );
 }
 
-async function authenticateAdmin(request: NextRequest): Promise<AuthPayload | null> {
-  const cookieToken = request.cookies.get(AUTH_COOKIE_NAME)?.value?.trim() || "";
-  const authorization = request.headers.get("authorization") || "";
-  const bearerToken = authorization.toLowerCase().startsWith("bearer ")
-    ? authorization.slice(7).trim()
-    : "";
-  const token = cookieToken || bearerToken;
-
-  if (!token) return null;
-
-  try {
-    const verified: unknown = await verifyAccessToken(token);
-    if (!isRecord(verified)) return null;
-
-    const payload = verified as AuthPayload;
-    const userId = textOf(payload.userId ?? payload.id ?? payload.sub);
-    const tokenRole = normalize(payload.role);
-    const adminRole = normalize(payload.adminRole);
-    const sessionType = normalize(payload.sessionType ?? payload.authenticationMode);
-    const userType = normalize(payload.userType ?? payload.type);
-
-    if (!userId || !mongoose.isValidObjectId(userId)) return null;
-    if (["student", "student_dashboard"].includes(userType)) return null;
-    if (sessionType && !["admin", "legacy"].includes(sessionType)) return null;
-    if (tokenRole && tokenRole !== "admin" && !ALLOWED_ADMIN_ROLES.has(tokenRole)) return null;
-    if (adminRole && !ALLOWED_ADMIN_ROLES.has(adminRole)) return null;
-    if (!tokenRole && !adminRole && userType !== "admin" && sessionType !== "admin") return null;
-
-    return { ...payload, userId };
-  } catch {
-    return null;
-  }
+async function authenticateAdmin(request: NextRequest) {
+  const authorization = request.headers.get("authorization") ?? "";
+  const bearer = /^Bearer\s+(\S+)$/i.exec(authorization)?.[1] ?? "";
+  const token = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value?.trim() ||
+    request.cookies.get(AUTH_COOKIE_NAME)?.value?.trim() || bearer;
+  if (!token || token.length > 8192) return null;
+  return getVerifiedAdminFromToken(token);
 }
 
-async function loadAdmin(userId: string): Promise<AdminDto | null> {
+async function loadAdmin(userId: string, expectedRole: string): Promise<AdminDto | null> {
   if (!mongoose.isValidObjectId(userId)) return null;
-
   const admin = await AdminModel.findById(userId)
-    .select("_id adminId fullName email role designation department isActive status")
-    .lean()
-    .exec();
-
-  if (!admin) return null;
-
-  const row = admin as unknown as Record<string, unknown>;
-  const role = normalize(row.role);
-  const status = normalize(row.status);
-
-  if (!ALLOWED_ADMIN_ROLES.has(role)) return null;
-  if (row.isActive === false || INACTIVE_STATUSES.has(status)) return null;
-
+    .select("_id adminId fullName email role designation department isActive isEmailVerified permissions security")
+    .maxTimeMS(QUERY_TIMEOUT_MS).lean().exec();
+  if (!admin || admin.isActive !== true || admin.isEmailVerified !== true || admin.role !== expectedRole) return null;
+  if (!ALLOWED_ADMIN_ROLES.has(normalize(admin.role))) return null;
+  if (admin.role !== "Super Admin" && admin.permissions?.dashboard !== true) return null;
+  const lockUntil = admin.security?.lockedUntil;
+  if (admin.security?.accountLocked === true || (lockUntil && (!Number.isFinite(new Date(lockUntil).getTime()) || new Date(lockUntil).getTime() > Date.now()))) return null;
   return {
-    id: idString(row._id),
-    adminId: textOf(row.adminId),
-    fullName: textOf(row.fullName) || "CyberNet Admin",
-    email: textOf(row.email).toLowerCase(),
-    role: textOf(row.role),
-    designation: textOf(row.designation),
-    department: textOf(row.department),
+    id: String(admin._id),
+    adminId: textOf(admin.adminId),
+    fullName: textOf(admin.fullName) || "CyberNet Admin",
+    email: textOf(admin.email).toLowerCase(),
+    role: admin.role,
+    designation: textOf(admin.designation),
+    department: textOf(admin.department),
   };
 }
 
@@ -297,6 +244,9 @@ async function getStudentStats(db: Db, now: Date) {
     students.countDocuments({}, queryOptions()),
     students.countDocuments({
       dashboardStatus: { $in: ["active", "Active"] },
+      isActive: { $ne: false },
+      dashboardLoginEnabled: true,
+      internshipEndsAt: { $gt: now },
       journeyExpired: { $ne: true },
       $or: [
         { journeyExpiresAt: { $exists: false } },
@@ -308,18 +258,22 @@ async function getStudentStats(db: Db, now: Date) {
       $or: [
         { journeyExpired: true },
         { journeyExpiresAt: { $type: "date", $lte: now } },
+        { internshipEndsAt: { $type: "date", $lte: now }, internshipStatus: { $in: ["active", "expired"] } },
       ],
     }, queryOptions()),
     students.countDocuments({
-      loginEnabled: true,
+      isActive: { $ne: false },
       $or: [
-        { lastLoginAt: { $gte: recentSince } },
-        { dashboardLastLoginAt: { $gte: recentSince } },
+        { loginEnabled: true, lastLoginAt: { $gte: recentSince, $lte: now } },
+        { dashboardLoginEnabled: true, dashboardLastLoginAt: { $gte: recentSince, $lte: now } },
       ],
     }, queryOptions()),
     students.countDocuments({
       journeyExpired: { $ne: true },
-      journeyExpiresAt: { $gt: now, $lte: expiryEnd },
+      $or: [
+        { journeyExpiresAt: { $gt: now, $lte: expiryEnd } },
+        { internshipEndsAt: { $gt: now, $lte: expiryEnd }, internshipStatus: "active" },
+      ],
     }, queryOptions()),
   ]);
   return { total, active, expired, recentlyActive, expiring };
@@ -327,11 +281,11 @@ async function getStudentStats(db: Db, now: Date) {
 
 async function getPaymentStats(db: Db): Promise<PaymentStats> {
   const payments = db.collection<Document>("payments");
-  const paymentCollectionCount = await payments.estimatedDocumentCount().catch(() => 0);
+  const paymentCollectionCount = await payments.countDocuments({}, queryOptions());
 
   if (paymentCollectionCount > 0) {
     const [total, pending, paid, failed, approvalPending, revenueResult] = await Promise.all([
-      payments.countDocuments({}, queryOptions()),
+      Promise.resolve(paymentCollectionCount),
       payments.countDocuments({ status: { $in: PAYMENT_PENDING_STATUSES } }, queryOptions()),
       payments.countDocuments({ status: { $in: PAYMENT_PAID_STATUSES } }, queryOptions()),
       payments.countDocuments({ status: { $in: PAYMENT_FAILED_STATUSES } }, queryOptions()),
@@ -410,11 +364,133 @@ async function getPaymentStats(db: Db): Promise<PaymentStats> {
 
 async function getCertificateCount(db: Db): Promise<number> {
   const certificates = db.collection<Document>("certificates");
-  const count = await certificates.estimatedDocumentCount().catch(() => 0);
-  if (count > 0) return certificates.countDocuments({}, queryOptions());
+  const count = await certificates.countDocuments({}, queryOptions());
+  if (count > 0) return count;
   return db.collection<Document>("students").countDocuments({
     certificateStatus: { $in: ["generated", "verified", "issued", "Generated", "Verified"] },
   }, queryOptions());
+}
+
+async function getPlanFlow(db: Db, now: Date) {
+  const plans = Object.values(STUDENT_INTERNSHIP_PLANS);
+  const selected = { $in: ["$plan", plans.map((plan) => plan.code)] };
+  const paid = { $eq: ["$paymentStatus", "paid"] };
+  const active = { $and: [
+    { $eq: ["$dashboardStatus", "active"] },
+    { $eq: ["$dashboardLoginEnabled", true] },
+    { $eq: ["$internshipStatus", "active"] },
+    { $eq: ["$studentOpsStatus", "active"] },
+    { $eq: ["$studentOpsApprovalStatus", "approved"] },
+    { $gt: ["$internshipEndsAt", now] },
+    { $gt: ["$dashboardCredentialsExpiresAt", now] },
+    { $ne: ["$isActive", false] },
+  ] };
+  const count = (condition: Document) => ({ $sum: { $cond: [condition, 1, 0] } });
+  const rows = await db.collection<Document>("students").aggregate<{
+    _id: string | null;
+    students: number;
+    selected: number;
+    selectionOpen: number;
+    selectionExpired: number;
+    paymentPending: number;
+    paid: number;
+    verifiedPaid: number;
+    operationsPending: number;
+    dashboardActive: number;
+    completed: number;
+  }>([
+    { $set: { plan: { $switch: {
+      branches: plans.map((plan) => ({
+        case: { $or: [
+          { $eq: ["$internshipPlanCode", plan.code] },
+          { $and: [
+            { $in: [{ $ifNull: ["$internshipPlanCode", ""] }, [""]] },
+            { $in: ["$internshipPlan", [plan.legacyName, plan.name]] },
+          ] },
+        ] },
+        then: plan.code,
+      })),
+      default: null,
+    } } } },
+    { $set: { verifiedPaid: { $and: [
+      paid,
+      { $eq: ["$paymentCurrency", "INR"] },
+      { $or: plans.map((plan) => ({ $and: [
+        { $eq: ["$plan", plan.code] },
+        { $eq: ["$paymentAmount", plan.amount] },
+        { $eq: ["$internshipDurationMonths", plan.months] },
+        { $eq: ["$internshipDurationDays", plan.days] },
+      ] })) },
+      { $ne: [{ $ifNull: ["$razorpayOrderId", ""] }, ""] },
+      { $ne: [{ $ifNull: ["$razorpayPaymentId", ""] }, ""] },
+      { $eq: [{ $type: "$paymentCompletedAt" }, "date"] },
+      { $eq: [{ $type: "$paymentVerifiedAt" }, "date"] },
+      { $gte: ["$paymentVerifiedAt", "$paymentCompletedAt"] },
+      { $lte: ["$paymentVerifiedAt", now] },
+      { $in: ["$paymentVerificationSource", ["razorpay_checkout", "razorpay_webhook", "admin_reconciliation"]] },
+    ] } } },
+    { $group: {
+      _id: "$plan",
+      students: { $sum: 1 },
+      selected: count(selected),
+      selectionOpen: count({ $and: [
+        { $eq: ["$applicationStatus", "approved"] },
+        { $eq: ["$adminApprovalStatus", "approved"] },
+        { $eq: ["$assessmentStatus", "passed"] },
+        { $eq: ["$resultStatus", "passed"] },
+        { $eq: ["$internshipApplicationAllowed", true] },
+        { $ne: ["$internshipSelectionWindowExpired", true] },
+        { $not: [{ $in: ["$paymentStatus", ["paid", "refunded"]] }] },
+        { $eq: [{ $type: "$internshipSelectionWindowStartedAt" }, "date"] },
+        { $lte: ["$internshipSelectionWindowStartedAt", now] },
+        { $gt: ["$internshipSelectionDeadlineAt", now] },
+        { $ne: ["$isActive", false] },
+      ] }),
+      selectionExpired: count({ $and: [
+        { $eq: ["$resultStatus", "passed"] },
+        { $not: [{ $in: ["$paymentStatus", ["paid", "refunded"]] }] },
+        { $or: [
+          { $eq: ["$internshipSelectionWindowExpired", true] },
+          { $and: [ { $eq: [{ $type: "$internshipSelectionDeadlineAt" }, "date"] }, { $lte: ["$internshipSelectionDeadlineAt", now] } ] },
+        ] },
+      ] }),
+      paymentPending: count({ $and: [selected, { $eq: ["$paymentStatus", "pending"] }] }),
+      paid: count(paid),
+      verifiedPaid: count({ $eq: ["$verifiedPaid", true] }),
+      operationsPending: count({ $and: [
+        { $eq: ["$verifiedPaid", true] },
+        { $eq: ["$studentOpsApprovalStatus", "pending"] },
+        { $eq: ["$studentOpsStatus", "pending-review"] },
+      ] }),
+      dashboardActive: count({ $and: [active, { $eq: ["$verifiedPaid", true] }] }),
+      completed: count({ $eq: ["$internshipStatus", "completed"] }),
+    } },
+  ], queryOptions()).toArray();
+  const totals = {
+    students: 0, selected: 0, selectionOpen: 0, selectionExpired: 0,
+    paymentPending: 0, paid: 0, verifiedPaid: 0, operationsPending: 0,
+    dashboardActive: 0, completed: 0,
+  };
+  for (const row of rows) {
+    for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += row[key];
+  }
+  return {
+    currency: "INR",
+    ...totals,
+    unselected: totals.students - totals.selected,
+    paidWithoutVerifiedPlan: totals.paid - totals.verifiedPaid,
+    plans: plans.map((plan) => {
+      const row = rows.find((item) => item._id === plan.code);
+      return {
+        code: plan.code, name: plan.name, durationMonths: plan.months,
+        durationDays: plan.days, amount: plan.amount, amountInPaise: plan.amountInPaise,
+        selected: row?.selected ?? 0, paymentPending: row?.paymentPending ?? 0,
+        paid: row?.paid ?? 0, verifiedPaid: row?.verifiedPaid ?? 0,
+        operationsPending: row?.operationsPending ?? 0,
+        dashboardActive: row?.dashboardActive ?? 0, completed: row?.completed ?? 0,
+      };
+    }),
+  };
 }
 
 async function getDatabaseUsage(): Promise<DatabaseUsage> {
@@ -424,6 +500,7 @@ async function getDatabaseUsage(): Promise<DatabaseUsage> {
   if (!db || mongoose.connection.readyState !== 1) {
     return {
       connected: false,
+      metricsAvailable: false,
       databaseName: "",
       dataSizeBytes: 0,
       storageSizeBytes: 0,
@@ -441,6 +518,7 @@ async function getDatabaseUsage(): Promise<DatabaseUsage> {
     const indexSizeBytes = numberOf(stats.indexSize);
     return {
       connected: true,
+      metricsAvailable: true,
       databaseName: db.databaseName,
       dataSizeBytes,
       storageSizeBytes: numberOf(stats.storageSize),
@@ -451,9 +529,10 @@ async function getDatabaseUsage(): Promise<DatabaseUsage> {
       refreshedAt,
     };
   } catch (error) {
-    console.warn("[ADMIN DASHBOARD] Database usage metrics unavailable.", error);
+    console.warn("[ADMIN DASHBOARD] Database usage metrics unavailable.", error instanceof Error ? error.name : "UnknownError");
     return {
       connected: true,
+      metricsAvailable: false,
       databaseName: db.databaseName,
       dataSizeBytes: 0,
       storageSizeBytes: 0,
@@ -469,24 +548,26 @@ async function getDatabaseUsage(): Promise<DatabaseUsage> {
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
     const payload = await authenticateAdmin(request);
-    if (!payload?.userId) return fail("Admin authentication required.", 401, "UNAUTHORIZED");
+    if (!payload) return fail("Admin authentication required.", 401, "UNAUTHORIZED");
+    if (payload.sessionType !== "admin" || !payload.permissions.dashboard || !ALLOWED_ADMIN_ROLES.has(normalize(payload.adminRole))) return fail("Main Admin dashboard permission required.", 403, "ADMIN_FORBIDDEN");
 
     await connectDB();
 
-    const admin = await loadAdmin(payload.userId);
+    const admin = await loadAdmin(payload.id, payload.adminRole);
     if (!admin) return fail("Admin account is unavailable, inactive, or not authorized for Main Admin analytics.", 403, "ADMIN_FORBIDDEN");
 
     const db = getDatabase();
     const now = new Date();
 
-    const [applications, assessments, internships, payments, students, certificates, database] = await Promise.all([
+    const [applications, assessments, internships, payments, students, certificates, database, planFlow] = await Promise.all([
       getApplicationStats(db),
       getAssessmentStats(db),
       getInternshipStats(db),
       getPaymentStats(db),
       getStudentStats(db, now),
       getCertificateCount(db),
-      getDatabaseUsage(),
+      admin.role === "Super Admin" ? getDatabaseUsage() : Promise.resolve({ connected: true, metricsAvailable: false, databaseName: "", dataSizeBytes: 0, storageSizeBytes: 0, indexSizeBytes: 0, totalSizeBytes: 0, collections: 0, objects: 0, refreshedAt: now.toISOString() }),
+      getPlanFlow(db, now),
     ]);
 
     const stats: DashboardStats = {
@@ -520,6 +601,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       message: "Main Admin dashboard analytics loaded successfully.",
       admin,
       stats,
+      planFlow,
       database,
       meta: {
         generatedAt: now.toISOString(),
@@ -531,7 +613,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       },
     });
   } catch (error) {
-    console.error("[GET /api/admin/dashboard]", error);
+    console.error("[GET /api/admin/dashboard]", error instanceof Error ? error.name : "UnknownError");
     if (isDatabaseUnavailable(error)) {
       return fail("Dashboard database is temporarily unavailable. Please try again shortly.", 503, "DATABASE_UNAVAILABLE");
     }
@@ -541,6 +623,18 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
 function methodNotAllowed(method: string): NextResponse {
   return jsonResponse({ success: false, message: `${method} method is not allowed.`, code: "METHOD_NOT_ALLOWED" }, 405);
+}
+
+export async function HEAD(request: NextRequest): Promise<NextResponse> {
+  try {
+    const payload = await authenticateAdmin(request);
+    if (!payload) return new NextResponse(null, { status: 401, headers: jsonResponse(null).headers });
+    if (payload.sessionType !== "admin" || !payload.permissions.dashboard || !ALLOWED_ADMIN_ROLES.has(normalize(payload.adminRole))) return new NextResponse(null, { status: 403, headers: jsonResponse(null).headers });
+    const admin = await loadAdmin(payload.id, payload.adminRole);
+    return new NextResponse(null, { status: admin ? 200 : 403, headers: jsonResponse(null).headers });
+  } catch {
+    return new NextResponse(null, { status: 503, headers: jsonResponse(null).headers });
+  }
 }
 
 export async function POST(): Promise<NextResponse> {
@@ -563,7 +657,7 @@ export async function OPTIONS(): Promise<NextResponse> {
   return new NextResponse(null, {
     status: 204,
     headers: {
-      Allow: "GET, OPTIONS",
+      Allow: "GET, HEAD, OPTIONS",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
     },

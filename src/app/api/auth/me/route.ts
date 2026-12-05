@@ -1,0 +1,1602 @@
+import "server-only";
+
+import { randomUUID } from "node:crypto";
+import { NextRequest, NextResponse } from "next/server";
+
+import {
+  authenticateStudentAdmin,
+  serializeStudentAdminSession,
+  createStudentAdminAuthErrorResponse,
+  hasAuthenticatedStudentAdminPermission,
+  StudentAdminAuthError,
+  type AuthenticatedStudentAdmin,
+} from "@/lib/student-admin-auth";
+
+import type {
+  StudentAdminPermission,
+} from "@/models/StudentAdmin";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+export const fetchCache = "force-no-store";
+
+const SESSION_TYPE = "student-admin" as const;
+
+const ADMIN_ROLE = "Student Operations Admin" as const;
+
+const ALLOWED_METHODS = "GET, HEAD, OPTIONS";
+
+const SECURITY_HEADERS = Object.freeze({
+  "Cache-Control":
+    "private, no-store, no-cache, max-age=0, must-revalidate",
+  "CDN-Cache-Control": "no-store",
+  "Vercel-CDN-Cache-Control": "no-store",
+  "Surrogate-Control": "no-store",
+  Pragma: "no-cache",
+  Expires: "0",
+  Vary: "Cookie, Origin, Sec-Fetch-Site",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "X-Robots-Tag": "noindex, nofollow, noarchive",
+  "Content-Security-Policy":
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+});
+
+const PERMISSION_KEYS = [
+  "dashboard",
+  "students",
+  "applications",
+  "internships",
+  "payments",
+  "certificates",
+  "reports",
+  "settings",
+  "reviewVerifiedPayments",
+  "approveInternships",
+  "rejectInternships",
+  "generateDashboardCredentials",
+  "activateStudentDashboard",
+  "suspendStudentDashboard",
+  "manageInternshipTasks",
+  "manageInternshipProjects",
+  "reviewCertificates",
+  "viewAuditHistory",
+] as const satisfies readonly StudentAdminPermission[];
+
+const INTERNSHIP_PLANS = Object.freeze([
+  Object.freeze({
+    code: "ONE_MONTH",
+    planCode: "ONE_MONTH",
+    name: "1 Month Internship",
+    durationMonths: 1,
+    durationDays: 30,
+    amount: 499,
+    price: 499,
+    amountInPaise: 49900,
+    priceInPaise: 49900,
+    currency: "INR",
+  }),
+  Object.freeze({
+    code: "THREE_MONTHS",
+    planCode: "THREE_MONTHS",
+    name: "3 Months Internship",
+    durationMonths: 3,
+    durationDays: 90,
+    amount: 999,
+    price: 999,
+    amountInPaise: 99900,
+    priceInPaise: 99900,
+    currency: "INR",
+  }),
+  Object.freeze({
+    code: "SIX_MONTHS",
+    planCode: "SIX_MONTHS",
+    name: "6 Months Internship",
+    durationMonths: 6,
+    durationDays: 180,
+    amount: 1699,
+    price: 1699,
+    amountInPaise: 169900,
+    priceInPaise: 169900,
+    currency: "INR",
+  }),
+] as const);
+
+const FLOW_LIMITS = Object.freeze({
+  planSelectionHours: 72,
+  planSelectionSeconds: 259200,
+  checkoutMinutes: 10,
+  checkoutSeconds: 600,
+  initialCredentialsDays: 3,
+  initialCredentialsHours: 72,
+  initialCredentialsSeconds: 259200,
+});
+
+const SESSION_POLICY = Object.freeze({
+  recommendedRefreshSeconds: 60,
+  minimumRefreshSeconds: 15,
+  retryAfterSeconds: 5,
+  automaticSessionExtension: false,
+  serverSideAuthorization: true,
+  mainAdminPermissionEnforcement: true,
+  temporaryFailureRequiresLogin: false,
+});
+
+const WORKFLOW_STAGES = Object.freeze([
+  Object.freeze({
+    code: "STUDENT_REGISTRATION",
+    name: "Student registration",
+    required: true,
+    sequence: 1,
+  }),
+  Object.freeze({
+    code: "MAIN_ADMIN_APPROVAL",
+    name: "Main Admin approval",
+    required: true,
+    sequence: 2,
+  }),
+  Object.freeze({
+    code: "ASSESSMENT_QUALIFICATION",
+    name: "Assessment qualification",
+    required: true,
+    sequence: 3,
+  }),
+  Object.freeze({
+    code: "INTERNSHIP_PLAN_SELECTION",
+    name: "Internship plan selection",
+    required: true,
+    sequence: 4,
+  }),
+  Object.freeze({
+    code: "VERIFIED_PAYMENT",
+    name: "Verified internship payment",
+    required: true,
+    sequence: 5,
+  }),
+  Object.freeze({
+    code: "OPERATIONS_APPROVAL",
+    name: "Student Operations approval",
+    required: true,
+    sequence: 6,
+  }),
+  Object.freeze({
+    code: "DASHBOARD_CREDENTIALS",
+    name: "Student dashboard credentials",
+    required: true,
+    sequence: 7,
+  }),
+  Object.freeze({
+    code: "DASHBOARD_ACTIVATION",
+    name: "Student dashboard activation",
+    required: true,
+    sequence: 8,
+  }),
+  Object.freeze({
+    code: "INTERNSHIP_LEARNING",
+    name: "Internship learning and training",
+    required: true,
+    sequence: 9,
+  }),
+  Object.freeze({
+    code: "INTERNSHIP_COMPLETION",
+    name: "Internship completion",
+    required: true,
+    sequence: 10,
+  }),
+  Object.freeze({
+    code: "CERTIFICATE_ELIGIBILITY_REVIEW",
+    name: "Certificate eligibility review",
+    required: true,
+    sequence: 11,
+  }),
+  Object.freeze({
+    code: "CERTIFICATE_FORM_SUBMISSION",
+    name: "Certificate form submission",
+    required: true,
+    sequence: 12,
+  }),
+  Object.freeze({
+    code: "CERTIFICATE_FORM_VERIFICATION",
+    name: "Certificate form verification",
+    required: true,
+    sequence: 13,
+  }),
+  Object.freeze({
+    code: "CERTIFICATE_ISSUANCE",
+    name: "Certificate issuance",
+    required: true,
+    sequence: 14,
+  }),
+] as const);
+
+type PermissionMap = Record<
+  StudentAdminPermission,
+  boolean
+>;
+
+function getResponseHeaders(
+  requestId: string,
+): Headers {
+  const headers = new Headers(
+    SECURITY_HEADERS,
+  );
+
+  headers.set(
+    "X-Request-ID",
+    requestId,
+  );
+
+  return headers;
+}
+
+function applyResponseHeaders(
+  response: NextResponse,
+  requestId: string,
+): NextResponse {
+  const headers =
+    getResponseHeaders(requestId);
+
+  headers.forEach(
+    (value, name) => {
+      response.headers.set(
+        name,
+        value,
+      );
+    },
+  );
+
+  return response;
+}
+
+function createJsonResponse(
+  body: Record<string, unknown>,
+  requestId: string,
+  status = 200,
+): NextResponse {
+  return NextResponse.json(
+    body,
+    {
+      status,
+      headers:
+        getResponseHeaders(requestId),
+    },
+  );
+}
+
+function normalizeString(
+  value: unknown,
+  maxLength = 254,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+
+  const normalized = value.trim();
+
+  if (
+    normalized.length > maxLength ||
+    /[\u0000-\u001F\u007F]/.test(
+      normalized,
+    )
+  ) {
+    return "";
+  }
+
+  return normalized;
+}
+
+function parseOrigin(
+  value: unknown,
+): string | null {
+  const normalized =
+    normalizeString(value, 2048);
+
+  if (
+    !normalized ||
+    normalized === "null"
+  ) {
+    return null;
+  }
+
+  try {
+    const url = new URL(normalized);
+
+    if (
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      url.pathname !== "/"
+    ) {
+      return null;
+    }
+
+    if (
+      url.protocol === "https:"
+    ) {
+      return url.origin;
+    }
+
+    if (
+      process.env.NODE_ENV !==
+        "production" &&
+      url.protocol === "http:" &&
+      [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+      ].includes(url.hostname)
+    ) {
+      return url.origin;
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getTrustedOrigins(
+  request: NextRequest,
+): Set<string> {
+  const origins =
+    new Set<string>();
+
+  const configuredOrigins = [
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+  ];
+
+  for (
+    const configuredOrigin of
+    configuredOrigins
+  ) {
+    const origin =
+      parseOrigin(configuredOrigin);
+
+    if (origin) {
+      origins.add(origin);
+    }
+  }
+
+  if (
+    process.env.NODE_ENV !==
+    "production"
+  ) {
+    const developmentOrigin =
+      parseOrigin(
+        request.nextUrl.origin,
+      );
+
+    if (developmentOrigin) {
+      origins.add(
+        developmentOrigin,
+      );
+    }
+  }
+
+  return origins;
+}
+
+function assertRequestOrigin(
+  request: NextRequest,
+): void {
+  const fetchSite =
+    normalizeString(
+      request.headers.get(
+        "sec-fetch-site",
+      ),
+      50,
+    ).toLowerCase();
+
+  if (
+    fetchSite === "cross-site" ||
+    fetchSite === "same-site"
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_REQUEST_ORIGIN",
+      "Cross-origin session requests are not permitted.",
+      403,
+    );
+  }
+
+  const originHeader =
+    request.headers.get("origin");
+
+  if (originHeader === null) {
+    return;
+  }
+
+  const origin =
+    parseOrigin(originHeader);
+
+  if (
+    !origin ||
+    originHeader !== origin
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_REQUEST_ORIGIN",
+      "Request origin is invalid.",
+      403,
+    );
+  }
+
+  const trustedOrigins =
+    getTrustedOrigins(request);
+
+  if (
+    !trustedOrigins.has(origin)
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_REQUEST_ORIGIN",
+      "Request origin is not authorized.",
+      403,
+    );
+  }
+}
+
+function assertSupportedSession(
+  request: NextRequest,
+): void {
+  const params =
+    request.nextUrl.searchParams;
+
+  const sessionTypes =
+    params.getAll("sessionType");
+
+  const modes =
+    params.getAll("mode");
+
+  if (
+    sessionTypes.length > 1 ||
+    modes.length > 1
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_SESSION",
+      "Duplicate session selection parameters are not permitted.",
+      400,
+    );
+  }
+
+  const sessionType =
+    sessionTypes.length === 1
+      ? normalizeString(
+          sessionTypes[0],
+          50,
+        ).toLowerCase()
+      : null;
+
+  const mode =
+    modes.length === 1
+      ? normalizeString(
+          modes[0],
+          50,
+        ).toLowerCase()
+      : null;
+
+  if (
+    (
+      sessionType !== null &&
+      sessionType !== SESSION_TYPE
+    ) ||
+    (
+      mode !== null &&
+      mode !== SESSION_TYPE
+    )
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_SESSION",
+      "This endpoint requires a Student Operations Admin session.",
+      400,
+    );
+  }
+}
+
+function assertAuthenticatedAdministrator(
+  administrator: AuthenticatedStudentAdmin,
+  now: number,
+): void {
+  if (
+    !administrator ||
+    administrator.role !== "admin" ||
+    administrator.adminRole !==
+      ADMIN_ROLE ||
+    administrator.sessionType !==
+      SESSION_TYPE
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_SESSION",
+      "A valid Student Operations Admin session is required.",
+      401,
+    );
+  }
+
+  const id = normalizeString(
+    administrator.id,
+    150,
+  );
+
+  const adminId = normalizeString(
+    administrator.adminId,
+    150,
+  );
+
+  const identifier =
+    normalizeString(
+      administrator.identifier,
+    );
+
+  if (
+    !id ||
+    !adminId ||
+    !identifier
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_SESSION",
+      "Administrator session identity is invalid.",
+      401,
+    );
+  }
+
+  if (
+    !(administrator.issuedAt instanceof Date) ||
+    !(administrator.expiresAt instanceof Date)
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_SESSION",
+      "Session timestamps are invalid.",
+      401,
+    );
+  }
+
+  const issuedAt =
+    administrator.issuedAt.getTime();
+
+  const expiresAt =
+    administrator.expiresAt.getTime();
+
+  if (
+    !Number.isFinite(issuedAt) ||
+    !Number.isFinite(expiresAt) ||
+    issuedAt <= 0 ||
+    issuedAt > now ||
+    expiresAt <= issuedAt
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_SESSION",
+      "Session timestamps are invalid.",
+      401,
+    );
+  }
+
+  if (expiresAt <= now) {
+    throw new StudentAdminAuthError(
+      "SESSION_EXPIRED",
+      "Your session has expired. Please sign in again.",
+      401,
+    );
+  }
+
+  if (
+    !Number.isSafeInteger(
+      administrator.sessionVersion,
+    ) ||
+    administrator.sessionVersion < 0 ||
+    !Number.isSafeInteger(
+      administrator.permissionsVersion,
+    ) ||
+    administrator.permissionsVersion < 1
+  ) {
+    throw new StudentAdminAuthError(
+      "INVALID_SESSION",
+      "Session security versions are invalid.",
+      401,
+    );
+  }
+}
+
+function getEffectivePermissions(
+  administrator: AuthenticatedStudentAdmin,
+): PermissionMap {
+  const entries =
+    PERMISSION_KEYS.map(
+      (permission) => [
+        permission,
+        hasAuthenticatedStudentAdminPermission(
+          administrator,
+          permission,
+        ),
+      ] as const,
+    );
+
+  return Object.fromEntries(
+    entries,
+  ) as PermissionMap;
+}
+
+function hasPermissions(
+  permissions: PermissionMap,
+  requiredPermissions:
+    readonly StudentAdminPermission[],
+): boolean {
+  return requiredPermissions.every(
+    (permission) =>
+      permissions[permission] === true,
+  );
+}
+
+function getCapabilities(
+  permissions: PermissionMap,
+  mainAdminApproved: boolean,
+) {
+  const dashboardAllowed =
+    permissions.dashboard === true;
+
+  const operationalAccess =
+    mainAdminApproved &&
+    dashboardAllowed;
+
+  const can = (
+    ...requiredPermissions:
+      StudentAdminPermission[]
+  ): boolean =>
+    operationalAccess &&
+    hasPermissions(
+      permissions,
+      requiredPermissions,
+    );
+
+  const canReviewVerifiedPayments =
+    can(
+      "applications",
+      "students",
+      "payments",
+      "reviewVerifiedPayments",
+    );
+
+  const canApproveInternships =
+    canReviewVerifiedPayments &&
+    can(
+      "internships",
+      "approveInternships",
+    );
+
+  const canRejectInternships =
+    canReviewVerifiedPayments &&
+    can(
+      "internships",
+      "rejectInternships",
+    );
+
+  const canGenerateDashboardCredentials =
+    canApproveInternships &&
+    can(
+      "generateDashboardCredentials",
+    );
+
+  const canActivateStudentDashboard =
+    canGenerateDashboardCredentials &&
+    can(
+      "activateStudentDashboard",
+    );
+
+  const canManageInternshipTasks =
+    can(
+      "internships",
+      "manageInternshipTasks",
+    );
+
+  const canManageInternshipProjects =
+    can(
+      "internships",
+      "manageInternshipProjects",
+    );
+
+  const canReviewCertificates =
+    can(
+      "certificates",
+      "reviewCertificates",
+    );
+
+  return {
+    accessDashboard:
+      dashboardAllowed,
+
+    accessStudents:
+      can("students"),
+
+    accessApplications:
+      canReviewVerifiedPayments,
+
+    accessRegistration:
+      can("students"),
+
+    accessInternships:
+      can("internships"),
+
+    accessPayments:
+      can("payments"),
+
+    accessAssessments:
+      canManageInternshipTasks,
+
+    accessTasks:
+      canManageInternshipTasks,
+
+    accessCoding:
+      canManageInternshipTasks,
+
+    accessProjects:
+      canManageInternshipProjects,
+
+    accessPlacement:
+      canManageInternshipTasks,
+
+    accessCertificates:
+      canReviewCertificates,
+
+    accessReports:
+      can("reports"),
+
+    accessSettings:
+      can("settings"),
+
+    reviewVerifiedPayments:
+      canReviewVerifiedPayments,
+
+    approveInternships:
+      canApproveInternships,
+
+    rejectInternships:
+      canRejectInternships,
+
+    generateDashboardCredentials:
+      canGenerateDashboardCredentials,
+
+    activateStudentDashboard:
+      canActivateStudentDashboard,
+
+    suspendStudentDashboard:
+      can(
+        "students",
+        "suspendStudentDashboard",
+      ),
+
+    manageInternshipTasks:
+      canManageInternshipTasks,
+
+    manageInternshipProjects:
+      canManageInternshipProjects,
+
+    reviewCertificates:
+      canReviewCertificates,
+
+    viewAuditHistory:
+      can("viewAuditHistory"),
+
+    exportReports:
+      can("reports"),
+  };
+}
+
+type SessionCapabilities =
+  ReturnType<typeof getCapabilities>;
+
+function getPermissionSummary(
+  permissions: PermissionMap,
+) {
+  const grantedPermissions =
+    PERMISSION_KEYS.filter(
+      (permission) =>
+        permissions[permission] === true,
+    );
+
+  const restrictedPermissions =
+    PERMISSION_KEYS.filter(
+      (permission) =>
+        permissions[permission] !== true,
+    );
+
+  return {
+    total: PERMISSION_KEYS.length,
+    granted: grantedPermissions.length,
+    restricted:
+      restrictedPermissions.length,
+    grantedPermissions,
+    restrictedPermissions,
+  };
+}
+
+function getNavigation(
+  capabilities: SessionCapabilities,
+) {
+  return [
+    {
+      key: "dashboard",
+      label: "Dashboard",
+      href: "/student-admin/dashboard",
+      allowed:
+        capabilities.accessDashboard,
+    },
+    {
+      key: "students",
+      label: "Students",
+      href: "/student-admin/students",
+      allowed:
+        capabilities.accessStudents,
+    },
+    {
+      key: "applications",
+      label: "Applications",
+      href: "/student-admin/applications",
+      allowed:
+        capabilities.accessApplications,
+    },
+    {
+      key: "registration",
+      label: "Registration",
+      href: "/student-admin/register",
+      allowed:
+        capabilities.accessRegistration,
+    },
+    {
+      key: "internships",
+      label: "Internships",
+      href: "/student-admin/internships",
+      allowed:
+        capabilities.accessInternships,
+    },
+    {
+      key: "payments",
+      label: "Payments",
+      href: "/student-admin/payments",
+      allowed:
+        capabilities.accessPayments,
+    },
+    {
+      key: "assessments",
+      label: "Assessments",
+      href: "/student-admin/assessments",
+      allowed:
+        capabilities.accessAssessments,
+    },
+    {
+      key: "tasks",
+      label: "Tasks",
+      href: "/student-admin/tasks",
+      allowed:
+        capabilities.accessTasks,
+    },
+    {
+      key: "coding",
+      label: "Coding",
+      href: "/student-admin/coding",
+      allowed:
+        capabilities.accessCoding,
+    },
+    {
+      key: "projects",
+      label: "Projects",
+      href: "/student-admin/projects",
+      allowed:
+        capabilities.accessProjects,
+    },
+    {
+      key: "placement",
+      label: "Placement",
+      href: "/student-admin/placement",
+      allowed:
+        capabilities.accessPlacement,
+    },
+    {
+      key: "certificates",
+      label: "Certificates",
+      href: "/student-admin/certificates",
+      allowed:
+        capabilities.accessCertificates,
+    },
+    {
+      key: "reports",
+      label: "Reports",
+      href: "/student-admin/reports",
+      allowed:
+        capabilities.accessReports,
+    },
+    {
+      key: "settings",
+      label: "Settings",
+      href: "/student-admin/settings",
+      allowed:
+        capabilities.accessSettings,
+    },
+  ];
+}
+
+function getWorkflow(
+  capabilities: SessionCapabilities,
+  mainAdminApproved: boolean,
+) {
+  return {
+    version: 2,
+
+    mainAdminApprovalRequired:
+      !mainAdminApproved,
+
+    studentMainAdminApprovalRequired:
+      true,
+
+    assessmentQualificationRequired:
+      true,
+
+    verifiedPaymentRequired:
+      true,
+
+    studentOperationsApprovalRequired:
+      true,
+
+    permanentInternIdRequired:
+      true,
+
+    dashboardActivationRequired:
+      true,
+
+    canReviewVerifiedPayments:
+      capabilities.reviewVerifiedPayments,
+
+    canApproveInternships:
+      capabilities.approveInternships,
+
+    canRejectInternships:
+      capabilities.rejectInternships,
+
+    canGenerateDashboardCredentials:
+      capabilities.generateDashboardCredentials,
+
+    canActivateStudentDashboard:
+      capabilities.activateStudentDashboard,
+
+    canSuspendStudentDashboard:
+      capabilities.suspendStudentDashboard,
+
+    canManageInternshipTasks:
+      capabilities.manageInternshipTasks,
+
+    canManageInternshipProjects:
+      capabilities.manageInternshipProjects,
+
+    canReviewCertificates:
+      capabilities.reviewCertificates,
+
+    paymentPolicy: {
+      provider: "razorpay",
+      currency: "INR",
+      serverVerificationRequired: true,
+      authoritativePaymentLedgerRequired: true,
+      clientPaymentConfirmationSufficient: false,
+      reconciliationRequiredBeforeApproval: true,
+      manualPaymentBypassAllowed: false,
+    },
+
+    credentialPolicy: {
+      permanentInternId: true,
+      initialValidityDays:
+        FLOW_LIMITS.initialCredentialsDays,
+      initialValidityHours:
+        FLOW_LIMITS.initialCredentialsHours,
+      verifiedPaymentRequired: true,
+      operationsApprovalRequired: true,
+      serverGeneratedCredentials: true,
+    },
+
+    trainingPolicy: {
+      planBasedDuration: true,
+      domainBasedLearning: true,
+      dailyLearningTasks: true,
+      attendanceTracking: true,
+      weeklyAssessmentDay: "SATURDAY",
+      codingPractice: true,
+      projectReview: true,
+      timeZone: "Asia/Kolkata",
+    },
+
+    certificatePolicy: {
+      internshipCompletionRequired: true,
+      requiredProgressPercentage: 100,
+      verifiedPaymentRequired: true,
+      operationsApprovalRequired: true,
+      eligibilityReviewRequired: true,
+      studentFormVerificationRequired: true,
+      serverSideEligibilityValidation: true,
+    },
+
+    metadataOnly: true,
+
+    stages: WORKFLOW_STAGES,
+
+    plans: INTERNSHIP_PLANS,
+
+    flowLimits: FLOW_LIMITS,
+  };
+}
+
+function getSessionInformation(
+  administrator: AuthenticatedStudentAdmin,
+  now: number,
+) {
+  const issuedAt =
+    administrator.issuedAt.getTime();
+
+  const expiresAt =
+    administrator.expiresAt.getTime();
+
+  const remainingMilliseconds =
+    Math.max(
+      0,
+      expiresAt - now,
+    );
+
+  const remainingSeconds =
+    Math.floor(
+      remainingMilliseconds / 1000,
+    );
+
+  const sessionAgeSeconds =
+    Math.max(
+      0,
+      Math.floor(
+        (now - issuedAt) / 1000,
+      ),
+    );
+
+  return {
+    authenticated: true,
+    valid: true,
+
+    sessionType: SESSION_TYPE,
+
+    issuedAt:
+      administrator.issuedAt.toISOString(),
+
+    expiresAt:
+      administrator.expiresAt.toISOString(),
+
+    verifiedAt:
+      new Date(now).toISOString(),
+
+    remainingSeconds,
+
+    sessionAgeSeconds,
+
+    expiringSoon:
+      remainingMilliseconds <= 300000,
+
+    sessionVersion:
+      administrator.sessionVersion,
+
+    permissionsVersion:
+      administrator.permissionsVersion,
+
+    requiresLogin: false,
+
+    refreshRequired: false,
+
+    automaticExtension: false,
+
+    recommendedRefreshSeconds:
+      SESSION_POLICY.recommendedRefreshSeconds,
+  };
+}
+
+function createSessionPayload(
+  administrator: AuthenticatedStudentAdmin,
+  requestId: string,
+) {
+  const now = Date.now();
+
+  assertAuthenticatedAdministrator(
+    administrator,
+    now,
+  );
+
+  const mainAdminApproved =
+    administrator.mainAdminApproved === true;
+
+  const permissions =
+    getEffectivePermissions(
+      administrator,
+    );
+
+  const dashboardAllowed =
+    permissions.dashboard === true;
+
+  if (!dashboardAllowed) {
+    throw new StudentAdminAuthError(
+      "PERMISSION_DENIED",
+      "Main Admin has restricted dashboard access.",
+      403,
+    );
+  }
+
+  const operationalAccess =
+    mainAdminApproved &&
+    dashboardAllowed;
+
+  const capabilities =
+    getCapabilities(
+      permissions,
+      mainAdminApproved,
+    );
+
+  const permissionSummary =
+    getPermissionSummary(
+      permissions,
+    );
+
+  const sessionInformation =
+    getSessionInformation(
+      administrator,
+      now,
+    );
+
+  const serializedAdministrator =
+    serializeStudentAdminSession(
+      administrator,
+    );
+
+  const user = {
+    ...serializedAdministrator,
+
+    id: administrator.id,
+
+    userId: administrator.id,
+
+    adminId: administrator.adminId,
+
+    identifier:
+      administrator.identifier,
+
+    userType: "admin" as const,
+
+    role: ADMIN_ROLE,
+
+    authRole: "admin" as const,
+
+    adminRole: ADMIN_ROLE,
+
+    authenticationMode:
+      SESSION_TYPE,
+
+    sessionType:
+      SESSION_TYPE,
+
+    isActive: true,
+
+    isEmailVerified: true,
+
+    registrationStatus:
+      "active" as const,
+
+    mainAdminApproved,
+
+    mainAdminApprovalStatus:
+      administrator.mainAdminApprovalStatus,
+
+    permissionsVersion:
+      administrator.permissionsVersion,
+
+    permissions,
+
+    effectivePermissions:
+      permissions,
+
+    permissionSummary,
+
+    capabilities,
+
+    issuedAt:
+      sessionInformation.issuedAt,
+
+    expiresAt:
+      sessionInformation.expiresAt,
+  };
+
+  const authorization = {
+    authenticated: true,
+
+    authorized:
+      dashboardAllowed,
+
+    dashboardAccess:
+      dashboardAllowed,
+
+    mainAdminApproved,
+
+    approvalStatus:
+      administrator.mainAdminApprovalStatus,
+
+    operationalAccess,
+
+    restricted:
+      !operationalAccess,
+
+    permissionsVersion:
+      administrator.permissionsVersion,
+
+    permissions,
+
+    effectivePermissions:
+      permissions,
+
+    permissionSummary,
+
+    capabilities,
+  };
+
+  const workflow =
+    getWorkflow(
+      capabilities,
+      mainAdminApproved,
+    );
+
+  const navigation =
+    getNavigation(
+      capabilities,
+    );
+
+  const serverTime =
+    new Date(now).toISOString();
+
+  const message =
+    operationalAccess
+      ? "Student Operations session verified successfully."
+      : "Session verified. Main Admin approval is required for operational access.";
+
+  return {
+    success: true,
+
+    code: "SESSION_VERIFIED",
+
+    message,
+
+    authenticated: true,
+
+    requiresLogin: false,
+
+    retryable: false,
+
+    sessionType:
+      SESSION_TYPE,
+
+    mainAdminApproved,
+
+    mainAdminApprovalStatus:
+      administrator.mainAdminApprovalStatus,
+
+    user,
+
+    administrator: user,
+
+    viewer: user,
+
+    session:
+      sessionInformation,
+
+    authorization,
+
+    permissions,
+
+    effectivePermissions:
+      permissions,
+
+    permissionSummary,
+
+    capabilities,
+
+    permissionsVersion:
+      administrator.permissionsVersion,
+
+    expiresAt:
+      sessionInformation.expiresAt,
+
+    serverTime,
+
+    requestId,
+
+    data: {
+      user,
+
+      administrator: user,
+
+      viewer: user,
+
+      session:
+        sessionInformation,
+
+      authorization,
+
+      permissions,
+
+      effectivePermissions:
+        permissions,
+
+      permissionSummary,
+
+      capabilities,
+
+      mainAdminApproved,
+
+      mainAdminApprovalStatus:
+        administrator.mainAdminApprovalStatus,
+
+      permissionsVersion:
+        administrator.permissionsVersion,
+
+      issuedAt:
+        sessionInformation.issuedAt,
+
+      expiresAt:
+        sessionInformation.expiresAt,
+
+      navigation,
+
+      workflow,
+
+      internshipPlans:
+        INTERNSHIP_PLANS,
+
+      flowLimits:
+        FLOW_LIMITS,
+
+      sessionPolicy:
+        SESSION_POLICY,
+
+      generatedAt:
+        serverTime,
+
+      serverTime,
+    },
+  };
+}
+
+function createMethodNotAllowedResponse():
+  NextResponse {
+  const requestId =
+    randomUUID();
+
+  const headers =
+    getResponseHeaders(
+      requestId,
+    );
+
+  headers.set(
+    "Allow",
+    ALLOWED_METHODS,
+  );
+
+  return NextResponse.json(
+    {
+      success: false,
+
+      code:
+        "METHOD_NOT_ALLOWED",
+
+      message:
+        "This endpoint is read-only.",
+
+      requiresLogin: false,
+
+      retryable: false,
+
+      requestId,
+
+      serverTime:
+        new Date().toISOString(),
+    },
+    {
+      status: 405,
+      headers,
+    },
+  );
+}
+
+function createSessionErrorResponse(
+  error: unknown,
+  requestId: string,
+): NextResponse {
+  const response =
+    createStudentAdminAuthErrorResponse(
+      error,
+      requestId,
+    );
+
+  if (
+    response.status >= 500 &&
+    !response.headers.has(
+      "Retry-After",
+    )
+  ) {
+    response.headers.set(
+      "Retry-After",
+      String(
+        SESSION_POLICY.retryAfterSeconds,
+      ),
+    );
+  }
+
+  return applyResponseHeaders(
+    response,
+    requestId,
+  );
+}
+
+export async function GET(
+  request: NextRequest,
+): Promise<NextResponse> {
+  const requestId =
+    randomUUID();
+
+  try {
+    assertRequestOrigin(
+      request,
+    );
+
+    assertSupportedSession(
+      request,
+    );
+
+    const administrator =
+      await authenticateStudentAdmin(
+        request,
+        {
+          permission: "dashboard",
+          requireAllPermissions: true,
+          requireMainAdminApproval: false,
+        },
+      );
+
+    const payload =
+      createSessionPayload(
+        administrator,
+        requestId,
+      );
+
+    if (
+      administrator.expiresAt.getTime() <=
+      Date.now()
+    ) {
+      throw new StudentAdminAuthError(
+        "SESSION_EXPIRED",
+        "Your session has expired. Please sign in again.",
+        401,
+      );
+    }
+
+    return createJsonResponse(
+      payload,
+      requestId,
+      200,
+    );
+  } catch (error: unknown) {
+    return createSessionErrorResponse(
+      error,
+      requestId,
+    );
+  }
+}
+
+export async function HEAD(
+  request: NextRequest,
+): Promise<NextResponse> {
+  const requestId =
+    randomUUID();
+
+  try {
+    assertRequestOrigin(
+      request,
+    );
+
+    assertSupportedSession(
+      request,
+    );
+
+    const administrator =
+      await authenticateStudentAdmin(
+        request,
+        {
+          permission: "dashboard",
+          requireAllPermissions: true,
+          requireMainAdminApproval: false,
+        },
+      );
+
+    assertAuthenticatedAdministrator(
+      administrator,
+      Date.now(),
+    );
+
+    if (
+      !hasAuthenticatedStudentAdminPermission(
+        administrator,
+        "dashboard",
+      )
+    ) {
+      throw new StudentAdminAuthError(
+        "PERMISSION_DENIED",
+        "Main Admin has restricted dashboard access.",
+        403,
+      );
+    }
+
+    return new NextResponse(
+      null,
+      {
+        status: 200,
+        headers:
+          getResponseHeaders(
+            requestId,
+          ),
+      },
+    );
+  } catch (error: unknown) {
+    const response =
+      createSessionErrorResponse(
+        error,
+        requestId,
+      );
+
+    return new NextResponse(
+      null,
+      {
+        status: response.status,
+        headers: response.headers,
+      },
+    );
+  }
+}
+
+export async function OPTIONS():
+  Promise<NextResponse> {
+  const requestId =
+    randomUUID();
+
+  const headers =
+    getResponseHeaders(
+      requestId,
+    );
+
+  headers.set(
+    "Allow",
+    ALLOWED_METHODS,
+  );
+
+  return new NextResponse(
+    null,
+    {
+      status: 204,
+      headers,
+    },
+  );
+}
+
+export async function POST():
+  Promise<NextResponse> {
+  return createMethodNotAllowedResponse();
+}
+
+export async function PUT():
+  Promise<NextResponse> {
+  return createMethodNotAllowedResponse();
+}
+
+export async function PATCH():
+  Promise<NextResponse> {
+  return createMethodNotAllowedResponse();
+}
+
+export async function DELETE():
+  Promise<NextResponse> {
+  return createMethodNotAllowedResponse();
+}

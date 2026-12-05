@@ -1,9 +1,13 @@
+import "server-only";
+
 import { NextRequest, NextResponse } from "next/server";
-import crypto from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  verifyAuthToken,
-} from "@/lib/auth";
+  requireStudentAdminPermissions,
+  createStudentAdminAuthErrorResponse,
+  isStudentAdminAuthError,
+  type AuthenticatedStudentAdmin,
+} from "@/lib/student-admin-auth";
 import {
   getStudentOperationsDashboardRecord,
   listStudentOperationsDashboardRecords,
@@ -15,142 +19,335 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const DEFAULT_PAGE_SIZE = 25;
+const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 100;
+const MAX_PAGE = 10000;
 const MAX_SEARCH_LENGTH = 120;
-const MAX_STUDENT_ID_LENGTH = 150;
+const MAX_ID_LENGTH = 150;
 const MAX_FILTER_LENGTH = 80;
+
+const DAY_MS = 86400000;
+const PLAN_SELECTION_WINDOW_SECONDS = 259200;
+const CHECKOUT_SESSION_SECONDS = 600;
+const INITIAL_CREDENTIAL_VALIDITY_SECONDS = 259200;
 
 type JsonObject = Record<string, unknown>;
 
-type AuthenticatedStudentAdmin = {
-  id: string;
-  identifier: string;
-  role: "Student Operations Admin";
+type InternshipPlanCode =
+  | "ONE_MONTH"
+  | "THREE_MONTHS"
+  | "SIX_MONTHS";
+
+type InternshipPlan = {
+  code: InternshipPlanCode;
+  planCode: InternshipPlanCode;
+  name: string;
+  durationDays: number;
+  durationMonths: number;
+  amountRupees: number;
+  amountPaise: number;
+  price: number;
+  priceInPaise: number;
+  currency: "INR";
 };
 
-type InternshipPlanCode = "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS";
+type DashboardQuery = StudentOperationsDashboardQuery & {
+  internshipPlanCode?: InternshipPlanCode;
+  page: number;
+  limit: number;
+};
 
-const INTERNSHIP_PLANS: Record<
-  InternshipPlanCode,
-  { name: string; durationDays: number; amountRupees: number; amountPaise: number }
-> = {
-  ONE_MONTH: {
+const INTERNSHIP_PLANS: Readonly<
+  Record<InternshipPlanCode, InternshipPlan>
+> = Object.freeze({
+  ONE_MONTH: Object.freeze({
+    code: "ONE_MONTH",
+    planCode: "ONE_MONTH",
     name: "1 Month",
     durationDays: 30,
+    durationMonths: 1,
     amountRupees: 499,
     amountPaise: 49900,
-  },
-  THREE_MONTHS: {
+    price: 499,
+    priceInPaise: 49900,
+    currency: "INR",
+  }),
+  THREE_MONTHS: Object.freeze({
+    code: "THREE_MONTHS",
+    planCode: "THREE_MONTHS",
     name: "3 Months",
     durationDays: 90,
+    durationMonths: 3,
     amountRupees: 999,
     amountPaise: 99900,
-  },
-  SIX_MONTHS: {
+    price: 999,
+    priceInPaise: 99900,
+    currency: "INR",
+  }),
+  SIX_MONTHS: Object.freeze({
+    code: "SIX_MONTHS",
+    planCode: "SIX_MONTHS",
     name: "6 Months",
     durationDays: 180,
+    durationMonths: 6,
     amountRupees: 1699,
     amountPaise: 169900,
-  },
-};
+    price: 1699,
+    priceInPaise: 169900,
+    currency: "INR",
+  }),
+});
 
-function normalizePlanCode(value: unknown): InternshipPlanCode | null {
+const PLAN_ALIASES = new Map<string, InternshipPlanCode>([
+  ["ONE_MONTH", "ONE_MONTH"],
+  ["ONE_MONTH_PLAN", "ONE_MONTH"],
+  ["1_MONTH", "ONE_MONTH"],
+  ["1_MONTHS", "ONE_MONTH"],
+  ["1M", "ONE_MONTH"],
+  ["MONTHLY", "ONE_MONTH"],
+  ["THREE_MONTHS", "THREE_MONTHS"],
+  ["THREE_MONTH", "THREE_MONTHS"],
+  ["THREE_MONTH_PLAN", "THREE_MONTHS"],
+  ["THREE_MONTHS_PLAN", "THREE_MONTHS"],
+  ["3_MONTH", "THREE_MONTHS"],
+  ["3_MONTHS", "THREE_MONTHS"],
+  ["3M", "THREE_MONTHS"],
+  ["QUARTERLY", "THREE_MONTHS"],
+  ["SIX_MONTHS", "SIX_MONTHS"],
+  ["SIX_MONTH", "SIX_MONTHS"],
+  ["SIX_MONTH_PLAN", "SIX_MONTHS"],
+  ["SIX_MONTHS_PLAN", "SIX_MONTHS"],
+  ["6_MONTH", "SIX_MONTHS"],
+  ["6_MONTHS", "SIX_MONTHS"],
+  ["6M", "SIX_MONTHS"],
+  ["HALF_YEARLY", "SIX_MONTHS"],
+]);
+
+const RESTRICTED_STATUSES = new Set([
+  "blocked",
+  "disabled",
+  "suspended",
+  "rejected",
+  "cancelled",
+  "canceled",
+  "terminated",
+]);
+
+const PAYMENT_VERIFICATION_SOURCES = new Set([
+  "razorpay_checkout",
+  "razorpay_webhook",
+  "admin_reconciliation",
+]);
+
+const FILTER_KEYS = [
+  "applicationStatus",
+  "assessmentStatus",
+  "internshipStatus",
+  "paymentStatus",
+  "studentOpsApprovalStatus",
+  "studentOpsStatus",
+  "dashboardStatus",
+] as const;
+
+const ALLOWED_QUERY_KEYS = new Set<string>([
+  "id",
+  "search",
+  "page",
+  "limit",
+  "internshipPlanCode",
+  ...FILTER_KEYS,
+]);
+
+class DashboardError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "DashboardError";
+  }
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function cleanString(
+  value: unknown,
+  maxLength = 500,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+
+  return value
+    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function normalizeStatus(value: unknown): string {
+  return cleanString(value, MAX_FILTER_LENGTH)
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function normalizePlanCode(
+  value: unknown,
+): InternshipPlanCode | null {
   const normalized = cleanString(value, 80)
     .toUpperCase()
     .replace(/[\s-]+/g, "_");
 
-  if (["ONE_MONTH", "1_MONTH", "1M", "ONE", "MONTHLY", "1 MONTH"].includes(normalized)) {
-    return "ONE_MONTH";
+  return PLAN_ALIASES.get(normalized) ?? null;
+}
+
+function safeNumber(value: unknown): number | null {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > Number.MAX_SAFE_INTEGER
+  ) {
+    return null;
   }
+
+  return value;
+}
+
+function safeInteger(value: unknown): number | null {
+  const number = safeNumber(value);
+
+  return number !== null &&
+    Number.isSafeInteger(number)
+    ? number
+    : null;
+}
+
+function safePercentage(value: unknown): number | null {
+  const number = safeNumber(value);
+
+  return number !== null && number <= 100
+    ? number
+    : null;
+}
+
+function safeDate(value: unknown): string | null {
+  if (
+    !(value instanceof Date) &&
+    typeof value !== "string" &&
+    typeof value !== "number"
+  ) {
+    return null;
+  }
+
+  const date =
+    value instanceof Date ? value : new Date(value);
+
+  return Number.isFinite(date.getTime())
+    ? date.toISOString()
+    : null;
+}
+
+function safeCurrency(value: unknown): string {
+  const currency = cleanString(value, 12).toUpperCase();
+
+  return /^[A-Z]{3}$/.test(currency)
+    ? currency
+    : "";
+}
+
+function rupeesToPaise(value: unknown): number | null {
+  const amount = safeNumber(value);
+
+  if (amount === null) {
+    return null;
+  }
+
+  const paise = Math.round(amount * 100);
 
   if (
-    ["THREE_MONTHS", "3_MONTHS", "3M", "THREE_MONTH", "QUARTERLY", "3 MONTHS"].includes(
-      normalized,
-    )
+    !Number.isSafeInteger(paise) ||
+    Math.abs(amount * 100 - paise) > 0.000001
   ) {
-    return "THREE_MONTHS";
+    return null;
   }
 
-  if (
-    ["SIX_MONTHS", "6_MONTHS", "6M", "SIX_MONTH", "HALF_YEARLY", "6 MONTHS"].includes(
-      normalized,
-    )
-  ) {
-    return "SIX_MONTHS";
-  }
-
-  return null;
+  return paise;
 }
 
-function resolvePlanCode(student: StudentOperationsDashboardStudent): InternshipPlanCode | null {
-  const record = student as unknown as JsonObject;
-  const candidates = [
-    record.internshipPlanCode,
-    record.planCode,
-    record.internshipPlan,
-    record.internshipPlanName,
-  ];
-
-  for (const candidate of candidates) {
-    const direct = normalizePlanCode(candidate);
-    if (direct) return direct;
-  }
-
-  const duration = safeCount(record.internshipDurationDays);
-  if (duration === 30) return "ONE_MONTH";
-  if (duration === 90) return "THREE_MONTHS";
-  if (duration === 180) return "SIX_MONTHS";
-
-  return null;
+function validIdentifier(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_ID_LENGTH &&
+    /^[A-Za-z0-9._:-]+$/.test(value)
+  );
 }
 
-function cleanString(value: unknown, maxLength = 500): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/\u0000/g, "").trim().slice(0, maxLength);
+function isPastDate(
+  value: string | null,
+  now: number,
+): boolean {
+  return value !== null && Date.parse(value) <= now;
 }
 
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function normalizeRole(value: unknown): string {
-  return cleanString(value, 100).toLowerCase().replace(/[\s_-]+/g, " ");
-}
-
-function requestIdFor(request: NextRequest): string {
-  const supplied = cleanString(request.headers.get("x-request-id"), 128);
-  return supplied && /^[a-zA-Z0-9._:-]{8,128}$/.test(supplied)
-    ? supplied
-    : crypto.randomUUID();
-}
-
-function secure(response: NextResponse, requestId: string): NextResponse {
+function secureResponse(
+  response: NextResponse,
+  requestId: string,
+): NextResponse {
   response.headers.set(
     "Cache-Control",
-    "private, no-store, no-cache, must-revalidate",
+    "private, no-store, no-cache, max-age=0, must-revalidate",
   );
+
   response.headers.set("Pragma", "no-cache");
   response.headers.set("Expires", "0");
-  response.headers.set("Vary", "Cookie");
+  response.headers.set("Vary", "Cookie, Origin");
   response.headers.set("X-Content-Type-Options", "nosniff");
   response.headers.set("X-Frame-Options", "DENY");
-  response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  response.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+  response.headers.set("Referrer-Policy", "no-referrer");
+  response.headers.set(
+    "X-Robots-Tag",
+    "noindex, nofollow, noarchive",
+  );
   response.headers.set(
     "Permissions-Policy",
     "camera=(), microphone=(), geolocation=()",
   );
+  response.headers.set(
+    "Content-Security-Policy",
+    "default-src 'none'; frame-ancestors 'none'",
+  );
+  response.headers.set(
+    "Cross-Origin-Resource-Policy",
+    "same-origin",
+  );
   response.headers.set("X-Request-Id", requestId);
+
   return response;
 }
 
 function reply(
   requestId: string,
   status: number,
-  body: Record<string, unknown>,
+  body: JsonObject,
 ): NextResponse {
-  return secure(NextResponse.json(body, { status }), requestId);
+  return secureResponse(
+    NextResponse.json(
+      {
+        ...body,
+        requestId,
+      },
+      { status },
+    ),
+    requestId,
+  );
 }
 
 function fail(
@@ -159,120 +356,119 @@ function fail(
   code: string,
   message: string,
 ): NextResponse {
-  return reply(requestId, status, {
+  const response = reply(requestId, status, {
     success: false,
     code,
     message,
-    requestId,
+    requiresLogin: status === 401,
+    retryable: status === 429 || status >= 500,
   });
-}
 
-function validateOrigin(request: NextRequest): boolean {
-  const origin = cleanString(request.headers.get("origin"), 2048);
-
-  if (!origin) {
-    return request.headers.get("sec-fetch-site")?.toLowerCase() !== "cross-site";
+  if (status === 405) {
+    response.headers.set(
+      "Allow",
+      "GET, HEAD, OPTIONS",
+    );
   }
 
-  try {
-    const requestUrl = new URL(request.url);
-    const originUrl = new URL(origin);
-    return (
-      originUrl.protocol === requestUrl.protocol &&
-      originUrl.host === requestUrl.host
+  if (status === 503) {
+    response.headers.set("Retry-After", "10");
+  }
+
+  return response;
+}
+
+function validateOrigin(request: NextRequest): void {
+  const fetchSite = request.headers
+    .get("sec-fetch-site")
+    ?.toLowerCase();
+
+  if (fetchSite === "cross-site") {
+    throw new DashboardError(
+      403,
+      "INVALID_ORIGIN",
+      "Cross-origin dashboard requests are not allowed.",
     );
-  } catch {
-    return false;
+  }
+
+  const origin = request.headers.get("origin");
+
+  if (!origin) {
+    return;
+  }
+
+  const trustedOrigins = new Set<string>([
+    request.nextUrl.origin,
+  ]);
+
+  for (const configuredUrl of [
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+  ]) {
+    if (!configuredUrl) {
+      continue;
+    }
+
+    try {
+      const parsed = new URL(configuredUrl);
+
+      if (
+        parsed.protocol === "https:" ||
+        (
+          process.env.NODE_ENV !== "production" &&
+          parsed.protocol === "http:" &&
+          ["localhost", "127.0.0.1", "[::1]"].includes(
+            parsed.hostname,
+          )
+        )
+      ) {
+        trustedOrigins.add(parsed.origin);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (!trustedOrigins.has(origin)) {
+    throw new DashboardError(
+      403,
+      "INVALID_ORIGIN",
+      "Cross-origin dashboard requests are not allowed.",
+    );
   }
 }
 
 async function authenticateStudentAdmin(
   request: NextRequest,
-  requestId: string,
-): Promise<
-  | { admin: AuthenticatedStudentAdmin }
-  | { response: NextResponse }
-> {
-  const token = request.cookies
-    .get(STUDENT_ADMIN_AUTH_COOKIE_NAME)
-    ?.value?.trim();
+): Promise<AuthenticatedStudentAdmin> {
+  return requireStudentAdminPermissions(request, [
+    "dashboard",
+    "students",
+    "payments",
+  ]);
+}
 
-  if (!token) {
-    return {
-      response: fail(
-        requestId,
-        401,
-        "UNAUTHORIZED",
-        "Student Operations Admin authentication is required.",
-      ),
-    };
-  }
+function validateQueryParameters(
+  request: NextRequest,
+): void {
+  const params = request.nextUrl.searchParams;
 
-  try {
-    const verified: unknown = await verifyAuthToken(token);
-
-    if (!isObject(verified)) {
-      return {
-        response: fail(
-          requestId,
-          401,
-          "INVALID_SESSION",
-          "Student Operations Admin session is invalid or expired.",
-        ),
-      };
+  for (const key of params.keys()) {
+    if (!ALLOWED_QUERY_KEYS.has(key)) {
+      throw new DashboardError(
+        400,
+        "INVALID_QUERY_PARAMETER",
+        "An unsupported query parameter was supplied.",
+      );
     }
 
-    const role = normalizeRole(verified.adminRole);
-    const userRole = normalizeRole(verified.role);
-    const sessionType = cleanString(verified.sessionType, 80)
-      .toLowerCase()
-      .replace(/[\s_-]+/g, "-");
-    const id = cleanString(
-      verified.userId ?? verified.id ?? verified.identifier,
-      150,
-    );
-    const identifier = cleanString(
-      verified.identifier ?? verified.email ?? verified.adminId,
-      254,
-    );
-
-    if (
-      !id ||
-      userRole !== "admin" ||
-      role !== "student operations admin" ||
-      sessionType !== "student-admin"
-    ) {
-      return {
-        response: fail(
-          requestId,
-          403,
-          "FORBIDDEN",
-          "This session is not authorized for Student Operations.",
-        ),
-      };
+    if (params.getAll(key).length !== 1) {
+      throw new DashboardError(
+        400,
+        "DUPLICATE_QUERY_PARAMETER",
+        "Duplicate query parameters are not allowed.",
+      );
     }
-
-    return {
-      admin: {
-        id,
-        identifier,
-        role: "Student Operations Admin",
-      },
-    };
-  } catch (error) {
-    console.error(
-      "[StudentAdminDashboard] Authentication verification failed.",
-      { requestId, errorName: error instanceof Error ? error.name : "UnknownError" },
-    );
-
-    return {
-      response: fail(
-        requestId,
-        401,
-        "AUTHENTICATION_ERROR",
-        "Student Operations Admin session could not be verified.",
-      ),
-    };
   }
 }
 
@@ -281,426 +477,1666 @@ function queryValue(
   key: string,
   maxLength = MAX_FILTER_LENGTH,
 ): string {
-  return cleanString(request.nextUrl.searchParams.get(key), maxLength);
+  const value = request.nextUrl.searchParams.get(key);
+
+  if (value === null) {
+    return "";
+  }
+
+  if (
+    value.length > maxLength ||
+    /[\u0000-\u001F\u007F]/.test(value)
+  ) {
+    throw new DashboardError(
+      400,
+      "INVALID_QUERY_VALUE",
+      `Invalid ${key} parameter.`,
+    );
+  }
+
+  return value.trim();
 }
 
 function positiveInteger(
   value: string,
   fallback: number,
   maximum: number,
+  field: string,
 ): number {
+  if (!value) {
+    return fallback;
+  }
+
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new DashboardError(
+      400,
+      "INVALID_PAGINATION",
+      `Invalid ${field} parameter.`,
+    );
+  }
+
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) return fallback;
-  return Math.min(parsed, maximum);
+
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < 1 ||
+    parsed > maximum
+  ) {
+    throw new DashboardError(
+      400,
+      "INVALID_PAGINATION",
+      `${field} must be between 1 and ${maximum}.`,
+    );
+  }
+
+  return parsed;
 }
 
-function parseQuery(request: NextRequest): StudentOperationsDashboardQuery & {
-  page: number;
-  limit: number;
-} {
+function parseStatusFilter(
+  request: NextRequest,
+  key: (typeof FILTER_KEYS)[number],
+): string | undefined {
+  const value = queryValue(request, key);
+
+  if (!value || value.toLowerCase() === "all") {
+    return undefined;
+  }
+
+  const normalized = normalizeStatus(value);
+
+  if (!/^[a-z][a-z0-9_]{0,79}$/.test(normalized)) {
+    throw new DashboardError(
+      400,
+      "INVALID_STATUS_FILTER",
+      `Invalid ${key} filter.`,
+    );
+  }
+
+  return normalized;
+}
+
+function parseQuery(
+  request: NextRequest,
+): DashboardQuery {
+  const rawPlanCode = queryValue(
+    request,
+    "internshipPlanCode",
+  );
+
+  const planCode = normalizePlanCode(rawPlanCode);
+
+  if (
+    rawPlanCode &&
+    rawPlanCode.toLowerCase() !== "all" &&
+    !planCode
+  ) {
+    throw new DashboardError(
+      400,
+      "INVALID_INTERNSHIP_PLAN",
+      "The selected internship plan is invalid.",
+    );
+  }
+
+  const search = queryValue(
+    request,
+    "search",
+    MAX_SEARCH_LENGTH,
+  ).replace(/\s+/g, " ");
+
   return {
-    search: queryValue(request, "search", MAX_SEARCH_LENGTH) || undefined,
-    applicationStatus:
-      queryValue(request, "applicationStatus") || undefined,
-    assessmentStatus:
-      queryValue(request, "assessmentStatus") || undefined,
-    internshipStatus:
-      queryValue(request, "internshipStatus") || undefined,
-    paymentStatus: queryValue(request, "paymentStatus") || undefined,
-    studentOpsApprovalStatus:
-      queryValue(request, "studentOpsApprovalStatus") || undefined,
-    studentOpsStatus: queryValue(request, "studentOpsStatus") || undefined,
-    dashboardStatus: queryValue(request, "dashboardStatus") || undefined,
-    internshipPlanCode: normalizePlanCode(queryValue(request, "internshipPlanCode", 80)) || undefined,
-    page: positiveInteger(queryValue(request, "page", 16), 1, 10000),
+    search: search || undefined,
+    applicationStatus: parseStatusFilter(
+      request,
+      "applicationStatus",
+    ),
+    assessmentStatus: parseStatusFilter(
+      request,
+      "assessmentStatus",
+    ),
+    internshipStatus: parseStatusFilter(
+      request,
+      "internshipStatus",
+    ),
+    paymentStatus: parseStatusFilter(
+      request,
+      "paymentStatus",
+    ),
+    studentOpsApprovalStatus: parseStatusFilter(
+      request,
+      "studentOpsApprovalStatus",
+    ),
+    studentOpsStatus: parseStatusFilter(
+      request,
+      "studentOpsStatus",
+    ),
+    dashboardStatus: parseStatusFilter(
+      request,
+      "dashboardStatus",
+    ),
+    internshipPlanCode: planCode ?? undefined,
+    page: positiveInteger(
+      queryValue(request, "page", 16),
+      1,
+      MAX_PAGE,
+      "page",
+    ),
     limit: positiveInteger(
       queryValue(request, "limit", 16),
       DEFAULT_PAGE_SIZE,
       MAX_PAGE_SIZE,
+      "limit",
     ),
   };
 }
 
-function extractTotal(result: unknown): number {
-  if (!isObject(result) || result.success !== true || !isObject(result.data)) {
-    throw new Error("A Student Operations statistics query returned an invalid response.");
+function resolvePlan(record: JsonObject): {
+  code: InternshipPlanCode | null;
+  plan: InternshipPlan | null;
+  consistent: boolean;
+  issues: string[];
+} {
+  const explicitCode =
+    cleanString(record.internshipPlanCode, 80) ||
+    cleanString(record.planCode, 80);
+
+  const code = explicitCode
+    ? normalizePlanCode(explicitCode)
+    : normalizePlanCode(record.internshipPlanName) ??
+      normalizePlanCode(record.internshipPlan);
+
+  if (!code) {
+    return {
+      code: null,
+      plan: null,
+      consistent: false,
+      issues: ["INTERNSHIP_PLAN_REQUIRED"],
+    };
   }
 
-  const total = result.data.total;
+  const plan = INTERNSHIP_PLANS[code];
+  const issues: string[] = [];
 
-  if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) {
-    throw new Error("A Student Operations statistics query returned an invalid total.");
+  for (const value of [
+    record.internshipPlanCode,
+    record.planCode,
+  ]) {
+    if (
+      value !== undefined &&
+      value !== null &&
+      value !== "" &&
+      normalizePlanCode(value) !== code
+    ) {
+      issues.push("INTERNSHIP_PLAN_CODE_MISMATCH");
+    }
   }
 
-  return total;
-}
+  for (const value of [
+    record.internshipPlan,
+    record.internshipPlanName,
+  ]) {
+    const normalized = normalizePlanCode(value);
 
-function safeCount(value: unknown): number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-    ? value
-    : 0;
-}
-
-function safeNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : 0;
-}
-
-function safeDate(value: unknown): string | null {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+    if (normalized && normalized !== code) {
+      issues.push("INTERNSHIP_PLAN_NAME_MISMATCH");
+    }
   }
 
-  if (typeof value !== "string" && typeof value !== "number") return null;
+  const expectedValues: Array<{
+    value: unknown;
+    expected: number;
+    issue: string;
+  }> = [
+    {
+      value: record.internshipDurationDays,
+      expected: plan.durationDays,
+      issue: "INTERNSHIP_DURATION_MISMATCH",
+    },
+    {
+      value: record.internshipDurationMonths,
+      expected: plan.durationMonths,
+      issue: "INTERNSHIP_MONTHS_MISMATCH",
+    },
+    {
+      value: record.internshipPlanAmountPaise,
+      expected: plan.amountPaise,
+      issue: "INTERNSHIP_PLAN_AMOUNT_MISMATCH",
+    },
+  ];
 
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  for (const item of expectedValues) {
+    if (
+      item.value !== undefined &&
+      item.value !== null &&
+      safeInteger(item.value) !== item.expected
+    ) {
+      issues.push(item.issue);
+    }
+  }
+
+  if (
+    record.internshipPlanAmount !== undefined &&
+    record.internshipPlanAmount !== null &&
+    rupeesToPaise(record.internshipPlanAmount) !==
+      plan.amountPaise
+  ) {
+    issues.push("INTERNSHIP_PLAN_AMOUNT_MISMATCH");
+  }
+
+  return {
+    code,
+    plan,
+    consistent: issues.length === 0,
+    issues: [...new Set(issues)],
+  };
+}
+
+function deadlineState(
+  value: string | null,
+  now: number,
+  completed = false,
+): {
+  expiresAt: string | null;
+  remainingSeconds: number | null;
+  status: string;
+} {
+  if (completed) {
+    return {
+      expiresAt: value,
+      remainingSeconds: null,
+      status: "completed",
+    };
+  }
+
+  if (!value) {
+    return {
+      expiresAt: null,
+      remainingSeconds: null,
+      status: "unavailable",
+    };
+  }
+
+  const remainingSeconds = Math.max(
+    0,
+    Math.ceil((Date.parse(value) - now) / 1000),
+  );
+
+  return {
+    expiresAt: value,
+    remainingSeconds,
+    status:
+      remainingSeconds > 0
+        ? "active"
+        : "expired",
+  };
 }
 
 function normalizeStudent(
   student: StudentOperationsDashboardStudent,
-): Record<string, unknown> {
+  now: number,
+): JsonObject {
   const record = student as unknown as JsonObject;
-  const planCode = resolvePlanCode(student);
-  const plan = planCode ? INTERNSHIP_PLANS[planCode] : null;
-  const fullName = cleanString(student.fullName, 200) || "Student";
-  const domain = cleanString(student.internshipTrack, 150) ||
-    cleanString(student.internshipPlan, 150) ||
+
+  const id = cleanString(student.id, MAX_ID_LENGTH);
+
+  if (!validIdentifier(id)) {
+    throw new DashboardError(
+      500,
+      "INVALID_STUDENT_RECORD",
+      "A synchronized student record is invalid.",
+    );
+  }
+
+  const {
+    code,
+    plan,
+    consistent,
+    issues: planIssues,
+  } = resolvePlan(record);
+
+  const applicationStatus =
+    normalizeStatus(student.applicationStatus) ||
+    "unknown";
+
+  const adminApprovalStatus =
+    normalizeStatus(record.adminApprovalStatus) ||
+    "unknown";
+
+  const assessmentStatus =
+    normalizeStatus(student.assessmentStatus) ||
+    "unknown";
+
+  const resultStatus =
+    normalizeStatus(record.resultStatus) ||
+    "unknown";
+
+  const internshipStatus =
+    normalizeStatus(student.internshipStatus) ||
+    "unknown";
+
+  const paymentStatus =
+    normalizeStatus(student.paymentStatus) ||
+    "unknown";
+
+  const studentOpsApprovalStatus =
+    normalizeStatus(student.studentOpsApprovalStatus) ||
+    "unknown";
+
+  const studentOpsStatus =
+    normalizeStatus(student.studentOpsStatus) ||
+    "unknown";
+
+  const dashboardStatus =
+    normalizeStatus(student.dashboardStatus) ||
+    "unknown";
+
+  const dashboardStudentId = cleanString(
+    student.dashboardStudentId,
+    MAX_ID_LENGTH,
+  );
+
+  const paymentAmount = safeNumber(
+    student.paymentAmount,
+  );
+
+  const paymentAmountPaise =
+    rupeesToPaise(paymentAmount);
+
+  const paymentCurrency = safeCurrency(
+    student.paymentCurrency,
+  );
+
+  const paymentVerifiedAt = safeDate(
+    record.paymentVerifiedAt,
+  );
+
+  const paymentCompletedAt = safeDate(
+    record.paymentCompletedAt,
+  );
+
+  const paymentVerificationSource = normalizeStatus(
+    record.paymentVerificationSource,
+  );
+
+  const internshipStartedAt = safeDate(
+    record.internshipStartedAt ??
+      record.internshipStartDate,
+  );
+
+  const internshipEndsAt = safeDate(
+    record.internshipEndsAt ??
+      record.internshipEndDate,
+  );
+
+  const internshipCompletedAt = safeDate(
+    record.internshipCompletedAt ??
+      record.internshipCompletionDate,
+  );
+
+  const planSelectedAt = safeDate(
+    record.internshipPlanSelectedAt ??
+      record.internshipSelectionAt ??
+      record.planSelectedAt,
+  );
+
+  const planSelectionExpiresAt = safeDate(
+    record.internshipSelectionDeadlineAt ??
+      record.planSelectionExpiresAt,
+  );
+
+  const checkoutExpiresAt = safeDate(
+    record.razorpayCheckoutExpiresAt ??
+      record.checkoutExpiresAt,
+  );
+
+  const initialCredentialsExpiresAt = safeDate(
+    record.dashboardCredentialsExpiresAt ??
+      record.initialCredentialsExpiresAt,
+  );
+
+  const dashboardPasswordChangedAt = safeDate(
+    record.dashboardPasswordChangedAt,
+  );
+
+  const dashboardLockedUntil = safeDate(
+    record.dashboardLockedUntil,
+  );
+
+  const applicationApproved =
+    applicationStatus === "approved";
+
+  const mainAdminApprovalRecorded =
+    applicationApproved &&
+    adminApprovalStatus === "approved";
+
+  const assessmentPassed =
+    assessmentStatus === "passed" &&
+    resultStatus === "passed";
+
+  const operationsApproved =
+    studentOpsApprovalStatus === "approved";
+
+  const paymentReportedSuccessful =
+    paymentStatus === "paid" ||
+    paymentStatus === "success";
+
+  const paymentAmountMatchesPlan =
+    plan !== null &&
+    paymentAmountPaise === plan.amountPaise &&
+    paymentCurrency === plan.currency;
+
+  const refundFields = [
+    record.paymentRefundAmount,
+    record.totalRefundedAmount,
+    record.totalRefundedAmountInPaise,
+  ];
+
+  const refundRecorded =
+    paymentStatus === "refunded" ||
+    refundFields.some(
+      (value) =>
+        value !== undefined &&
+        value !== null &&
+        value !== 0,
+    );
+
+  const reconciliationRequired =
+    record.paymentReconciliationRequired === true ||
+    record.reconciliationRequired === true ||
+    ["pending", "processing", "failed"].includes(
+      normalizeStatus(record.reconciliationStatus),
+    );
+
+  const paymentVerificationRecorded =
+    paymentReportedSuccessful &&
+    isPastDate(paymentVerifiedAt, now) &&
+    PAYMENT_VERIFICATION_SOURCES.has(
+      paymentVerificationSource,
+    ) &&
+    !refundRecorded &&
+    !reconciliationRequired;
+
+  const paymentRecordConsistent =
+    paymentVerificationRecorded &&
+    paymentAmountMatchesPlan &&
+    consistent;
+
+  const restricted = [
+    applicationStatus,
+    adminApprovalStatus,
+    studentOpsApprovalStatus,
+    studentOpsStatus,
+    dashboardStatus,
+    internshipStatus,
+  ].some((status) =>
+    RESTRICTED_STATUSES.has(status),
+  );
+
+  const dashboardLocked =
+    record.dashboardAccountLocked === true ||
+    (
+      dashboardLockedUntil !== null &&
+      Date.parse(dashboardLockedUntil) > now
+    );
+
+  const recordedLoginEnabled =
+    student.dashboardLoginEnabled === true;
+
+  const credentialsGenerated =
+    student.dashboardCredentialsGenerated === true;
+
+  const passwordChanged =
+    record.dashboardMustChangePassword === false &&
+    isPastDate(dashboardPasswordChangedAt, now);
+
+  const initialCredentialsValid =
+    credentialsGenerated &&
+    initialCredentialsExpiresAt !== null &&
+    Date.parse(initialCredentialsExpiresAt) > now;
+
+  const credentialsValid =
+    passwordChanged || initialCredentialsValid;
+
+  const startMs = internshipStartedAt
+    ? Date.parse(internshipStartedAt)
+    : null;
+
+  const endMs = internshipEndsAt
+    ? Date.parse(internshipEndsAt)
+    : null;
+
+  const internshipPeriodConsistent =
+    plan !== null &&
+    startMs !== null &&
+    endMs !== null &&
+    endMs > startMs &&
+    endMs - startMs === plan.durationDays * DAY_MS;
+
+  const internshipPeriodActive =
+    internshipPeriodConsistent &&
+    startMs !== null &&
+    endMs !== null &&
+    startMs <= now &&
+    now < endMs;
+
+  const internshipPeriodEnded =
+    internshipPeriodConsistent &&
+    endMs !== null &&
+    endMs <= now;
+
+  const internshipCompleted =
+    internshipStatus === "completed" &&
+    internshipPeriodEnded &&
+    internshipCompletedAt !== null &&
+    endMs !== null &&
+    Date.parse(internshipCompletedAt) >= endMs &&
+    Date.parse(internshipCompletedAt) <= now;
+
+  const activationPrerequisitesRecorded =
+    mainAdminApprovalRecorded &&
+    assessmentPassed &&
+    operationsApproved &&
+    paymentRecordConsistent &&
+    credentialsGenerated &&
+    validIdentifier(dashboardStudentId) &&
+    !dashboardLocked &&
+    !record.dashboardDeactivatedAt &&
+    !restricted;
+
+  const dashboardAccessConsistent =
+    recordedLoginEnabled &&
+    activationPrerequisitesRecorded &&
+    dashboardStatus === "active" &&
+    studentOpsStatus === "active" &&
+    internshipStatus === "active" &&
+    internshipPeriodActive &&
+    credentialsValid;
+
+  const accessIssues = [...planIssues];
+
+  if (!mainAdminApprovalRecorded) {
+    accessIssues.push("MAIN_ADMIN_APPROVAL_REQUIRED");
+  }
+
+  if (!assessmentPassed) {
+    accessIssues.push("ASSESSMENT_PASS_REQUIRED");
+  }
+
+  if (!paymentReportedSuccessful) {
+    accessIssues.push("PAYMENT_REQUIRED");
+  } else {
+    if (!paymentVerificationRecorded) {
+      accessIssues.push(
+        "PAYMENT_VERIFICATION_RECORD_REQUIRED",
+      );
+    }
+
+    if (!paymentAmountMatchesPlan) {
+      accessIssues.push("PAYMENT_AMOUNT_MISMATCH");
+    }
+  }
+
+  if (refundRecorded) {
+    accessIssues.push("PAYMENT_REFUND_RECORDED");
+  }
+
+  if (reconciliationRequired) {
+    accessIssues.push(
+      "PAYMENT_RECONCILIATION_REQUIRED",
+    );
+  }
+
+  if (!operationsApproved) {
+    accessIssues.push("OPERATIONS_APPROVAL_REQUIRED");
+  }
+
+  if (restricted) {
+    accessIssues.push("ACCOUNT_RESTRICTED");
+  }
+
+  if (dashboardLocked) {
+    accessIssues.push("DASHBOARD_ACCOUNT_LOCKED");
+  }
+
+  if (
+    (startMs !== null || endMs !== null) &&
+    !internshipPeriodConsistent
+  ) {
+    accessIssues.push("INTERNSHIP_PERIOD_MISMATCH");
+  }
+
+  if (
+    operationsApproved &&
+    !validIdentifier(dashboardStudentId)
+  ) {
+    accessIssues.push("PERMANENT_INTERN_ID_REQUIRED");
+  }
+
+  if (
+    recordedLoginEnabled &&
+    !credentialsValid &&
+    !internshipCompleted
+  ) {
+    accessIssues.push("CREDENTIAL_REVIEW_REQUIRED");
+  }
+
+  if (
+    recordedLoginEnabled &&
+    !dashboardAccessConsistent &&
+    !internshipCompleted
+  ) {
+    accessIssues.push("DASHBOARD_ACCESS_MISMATCH");
+  }
+
+  const planSelectionCompleted =
+    planSelectedAt !== null &&
+    Date.parse(planSelectedAt) <= now &&
+    code !== null &&
+    consistent;
+
+  const planSelection = deadlineState(
+    planSelectionExpiresAt,
+    now,
+    planSelectionCompleted,
+  );
+
+  const checkout = deadlineState(
+    checkoutExpiresAt,
+    now,
+    paymentVerificationRecorded,
+  );
+
+  const initialCredentials = deadlineState(
+    initialCredentialsExpiresAt,
+    now,
+    passwordChanged,
+  );
+
+  let workflowStage = "application_pending";
+
+  if (
+    applicationStatus === "rejected" ||
+    adminApprovalStatus === "rejected" ||
+    studentOpsApprovalStatus === "rejected"
+  ) {
+    workflowStage = "rejected";
+  } else if (restricted || dashboardLocked) {
+    workflowStage = "restricted";
+  } else if (!mainAdminApprovalRecorded) {
+    workflowStage = "application_pending";
+  } else if (!assessmentPassed) {
+    workflowStage = "assessment_review";
+  } else if (!code || !consistent) {
+    workflowStage =
+      planSelection.status === "expired"
+        ? "plan_selection_expired"
+        : "plan_selection";
+  } else if (!paymentRecordConsistent) {
+    workflowStage = paymentReportedSuccessful
+      ? "payment_verification_review"
+      : checkout.status === "expired"
+        ? "checkout_expired"
+        : planSelection.status === "expired"
+          ? "plan_selection_expired"
+          : "payment_pending";
+  } else if (!operationsApproved) {
+    workflowStage = "operations_review";
+  } else if (internshipCompleted) {
+    workflowStage = "completed";
+  } else if (internshipPeriodEnded) {
+    workflowStage = "completion_review";
+  } else if (
+    internshipStatus === "expired" ||
+    studentOpsStatus === "expired"
+  ) {
+    workflowStage = "expired";
+  } else if (
+    internshipPeriodConsistent &&
+    startMs !== null &&
+    startMs > now
+  ) {
+    workflowStage = "scheduled";
+  } else if (!dashboardAccessConsistent) {
+    workflowStage = "activation_pending";
+  } else {
+    workflowStage = "active";
+  }
+
+  const fullName =
+    cleanString(student.fullName, 200) ||
+    "Unnamed student";
+
+  const domain =
+    cleanString(student.internshipTrack, 150) ||
     "Unassigned";
 
-  const studentOpsStatus = cleanString(student.studentOpsStatus, 80);
-  const studentOpsApprovalStatus = cleanString(student.studentOpsApprovalStatus, 80);
+  const completedLearningDays = safeInteger(
+    record.completedLearningDays,
+  );
+
+  const currentLearningDay = safeInteger(
+    record.currentLearningDay,
+  );
+
+  const elapsedDays =
+    internshipPeriodConsistent &&
+    startMs !== null &&
+    plan !== null
+      ? Math.min(
+          plan.durationDays,
+          Math.max(
+            0,
+            Math.floor((now - startMs) / DAY_MS),
+          ),
+        )
+      : null;
+
+  const remainingDays =
+    internshipPeriodConsistent &&
+    endMs !== null &&
+    plan !== null
+      ? Math.min(
+          plan.durationDays,
+          Math.max(
+            0,
+            Math.ceil((endMs - now) / DAY_MS),
+          ),
+        )
+      : null;
 
   return {
-    id: cleanString(student.id, 150),
-    mainStudentId: cleanString(student.mainStudentId, 150),
-    studentId: cleanString(student.studentId, 150) ||
-      cleanString(student.dashboardStudentId, 150) || "—",
-    dashboardStudentId: cleanString(student.dashboardStudentId, 150),
-    applicationId: cleanString(student.applicationId, 150),
+    id,
+    mainStudentId: cleanString(
+      student.mainStudentId,
+      MAX_ID_LENGTH,
+    ),
+    studentId:
+      cleanString(student.studentId, MAX_ID_LENGTH) ||
+      dashboardStudentId ||
+      "—",
+    dashboardStudentId,
+    internId: dashboardStudentId,
+    applicationId: cleanString(
+      student.applicationId,
+      MAX_ID_LENGTH,
+    ),
     fullName,
     name: fullName,
     email: cleanString(student.email, 254),
-    phone: cleanString(student.phone, 40),
     domain,
-    applicationStatus: cleanString(student.applicationStatus, 80),
-    assessmentStatus: cleanString(student.assessmentStatus, 80),
-    internshipStatus: cleanString(student.internshipStatus, 80),
-    internshipPlan: cleanString(student.internshipPlan, 150),
-    internshipPlanCode: planCode,
-    internshipPlanName: plan?.name || cleanString(record.internshipPlanName, 150),
-    internshipDurationDays: plan?.durationDays || safeCount(record.internshipDurationDays),
-    internshipDurationMonths: safeCount(record.internshipDurationMonths) || (planCode === "ONE_MONTH" ? 1 : planCode === "THREE_MONTHS" ? 3 : planCode === "SIX_MONTHS" ? 6 : 0),
-    internshipPlanAmount: plan?.amountRupees || safeNumber(record.internshipPlanAmount),
-    internshipPlanAmountPaise: plan?.amountPaise || safeCount(record.internshipPlanAmountPaise),
-    internshipTrack: cleanString(student.internshipTrack, 150),
-    paymentAttemptGroupId: cleanString(record.paymentAttemptGroupId, 150),
-    razorpayCheckoutExpiresAt: safeDate(record.razorpayCheckoutExpiresAt),
-    paymentExpiredAt: safeDate(record.paymentExpiredAt),
-    paymentVerificationSource: cleanString(record.paymentVerificationSource, 40),
-    paymentCompletedAt: safeDate(record.paymentCompletedAt),
-    paymentVerifiedAt: safeDate(record.paymentVerifiedAt),
-    status: studentOpsStatus || studentOpsApprovalStatus || "pending",
+    internshipTrack: domain,
+    applicationStatus,
+    adminApprovalStatus,
+    assessmentStatus,
+    resultStatus,
+    internshipStatus,
+    internshipPlanCode: code,
+    internshipPlan:
+      plan?.name ??
+      cleanString(student.internshipPlan, 150),
+    internshipPlanName:
+      plan?.name ??
+      cleanString(record.internshipPlanName, 150),
+    internshipDurationDays:
+      safeInteger(record.internshipDurationDays) ??
+      plan?.durationDays ??
+      null,
+    internshipDurationMonths:
+      safeInteger(record.internshipDurationMonths) ??
+      plan?.durationMonths ??
+      null,
+    internshipPlanAmount:
+      safeNumber(record.internshipPlanAmount) ??
+      plan?.amountRupees ??
+      null,
+    internshipPlanAmountPaise:
+      safeInteger(record.internshipPlanAmountPaise) ??
+      rupeesToPaise(record.internshipPlanAmount) ??
+      plan?.amountPaise ??
+      null,
+    internshipPlanConsistent: consistent,
+    planConfigurationValid: consistent,
+    internshipStartedAt,
+    internshipEndsAt,
+    internshipCompletedAt,
+    internshipPeriodConsistent,
+    internshipPeriodActive,
+    internshipCompleted,
+    elapsedDays,
+    remainingDays,
+    planSelectedAt,
+    internshipPlanSelectedAt: planSelectedAt,
+    paymentStatus,
+    paymentAmount,
+    paymentAmountPaise,
+    paymentCurrency,
+    paymentVerifiedAt,
+    paymentCompletedAt,
+    paymentVerificationSource,
+    paymentReportedSuccessful,
+    paymentVerificationRecorded,
+    paymentAmountMatchesPlan,
+    paymentRecordConsistent,
+    paymentReconciliationRequired:
+      reconciliationRequired,
+    paymentRefundRecorded: refundRecorded,
+    paymentEvidenceSource:
+      "synchronized_student_record",
+    authoritativePaymentValidationRequired: true,
+    paymentExpiredAt: safeDate(
+      record.paymentExpiredAt,
+    ),
+    razorpayCheckoutExpiresAt: checkoutExpiresAt,
     studentOpsApprovalStatus,
     studentOpsStatus,
-    paymentStatus: cleanString(student.paymentStatus, 80),
-    paymentAmount: safeNumber(student.paymentAmount),
-    paymentCurrency: cleanString(student.paymentCurrency, 12),
-    dashboardStatus: cleanString(student.dashboardStatus, 80),
-    dashboardLoginEnabled: student.dashboardLoginEnabled === true,
-    dashboardCredentialsGenerated: student.dashboardCredentialsGenerated === true,
-    learningStatus: cleanString(student.learningStatus, 80),
-    taskCompletionPercentage: Math.min(100, safeNumber(student.taskCompletionPercentage)),
-    learningProgressPercentage: Math.min(100, safeNumber(student.learningProgressPercentage)),
-    attendancePercentage: Math.min(100, safeNumber(student.attendancePercentage)),
-    weeklyAssessmentStatus: cleanString(student.weeklyAssessmentStatus, 80),
-    saturdayAssessmentStatus: cleanString(student.saturdayAssessmentStatus, 80),
-    projectStatus: cleanString(student.projectStatus, 80),
-    certificateStatus: cleanString(student.certificateStatus, 80),
-    certificateId: cleanString(student.certificateId, 150),
+    status: studentOpsStatus,
+    studentOpsApprovedAt: safeDate(
+      record.studentOpsApprovedAt ??
+        record.operationsApprovedAt,
+    ),
+    dashboardStatus,
+    dashboardLoginEnabled: recordedLoginEnabled,
+    dashboardAccessConsistent,
+    dashboardAccountLocked: dashboardLocked,
+    dashboardLockedUntil,
+    authoritativeAccessValidationRequired: true,
+    dashboardCredentialsGenerated:
+      credentialsGenerated,
+    dashboardCredentialsEmailSent:
+      record.dashboardCredentialsEmailSent === true,
+    dashboardCredentialsExpiresAt:
+      initialCredentialsExpiresAt,
+    dashboardMustChangePassword:
+      typeof record.dashboardMustChangePassword ===
+      "boolean"
+        ? record.dashboardMustChangePassword
+        : null,
+    dashboardActivatedAt: safeDate(
+      record.dashboardActivatedAt,
+    ),
+    dashboardLastLoginAt: safeDate(
+      record.dashboardLastLoginAt,
+    ),
+    activationPrerequisitesRecorded,
+    accessReviewRequired:
+      recordedLoginEnabled &&
+      !dashboardAccessConsistent &&
+      !internshipCompleted,
+    accessIssues: [...new Set(accessIssues)],
+    workflowStage,
+    deadlines: {
+      planSelection,
+      checkout,
+      initialCredentials,
+    },
+    learningStatus: normalizeStatus(
+      student.learningStatus,
+    ),
+    taskCompletionPercentage: safePercentage(
+      student.taskCompletionPercentage,
+    ),
+    learningProgressPercentage: safePercentage(
+      student.learningProgressPercentage,
+    ),
+    attendancePercentage: safePercentage(
+      student.attendancePercentage,
+    ),
+    overallProgressPercentage: safePercentage(
+      record.overallProgressPercentage,
+    ),
+    currentLearningDay,
+    completedLearningDays,
+    totalTasksAssigned: safeInteger(
+      record.totalTasksAssigned,
+    ),
+    totalTasksSubmitted: safeInteger(
+      record.totalTasksSubmitted,
+    ),
+    totalTasksApproved: safeInteger(
+      record.totalTasksApproved,
+    ),
+    attendanceDaysPresent: safeInteger(
+      record.attendanceDaysPresent,
+    ),
+    attendanceDaysAbsent: safeInteger(
+      record.attendanceDaysAbsent,
+    ),
+    weeklyAssessmentStatus: normalizeStatus(
+      student.weeklyAssessmentStatus,
+    ),
+    weeklyAssessmentScore: safeNumber(
+      record.weeklyAssessmentScore,
+    ),
+    saturdayAssessmentStatus: normalizeStatus(
+      student.saturdayAssessmentStatus,
+    ),
+    saturdayAssessmentScore: safeNumber(
+      record.saturdayAssessmentScore,
+    ),
+    projectStatus: normalizeStatus(
+      student.projectStatus,
+    ),
+    projectCompletionPercentage: safePercentage(
+      record.projectCompletionPercentage,
+    ),
+    projectSubmittedAt: safeDate(
+      record.projectSubmittedAt,
+    ),
+    projectReviewedAt: safeDate(
+      record.projectReviewedAt,
+    ),
+    certificateStatus: normalizeStatus(
+      student.certificateStatus,
+    ),
+    certificateId: cleanString(
+      student.certificateId,
+      MAX_ID_LENGTH,
+    ),
+    certificateGeneratedAt: safeDate(
+      record.certificateGeneratedAt,
+    ),
     createdAt: safeDate(student.createdAt),
     updatedAt: safeDate(student.updatedAt),
   };
 }
 
-async function loadStats() {
-  const requests = [
-    listStudentOperationsDashboardRecords({ page: 1, limit: 1 }),
-    listStudentOperationsDashboardRecords({
-      studentOpsStatus: "active",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      applicationStatus: "pending",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      paymentStatus: "paid",
-      studentOpsApprovalStatus: "pending",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      applicationStatus: "rejected",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      paymentStatus: "paid",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      paymentStatus: "pending",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      paymentStatus: "failed",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      paymentStatus: "expired",
-      page: 1,
-      limit: 1,
-    }),
-    listStudentOperationsDashboardRecords({
-      paymentStatus: "refunded",
-      page: 1,
-      limit: 1,
-    }),
-  ] as const;
-
-  const results = await Promise.all(requests);
-  const failed = results.find((result) => !result.success);
-
-  if (failed) {
-    throw new Error(
-      failed.message || "Unable to build Student Operations statistics.",
+function extractTotal(result: unknown): number {
+  if (
+    !isObject(result) ||
+    result.success !== true ||
+    !isObject(result.data)
+  ) {
+    throw new DashboardError(
+      503,
+      "STATISTICS_UNAVAILABLE",
+      "Dashboard statistics are temporarily unavailable.",
     );
   }
 
+  const total = safeInteger(result.data.total);
+
+  if (total === null) {
+    throw new DashboardError(
+      500,
+      "INVALID_STATISTICS",
+      "The dashboard returned invalid statistics.",
+    );
+  }
+
+  return total;
+}
+
+async function countStudents(
+  filters: Partial<DashboardQuery> = {},
+): Promise<number> {
+  const result =
+    await listStudentOperationsDashboardRecords({
+      ...filters,
+      page: 1,
+      limit: 1,
+    });
+
+  return extractTotal(result);
+}
+
+const STATISTIC_FILTERS = {
+  totalStudents: {},
+  activeStudents: {
+    applicationStatus: "approved",
+    paymentStatus: "paid",
+    studentOpsApprovalStatus: "approved",
+    studentOpsStatus: "active",
+    dashboardStatus: "active",
+  },
+  pendingApplications: {
+    applicationStatus: "pending",
+  },
+  pendingOperationsApprovals: {
+    applicationStatus: "approved",
+    paymentStatus: "paid",
+    studentOpsApprovalStatus: "pending",
+  },
+  failedStudents: {
+    applicationStatus: "rejected",
+  },
+  paidEnrollments: {
+    paymentStatus: "paid",
+  },
+  pendingPayments: {
+    applicationStatus: "approved",
+    paymentStatus: "pending",
+  },
+  failedPayments: {
+    paymentStatus: "failed",
+  },
+  expiredPayments: {
+    paymentStatus: "expired",
+  },
+  refundedPayments: {
+    paymentStatus: "refunded",
+  },
+  completedStudents: {
+    internshipStatus: "completed",
+  },
+  expiredStudents: {
+    internshipStatus: "expired",
+  },
+} satisfies Record<string, Partial<DashboardQuery>>;
+
+type StatisticKey = keyof typeof STATISTIC_FILTERS;
+
+type DashboardStatistics = Record<
+  StatisticKey,
+  number | null
+>;
+
+async function loadStats(): Promise<{
+  stats: DashboardStatistics;
+  unavailable: StatisticKey[];
+  complete: boolean;
+}> {
+  const keys = Object.keys(
+    STATISTIC_FILTERS,
+  ) as StatisticKey[];
+
+  const stats = Object.fromEntries(
+    keys.map((key) => [key, null]),
+  ) as DashboardStatistics;
+
+  const unavailable: StatisticKey[] = [];
+
+  const concurrency = 4;
+
+  for (
+    let offset = 0;
+    offset < keys.length;
+    offset += concurrency
+  ) {
+    const batch = keys.slice(
+      offset,
+      offset + concurrency,
+    );
+
+    const results = await Promise.allSettled(
+      batch.map((key) =>
+        countStudents(STATISTIC_FILTERS[key]),
+      ),
+    );
+
+    results.forEach((result, index) => {
+      const key = batch[index];
+
+      if (result.status === "fulfilled") {
+        stats[key] = result.value;
+      } else {
+        unavailable.push(key);
+      }
+    });
+  }
+
   return {
-    totalStudents: extractTotal(results[0]),
-    activeStudents: extractTotal(results[1]),
-    pendingApplications: extractTotal(results[2]),
-    pendingOperationsApprovals: extractTotal(results[3]),
-    failedStudents: extractTotal(results[4]),
-    paidEnrollments: extractTotal(results[5]),
-    pendingPayments: extractTotal(results[6]),
-    failedPayments: extractTotal(results[7]),
-    expiredPayments: extractTotal(results[8]),
-    refundedPayments: extractTotal(results[9]),
+    stats,
+    unavailable,
+    complete: unavailable.length === 0,
   };
 }
 
-export async function GET(request: NextRequest): Promise<NextResponse> {
-  const requestId = requestIdFor(request);
+function getWorkflow() {
+  return {
+    source: "STUDENT_OPERATIONS_DATABASE",
+    mainAdminApprovalAuthority: "MAIN_ADMIN",
+    operationsApprovalAuthority:
+      "STUDENT_OPERATIONS_ADMIN",
+    dashboardAccessRequiresMainAdminApproval: true,
+    dashboardAccessRequiresAssessmentPass: true,
+    dashboardAccessRequiresVerifiedPayment: true,
+    dashboardAccessRequiresOperationsApproval: true,
+    dashboardAccessRequiresPermanentInternId: true,
+    dashboardAccessRequiresValidCredentials: true,
+    planSelectionWindowSeconds:
+      PLAN_SELECTION_WINDOW_SECONDS,
+    checkoutSessionSeconds:
+      CHECKOUT_SESSION_SECONDS,
+    initialCredentialValiditySeconds:
+      INITIAL_CREDENTIAL_VALIDITY_SECONDS,
+    supportedPlanCodes: Object.keys(
+      INTERNSHIP_PLANS,
+    ),
+    currency: "INR",
+    authoritativePaymentValidationRequired: true,
+    authoritativeAccessValidationRequired: true,
+    readOnly: true,
+  };
+}
 
-  try {
-    if (!validateOrigin(request)) {
-      return fail(
+function getViewer(
+  admin: AuthenticatedStudentAdmin,
+) {
+  return {
+    id: admin.adminId,
+    role: "Student Operations Admin",
+    adminRole: admin.adminRole,
+    mainAdminApproved: admin.mainAdminApproved,
+    mainAdminApprovalStatus:
+      admin.mainAdminApprovalStatus,
+    effectivePermissions:
+      admin.effectivePermissions,
+  };
+}
+
+function serviceFailure(
+  code: unknown,
+): DashboardError {
+  const normalized = cleanString(
+    code,
+    100,
+  ).toUpperCase();
+
+  if (normalized === "STUDENT_NOT_FOUND") {
+    return new DashboardError(
+      404,
+      "STUDENT_NOT_FOUND",
+      "The student record was not found.",
+    );
+  }
+
+  if (
+    normalized === "INVALID_ID" ||
+    normalized === "INVALID_STUDENT_ID" ||
+    normalized === "VALIDATION_ERROR"
+  ) {
+    return new DashboardError(
+      400,
+      "INVALID_REQUEST",
+      "The supplied request is invalid.",
+    );
+  }
+
+  if (normalized === "FORBIDDEN") {
+    return new DashboardError(
+      403,
+      "STUDENT_ACCESS_RESTRICTED",
+      "Access to this student record is restricted.",
+    );
+  }
+
+  if (
+    normalized === "UNAUTHORIZED" ||
+    normalized === "INVALID_SESSION" ||
+    normalized === "SESSION_EXPIRED"
+  ) {
+    return new DashboardError(
+      503,
+      "STUDENT_SERVICE_AUTHORIZATION_UNAVAILABLE",
+      "Student Operations service authorization is temporarily unavailable.",
+    );
+  }
+
+  return new DashboardError(
+    503,
+    "STUDENT_SERVICE_UNAVAILABLE",
+    "Student Operations records are temporarily unavailable.",
+  );
+}
+
+function validateStudentId(id: string): void {
+  if (!validIdentifier(id)) {
+    throw new DashboardError(
+      400,
+      "INVALID_STUDENT_ID",
+      "The supplied student ID is invalid.",
+    );
+  }
+}
+
+function handleError(
+  error: unknown,
+  requestId: string,
+): NextResponse {
+  if (isStudentAdminAuthError(error)) {
+    return secureResponse(
+      createStudentAdminAuthErrorResponse(
+        error,
         requestId,
-        403,
-        "INVALID_ORIGIN",
-        "Cross-origin dashboard requests are not allowed.",
+      ),
+      requestId,
+    );
+  }
+
+  if (error instanceof DashboardError) {
+    if (error.status >= 500) {
+      console.error(
+        "[StudentOperationsDashboard]",
+        {
+          requestId,
+          code: error.code,
+          status: error.status,
+        },
       );
     }
 
-    const authentication = await authenticateStudentAdmin(request, requestId);
-    if ("response" in authentication) return authentication.response;
+    return fail(
+      requestId,
+      error.status,
+      error.code,
+      error.message,
+    );
+  }
 
-    const id = queryValue(request, "id", MAX_STUDENT_ID_LENGTH);
+  const errorName =
+    error instanceof Error
+      ? error.name
+      : "UnknownError";
 
-    if (id) {
-      const result = await getStudentOperationsDashboardRecord(id);
+  console.error(
+    "[StudentOperationsDashboard]",
+    {
+      requestId,
+      errorName,
+    },
+  );
+
+  if (
+    [
+      "MongoNetworkError",
+      "MongoNetworkTimeoutError",
+      "MongoServerSelectionError",
+      "MongooseServerSelectionError",
+      "MongoTimeoutError",
+      "MongoNotConnectedError",
+      "MongoPoolClearedError",
+      "MongoOperationTimeoutError",
+      "TimeoutError",
+    ].includes(errorName)
+  ) {
+    return fail(
+      requestId,
+      503,
+      "DATABASE_UNAVAILABLE",
+      "The dashboard database is temporarily unavailable.",
+    );
+  }
+
+  return fail(
+    requestId,
+    500,
+    "INTERNAL_SERVER_ERROR",
+    "Unable to load the Student Operations dashboard.",
+  );
+}
+
+export async function GET(
+  request: NextRequest,
+): Promise<NextResponse> {
+  const requestId = randomUUID();
+
+  try {
+    validateOrigin(request);
+
+    const admin =
+      await authenticateStudentAdmin(request);
+
+    validateQueryParameters(request);
+
+    const now = Date.now();
+
+    const id = queryValue(
+      request,
+      "id",
+      MAX_ID_LENGTH,
+    );
+
+    if (request.nextUrl.searchParams.has("id")) {
+      validateStudentId(id);
+
+      if (
+        Array.from(
+          request.nextUrl.searchParams.keys(),
+        ).some((key) => key !== "id")
+      ) {
+        throw new DashboardError(
+          400,
+          "INVALID_DETAIL_QUERY",
+          "Student detail requests cannot include list filters.",
+        );
+      }
+
+      const result =
+        await getStudentOperationsDashboardRecord(id);
 
       if (!result.success || !result.data) {
-        const status =
-          result.code === "STUDENT_NOT_FOUND"
-            ? 404
-            : result.code === "INTERNAL_SERVER_ERROR"
-              ? 500
-              : 400;
-
-        return fail(
-          requestId,
-          status,
-          result.code || "STUDENT_LOAD_FAILED",
-          result.message || "Student Operations record could not be loaded.",
-        );
+        throw serviceFailure(result.code);
       }
 
       return reply(requestId, 200, {
         success: true,
-        message: "Student Operations record loaded successfully.",
-        data: { student: normalizeStudent(result.data) },
-        requestId,
+        message: "Student record loaded successfully.",
+        data: {
+          student: normalizeStudent(
+            result.data,
+            now,
+          ),
+          internshipPlans: Object.values(
+            INTERNSHIP_PLANS,
+          ),
+          workflow: getWorkflow(),
+          permissions: admin.effectivePermissions,
+          effectivePermissions:
+            admin.effectivePermissions,
+          viewer: getViewer(admin),
+          generatedAt: new Date().toISOString(),
+        },
       });
     }
 
     const query = parseQuery(request);
-    const serviceQuery: StudentOperationsDashboardQuery = {
-      search: query.search,
-      applicationStatus: query.applicationStatus,
-      assessmentStatus: query.assessmentStatus,
-      internshipStatus: query.internshipStatus,
-      paymentStatus: query.paymentStatus,
-      studentOpsApprovalStatus: query.studentOpsApprovalStatus,
-      studentOpsStatus: query.studentOpsStatus,
-      dashboardStatus: query.dashboardStatus,
-      page: query.page,
-      limit: query.limit,
-    };
 
-    const [studentsResult, stats] = await Promise.all([
-      listStudentOperationsDashboardRecords(serviceQuery),
-      loadStats(),
-    ]);
+    const [studentsResult, statisticsResult] =
+      await Promise.all([
+        listStudentOperationsDashboardRecords(query),
+        loadStats(),
+      ]);
 
-    if (!studentsResult.success || !studentsResult.data) {
-      const status =
-        studentsResult.code === "INTERNAL_SERVER_ERROR"
-          ? 500
-          : studentsResult.code === "STUDENT_NOT_FOUND"
-            ? 404
-            : 400;
+    if (
+      !studentsResult.success ||
+      !studentsResult.data
+    ) {
+      throw serviceFailure(studentsResult.code);
+    }
 
-      return fail(
-        requestId,
-        status,
-        studentsResult.code || "STUDENTS_LOAD_FAILED",
-        studentsResult.message || "Unable to load Student Operations records.",
+    const result = studentsResult.data;
+
+    const total = safeInteger(result.total);
+    const page = safeInteger(result.page);
+    const limit = safeInteger(result.limit);
+    const totalPages = safeInteger(result.totalPages);
+
+    if (
+      !Array.isArray(result.students) ||
+      total === null ||
+      page === null ||
+      page < 1 ||
+      page > MAX_PAGE ||
+      limit === null ||
+      limit < 1 ||
+      limit > MAX_PAGE_SIZE ||
+      totalPages === null ||
+      result.students.length > limit ||
+      result.students.length > total
+    ) {
+      throw new DashboardError(
+        500,
+        "INVALID_DASHBOARD_RESPONSE",
+        "Student Operations returned an invalid dashboard response.",
       );
     }
 
-    const resultData = studentsResult.data;
+    const students = result.students.map((student) =>
+      normalizeStudent(student, now),
+    );
 
-    if (
-      !Array.isArray(resultData.students) ||
-      !Number.isSafeInteger(resultData.total) ||
-      resultData.total < 0 ||
-      !Number.isSafeInteger(resultData.page) ||
-      resultData.page < 1 ||
-      !Number.isSafeInteger(resultData.limit) ||
-      resultData.limit < 1 ||
-      !Number.isSafeInteger(resultData.totalPages) ||
-      resultData.totalPages < 0
-    ) {
-      throw new Error("Student Operations returned an invalid dashboard result.");
+    const uniqueIds = new Set(
+      students.map((student) => student.id),
+    );
+
+    if (uniqueIds.size !== students.length) {
+      throw new DashboardError(
+        500,
+        "DUPLICATE_STUDENT_RECORDS",
+        "Duplicate synchronized student records were detected.",
+      );
     }
 
-    const students = resultData.students.map(normalizeStudent);
-    const total = resultData.total;
-    const page = resultData.page;
-    const limit = resultData.limit;
-    const totalPages = resultData.totalPages;
+    if (
+      query.internshipPlanCode &&
+      students.some(
+        (student) =>
+          student.internshipPlanCode !==
+          query.internshipPlanCode,
+      )
+    ) {
+      throw new DashboardError(
+        503,
+        "PLAN_FILTER_UNAVAILABLE",
+        "The Student Operations service did not apply the requested internship plan filter.",
+      );
+    }
+
+    const expectedTotalPages = Math.ceil(
+      total / limit,
+    );
+
+    if (
+      total > 0 &&
+      totalPages !== expectedTotalPages
+    ) {
+      throw new DashboardError(
+        503,
+        "PAGINATION_REFRESH_REQUIRED",
+        "Student records changed while loading. Please refresh the dashboard.",
+      );
+    }
+
+    const {
+      stats,
+      unavailable,
+      complete,
+    } = statisticsResult;
+
+    const currentPageStatistics = {
+      totalStudents: students.length,
+      activeStudents: students.filter(
+        (student) =>
+          student.workflowStage === "active",
+      ).length,
+      completedStudents: students.filter(
+        (student) =>
+          student.workflowStage === "completed",
+      ).length,
+      paymentReviewStudents: students.filter(
+        (student) =>
+          student.workflowStage ===
+          "payment_verification_review",
+      ).length,
+      pendingOperationsApprovals: students.filter(
+        (student) =>
+          student.workflowStage ===
+          "operations_review",
+      ).length,
+      accessReviewRequired: students.filter(
+        (student) =>
+          student.accessReviewRequired === true,
+      ).length,
+    };
+
+    const currentPagePlanStatistics = Object.values(
+      INTERNSHIP_PLANS,
+    ).map((plan) => {
+      const matching = students.filter(
+        (student) =>
+          student.internshipPlanCode === plan.code,
+      );
+
+      return {
+        ...plan,
+        totalStudents: matching.length,
+        activeStudents: matching.filter(
+          (student) =>
+            student.workflowStage === "active",
+        ).length,
+        completedStudents: matching.filter(
+          (student) =>
+            student.workflowStage === "completed",
+        ).length,
+        reportedPaidStudents: matching.filter(
+          (student) =>
+            student.paymentReportedSuccessful === true,
+        ).length,
+        scope: "current_page",
+      };
+    });
+
+    if (!complete) {
+      console.warn(
+        "[StudentOperationsDashboard]",
+        {
+          requestId,
+          code: "PARTIAL_STATISTICS",
+          unavailable,
+        },
+      );
+    }
 
     return reply(requestId, 200, {
       success: true,
-      message: "Student Operations dashboard loaded successfully.",
+      message: complete
+        ? "Student Operations dashboard loaded successfully."
+        : "Dashboard records loaded with partial statistics.",
       data: {
         stats,
-        internshipPlans: Object.entries(INTERNSHIP_PLANS).map(([code, plan]) => ({
-          code,
-          name: plan.name,
-          durationDays: plan.durationDays,
-          durationMonths: plan.durationDays / 30,
-          amountRupees: plan.amountRupees,
-          amountPaise: plan.amountPaise,
-          currency: "INR",
-        })),
-        workflow: {
-          source: "STUDENT_OPERATIONS_DATABASE",
-          mainAdminApprovalAuthority: "MAIN_ADMIN",
-          operationsApprovalAuthority: "STUDENT_OPERATIONS_ADMIN",
-          dashboardAccessRequiresVerifiedPayment: true,
-          dashboardAccessRequiresOperationsApproval: true,
-        },
-        recentStudents: students,
-        generatedAt: new Date().toISOString(),
         statistics: {
-          totalStudents: stats.totalStudents,
-          activeOperationsStudents: stats.activeStudents,
-          pendingReviewStudents: stats.pendingOperationsApprovals,
-          paidStudents: stats.paidEnrollments,
-          rejectedStudents: stats.failedStudents,
+          ...stats,
+          activeOperationsStudents:
+            stats.activeStudents,
+          pendingReviewStudents:
+            stats.pendingOperationsApprovals,
+          paidStudents:
+            stats.paidEnrollments,
+          rejectedStudents:
+            stats.failedStudents,
         },
+        statisticsMetadata: {
+          complete,
+          unavailable,
+          scope: "global",
+          source:
+            "synchronized_student_operations_records",
+          paymentCountsAuthoritative: false,
+          activeCountsAuthoritative: false,
+          generatedAt: new Date().toISOString(),
+        },
+        currentPageStatistics,
+        currentPagePlanStatistics,
+        internshipPlans: Object.values(
+          INTERNSHIP_PLANS,
+        ),
+        workflow: getWorkflow(),
+        recentStudents: students,
         students,
-        pagination: { page, limit, total, totalPages },
-        filters: query,
-        viewer: {
-          id: authentication.admin.id,
-          identifier: authentication.admin.identifier,
-          role: authentication.admin.role,
+        total,
+        page,
+        limit,
+        totalPages: expectedTotalPages,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: expectedTotalPages,
+          hasPreviousPage: page > 1,
+          hasNextPage: page < expectedTotalPages,
+          hasMore: page < expectedTotalPages,
         },
+        filters: query,
+        permissions: admin.effectivePermissions,
+        effectivePermissions:
+          admin.effectivePermissions,
+        viewer: getViewer(admin),
+        capabilities: {
+          readOnly: true,
+          studentDetails: true,
+          pagination: true,
+          search: true,
+          statusFilters: true,
+          canonicalInternshipPlans: true,
+          workflowMonitoring: true,
+          paymentRecordMonitoring: true,
+          authoritativePaymentVerification: false,
+          dashboardAccessMutation: false,
+          certificateApproval: false,
+          globalPlanStatistics: false,
+          currentPagePlanStatistics: true,
+        },
+        generatedAt: new Date().toISOString(),
       },
-      requestId,
     });
-  } catch (error) {
-    console.error(
-      "[GET /api/student-admin/dashboard] Unexpected error.",
-      { requestId, errorName: error instanceof Error ? error.name : "UnknownError" },
-    );
-
-    return fail(
-      requestId,
-      500,
-      "INTERNAL_SERVER_ERROR",
-      "Unable to load Student Operations dashboard.",
-    );
+  } catch (error: unknown) {
+    return handleError(error, requestId);
   }
 }
 
-export async function OPTIONS(request: NextRequest): Promise<NextResponse> {
-  const requestId = requestIdFor(request);
-  const response = new NextResponse(null, {
-    status: 204,
-    headers: {
-      Allow: "GET, OPTIONS",
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
-    },
-  });
+export async function HEAD(
+  request: NextRequest,
+): Promise<NextResponse> {
+  const requestId = randomUUID();
 
-  return secure(response, requestId);
+  try {
+    validateOrigin(request);
+
+    await authenticateStudentAdmin(request);
+
+    validateQueryParameters(request);
+
+    return secureResponse(
+      new NextResponse(null, {
+        status: 200,
+      }),
+      requestId,
+    );
+  } catch (error: unknown) {
+    const response = handleError(
+      error,
+      requestId,
+    );
+
+    return new NextResponse(null, {
+      status: response.status,
+      headers: response.headers,
+    });
+  }
 }
 
-export async function POST(request: NextRequest): Promise<NextResponse> {
+export async function OPTIONS(
+  request: NextRequest,
+): Promise<NextResponse> {
+  const requestId = randomUUID();
+
+  try {
+    validateOrigin(request);
+
+    return secureResponse(
+      new NextResponse(null, {
+        status: 204,
+        headers: {
+          Allow: "GET, HEAD, OPTIONS",
+        },
+      }),
+      requestId,
+    );
+  } catch (error: unknown) {
+    return handleError(error, requestId);
+  }
+}
+
+function methodNotAllowed(): NextResponse {
   return fail(
-    requestIdFor(request),
+    randomUUID(),
     405,
     "METHOD_NOT_ALLOWED",
-    "POST is not supported on the dashboard endpoint.",
+    "The dashboard endpoint is read-only.",
   );
 }
 
-export async function PUT(request: NextRequest): Promise<NextResponse> {
-  return fail(
-    requestIdFor(request),
-    405,
-    "METHOD_NOT_ALLOWED",
-    "PUT is not supported on the dashboard endpoint.",
-  );
+export async function POST(): Promise<NextResponse> {
+  return methodNotAllowed();
 }
 
-export async function PATCH(request: NextRequest): Promise<NextResponse> {
-  return fail(
-    requestIdFor(request),
-    405,
-    "METHOD_NOT_ALLOWED",
-    "PATCH is not supported on the dashboard endpoint.",
-  );
+export async function PUT(): Promise<NextResponse> {
+  return methodNotAllowed();
 }
 
-export async function DELETE(request: NextRequest): Promise<NextResponse> {
-  return fail(
-    requestIdFor(request),
-    405,
-    "METHOD_NOT_ALLOWED",
-    "DELETE is not supported on the dashboard endpoint.",
-  );
+export async function PATCH(): Promise<NextResponse> {
+  return methodNotAllowed();
+}
+
+export async function DELETE(): Promise<NextResponse> {
+  return methodNotAllowed();
 }

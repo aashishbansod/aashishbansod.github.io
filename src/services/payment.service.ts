@@ -1,10 +1,10 @@
 import "server-only";
 
 import crypto from "node:crypto";
-import mongoose from "mongoose";
 
 import StudentModel from "@/models/Student";
-import Payment from "@/models/Payment";
+import Payment, { PAYMENT_PLAN_CONFIG, PAYMENT_FLOW_LIMITS, hasVerifiedPaymentEvidence, type IPayment } from "@/models/Payment";
+import { getAssessmentAttemptModel, getAssessmentPlanEligibility, ASSESSMENT_CONSTANTS } from "@/models/AssessmentAttempt";
 import connectDB from "@/lib/db";
 
 import {
@@ -81,12 +81,14 @@ interface RazorpayOrder {
   receipt?: unknown;
   status?: unknown;
   notes?: unknown;
+  created_at?: unknown;
 }
 
 interface RazorpayPayment {
   id?: unknown;
   order_id?: unknown;
   amount?: unknown;
+  amount_refunded?: unknown;
   currency?: unknown;
   status?: unknown;
   captured?: unknown;
@@ -98,11 +100,54 @@ interface RazorpayPayment {
   error_source?: unknown;
 }
 
-interface ReceiptResult {
-  sent: boolean;
-  configured: boolean;
-  messageId?: string;
-  errorCode?: string;
+interface StudentRecord {
+  _id: unknown;
+  studentId?: unknown;
+  applicationId?: unknown;
+  fullName?: unknown;
+  email?: unknown;
+  emailVerified?: unknown;
+  applicationStatus?: unknown;
+  adminApprovalStatus?: unknown;
+  assessmentStatus?: unknown;
+  assessmentScore?: unknown;
+  assessmentPassingScore?: unknown;
+  resultStatus?: unknown;
+  internshipApplicationAllowed?: unknown;
+  internshipTrack?: unknown;
+  selectedInternship?: unknown;
+  internshipId?: unknown;
+  internshipPlan?: unknown;
+  internshipPlanCode?: unknown;
+  internshipDurationMonths?: unknown;
+  internshipDurationDays?: unknown;
+  internshipStatus?: unknown;
+  internshipSelectionAt?: unknown;
+  internshipSelectionWindowStartedAt?: unknown;
+  internshipSelectionDeadlineAt?: unknown;
+  internshipSelectionWindowExpired?: unknown;
+  selectionWindowOpen?: unknown;
+  selectionWindowEndsAt?: unknown;
+  paymentStatus?: unknown;
+  paymentAmount?: unknown;
+  paymentCurrency?: unknown;
+  razorpayOrderId?: unknown;
+  razorpayPaymentId?: unknown;
+  razorpayCheckoutCreatedAt?: unknown;
+  razorpayCheckoutExpiresAt?: unknown;
+  paymentAttemptGroupId?: unknown;
+  paymentVerifiedAt?: unknown;
+  paymentCompletedAt?: unknown;
+  paymentVerificationSource?: unknown;
+  receiptEmailSent?: unknown;
+  receiptEmailSentAt?: unknown;
+  studentOpsStatus?: unknown;
+  studentOpsApprovalStatus?: unknown;
+  dashboardStatus?: unknown;
+  dashboardLoginEnabled?: unknown;
+  dashboardCredentialsGenerated?: unknown;
+  operationsSyncStatus?: unknown;
+  [key: string]: unknown;
 }
 
 interface PaymentAttemptRecord {
@@ -129,71 +174,95 @@ interface PaymentAttemptRecord {
   updatedAt: Date;
 }
 
-interface StudentRecord {
-  _id: unknown;
-  studentId?: unknown;
-  applicationId?: unknown;
-  fullName?: unknown;
-  email?: unknown;
-  emailVerified?: unknown;
-  applicationStatus?: unknown;
-  assessmentStatus?: unknown;
-  internshipApplicationAllowed?: unknown;
-  internshipTrack?: unknown;
-  selectedInternship?: unknown;
-  internshipId?: unknown;
-  internshipPlan?: unknown;
-  internshipPlanCode?: unknown;
-  internshipDurationDays?: unknown;
-  internshipStatus?: unknown;
-  paymentStatus?: unknown;
-  paymentAmount?: unknown;
-  paymentCurrency?: unknown;
-  razorpayOrderId?: unknown;
-  razorpayPaymentId?: unknown;
-  paymentAttemptGroupId?: unknown;
-  paymentVerifiedAt?: unknown;
-  paymentCompletedAt?: unknown;
-  paymentVerificationSource?: unknown;
-  receiptEmailSent?: unknown;
-  receiptEmailSentAt?: unknown;
-  selectionWindowOpen?: unknown;
-  selectionWindowEndsAt?: unknown;
-  internshipSelectionDeadlineAt?: unknown;
-  internshipSelectionWindowExpired?: unknown;
-  dashboardStatus?: unknown;
-  dashboardLoginEnabled?: unknown;
-  dashboardCredentialsGenerated?: unknown;
-  studentOpsStatus?: unknown;
-  studentOpsApprovalStatus?: unknown;
-  [key: string]: unknown;
-}
-
 interface PaymentLedgerRecord {
   _id?: unknown;
+  email?: unknown;
+  archivedAt?: unknown;
+  reconciliationRequired?: unknown;
+  reconciliationStatus?: unknown;
+  adminReviewStatus?: unknown;
   studentId?: unknown;
   applicationId?: unknown;
-  email?: unknown;
-  studentName?: unknown;
-  internship?: unknown;
-  internshipId?: unknown;
+  orderId?: unknown;
+  paymentId?: unknown;
+  status?: unknown;
   planCode?: unknown;
-  planName?: unknown;
-  planDurationDays?: unknown;
   amount?: unknown;
   currency?: unknown;
-  status?: unknown;
-  paymentId?: unknown;
-  orderId?: unknown;
   attemptGroupId?: unknown;
+  checkoutExpiresAt?: unknown;
+  verifiedAt?: unknown;
+  verificationSource?: unknown;
+  receiptEmailStatus?: unknown;
+  receiptEmailAttempts?: unknown;
   paymentAttempts?: PaymentAttemptRecord[];
+}
+
+interface ReceiptResult {
+  sent: boolean;
+  configured: boolean;
+  errorCode?: string;
+}
+
+interface CreateOrderData {
+  keyId: string;
+  orderId: string;
+  razorpayOrderId: string;
+  studentId: string;
+  plan: PaymentPlan;
+  title: string;
+  receipt: string;
+  paymentStatus: string;
+  checkoutExpiresAt: string;
+  checkoutExpiresInSeconds: number;
+  selectionDeadlineAt: string;
+}
+
+interface VerifyPaymentData {
+  studentId: string;
+  paymentStatus: "paid";
+  internshipStatus: string;
+  studentOpsStatus: string;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  amount: number;
+  currency: string;
+  verifiedAt: string;
+  receiptEmailSent: boolean;
+  reconciliationRequired: boolean;
+}
+
+interface PaymentStatusData {
+  studentId: string;
+  paymentStatus: string;
+  paymentAmount: number;
+  paymentCurrency: string;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  internshipPlan: string;
+  internshipStatus: string;
+  studentOpsStatus: string;
+  receiptEmailSent: boolean;
+  checkoutExpiresAt: string | null;
+  checkoutExpired: boolean;
+  checkoutExpiresInSeconds: number;
+  selectionDeadlineAt: string | null;
+  selectionWindowExpired: boolean;
+  paymentVerified: boolean;
+  studentOpsApprovalStatus: string;
+  dashboardStatus: string;
+  dashboardLoginEnabled: boolean;
 }
 
 class PaymentServiceError extends Error {
   readonly code: string;
   readonly status: number;
 
-  constructor(code: string, message: string, status = 500) {
+  constructor(
+    code: string,
+    message: string,
+    status = 500,
+  ) {
     super(message);
     this.name = "PaymentServiceError";
     this.code = code;
@@ -210,8 +279,8 @@ export const PAYMENT_PLANS: Record<
     name: "1 Month",
     durationMonths: 1,
     durationDays: 30,
-    amount: 499,
-    amountInPaise: 49900,
+    amount: PAYMENT_PLAN_CONFIG.ONE_MONTH.amount,
+    amountInPaise: PAYMENT_PLAN_CONFIG.ONE_MONTH.amountInPaise,
     currency: "INR",
   },
   THREE_MONTHS: {
@@ -219,8 +288,8 @@ export const PAYMENT_PLANS: Record<
     name: "3 Months",
     durationMonths: 3,
     durationDays: 90,
-    amount: 999,
-    amountInPaise: 99900,
+    amount: PAYMENT_PLAN_CONFIG.THREE_MONTHS.amount,
+    amountInPaise: PAYMENT_PLAN_CONFIG.THREE_MONTHS.amountInPaise,
     currency: "INR",
   },
   SIX_MONTHS: {
@@ -228,23 +297,57 @@ export const PAYMENT_PLANS: Record<
     name: "6 Months",
     durationMonths: 6,
     durationDays: 180,
-    amount: 1699,
-    amountInPaise: 169900,
+    amount: PAYMENT_PLAN_CONFIG.SIX_MONTHS.amount,
+    amountInPaise: PAYMENT_PLAN_CONFIG.SIX_MONTHS.amountInPaise,
     currency: "INR",
   },
 };
+
+Object.freeze(PAYMENT_PLANS.ONE_MONTH);
+Object.freeze(PAYMENT_PLANS.THREE_MONTHS);
+Object.freeze(PAYMENT_PLANS.SIX_MONTHS);
+Object.freeze(PAYMENT_PLANS);
 
 const RAZORPAY_API = "https://api.razorpay.com/v1";
 const REQUEST_TIMEOUT = 15000;
 const MAX_STUDENT_ID_LENGTH = 100;
 const MAX_TEXT_LENGTH = 200;
 const MAX_PAYMENT_ATTEMPTS = 100;
+const MAX_RECEIPT_ATTEMPTS = 10;
+const CHECKOUT_DURATION_MS = PAYMENT_FLOW_LIMITS.CHECKOUT_DURATION_MS;
+const SELECTION_DURATION_MS = PAYMENT_FLOW_LIMITS.SELECTION_WINDOW_MS;
+const RECEIPT_RETRY_DELAY_MS = 10 * 60 * 1000;
 const INR = "INR";
 
-function cleanString(value: unknown, max = MAX_TEXT_LENGTH): string {
+const ORDER_ID_PATTERN = /^order_[A-Za-z0-9]{1,80}$/;
+const PAYMENT_ID_PATTERN = /^pay_[A-Za-z0-9]{1,80}$/;
+const SIGNATURE_PATTERN = /^[a-f0-9]{64}$/i;
+
+const orderCreationLocks = new Set<string>();
+
+function fail(
+  code: string,
+  message: string,
+  status = 409,
+): never {
+  throw new PaymentServiceError(
+    code,
+    message,
+    status,
+  );
+}
+
+function cleanString(
+  value: unknown,
+  max = MAX_TEXT_LENGTH,
+): string {
   return typeof value === "string"
     ? value.replace(/\u0000/g, "").trim().slice(0, max)
     : "";
+}
+
+function statusString(value: unknown): string {
+  return cleanString(value).toLowerCase();
 }
 
 function toNumber(value: unknown): number {
@@ -260,17 +363,71 @@ function toNumber(value: unknown): number {
     value.trim()
   ) {
     const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
+
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
   }
 
-  return NaN;
+  return Number.NaN;
 }
 
-function normalizeStudentId(value: unknown): string {
-  return cleanString(value, MAX_STUDENT_ID_LENGTH);
+function toDate(value: unknown): Date | null {
+  if (
+    !(value instanceof Date) &&
+    typeof value !== "string" &&
+    typeof value !== "number"
+  ) {
+    return null;
+  }
+
+  const date =
+    value instanceof Date
+      ? value
+      : new Date(value);
+
+  return Number.isFinite(date.getTime())
+    ? date
+    : null;
+}
+
+function fromUnixTimestamp(
+  value: unknown,
+): Date | null {
+  const timestamp = toNumber(value);
+
+  if (
+    !Number.isFinite(timestamp) ||
+    timestamp <= 0
+  ) {
+    return null;
+  }
+
+  return toDate(timestamp * 1000);
+}
+
+function normalizeStudentId(
+  value: unknown,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length > MAX_STUDENT_ID_LENGTH
+  ) {
+    return "";
+  }
+
+  const normalized = value.trim();
+
+  return /^[A-Za-z0-9_-]+$/.test(normalized)
+    ? normalized
+    : "";
 }
 
 function objectIdString(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+
   if (
     value &&
     typeof value === "object" &&
@@ -279,7 +436,18 @@ function objectIdString(value: unknown): string {
     return String(value);
   }
 
-  return cleanString(value);
+  return "";
+}
+
+function isDuplicateKeyError(
+  error: unknown,
+): boolean {
+  return Boolean(
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    Number(error.code) === 11000,
+  );
 }
 
 function getRazorpayConfig(): {
@@ -287,29 +455,33 @@ function getRazorpayConfig(): {
   keySecret: string;
 } {
   const keyId =
-    cleanString(process.env.RAZORPAY_KEY_ID, 200) ||
-    cleanString(process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID, 200);
+    process.env.RAZORPAY_KEY_ID?.trim() ||
+    process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID?.trim() ||
+    "";
 
-  const keySecret = cleanString(
-    process.env.RAZORPAY_KEY_SECRET,
-    500,
-  );
+  const keySecret =
+    process.env.RAZORPAY_KEY_SECRET?.trim() || "";
 
   if (!keyId || !keySecret) {
-    throw new PaymentServiceError(
+    fail(
       "RAZORPAY_CONFIGURATION_MISSING",
-      "Razorpay server configuration is missing.",
-      500,
+      "Payment gateway configuration is unavailable.",
+      503,
     );
   }
 
-  return { keyId, keySecret };
+  return {
+    keyId,
+    keySecret,
+  };
 }
 
 export function normalizeInternshipPlanCode(
   value: unknown,
 ): InternshipPlanCode | null {
-  if (typeof value !== "string") return null;
+  if (typeof value !== "string") {
+    return null;
+  }
 
   const normalized = value
     .trim()
@@ -317,19 +489,37 @@ export function normalizeInternshipPlanCode(
     .replace(/[\s-]+/g, "_");
 
   if (
-    ["ONE_MONTH", "1_MONTH", "1M"].includes(normalized)
+    [
+      "ONE_MONTH",
+      "ONE_MONTHS",
+      "1_MONTH",
+      "1_MONTHS",
+      "1M",
+    ].includes(normalized)
   ) {
     return "ONE_MONTH";
   }
 
   if (
-    ["THREE_MONTHS", "3_MONTHS", "3M"].includes(normalized)
+    [
+      "THREE_MONTHS",
+      "THREE_MONTH",
+      "3_MONTHS",
+      "3_MONTH",
+      "3M",
+    ].includes(normalized)
   ) {
     return "THREE_MONTHS";
   }
 
   if (
-    ["SIX_MONTHS", "6_MONTHS", "6M"].includes(normalized)
+    [
+      "SIX_MONTHS",
+      "SIX_MONTH",
+      "6_MONTHS",
+      "6_MONTH",
+      "6M",
+    ].includes(normalized)
   ) {
     return "SIX_MONTHS";
   }
@@ -337,28 +527,33 @@ export function normalizeInternshipPlanCode(
   return null;
 }
 
-function getPlan(value: unknown): PaymentPlan {
+export function getPaymentPlan(
+  value: unknown,
+): PaymentPlan | null {
   const code = normalizeInternshipPlanCode(value);
 
-  if (!code) {
-    throw new PaymentServiceError(
+  return code
+    ? { ...PAYMENT_PLANS[code] }
+    : null;
+}
+
+function getPlan(value: unknown): PaymentPlan {
+  const plan = getPaymentPlan(value);
+
+  if (!plan) {
+    fail(
       "INVALID_INTERNSHIP_PLAN",
       "Invalid internship plan.",
       400,
     );
   }
 
-  return PAYMENT_PLANS[code];
+  return plan;
 }
 
-export function getPaymentPlan(
-  value: unknown,
-): PaymentPlan | null {
-  const code = normalizeInternshipPlanCode(value);
-  return code ? PAYMENT_PLANS[code] : null;
-}
-
-function errorResult(error: unknown): PaymentFailure {
+function errorResult(
+  error: unknown,
+): PaymentFailure {
   if (error instanceof PaymentServiceError) {
     return {
       success: false,
@@ -368,14 +563,20 @@ function errorResult(error: unknown): PaymentFailure {
     };
   }
 
-  console.error("[PaymentService] Unexpected error:", {
-    name: error instanceof Error ? error.name : "UnknownError",
-    message: error instanceof Error ? error.message : "Unknown error",
-  });
+  console.error(
+    "[PaymentService] Unexpected payment processing error.",
+    {
+      name:
+        error instanceof Error
+          ? error.name
+          : "UnknownError",
+    },
+  );
 
   return {
     success: false,
-    message: "Unable to process the payment right now. Please try again.",
+    message:
+      "Unable to process the payment right now. Please check your payment status before retrying.",
     code: "PAYMENT_SERVICE_INTERNAL_ERROR",
     status: 500,
   };
@@ -388,8 +589,11 @@ async function razorpayRequest<T>(
     body?: unknown;
   } = {},
 ): Promise<T> {
-  const config = getRazorpayConfig();
+  const { keyId, keySecret } =
+    getRazorpayConfig();
+
   const controller = new AbortController();
+
   const timer = setTimeout(
     () => controller.abort(),
     REQUEST_TIMEOUT,
@@ -397,61 +601,57 @@ async function razorpayRequest<T>(
 
   try {
     const token = Buffer.from(
-      `${config.keyId}:${config.keySecret}`,
+      `${keyId}:${keySecret}`,
       "utf8",
     ).toString("base64");
 
-    const response = await fetch(`${RAZORPAY_API}${path}`, {
-      method: options.method || "GET",
-      headers: {
-        Authorization: `Basic ${token}`,
-        Accept: "application/json",
-        "Content-Type": "application/json",
+    const response = await fetch(
+      `${RAZORPAY_API}${path}`,
+      {
+        method: options.method ?? "GET",
+        headers: {
+          Authorization: `Basic ${token}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body:
+          options.body === undefined
+            ? undefined
+            : JSON.stringify(options.body),
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
       },
-      body:
-        options.body === undefined
-          ? undefined
-          : JSON.stringify(options.body),
-      cache: "no-store",
-      signal: controller.signal,
-    });
+    );
 
     const payload: unknown = await response
       .json()
       .catch(() => null);
 
     if (!response.ok) {
-      let message = `Razorpay returned HTTP ${response.status}.`;
+      console.error(
+        "[PaymentService] Gateway request failed.",
+        {
+          status: response.status,
+          method: options.method ?? "GET",
+        },
+      );
 
-      if (
-        payload &&
-        typeof payload === "object" &&
-        "error" in payload
-      ) {
-        const gatewayError = payload.error;
-
-        if (
-          gatewayError &&
-          typeof gatewayError === "object" &&
-          "description" in gatewayError
-        ) {
-          message =
-            cleanString(gatewayError.description, 500) ||
-            message;
-        }
-      }
-
-      throw new PaymentServiceError(
+      fail(
         "RAZORPAY_API_ERROR",
-        message,
-        response.status >= 500 ? 502 : response.status,
+        "The payment gateway could not complete the request.",
+        response.status === 429 ? 503 : 502,
       );
     }
 
-    if (!payload || typeof payload !== "object") {
-      throw new PaymentServiceError(
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      Array.isArray(payload)
+    ) {
+      fail(
         "RAZORPAY_INVALID_RESPONSE",
-        "Razorpay returned an invalid response.",
+        "The payment gateway returned an invalid response.",
         502,
       );
     }
@@ -466,16 +666,16 @@ async function razorpayRequest<T>(
       error instanceof Error &&
       error.name === "AbortError"
     ) {
-      throw new PaymentServiceError(
+      fail(
         "RAZORPAY_TIMEOUT",
-        "Razorpay request timed out. Please try again.",
+        "Payment gateway request timed out. Check your payment status before retrying.",
         504,
       );
     }
 
-    throw new PaymentServiceError(
+    fail(
       "RAZORPAY_NETWORK_ERROR",
-      "Unable to connect to Razorpay.",
+      "Unable to connect to the payment gateway.",
       502,
     );
   } finally {
@@ -499,15 +699,21 @@ function paymentId(payment: RazorpayPayment): string {
   return cleanString(payment.id, 100);
 }
 
-function paymentOrderId(payment: RazorpayPayment): string {
+function paymentOrderId(
+  payment: RazorpayPayment,
+): string {
   return cleanString(payment.order_id, 100);
 }
 
-function paymentAmount(payment: RazorpayPayment): number {
+function paymentAmount(
+  payment: RazorpayPayment,
+): number {
   return toNumber(payment.amount);
 }
 
-function paymentCurrency(payment: RazorpayPayment): string {
+function paymentCurrency(
+  payment: RazorpayPayment,
+): string {
   return cleanString(payment.currency).toUpperCase();
 }
 
@@ -516,21 +722,22 @@ function createReceipt(
   plan: InternshipPlanCode,
 ): string {
   const student = studentId
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(-12)
+    .replace(/[^A-Za-z0-9]/g, "")
+    .slice(-10)
     .toUpperCase();
 
-  const planCode = plan
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(0, 8)
-    .toUpperCase();
+  const code =
+    plan === "ONE_MONTH"
+      ? "1M"
+      : plan === "THREE_MONTHS"
+        ? "3M"
+        : "6M";
 
   const random = crypto
-    .randomBytes(5)
-    .toString("hex")
-    .toUpperCase();
+    .randomBytes(8)
+    .toString("hex");
 
-  return `CNT-${student}-${planCode}-${random}`;
+  return `CNT-${student}-${code}-${random}`;
 }
 
 export function generatePaymentSignature(
@@ -538,12 +745,12 @@ export function generatePaymentSignature(
   paymentIdValue: string,
 ): string {
   if (
-    !/^order_[A-Za-z0-9]+$/.test(orderIdValue) ||
-    !/^pay_[A-Za-z0-9]+$/.test(paymentIdValue)
+    !ORDER_ID_PATTERN.test(orderIdValue) ||
+    !PAYMENT_ID_PATTERN.test(paymentIdValue)
   ) {
-    throw new PaymentServiceError(
+    fail(
       "RAZORPAY_IDENTIFIER_INVALID",
-      "Razorpay order or payment ID is invalid.",
+      "Invalid Razorpay order or payment identifier.",
       400,
     );
   }
@@ -552,7 +759,10 @@ export function generatePaymentSignature(
 
   return crypto
     .createHmac("sha256", keySecret)
-    .update(`${orderIdValue}|${paymentIdValue}`, "utf8")
+    .update(
+      `${orderIdValue}|${paymentIdValue}`,
+      "utf8",
+    )
     .digest("hex");
 }
 
@@ -561,18 +771,28 @@ function timingSafeEqual(
   received: string,
 ): boolean {
   if (
-    !/^[a-f0-9]{64}$/i.test(expected) ||
-    !/^[a-f0-9]{64}$/i.test(received)
+    !SIGNATURE_PATTERN.test(expected) ||
+    !SIGNATURE_PATTERN.test(received)
   ) {
     return false;
   }
 
-  const a = Buffer.from(expected, "hex");
-  const b = Buffer.from(received, "hex");
+  const expectedBuffer = Buffer.from(
+    expected,
+    "hex",
+  );
+
+  const receivedBuffer = Buffer.from(
+    received,
+    "hex",
+  );
 
   return (
-    a.length === b.length &&
-    crypto.timingSafeEqual(a, b)
+    expectedBuffer.length === receivedBuffer.length &&
+    crypto.timingSafeEqual(
+      expectedBuffer,
+      receivedBuffer,
+    )
   );
 }
 
@@ -582,20 +802,21 @@ export function verifyPaymentSignature(
   signature: string,
 ): boolean {
   if (
-    !/^order_[A-Za-z0-9]+$/.test(orderIdValue) ||
-    !/^pay_[A-Za-z0-9]+$/.test(paymentIdValue) ||
-    !/^[a-f0-9]{64}$/i.test(signature)
+    !ORDER_ID_PATTERN.test(orderIdValue) ||
+    !PAYMENT_ID_PATTERN.test(paymentIdValue) ||
+    !SIGNATURE_PATTERN.test(signature)
   ) {
     return false;
   }
 
   try {
-    const expected = generatePaymentSignature(
-      orderIdValue,
-      paymentIdValue,
+    return timingSafeEqual(
+      generatePaymentSignature(
+        orderIdValue,
+        paymentIdValue,
+      ),
+      signature,
     );
-
-    return timingSafeEqual(expected, signature);
   } catch {
     return false;
   }
@@ -606,60 +827,167 @@ async function getStudent(
 ): Promise<StudentRecord | null> {
   await connectDB();
 
-  return StudentModel.findOne({ studentId })
-    .exec() as Promise<StudentRecord | null>;
+  const student = await StudentModel
+    .findOne({ studentId })
+    .lean()
+    .exec();
+
+  return student as unknown as StudentRecord | null;
+}
+
+async function requireStudent(
+  studentId: string,
+): Promise<StudentRecord> {
+  const student = await getStudent(studentId);
+
+  if (!student) {
+    fail(
+      "STUDENT_NOT_FOUND",
+      "Student account was not found.",
+      404,
+    );
+  }
+
+  return student;
 }
 
 function getStudentPlan(
   student: StudentRecord,
 ): InternshipPlanCode | null {
-  return (
-    normalizeInternshipPlanCode(student.internshipPlanCode) ||
-    normalizeInternshipPlanCode(student.internshipPlan)
+  const code = normalizeInternshipPlanCode(
+    student.internshipPlanCode,
   );
+
+  const legacy = normalizeInternshipPlanCode(
+    student.internshipPlan,
+  );
+
+  if (code && legacy && code !== legacy) {
+    return null;
+  }
+
+  return code || legacy;
 }
 
-function getStudentName(student: StudentRecord): string {
+function getStudentName(
+  student: StudentRecord,
+): string {
   return cleanString(student.fullName, 200) || "Student";
 }
 
-function getStudentEmail(student: StudentRecord): string {
-  return cleanString(student.email, 254).toLowerCase();
+function getStudentEmail(
+  student: StudentRecord,
+): string {
+  return cleanString(
+    student.email,
+    254,
+  ).toLowerCase();
 }
 
-function getStudentInternship(student: StudentRecord): string {
+function getStudentInternship(
+  student: StudentRecord,
+): string {
   return (
     cleanString(student.internshipTrack, 200) ||
-    cleanString(student.selectedInternship, 200) ||
-    "CyberNet Careers Internship"
+    cleanString(student.selectedInternship, 200)
   );
 }
 
-function getStudentPublicId(student: StudentRecord): string {
-  return (
-    cleanString(student.studentId, 100) ||
-    objectIdString(student._id)
-  );
+function getStudentPublicId(
+  student: StudentRecord,
+): string {
+  return cleanString(student.studentId, 100);
 }
 
-function getSelectionDeadline(student: StudentRecord): number {
-  const candidates = [
-    student.internshipSelectionDeadlineAt,
-    student.selectionWindowEndsAt,
-  ];
+function getSelectionDeadline(
+  student: StudentRecord,
+): Date | null {
+  const deadline =
+    toDate(student.internshipSelectionDeadlineAt) ||
+    toDate(student.selectionWindowEndsAt);
 
-  for (const value of candidates) {
-    if (!value) continue;
+  const startedAt = toDate(
+    student.internshipSelectionWindowStartedAt,
+  );
 
-    const timestamp =
-      value instanceof Date
-        ? value.getTime()
-        : new Date(value as string | number).getTime();
-
-    if (Number.isFinite(timestamp)) return timestamp;
+  if (!deadline) {
+    return null;
   }
 
-  return Number.NaN;
+  if (startedAt) {
+    const maximumDeadline =
+      startedAt.getTime() + SELECTION_DURATION_MS;
+
+    return new Date(
+      Math.min(
+        deadline.getTime(),
+        maximumDeadline,
+      ),
+    );
+  }
+
+  return deadline;
+}
+
+function getCheckoutDeadline(
+  student: StudentRecord,
+  order?: RazorpayOrder,
+): Date | null {
+  const candidates: number[] = [];
+
+  const storedExpiry = toDate(
+    student.razorpayCheckoutExpiresAt,
+  );
+
+  const storedCreation = toDate(
+    student.razorpayCheckoutCreatedAt,
+  );
+
+  const gatewayCreation = order
+    ? fromUnixTimestamp(order.created_at)
+    : null;
+
+  const selectionDeadline =
+    getSelectionDeadline(student);
+
+  if (storedExpiry) {
+    candidates.push(storedExpiry.getTime());
+  }
+
+  if (storedCreation) {
+    candidates.push(
+      storedCreation.getTime() + CHECKOUT_DURATION_MS,
+    );
+  }
+
+  if (gatewayCreation) {
+    candidates.push(
+      gatewayCreation.getTime() + CHECKOUT_DURATION_MS,
+    );
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  if (selectionDeadline) {
+    candidates.push(selectionDeadline.getTime());
+  }
+
+  return new Date(Math.min(...candidates));
+}
+
+function secondsRemaining(
+  deadline: Date | null,
+): number {
+  return deadline
+    ? Math.max(
+        0,
+        Math.ceil(
+          (deadline.getTime() - Date.now()) / 1000,
+        ),
+      )
+    : 0;
 }
 
 function assertSelectionWindowOpen(
@@ -667,15 +995,133 @@ function assertSelectionWindowOpen(
 ): void {
   const deadline = getSelectionDeadline(student);
 
+  const startedAt = toDate(
+    student.internshipSelectionWindowStartedAt,
+  );
+
   if (
+    !deadline ||
     student.selectionWindowOpen === false ||
     student.internshipSelectionWindowExpired === true ||
-    (Number.isFinite(deadline) && deadline <= Date.now())
+    deadline.getTime() <= Date.now() ||
+    (
+      startedAt &&
+      startedAt.getTime() > Date.now()
+    )
   ) {
-    throw new PaymentServiceError(
+    fail(
       "SELECTION_WINDOW_CLOSED",
-      "The internship selection window is closed.",
+      "The 72-hour internship selection window is closed.",
       403,
+    );
+  }
+}
+
+function assertMainAdminApproval(
+  student: StudentRecord,
+): void {
+  if (
+    student.isActive === false ||
+    !/^[a-f0-9]{24}$/i.test(objectIdString(student.adminApprovedBy)) ||
+    !cleanString(student.applicationId) ||
+    statusString(student.applicationStatus) !== "approved" ||
+    statusString(student.adminApprovalStatus) !== "approved"
+  ) {
+    fail(
+      "APPLICATION_NOT_APPROVED",
+      "Main Admin application approval is required.",
+      403,
+    );
+  }
+}
+
+function assertAssessmentPassed(
+  student: StudentRecord,
+): void {
+  const score = toNumber(
+    student.assessmentScore,
+  );
+
+  const passingScore = toNumber(
+    student.assessmentPassingScore,
+  );
+
+  if (
+    statusString(student.assessmentStatus) !== "passed" ||
+    statusString(student.resultStatus) !== "passed" ||
+    !Number.isFinite(score) ||
+    !Number.isFinite(passingScore) ||
+    score < passingScore ||
+    score < 0 ||
+    score > ASSESSMENT_CONSTANTS.TOTAL_MARKS ||
+    passingScore !== ASSESSMENT_CONSTANTS.PASSING_MARKS ||
+    !Number.isSafeInteger(score)
+  ) {
+    fail(
+      "ASSESSMENT_NOT_PASSED",
+      "A verified passing assessment result is required.",
+      403,
+    );
+  }
+}
+
+async function assertOfficialAssessment(student: StudentRecord): Promise<void> {
+  assertMainAdminApproval(student);
+  assertAssessmentPassed(student);
+  const Attempt = await getAssessmentAttemptModel();
+  const attempt = await Attempt.findOne({ studentId: objectIdString(student._id) })
+    .sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
+  const eligibility = attempt ? getAssessmentPlanEligibility(attempt) : null;
+  const deadline = getSelectionDeadline(student);
+  const domain = cleanString(student.assignedDomain || student.assessmentDomain || student.domain || student.internshipTrack).toLowerCase();
+  if (!attempt || !eligibility?.selectionDeadline || !deadline ||
+      attempt.totalScore !== toNumber(student.assessmentScore) ||
+      deadline.getTime() !== eligibility.selectionDeadline.getTime() ||
+      !domain || cleanString(attempt.domain).toLowerCase() !== domain ||
+      getStudentInternship(student).toLowerCase() !== domain) {
+    fail("ASSESSMENT_RECORD_CONFLICT", "Official assessment or internship selection requires Main Admin review.", 409);
+  }
+}
+
+function assertStoredPlan(
+  student: StudentRecord,
+  plan: PaymentPlan,
+): void {
+  if (getStudentPlan(student) !== plan.code) {
+    fail(
+      "PLAN_MISMATCH",
+      "The selected internship plan does not match the stored plan.",
+    );
+  }
+
+  if (
+    toNumber(student.internshipDurationDays) !==
+      plan.durationDays ||
+    toNumber(student.internshipDurationMonths) !==
+      plan.durationMonths
+  ) {
+    fail(
+      "PLAN_DURATION_MISMATCH",
+      "The stored internship duration is invalid.",
+    );
+  }
+
+  if (
+    toNumber(student.paymentAmount) !== plan.amount
+  ) {
+    fail(
+      "PAYMENT_AMOUNT_MISMATCH",
+      "The stored payment amount does not match the official plan price.",
+    );
+  }
+
+  if (
+    cleanString(student.paymentCurrency)
+      .toUpperCase() !== plan.currency
+  ) {
+    fail(
+      "PAYMENT_CURRENCY_MISMATCH",
+      "The stored payment currency is invalid.",
     );
   }
 }
@@ -684,92 +1130,86 @@ function assertStudentEligibleForPayment(
   student: StudentRecord,
   plan: PaymentPlan,
 ): void {
+  assertMainAdminApproval(student);
+  assertAssessmentPassed(student);
   assertSelectionWindowOpen(student);
+  assertStoredPlan(student, plan);
 
-  if (student.emailVerified !== true) {
-    throw new PaymentServiceError(
+  if (student.emailVerified !== true || student.loginEnabled !== true || student.accountLocked === true || student.journeyExpired === true) {
+    fail(
       "EMAIL_NOT_VERIFIED",
       "Email verification is required before payment.",
       403,
     );
   }
 
-  if (cleanString(student.applicationStatus).toLowerCase() !== "approved") {
-    throw new PaymentServiceError(
-      "APPLICATION_NOT_APPROVED",
-      "Application approval is required before payment.",
-      403,
-    );
-  }
-
-  if (cleanString(student.assessmentStatus).toLowerCase() !== "passed") {
-    throw new PaymentServiceError(
-      "ASSESSMENT_NOT_PASSED",
-      "You must pass the assessment before payment.",
-      403,
-    );
-  }
-
-  if (student.internshipApplicationAllowed !== true) {
-    throw new PaymentServiceError(
+  if (
+    student.internshipApplicationAllowed !== true
+  ) {
+    fail(
       "INTERNSHIP_NOT_AVAILABLE",
       "Internship selection is not currently available.",
       403,
     );
   }
 
+  if (!getStudentInternship(student)) {
+    fail(
+      "INTERNSHIP_TRACK_REQUIRED",
+      "An internship track must be selected before payment.",
+    );
+  }
+
   if (
-    cleanString(student.internshipStatus).toLowerCase() !==
-    "payment-pending"
+    ![
+      "selected",
+      "payment-pending",
+    ].includes(statusString(student.internshipStatus))
   ) {
-    throw new PaymentServiceError(
+    fail(
       "PAYMENT_NOT_ALLOWED",
-      "Student is not currently ready for internship payment.",
-      409,
+      "The student is not currently eligible for internship payment.",
     );
   }
 
-  const selectedPlan = getStudentPlan(student);
+  const paymentStatus = statusString(
+    student.paymentStatus,
+  );
 
-  if (selectedPlan !== plan.code) {
-    throw new PaymentServiceError(
-      "PLAN_MISMATCH",
-      "Selected internship plan does not match the student's selected plan.",
-      409,
-    );
-  }
-
-  if (toNumber(student.paymentAmount) !== plan.amount) {
-    throw new PaymentServiceError(
-      "PAYMENT_AMOUNT_MISMATCH",
-      "Payment amount does not match the selected internship plan.",
-      409,
-    );
-  }
-
-  const currency = cleanString(student.paymentCurrency).toUpperCase();
-
-  if (currency && currency !== plan.currency) {
-    throw new PaymentServiceError(
-      "PAYMENT_CURRENCY_MISMATCH",
-      "Payment currency does not match the selected internship plan.",
-      409,
-    );
-  }
-
-  if (cleanString(student.paymentStatus).toLowerCase() === "paid") {
-    throw new PaymentServiceError(
+  if (paymentStatus === "paid") {
+    fail(
       "PAYMENT_ALREADY_COMPLETED",
-      "This internship payment has already been completed.",
-      409,
+      "The internship payment has already been completed.",
     );
   }
 
-  if (cleanString(student.paymentStatus).toLowerCase() === "refunded") {
-    throw new PaymentServiceError(
+  if (paymentStatus === "refunded") {
+    fail(
       "PAYMENT_ALREADY_REFUNDED",
-      "This payment has been refunded. Contact support for assistance.",
-      409,
+      "This payment has been refunded. Contact support.",
+    );
+  }
+
+  if (
+    !["unpaid", "pending", "failed"].includes(
+      paymentStatus,
+    )
+  ) {
+    fail(
+      "PAYMENT_STATE_INVALID",
+      "The current payment state does not permit checkout.",
+    );
+  }
+
+  if (
+    statusString(student.studentOpsApprovalStatus) ===
+      "approved" ||
+    statusString(student.dashboardStatus) === "active" ||
+    student.dashboardLoginEnabled === true
+  ) {
+    fail(
+      "STUDENT_ALREADY_ACTIVATED",
+      "An activated internship cannot create another payment order.",
     );
   }
 }
@@ -777,66 +1217,146 @@ function assertStudentEligibleForPayment(
 function validateRazorpayOrder(
   order: RazorpayOrder,
   plan: PaymentPlan,
-  expectedStudentId: string,
-  expectedObjectId: string,
+  student: StudentRecord,
+  expectedOrderId?: string,
 ): void {
-  if (!/^order_[A-Za-z0-9]+$/.test(orderId(order))) {
-    throw new PaymentServiceError(
+  const id = orderId(order);
+
+  if (!ORDER_ID_PATTERN.test(id)) {
+    fail(
       "RAZORPAY_ORDER_ID_INVALID",
-      "Razorpay returned an invalid order ID.",
+      "The payment gateway returned an invalid order ID.",
       502,
+    );
+  }
+
+  if (expectedOrderId && id !== expectedOrderId) {
+    fail(
+      "RAZORPAY_ORDER_ID_MISMATCH",
+      "The gateway returned an unexpected payment order.",
     );
   }
 
   if (orderAmount(order) !== plan.amountInPaise) {
-    throw new PaymentServiceError(
+    fail(
       "RAZORPAY_AMOUNT_MISMATCH",
-      "Razorpay order amount verification failed.",
-      502,
+      "Gateway order amount verification failed.",
     );
   }
 
   if (orderCurrency(order) !== plan.currency) {
-    throw new PaymentServiceError(
+    fail(
       "RAZORPAY_CURRENCY_MISMATCH",
-      "Razorpay order currency verification failed.",
-      502,
+      "Gateway order currency verification failed.",
     );
   }
 
   const notes =
     order.notes &&
-    typeof order.notes === "object"
+    typeof order.notes === "object" &&
+    !Array.isArray(order.notes)
       ? order.notes as Record<string, unknown>
       : {};
 
-  const noteStudentId = cleanString(notes.studentId, 100);
-  const noteObjectId = cleanString(notes.studentObjectId, 100);
-  const notePlan = normalizeInternshipPlanCode(
-    notes.internshipPlanCode || notes.internshipPlan,
+  const noteStudentId = cleanString(
+    notes.studentId,
+    100,
   );
 
-  if (noteStudentId && noteStudentId !== expectedStudentId) {
-    throw new PaymentServiceError(
+  const noteObjectId = cleanString(
+    notes.studentObjectId,
+    100,
+  );
+
+  const noteApplicationId = cleanString(
+    notes.applicationId,
+    120,
+  );
+
+  const notePlan = normalizeInternshipPlanCode(
+    notes.internshipPlanCode ||
+    notes.internshipPlan,
+  );
+
+  if (
+    !noteStudentId ||
+    noteStudentId !== getStudentPublicId(student)
+  ) {
+    fail(
       "RAZORPAY_ORDER_STUDENT_MISMATCH",
-      "Razorpay order does not belong to this student.",
+      "Payment order ownership could not be verified.",
       403,
     );
   }
 
-  if (noteObjectId && noteObjectId !== expectedObjectId) {
-    throw new PaymentServiceError(
+  if (
+    !noteObjectId ||
+    noteObjectId !== objectIdString(student._id)
+  ) {
+    fail(
       "RAZORPAY_ORDER_OWNER_MISMATCH",
-      "Razorpay order ownership could not be verified.",
+      "Payment order ownership validation failed.",
       403,
     );
   }
 
-  if (notePlan && notePlan !== plan.code) {
-    throw new PaymentServiceError(
+  if (
+    noteApplicationId !==
+    cleanString(student.applicationId, 120)
+  ) {
+    fail(
+      "RAZORPAY_APPLICATION_MISMATCH",
+      "The payment order does not belong to this application.",
+      403,
+    );
+  }
+
+  if (notePlan !== plan.code) {
+    fail(
       "RAZORPAY_ORDER_PLAN_MISMATCH",
-      "Razorpay order does not match the selected internship plan.",
-      409,
+      "The payment order does not match the selected plan.",
+    );
+  }
+}
+
+function validateGatewayPayment(
+  payment: RazorpayPayment,
+  expectedOrderId: string,
+  expectedPaymentId: string,
+  plan: PaymentPlan,
+): void {
+  if (
+    paymentId(payment) !== expectedPaymentId ||
+    !PAYMENT_ID_PATTERN.test(paymentId(payment))
+  ) {
+    fail(
+      "RAZORPAY_PAYMENT_ID_MISMATCH",
+      "Gateway payment identifier verification failed.",
+    );
+  }
+
+  if (
+    paymentOrderId(payment) !== expectedOrderId
+  ) {
+    fail(
+      "PAYMENT_OWNERSHIP_MISMATCH",
+      "The payment does not belong to the expected order.",
+    );
+  }
+
+  if (
+    paymentAmount(payment) !== plan.amountInPaise
+  ) {
+    fail(
+      "PAYMENT_AMOUNT_MISMATCH",
+      "Gateway payment amount does not match the official plan price.",
+    );
+  }
+
+  if (paymentCurrency(payment) !== plan.currency) {
+    fail(
+      "PAYMENT_CURRENCY_MISMATCH",
+      "Gateway payment currency verification failed.",
     );
   }
 }
@@ -847,571 +1367,1103 @@ function makePaymentAttempt(
   const id = paymentId(payment);
   const amountInPaise = paymentAmount(payment);
   const currency = paymentCurrency(payment);
-  const status = cleanString(payment.status).toLowerCase();
+  const gatewayStatus = statusString(payment.status);
 
   if (
-    !/^pay_[A-Za-z0-9]+$/.test(id) ||
+    !PAYMENT_ID_PATTERN.test(id) ||
     !Number.isSafeInteger(amountInPaise) ||
     amountInPaise <= 0 ||
     currency !== INR
   ) {
-    throw new PaymentServiceError(
+    fail(
       "PAYMENT_ATTEMPT_INVALID",
-      "Razorpay payment attempt data is invalid.",
-      409,
+      "The gateway payment attempt is invalid.",
     );
   }
 
   const now = new Date();
-  const createdAtSeconds = toNumber(payment.created_at);
-  const capturedAtSeconds = toNumber(payment.captured_at);
-  const captured =
-    payment.captured === true || status === "captured";
 
-  let attemptStatus: PaymentAttemptRecord["status"] = "unknown";
+  let status: PaymentAttemptRecord["status"] =
+    "unknown";
 
-  if (captured) {
-    attemptStatus = "captured";
-  } else if (status === "authorized") {
-    attemptStatus = "authorized";
-  } else if (status === "failed") {
-    attemptStatus = "failed";
-  } else if (status === "created" || status === "pending") {
-    attemptStatus = "pending";
-  } else if (status === "refunded") {
-    attemptStatus = "refunded";
+  if (
+    gatewayStatus === "refunded" ||
+    toNumber(payment.amount_refunded) >= amountInPaise
+  ) {
+    status = "refunded";
+  } else if (
+    gatewayStatus === "captured" &&
+    payment.captured === true
+  ) {
+    status = "captured";
+  } else if (gatewayStatus === "authorized") {
+    status = "authorized";
+  } else if (gatewayStatus === "failed") {
+    status = "failed";
+  } else if (
+    ["created", "pending"].includes(gatewayStatus)
+  ) {
+    status = "pending";
   }
 
   return {
     paymentId: id,
-    status: attemptStatus,
+    status,
     amount: amountInPaise / 100,
     amountInPaise,
     currency,
     method: cleanString(payment.method, 80),
     errorCode: cleanString(payment.error_code, 120),
-    errorDescription: cleanString(payment.error_description, 500),
-    errorSource: cleanString(payment.error_source, 100),
+    errorDescription: cleanString(
+      payment.error_description,
+      500,
+    ),
+    errorSource: cleanString(
+      payment.error_source,
+      100,
+    ),
     createdAt:
-      Number.isFinite(createdAtSeconds) && createdAtSeconds > 0
-        ? new Date(createdAtSeconds * 1000)
-        : now,
-    authorizedAt: attemptStatus === "authorized" ? now : null,
+      fromUnixTimestamp(payment.created_at) || now,
+    authorizedAt:
+      status === "authorized" ? now : null,
     capturedAt:
-      Number.isFinite(capturedAtSeconds) && capturedAtSeconds > 0
-        ? new Date(capturedAtSeconds * 1000)
-        : captured
-          ? now
-          : null,
-    failedAt: attemptStatus === "failed" ? now : null,
-    refundedAt: attemptStatus === "refunded" ? now : null,
+      status === "captured"
+        ? fromUnixTimestamp(payment.captured_at) || now
+        : null,
+    failedAt:
+      status === "failed" ? now : null,
+    refundedAt:
+      status === "refunded" ? now : null,
     updatedAt: now,
   };
 }
 
-function mergePaymentAttempts(
-  existing: unknown,
-  incoming: PaymentAttemptRecord,
-): PaymentAttemptRecord[] {
-  const attempts = Array.isArray(existing)
-    ? existing as PaymentAttemptRecord[]
-    : [];
+async function getPaymentLedger(
+  order: string,
+): Promise<PaymentLedgerRecord | null> {
+  const ledger = await Payment
+    .findOne({ orderId: order })
+    .lean()
+    .exec();
 
-  const map = new Map<string, PaymentAttemptRecord>();
-
-  for (const attempt of attempts) {
-    const id = cleanString(attempt?.paymentId, 100);
-    if (id) map.set(id, attempt);
-  }
-
-  const previous = map.get(incoming.paymentId);
-
-  if (
-    previous?.status === "captured" &&
-    incoming.status !== "captured"
-  ) {
-    return Array.from(map.values()).slice(-MAX_PAYMENT_ATTEMPTS);
-  }
-
-  map.set(incoming.paymentId, {
-    ...previous,
-    ...incoming,
-    authorizedAt:
-      incoming.authorizedAt || previous?.authorizedAt || null,
-    capturedAt:
-      incoming.capturedAt || previous?.capturedAt || null,
-    failedAt:
-      incoming.failedAt || previous?.failedAt || null,
-    refundedAt:
-      incoming.refundedAt || previous?.refundedAt || null,
-  });
-
-  return Array.from(map.values()).slice(-MAX_PAYMENT_ATTEMPTS);
+  return ledger as unknown as PaymentLedgerRecord | null;
 }
 
-async function persistPendingPaymentLedger(input: {
-  student: StudentRecord;
-  plan: PaymentPlan;
-  order: RazorpayOrder;
-  receipt: string;
-}): Promise<void> {
-  const { student, plan, order } = input;
-  const orderIdValue = orderId(order);
+function assertLedgerOwnership(
+  ledger: PaymentLedgerRecord,
+  student: StudentRecord,
+  plan: PaymentPlan,
+): void {
+  if (
+    cleanString(ledger.studentId) !==
+      getStudentPublicId(student) ||
+    cleanString(ledger.applicationId) !==
+      cleanString(student.applicationId) ||
+    cleanString(ledger.email).toLowerCase() !== getStudentEmail(student) ||
+    Boolean(ledger.archivedAt)
+  ) {
+    fail(
+      "PAYMENT_LEDGER_OWNERSHIP_MISMATCH",
+      "Payment ledger ownership validation failed.",
+      403,
+    );
+  }
+
+  if (
+    normalizeInternshipPlanCode(ledger.planCode) !==
+      plan.code ||
+    toNumber(ledger.amount) !== plan.amount ||
+    cleanString(ledger.currency).toUpperCase() !==
+      plan.currency
+  ) {
+    fail(
+      "PAYMENT_LEDGER_PLAN_MISMATCH",
+      "The payment ledger does not match the selected plan.",
+    );
+  }
+}
+
+async function assertUniquePayment(
+  order: string,
+  payment: string,
+  student: StudentRecord,
+): Promise<void> {
+  const [ledgerConflict, studentConflict] =
+    await Promise.all([
+      Payment.findOne({
+        paymentId: payment,
+        orderId: { $ne: order },
+      })
+        .select("_id")
+        .lean()
+        .exec(),
+
+      StudentModel.findOne({
+        _id: { $ne: student._id },
+        razorpayPaymentId: payment,
+      })
+        .select("_id")
+        .lean()
+        .exec(),
+    ]);
+
+  if (ledgerConflict || studentConflict) {
+    fail(
+      "PAYMENT_ID_ALREADY_LINKED",
+      "The payment identifier is already linked to another transaction.",
+    );
+  }
+}
+
+async function persistPendingPaymentLedger(
+  input: {
+    student: StudentRecord;
+    plan: PaymentPlan;
+    order: RazorpayOrder;
+    receipt: string;
+    checkoutExpiresAt: Date;
+  },
+): Promise<void> {
+  const {
+    student,
+    plan,
+    order,
+    receipt,
+    checkoutExpiresAt,
+  } = input;
+
+  const id = orderId(order);
   const studentId = getStudentPublicId(student);
 
   if (
     !studentId ||
-    !/^order_[A-Za-z0-9]+$/.test(orderIdValue)
+    !ORDER_ID_PATTERN.test(id)
   ) {
-    throw new PaymentServiceError(
+    fail(
       "PAYMENT_LEDGER_DATA_INVALID",
       "Payment ledger information is incomplete.",
       500,
     );
   }
 
-  const existing = await Payment.findOne({ orderId: orderIdValue })
-    .select("studentId status paymentId")
-    .lean()
-    .exec() as PaymentLedgerRecord | null;
+  const existing = await getPaymentLedger(id);
 
-  if (
-    existing &&
-    cleanString(existing.studentId) !== studentId
-  ) {
-    throw new PaymentServiceError(
-      "PAYMENT_ORDER_OWNERSHIP_CONFLICT",
-      "This payment order is already linked to another student.",
-      409,
+  if (existing) {
+    assertLedgerOwnership(
+      existing,
+      student,
+      plan,
     );
-  }
-
-  if (
-    existing &&
-    ["success", "refunded"].includes(
-      cleanString(existing.status).toLowerCase(),
-    )
-  ) {
-    throw new PaymentServiceError(
-      "PAYMENT_ORDER_FINALIZED",
-      "This payment order has already reached a final payment state.",
-      409,
-    );
-  }
-
-  const update = {
-    studentName: getStudentName(student),
-    studentId,
-    applicationId: cleanString(student.applicationId, 120),
-    email: getStudentEmail(student),
-    internship: getStudentInternship(student),
-    internshipId: cleanString(student.internshipId, 100),
-    planCode: plan.code,
-    planName: plan.name,
-    planDurationDays: plan.durationDays,
-    amount: plan.amount,
-    currency: INR,
-    status: "pending",
-    method: "Razorpay",
-    paymentId: "",
-    orderId: orderIdValue,
-    attemptGroupId: cleanString(student.paymentAttemptGroupId, 120),
-    checkoutExpiresAt: null,
-    expiredAt: null,
-    verifiedAt: null,
-    verificationSource: "",
-    receiptEmailStatus: "not_required",
-    notes: `Razorpay order created. Receipt: ${cleanString(input.receipt, 100)}`,
-  };
-
-  try {
-    const result = await Payment.findOneAndUpdate(
-      {
-        orderId: orderIdValue,
-        status: { $nin: ["success", "refunded"] },
-      },
-      {
-        $set: update,
-        $setOnInsert: {
-          paymentAttempts: [],
-          receiptEmailAttempts: 0,
-          receiptEmailLastAttemptAt: null,
-          receiptEmailSentAt: null,
-          receiptEmailError: "",
-          auditHistory: [],
-          archivedAt: null,
-          archivedBy: "",
-          totalRefundedAmount: 0,
-          totalRefundedAmountInPaise: 0,
-        },
-      },
-      {
-        upsert: true,
-        new: true,
-        runValidators: true,
-        setDefaultsOnInsert: true,
-      },
-    )
-      .select("_id studentId orderId status")
-      .lean()
-      .exec();
 
     if (
-      !result ||
-      cleanString(result.studentId) !== studentId ||
-      cleanString(result.orderId) !== orderIdValue ||
-      cleanString(result.status) !== "pending"
+      ["success", "refunded"].includes(
+        statusString(existing.status),
+      )
     ) {
-      throw new PaymentServiceError(
-        "PAYMENT_LEDGER_SAVE_FAILED",
-        "Unable to confirm the payment ledger record.",
-        503,
+      fail(
+        "PAYMENT_ORDER_FINALIZED",
+        "The payment order has already been finalized.",
       );
     }
-  } catch (error) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      Number((error as { code?: unknown }).code) === 11000
-    ) {
-      const latest = await Payment.findOne({
-        orderId: orderIdValue,
-      })
-        .select("studentId orderId status")
-        .lean()
-        .exec();
 
-      if (
-        latest &&
-        cleanString(latest.studentId) === studentId &&
-        cleanString(latest.orderId) === orderIdValue &&
-        cleanString(latest.status) === "pending"
-      ) {
-        return;
-      }
-    }
-
-    throw error;
-  }
-}
-
-async function syncSuccessfulPaymentLedger(input: {
-  student: StudentRecord;
-  plan: PaymentPlan;
-  orderId: string;
-  payment: RazorpayPayment;
-  source: "razorpay_checkout" | "razorpay_webhook";
-}): Promise<void> {
-  const { student, plan, orderId: orderIdValue, payment, source } = input;
-  const attempt = makePaymentAttempt(payment);
-  const id = paymentId(payment);
-  const studentId = getStudentPublicId(student);
-
-  if (
-    !studentId ||
-    attempt.status !== "captured" ||
-    attempt.amountInPaise !== plan.amountInPaise
-  ) {
-    throw new PaymentServiceError(
-      "PAYMENT_LEDGER_VERIFICATION_INVALID",
-      "Verified payment details do not match the selected plan.",
-      409,
+    const existingExpiry = toDate(
+      existing.checkoutExpiresAt,
     );
-  }
 
-  const existing = await Payment.findOne({ orderId: orderIdValue })
-    .select(
-      "studentId paymentId status paymentAttempts attemptGroupId",
-    )
-    .lean()
-    .exec() as PaymentLedgerRecord | null;
+    const effectiveExpiry = existingExpiry
+      ? new Date(
+          Math.min(
+            existingExpiry.getTime(),
+            checkoutExpiresAt.getTime(),
+          ),
+        )
+      : checkoutExpiresAt;
 
-  if (
-    existing &&
-    cleanString(existing.studentId) !== studentId
-  ) {
-    throw new PaymentServiceError(
-      "PAYMENT_LEDGER_OWNERSHIP_MISMATCH",
-      "Payment ledger ownership validation failed.",
-      409,
-    );
-  }
-
-  const currentStatus = cleanString(existing?.status).toLowerCase();
-
-  if (currentStatus === "refunded") {
-    throw new PaymentServiceError(
-      "PAYMENT_ALREADY_REFUNDED",
-      "This payment has already been refunded.",
-      409,
-    );
-  }
-
-  if (
-    currentStatus === "success" &&
-    cleanString(existing?.paymentId) !== id
-  ) {
-    throw new PaymentServiceError(
-      "PAYMENT_LEDGER_FINAL_STATE_CONFLICT",
-      "A different payment is already linked to this order.",
-      409,
-    );
-  }
-
-  const duplicatePayment = await Payment.findOne({
-    paymentId: id,
-    orderId: { $ne: orderIdValue },
-  })
-    .select("_id")
-    .lean()
-    .exec();
-
-  if (duplicatePayment) {
-    throw new PaymentServiceError(
-      "PAYMENT_ID_ALREADY_LINKED",
-      "This Razorpay payment is already linked to another order.",
-      409,
-    );
-  }
-
-  const paymentAttempts = mergePaymentAttempts(
-    existing?.paymentAttempts,
-    attempt,
-  );
-
-  const now = new Date();
-
-  const update = {
-    studentName: getStudentName(student),
-    studentId,
-    applicationId: cleanString(student.applicationId, 120),
-    email: getStudentEmail(student),
-    internship: getStudentInternship(student),
-    internshipId: cleanString(student.internshipId, 100),
-    planCode: plan.code,
-    planName: plan.name,
-    planDurationDays: plan.durationDays,
-    amount: plan.amount,
-    currency: INR,
-    status: "success",
-    method: attempt.method || "Razorpay",
-    paymentId: id,
-    orderId: orderIdValue,
-    attemptGroupId:
-      cleanString(student.paymentAttemptGroupId, 120) ||
-      cleanString(existing?.attemptGroupId, 120),
-    paymentAttempts,
-    checkoutExpiresAt: null,
-    expiredAt: null,
-    verifiedAt: now,
-    verificationSource: source,
-    gatewayOrderStatus: "paid",
-    gatewayPaymentStatus: "captured",
-    receiptEmailStatus: "pending",
-  };
-
-  try {
-    const result = await Payment.findOneAndUpdate(
+    const result = await Payment.updateOne(
       {
-        orderId: orderIdValue,
-        status: { $ne: "refunded" },
-        $or: [
-          { paymentId: "" },
-          { paymentId: id },
-          { paymentId: { $exists: false } },
-          { paymentId: null },
-        ],
+        orderId: id,
+        studentId,
+        status: "pending",
       },
       {
-        $set: update,
-        $setOnInsert: {
-          receiptEmailAttempts: 0,
-          receiptEmailLastAttemptAt: null,
-          receiptEmailSentAt: null,
-          receiptEmailError: "",
-          auditHistory: [],
-          archivedAt: null,
-          archivedBy: "",
-          totalRefundedAmount: 0,
-          totalRefundedAmountInPaise: 0,
+        $set: {
+          checkoutExpiresAt: effectiveExpiry,
+          gatewayOrderStatus: statusString(
+            order.status,
+          ),
         },
       },
-      {
-        upsert: true,
-        new: true,
-        runValidators: true,
-        setDefaultsOnInsert: true,
-      },
-    )
-      .select("studentId paymentId orderId status")
-      .lean()
-      .exec();
+      { runValidators: true },
+    ).exec();
 
-    if (
-      !result ||
-      cleanString(result.studentId) !== studentId ||
-      cleanString(result.paymentId) !== id ||
-      cleanString(result.orderId) !== orderIdValue ||
-      cleanString(result.status) !== "success"
-    ) {
-      throw new PaymentServiceError(
-        "PAYMENT_LEDGER_CONFIRMATION_FAILED",
-        "The verified payment could not be confirmed in the payment ledger.",
-        503,
+    if (result.matchedCount !== 1) {
+      fail(
+        "PAYMENT_LEDGER_STATE_CHANGED",
+        "The payment state changed. Refresh your payment status.",
       );
     }
-  } catch (error) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      Number((error as { code?: unknown }).code) === 11000
-    ) {
-      const latest = await Payment.findOne({
-        orderId: orderIdValue,
-      })
-        .select("studentId paymentId status")
-        .lean()
-        .exec();
 
-      if (
-        latest &&
-        cleanString(latest.studentId) === studentId &&
-        cleanString(latest.paymentId) === id &&
-        cleanString(latest.status) === "success"
-      ) {
-        return;
-      }
-    }
-
-    throw error;
-  }
-}
-
-
-async function persistFailedPaymentAttempt(input: {
-  student: StudentRecord;
-  plan: PaymentPlan;
-  orderId: string;
-  payment: RazorpayPayment;
-}): Promise<void> {
-  const { student, plan, orderId: orderIdValue, payment } = input;
-  const attempt = makePaymentAttempt(payment);
-  const studentId = getStudentPublicId(student);
-
-  if (
-    !studentId ||
-    attempt.status !== "failed" ||
-    attempt.amountInPaise !== plan.amountInPaise ||
-    paymentOrderId(payment) !== orderIdValue
-  ) {
-    throw new PaymentServiceError(
-      "FAILED_PAYMENT_ATTEMPT_INVALID",
-      "Failed payment attempt details could not be validated.",
-      409,
-    );
-  }
-
-  const existing = await Payment.findOne({ orderId: orderIdValue })
-    .select("studentId paymentAttempts status paymentId")
-    .lean()
-    .exec() as PaymentLedgerRecord | null;
-
-  if (!existing || cleanString(existing.studentId) !== studentId) {
-    throw new PaymentServiceError(
-      "PAYMENT_LEDGER_NOT_FOUND",
-      "The payment ledger record could not be matched to this student.",
-      409,
-    );
-  }
-
-  if (["success", "refunded"].includes(cleanString(existing.status).toLowerCase())) {
     return;
   }
 
-  const paymentAttempts = mergePaymentAttempts(existing.paymentAttempts, attempt);
-
-  await Payment.updateOne(
-    {
-      orderId: orderIdValue,
+  try {
+    await Payment.create({
+      studentName: getStudentName(student),
       studentId,
-      status: { $nin: ["success", "refunded"] },
-      paymentId: { $in: ["", null] },
+      applicationId: cleanString(
+        student.applicationId,
+        120,
+      ),
+      email: getStudentEmail(student),
+      internship: getStudentInternship(student),
+      internshipId: cleanString(
+        student.internshipId,
+        100,
+      ),
+      planCode: plan.code,
+      planName: plan.name,
+      planDurationDays: plan.durationDays,
+      amount: plan.amount,
+      currency: plan.currency,
+      status: "pending",
+      method: "Razorpay",
+      paymentId: "",
+      orderId: id,
+      attemptGroupId: cleanString(
+        student.paymentAttemptGroupId,
+        120,
+      ),
+      checkoutExpiresAt,
+      selectionWindowExpiresAt: getSelectionDeadline(student),
+      gatewayOrderCreatedAt: fromUnixTimestamp(order.created_at),
+      expiredAt: null,
+      verifiedAt: null,
+      verificationSource: "",
+      gatewayOrderStatus: statusString(order.status),
+      receiptEmailStatus: "not_required",
+      receiptEmailAttempts: 0,
+      receiptEmailLastAttemptAt: null,
+      receiptEmailSentAt: null,
+      receiptEmailError: "",
+      paymentAttempts: [],
+      auditHistory: [],
+      archivedAt: null,
+      archivedBy: "",
+      totalRefundedAmount: 0,
+      totalRefundedAmountInPaise: 0,
+      notes: `Razorpay order created. Receipt: ${cleanString(receipt, 100)}`,
+    });
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) {
+      throw error;
+    }
+
+    const latest = await getPaymentLedger(id);
+
+    if (!latest) {
+      throw error;
+    }
+
+    assertLedgerOwnership(
+      latest,
+      student,
+      plan,
+    );
+
+    if (statusString(latest.status) !== "pending") {
+      fail(
+        "PAYMENT_LEDGER_STATE_CHANGED",
+        "The payment order is no longer pending.",
+      );
+    }
+  }
+}
+
+async function persistPaymentAttempt(
+  input: {
+    student: StudentRecord;
+    plan: PaymentPlan;
+    orderId: string;
+    payment: RazorpayPayment;
+  },
+): Promise<void> {
+  const {
+    student,
+    plan,
+    orderId: order,
+    payment,
+  } = input;
+
+  const attempt = makePaymentAttempt(payment);
+
+  if (
+    attempt.amountInPaise !== plan.amountInPaise ||
+    paymentOrderId(payment) !== order
+  ) {
+    fail(
+      "PAYMENT_ATTEMPT_MISMATCH",
+      "The payment attempt does not match the stored order.",
+    );
+  }
+
+  const ledger = await getPaymentLedger(order);
+
+  if (!ledger) {
+    fail(
+      "PAYMENT_LEDGER_NOT_FOUND",
+      "The payment ledger record is unavailable.",
+    );
+  }
+
+  assertLedgerOwnership(
+    ledger,
+    student,
+    plan,
+  );
+
+  if (
+    ["success", "refunded"].includes(
+      statusString(ledger.status),
+    )
+  ) {
+    return;
+  }
+
+  const filter = {
+    orderId: order,
+    studentId: getStudentPublicId(student),
+    status: { $nin: ["success", "refunded"] as const },
+  };
+
+  const updated = await Payment.updateOne(
+    {
+      ...filter,
+      paymentAttempts: {
+        $elemMatch: {
+          paymentId: attempt.paymentId,
+          status: { $nin: ["captured", "refunded"] as const },
+        },
+      },
     },
     {
       $set: {
-        paymentAttempts,
-        gatewayOrderStatus: "attempted",
-        gatewayPaymentStatus: "failed",
+        "paymentAttempts.$.status": attempt.status,
+        "paymentAttempts.$.method": attempt.method,
+        "paymentAttempts.$.errorCode": attempt.errorCode,
+        "paymentAttempts.$.errorDescription":
+          attempt.errorDescription,
+        "paymentAttempts.$.errorSource":
+          attempt.errorSource,
+        "paymentAttempts.$.updatedAt":
+          attempt.updatedAt,
+        gatewayPaymentStatus: attempt.status,
+      },
+    },
+    { runValidators: true },
+  ).exec();
+
+  if (updated.matchedCount === 1) {
+    return;
+  }
+
+  await Payment.updateOne(
+    {
+      ...filter,
+      "paymentAttempts.paymentId": {
+        $ne: attempt.paymentId,
+      },
+    },
+    {
+      $push: {
+        paymentAttempts: {
+          $each: [attempt],
+          $slice: -MAX_PAYMENT_ATTEMPTS,
+        },
+      },
+      $set: {
+        gatewayPaymentStatus: attempt.status,
       },
     },
     { runValidators: true },
   ).exec();
 }
 
-async function commitCapturedPayment(input: {
-  student: StudentRecord;
-  studentId: string;
-  orderId: string;
-  paymentId: string;
-  plan: PaymentPlan;
-  signature: string;
-}): Promise<{
+async function syncSuccessfulPaymentLedger(
+  input: {
+    student: StudentRecord;
+    plan: PaymentPlan;
+    orderId: string;
+    payment: RazorpayPayment;
+    source: "razorpay_checkout" | "razorpay_webhook";
+  },
+): Promise<void> {
+  const {
+    student,
+    plan,
+    orderId: order,
+    payment,
+    source,
+  } = input;
+
+  const attempt = makePaymentAttempt(payment);
+  const id = attempt.paymentId;
+  const studentId = getStudentPublicId(student);
+
+  if (
+    attempt.status !== "captured" ||
+    attempt.amountInPaise !== plan.amountInPaise ||
+    paymentOrderId(payment) !== order
+  ) {
+    fail(
+      "PAYMENT_LEDGER_VERIFICATION_INVALID",
+      "The captured payment does not match the selected plan.",
+    );
+  }
+
+  await assertUniquePayment(
+    order,
+    id,
+    student,
+  );
+
+  const existing = await getPaymentLedger(order);
+
+  if (!existing) {
+    fail(
+      "PAYMENT_LEDGER_NOT_FOUND",
+      "The captured payment requires ledger reconciliation.",
+      503,
+    );
+  }
+
+  assertLedgerOwnership(
+    existing,
+    student,
+    plan,
+  );
+
+  const existingStatus = statusString(
+    existing.status,
+  );
+
+  if (existingStatus === "refunded") {
+    fail(
+      "PAYMENT_ALREADY_REFUNDED",
+      "The payment has already been refunded.",
+    );
+  }
+
+  if (existingStatus === "success") {
+    if (cleanString(existing.paymentId) !== id) {
+      fail(
+        "PAYMENT_LEDGER_FINAL_STATE_CONFLICT",
+        "A different payment has already finalized this order.",
+      );
+    }
+
+    return;
+  }
+
+  const attempts = Array.isArray(
+    existing.paymentAttempts,
+  )
+    ? existing.paymentAttempts.filter(
+        (item) => item.paymentId !== id,
+      )
+    : [];
+
+  const verifiedAt = new Date();
+  const expiry = toDate(existing.checkoutExpiresAt);
+  const capture = fromUnixTimestamp(payment.captured_at);
+  const requiresReview = !expiry || (capture || verifiedAt).getTime() > expiry.getTime();
+  if (existing.reconciliationRequired || ["pending", "processing", "failed"].includes(statusString(existing.reconciliationStatus)) || existing.adminReviewStatus === "rejected") {
+    fail("PAYMENT_RECONCILIATION_REQUIRED", "Main Admin reconciliation is required. Do not pay again.", 409);
+  }
+
+  try {
+    const result = await Payment.updateOne(
+      {
+        orderId: order,
+        studentId,
+        status: {
+          $nin: ["success", "refunded"],
+        },
+        $or: [
+          { paymentId: "" },
+          { paymentId: null },
+          { paymentId: id },
+          { paymentId: { $exists: false } },
+        ],
+      },
+      {
+        $set: {
+          status: "success",
+          method: attempt.method || "Razorpay",
+          paymentId: id,
+          amount: plan.amount,
+          currency: plan.currency,
+          planCode: plan.code,
+          planName: plan.name,
+          planDurationDays: plan.durationDays,
+          verifiedAt,
+          verificationSource: source,
+          gatewayOrderStatus: "paid",
+          gatewayPaymentStatus: "captured",
+          gatewayPaymentCapturedAt: attempt.capturedAt,
+          reconciliationRequired: requiresReview,
+          reconciliationStatus: requiresReview ? "pending" : "not_required",
+          reconciliationReason: requiresReview ? "Capture time is missing or outside checkout; Main Admin review required." : "",
+          adminReviewStatus: "pending",
+          receiptEmailStatus: "pending",
+          paymentAttempts: [
+            ...attempts,
+            attempt,
+          ].slice(-MAX_PAYMENT_ATTEMPTS),
+        },
+      },
+      { runValidators: true },
+    ).exec();
+
+    if (result.matchedCount === 1) {
+      return;
+    }
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) {
+      throw error;
+    }
+  }
+
+  const latest = await getPaymentLedger(order);
+
+  if (
+    latest &&
+    cleanString(latest.studentId) === studentId &&
+    cleanString(latest.paymentId) === id &&
+    statusString(latest.status) === "success"
+  ) {
+    return;
+  }
+
+  fail(
+    "PAYMENT_LEDGER_CONFIRMATION_FAILED",
+    "The captured payment requires reconciliation. Do not pay again.",
+    503,
+  );
+}
+
+function buildOrderResult(
+  input: {
+    student: StudentRecord;
+    plan: PaymentPlan;
+    order: RazorpayOrder;
+    keyId: string;
+    checkoutExpiresAt: Date;
+    reused: boolean;
+  },
+): PaymentSuccess<CreateOrderData> {
+  const {
+    student,
+    plan,
+    order,
+    keyId,
+    checkoutExpiresAt,
+    reused,
+  } = input;
+
+  const selectionDeadline =
+    getSelectionDeadline(student);
+
+  if (
+    !selectionDeadline ||
+    checkoutExpiresAt.getTime() <= Date.now()
+  ) {
+    fail(
+      "CHECKOUT_EXPIRED",
+      "The payment checkout window has expired.",
+    );
+  }
+
+  return {
+    success: true,
+    message: reused
+      ? "Existing payment order is ready for checkout."
+      : "Payment order created successfully.",
+    code: reused
+      ? "PAYMENT_ORDER_REUSED"
+      : "PAYMENT_ORDER_CREATED",
+    data: {
+      keyId,
+      orderId: orderId(order),
+      razorpayOrderId: orderId(order),
+      studentId: getStudentPublicId(student),
+      plan: { ...plan },
+      title: getStudentInternship(student),
+      receipt: cleanString(order.receipt, 100),
+      paymentStatus: "pending",
+      checkoutExpiresAt:
+        checkoutExpiresAt.toISOString(),
+      checkoutExpiresInSeconds:
+        secondsRemaining(checkoutExpiresAt),
+      selectionDeadlineAt:
+        selectionDeadline.toISOString(),
+    },
+  };
+}
+
+async function reuseExistingOrder(
+  student: StudentRecord,
+  plan: PaymentPlan,
+  keyId: string,
+): Promise<PaymentSuccess<CreateOrderData> | null> {
+  const existingOrderId = cleanString(
+    student.razorpayOrderId,
+    100,
+  );
+
+  if (!existingOrderId) {
+    return null;
+  }
+
+  if (!ORDER_ID_PATTERN.test(existingOrderId)) {
+    fail(
+      "EXISTING_ORDER_ID_INVALID",
+      "The existing payment order requires reconciliation.",
+    );
+  }
+
+  const order = await razorpayRequest<RazorpayOrder>(
+    `/orders/${encodeURIComponent(existingOrderId)}`,
+  );
+
+  validateRazorpayOrder(
+    order,
+    plan,
+    student,
+    existingOrderId,
+  );
+
+  const gatewayStatus = statusString(order.status);
+
+  if (
+    gatewayStatus === "paid" ||
+    toNumber(order.amount_paid) > 0
+  ) {
+    fail(
+      "EXISTING_ORDER_REQUIRES_RECONCILIATION",
+      "A payment exists for this order. Verify the existing payment before continuing.",
+    );
+  }
+
+  if (
+    !["created", "attempted"].includes(gatewayStatus)
+  ) {
+    fail(
+      "EXISTING_ORDER_STATE_INVALID",
+      "The existing payment order requires reconciliation.",
+    );
+  }
+
+  const deadline = getCheckoutDeadline(
+    student,
+    order,
+  );
+
+  if (
+    !deadline ||
+    deadline.getTime() <= Date.now()
+  ) {
+    fail(
+      "CHECKOUT_EXPIRED",
+      "The 10-minute checkout window has expired. Contact support to safely restart checkout.",
+    );
+  }
+
+  await persistPendingPaymentLedger({
+    student,
+    plan,
+    order,
+    receipt: cleanString(order.receipt, 100),
+    checkoutExpiresAt: deadline,
+  });
+
+  return buildOrderResult({
+    student,
+    plan,
+    order,
+    keyId,
+    checkoutExpiresAt: deadline,
+    reused: true,
+  });
+}
+
+export async function createPaymentOrder(
+  input: CreatePaymentOrderInput,
+): Promise<PaymentResult<CreateOrderData>> {
+  const studentId = normalizeStudentId(
+    input?.studentId,
+  );
+
+  if (!studentId) {
+    return errorResult(
+      new PaymentServiceError(
+        "STUDENT_ID_REQUIRED",
+        "A valid student ID is required.",
+        400,
+      ),
+    );
+  }
+
+  if (orderCreationLocks.has(studentId)) {
+    return errorResult(
+      new PaymentServiceError(
+        "PAYMENT_ORDER_CREATION_IN_PROGRESS",
+        "A payment order is already being processed. Please wait.",
+        409,
+      ),
+    );
+  }
+
+  orderCreationLocks.add(studentId);
+  let reservation: string | null = null;
+  let safeToRelease = true;
+  try {
+    const plan = getPlan(input.plan);
+
+    const student = await requireStudent(studentId);
+
+    assertStudentEligibleForPayment(
+      student,
+      plan,
+    );
+
+    await assertOfficialAssessment(student);
+    const selectedTrack = getStudentInternship(student);
+
+    const requestedTrack = cleanString(
+      input.track,
+      200,
+    );
+
+    if (
+      requestedTrack &&
+      requestedTrack.toLowerCase() !==
+        selectedTrack.toLowerCase()
+    ) {
+      fail(
+        "INTERNSHIP_TRACK_MISMATCH",
+        "The requested internship track does not match the stored selection.",
+      );
+    }
+
+    const { keyId } = getRazorpayConfig();
+
+    const existingOrder = await reuseExistingOrder(
+      student,
+      plan,
+      keyId,
+    );
+
+    if (existingOrder) {
+      return existingOrder;
+    }
+
+    const prior = await Payment.exists({ studentId, $or: [{ status: { $in: ["pending", "success", "refunded"] } }, { reconciliationRequired: true }] });
+    if (prior) fail("PAYMENT_RECONCILIATION_REQUIRED", "Existing payment activity requires review before checkout.", 409);
+    const locks = StudentModel.db.collection<{ _id: string; token: string; createdAt: Date }>("payment_order_reservations");
+    const token = crypto.randomUUID();
+    try {
+      await locks.insertOne({ _id: studentId, token, createdAt: new Date() });
+      reservation = token;
+    } catch (error) {
+      if (isDuplicateKeyError(error)) fail("PAYMENT_ORDER_CREATION_IN_PROGRESS", "An existing order reservation requires confirmation. Contact support if it persists.", 409);
+      throw error;
+    }
+    const reservedStudent = await requireStudent(studentId);
+    assertStudentEligibleForPayment(reservedStudent, plan);
+    await assertOfficialAssessment(reservedStudent);
+    if (cleanString(reservedStudent.razorpayOrderId)) fail("PAYMENT_ORDER_CONFLICT", "Refresh your existing payment order.", 409);
+    const receipt = createReceipt(
+      studentId,
+      plan.code,
+    );
+
+    safeToRelease = false;
+    const order = await razorpayRequest<RazorpayOrder>(
+      "/orders",
+      {
+        method: "POST",
+        body: {
+          amount: plan.amountInPaise,
+          currency: plan.currency,
+          receipt,
+          partial_payment: false,
+          notes: {
+            studentId,
+            studentObjectId: objectIdString(
+              student._id,
+            ),
+            applicationId: cleanString(
+              student.applicationId,
+              120,
+            ),
+            internshipPlan: plan.code,
+            internshipPlanCode: plan.code,
+          },
+        },
+      },
+    );
+
+    validateRazorpayOrder(
+      order,
+      plan,
+      student,
+    );
+
+    const newOrderId = orderId(order);
+
+    const gatewayCreatedAt = fromUnixTimestamp(
+      order.created_at,
+    );
+
+    if (!gatewayCreatedAt) {
+      fail(
+        "RAZORPAY_ORDER_TIMESTAMP_INVALID",
+        "The gateway order creation time could not be verified.",
+        502,
+      );
+    }
+
+    const selectionDeadline =
+      getSelectionDeadline(student);
+
+    if (!selectionDeadline) {
+      fail(
+        "SELECTION_WINDOW_CLOSED",
+        "The internship selection window is unavailable.",
+        403,
+      );
+    }
+
+    const checkoutExpiresAt = new Date(
+      Math.min(
+        gatewayCreatedAt.getTime() +
+          CHECKOUT_DURATION_MS,
+        selectionDeadline.getTime(),
+      ),
+    );
+
+    if (
+      checkoutExpiresAt.getTime() <= Date.now()
+    ) {
+      fail(
+        "CHECKOUT_EXPIRED",
+        "The checkout window expired before the order could be created.",
+      );
+    }
+
+    const latestStudent = await requireStudent(
+      studentId,
+    );
+
+    assertStudentEligibleForPayment(
+      latestStudent,
+      plan,
+    );
+
+    const concurrentOrderId = cleanString(
+      latestStudent.razorpayOrderId,
+      100,
+    );
+
+    if (
+      concurrentOrderId &&
+      concurrentOrderId !== newOrderId
+    ) {
+      const reusable = await reuseExistingOrder(
+        latestStudent,
+        plan,
+        keyId,
+      );
+
+      if (reusable) {
+        return reusable;
+      }
+
+      fail(
+        "PAYMENT_ORDER_CONFLICT",
+        "Another payment order is already associated with this student.",
+      );
+    }
+
+    const pending = await markPaymentPending({
+      studentId,
+      razorpayOrderId: newOrderId,
+      amount: plan.amount,
+      currency: plan.currency,
+    });
+
+    if (!pending.success) {
+      fail(
+        pending.code || "PAYMENT_PENDING_SAVE_FAILED",
+        pending.message || "Unable to save the payment order.",
+      );
+    }
+
+    const checkoutUpdate =
+      await StudentModel.updateOne(
+        {
+          _id: student._id,
+          studentId,
+          razorpayOrderId: newOrderId,
+          paymentStatus: "pending",
+          internshipPlanCode: plan.code,
+          paymentAmount: plan.amount,
+          paymentCurrency: plan.currency,
+        },
+        {
+          $set: {
+            razorpayCheckoutCreatedAt:
+              gatewayCreatedAt,
+            razorpayCheckoutExpiresAt:
+              checkoutExpiresAt,
+          },
+        },
+        { runValidators: true },
+      ).exec();
+
+    if (checkoutUpdate.matchedCount !== 1) {
+      fail(
+        "PAYMENT_CHECKOUT_SAVE_FAILED",
+        "The payment checkout state could not be confirmed.",
+        503,
+      );
+    }
+
+    const refreshedStudent =
+      await requireStudent(studentId);
+
+    if (
+      cleanString(refreshedStudent.razorpayOrderId) !==
+        newOrderId ||
+      statusString(refreshedStudent.paymentStatus) !==
+        "pending"
+    ) {
+      fail(
+        "PAYMENT_ORDER_STATE_CHANGED",
+        "The payment order state changed. Refresh the payment page.",
+      );
+    }
+
+    await persistPendingPaymentLedger({
+      student: refreshedStudent,
+      plan,
+      order,
+      receipt,
+      checkoutExpiresAt,
+    });
+
+    safeToRelease = true;
+    return buildOrderResult({
+      student: refreshedStudent,
+      plan,
+      order,
+      keyId,
+      checkoutExpiresAt,
+      reused: false,
+    });
+  } catch (error) {
+    return errorResult(error);
+  } finally {
+    if (reservation && safeToRelease) {
+      try {
+        await StudentModel.db.collection<{ _id: string; token: string }>("payment_order_reservations").deleteOne({ _id: studentId, token: reservation });
+      } catch { console.error("[PaymentService] Order reservation cleanup requires review."); }
+    }
+    orderCreationLocks.delete(studentId);
+  }
+}
+
+async function commitCapturedPayment(
+  input: {
+    student: StudentRecord;
+    studentId: string;
+    orderId: string;
+    paymentId: string;
+    plan: PaymentPlan;
+    signature: string;
+  },
+): Promise<{
   duplicate: boolean;
   reconciliationRequired: boolean;
 }> {
   const {
     student,
     studentId,
-    orderId: orderIdValue,
-    paymentId: paymentIdValue,
+    orderId: order,
+    paymentId: payment,
     plan,
     signature,
   } = input;
 
-  const currentStatus = cleanString(student.paymentStatus).toLowerCase();
-  const currentOrderId = cleanString(student.razorpayOrderId, 100);
-  const currentPaymentId = cleanString(student.razorpayPaymentId, 100);
+  const latest = await requireStudent(studentId);
 
-  if (
-    currentStatus === "paid" &&
-    currentOrderId === orderIdValue &&
-    currentPaymentId === paymentIdValue
-  ) {
+  const currentStatus = statusString(
+    latest.paymentStatus,
+  );
+
+  const currentOrder = cleanString(
+    latest.razorpayOrderId,
+    100,
+  );
+
+  const currentPayment = cleanString(
+    latest.razorpayPaymentId,
+    100,
+  );
+
+  if (currentOrder !== order) {
+    fail(
+      "PAYMENT_ORDER_MISMATCH",
+      "The captured payment does not match the student's current order.",
+    );
+  }
+
+  if (currentStatus === "refunded") {
+    fail(
+      "PAYMENT_ALREADY_REFUNDED",
+      "This payment has already been refunded.",
+    );
+  }
+
+  if (currentStatus === "paid") {
+    if (currentPayment !== payment) {
+      fail(
+        "ANOTHER_PAYMENT_ALREADY_COMMITTED",
+        "Another payment has already been confirmed.",
+      );
+    }
+
+    if (!toDate(latest.paymentVerifiedAt)) {
+      fail(
+        "PAYMENT_VERIFICATION_EVIDENCE_MISSING",
+        "The existing payment requires reconciliation.",
+      );
+    }
+
     return {
       duplicate: true,
-      reconciliationRequired: false,
+      reconciliationRequired:
+        statusString(latest.operationsSyncStatus) ===
+        "failed",
     };
   }
 
-  if (
-    currentStatus === "paid" &&
-    currentPaymentId &&
-    currentPaymentId !== paymentIdValue
-  ) {
-    throw new PaymentServiceError(
-      "ANOTHER_PAYMENT_ALREADY_COMMITTED",
-      "A different payment has already been confirmed for this internship.",
-      409,
-    );
-  }
-
-  if (
-    currentOrderId &&
-    currentOrderId !== orderIdValue
-  ) {
-    throw new PaymentServiceError(
-      "PAYMENT_ORDER_MISMATCH",
-      "The payment order does not match the student's active payment order.",
-      409,
-    );
-  }
+  assertStoredPlan(latest, plan);
 
   const committed = await recordVerifiedPayment({
     studentId,
-    razorpayOrderId: orderIdValue,
-    razorpayPaymentId: paymentIdValue,
+    razorpayOrderId: order,
+    razorpayPaymentId: payment,
     razorpaySignature: signature,
     amount: plan.amount,
     currency: plan.currency,
@@ -1424,410 +2476,139 @@ async function commitCapturedPayment(input: {
     };
   }
 
-  if (committed.code === "PAYMENT_ALREADY_VERIFIED") {
-    const latest = await getStudent(studentId);
+  const refreshed = await requireStudent(studentId);
 
-    if (
-      latest &&
-      cleanString(latest.paymentStatus).toLowerCase() === "paid" &&
-      cleanString(latest.razorpayOrderId) === orderIdValue &&
-      cleanString(latest.razorpayPaymentId) === paymentIdValue
-    ) {
-      return {
-        duplicate: true,
-        reconciliationRequired: false,
-      };
-    }
-  }
-
-  if (committed.code !== "INTERNSHIP_SELECTION_WINDOW_EXPIRED") {
-    throw new PaymentServiceError(
-      committed.code || "PAYMENT_COMMIT_FAILED",
-      committed.message || "Verified payment could not be committed.",
-      409,
-    );
-  }
-
-  const studentObjectId = objectIdString(student._id);
-
-  if (!mongoose.isValidObjectId(studentObjectId)) {
-    throw new PaymentServiceError(
-      "PAYMENT_RECONCILIATION_STUDENT_INVALID",
-      "Student record requires manual payment reconciliation.",
-      500,
-    );
-  }
-
-  const now = new Date();
-
-  const reconciliation = await StudentModel.updateOne(
-    {
-      _id: new mongoose.Types.ObjectId(studentObjectId),
-      razorpayOrderId: orderIdValue,
-      paymentStatus: { $in: ["pending", "failed", "paid"] },
-      $or: [
-        { razorpayPaymentId: "" },
-        { razorpayPaymentId: paymentIdValue },
-        { razorpayPaymentId: { $exists: false } },
-        { razorpayPaymentId: null },
-      ],
-    },
-    {
-      $set: {
-        paymentStatus: "paid",
-        razorpayPaymentId: paymentIdValue,
-        paymentCompletedAt: now,
-        paymentVerifiedAt: now,
-        paymentVerificationSource: "razorpay_checkout",
-        internshipPlanCode: plan.code,
-        internshipDurationDays: plan.durationDays,
-        internshipStatus: "payment-completed",
-        studentOpsApprovalStatus: "pending",
-        studentOpsStatus: "pending-review",
-        dashboardStatus: "locked",
-        dashboardLoginEnabled: false,
-        dashboardCredentialsGenerated: false,
-        operationsSyncStatus: "pending",
-        operationsSyncError:
-          "Captured payment requires manual reconciliation because the internship selection window expired.",
-      },
-    },
-  ).exec();
-
-  if (reconciliation.matchedCount === 1) {
+  if (
+    statusString(refreshed.paymentStatus) === "paid" &&
+    cleanString(refreshed.razorpayOrderId) === order &&
+    cleanString(refreshed.razorpayPaymentId) === payment &&
+    toDate(refreshed.paymentVerifiedAt)
+  ) {
     return {
-      duplicate: false,
-      reconciliationRequired: true,
+      duplicate: true,
+      reconciliationRequired: false,
     };
   }
 
-  const latest = await StudentModel.findById(student._id)
-    .select("paymentStatus razorpayOrderId razorpayPaymentId")
-    .lean()
-    .exec();
-
-  const alreadyCommitted =
-    cleanString(latest?.paymentStatus).toLowerCase() === "paid" &&
-    cleanString(latest?.razorpayOrderId) === orderIdValue &&
-    cleanString(latest?.razorpayPaymentId) === paymentIdValue;
-
-  if (!alreadyCommitted) {
-    throw new PaymentServiceError(
-      "CAPTURED_PAYMENT_RECONCILIATION_REQUIRED",
-      "Razorpay captured the payment, but the student record requires manual reconciliation.",
-      500,
-    );
-  }
+  await StudentModel.updateOne(
+    {
+      _id: student._id,
+      studentId,
+      razorpayOrderId: order,
+      paymentStatus: {
+        $in: ["unpaid", "pending", "failed"],
+      },
+      studentOpsApprovalStatus: {
+        $ne: "approved",
+      },
+      dashboardLoginEnabled: {
+        $ne: true,
+      },
+    },
+    {
+      $set: {
+        operationsSyncStatus: "failed",
+        operationsSyncError:
+          "Gateway payment captured. Main Admin reconciliation is required before internship activation.",
+      },
+    },
+    { runValidators: true },
+  ).exec();
 
   return {
-    duplicate: true,
+    duplicate: false,
     reconciliationRequired: true,
   };
 }
 
-export async function createPaymentOrder(
-  input: CreatePaymentOrderInput,
-): Promise<
-  PaymentResult<{
-    keyId: string;
-    orderId: string;
-    razorpayOrderId: string;
-    studentId: string;
-    plan: PaymentPlan;
-    title: string;
-    receipt: string;
-    paymentStatus: string;
-  }>
-> {
-  try {
-    const studentId = normalizeStudentId(input?.studentId);
-
-    if (!studentId) {
-      throw new PaymentServiceError(
-        "STUDENT_ID_REQUIRED",
-        "Student ID is required.",
-        400,
-      );
-    }
-
-    const plan = getPlan(input.plan);
-    const student = await getStudent(studentId);
-
-    if (!student) {
-      throw new PaymentServiceError(
-        "STUDENT_NOT_FOUND",
-        "Student account was not found.",
-        404,
-      );
-    }
-
-    assertStudentEligibleForPayment(student, plan);
-
-    const config = getRazorpayConfig();
-    const existingOrderId = cleanString(student.razorpayOrderId, 100);
-
-    if (
-      existingOrderId &&
-      cleanString(student.paymentStatus).toLowerCase() === "pending"
-    ) {
-      if (!/^order_[A-Za-z0-9]+$/.test(existingOrderId)) {
-        throw new PaymentServiceError(
-          "EXISTING_ORDER_ID_INVALID",
-          "The existing payment order is invalid and requires reconciliation.",
-          409,
-        );
-      }
-
-      let existingOrder: RazorpayOrder;
-
-      try {
-        existingOrder = await razorpayRequest<RazorpayOrder>(
-          `/orders/${encodeURIComponent(existingOrderId)}`,
-        );
-      } catch {
-        throw new PaymentServiceError(
-          "EXISTING_ORDER_CHECK_FAILED",
-          "Unable to verify the existing payment order. Please try again shortly.",
-          503,
-        );
-      }
-
-      validateRazorpayOrder(
-        existingOrder,
-        plan,
-        studentId,
-        objectIdString(student._id),
-      );
-
-      const existingStatus = cleanString(
-        existingOrder.status,
-      ).toLowerCase();
-
-      if (
-        existingStatus === "created" ||
-        existingStatus === "attempted"
-      ) {
-        const receipt = cleanString(existingOrder.receipt, 100);
-
-        await persistPendingPaymentLedger({
-          student,
-          plan,
-          order: existingOrder,
-          receipt,
-        });
-
-        return {
-          success: true,
-          message: "Existing payment order is ready for checkout.",
-          code: "PAYMENT_ORDER_REUSED",
-          data: {
-            keyId: config.keyId,
-            orderId: existingOrderId,
-            razorpayOrderId: existingOrderId,
-            studentId,
-            plan,
-            title:
-              cleanString(input.track, 200) ||
-              getStudentInternship(student),
-            receipt,
-            paymentStatus: "pending",
-          },
-        };
-      }
-
-      if (existingStatus === "paid") {
-        throw new PaymentServiceError(
-          "EXISTING_ORDER_REQUIRES_RECONCILIATION",
-          "The existing Razorpay order requires payment reconciliation before a new order can be created.",
-          409,
-        );
-      }
-    }
-
-    const receipt = createReceipt(studentId, plan.code);
-
-    const razorpayOrder = await razorpayRequest<RazorpayOrder>(
-      "/orders",
-      {
-        method: "POST",
-        body: {
-          amount: plan.amountInPaise,
-          currency: plan.currency,
-          receipt,
-          partial_payment: false,
-          notes: {
-            studentId,
-            studentObjectId: objectIdString(student._id),
-            applicationId:
-              cleanString(student.applicationId, 120) || "NA",
-            internshipPlan: plan.code,
-            internshipPlanCode: plan.code,
-          },
-        },
-      },
-    );
-
-    validateRazorpayOrder(
-      razorpayOrder,
-      plan,
-      studentId,
-      objectIdString(student._id),
-    );
-
-    const newOrderId = orderId(razorpayOrder);
-
-    const pending = await markPaymentPending({
-      studentId,
-      razorpayOrderId: newOrderId,
-      amount: plan.amount,
-      currency: plan.currency,
-    });
-
-    if (!pending.success) {
-      throw new PaymentServiceError(
-        pending.code || "PAYMENT_PENDING_SAVE_FAILED",
-        pending.message || "Unable to save the payment order.",
-        409,
-      );
-    }
-
-    const refreshedStudent = await getStudent(studentId);
-
-    if (!refreshedStudent) {
-      throw new PaymentServiceError(
-        "STUDENT_REFRESH_FAILED",
-        "Unable to refresh the student payment record.",
-        500,
-      );
-    }
-
-    await persistPendingPaymentLedger({
-      student: refreshedStudent,
-      plan,
-      order: razorpayOrder,
-      receipt,
-    });
-
-    return {
-      success: true,
-      message: "Payment order created successfully.",
-      code: "PAYMENT_ORDER_CREATED",
-      data: {
-        keyId: config.keyId,
-        orderId: newOrderId,
-        razorpayOrderId: newOrderId,
-        studentId,
-        plan,
-        title:
-          cleanString(input.track, 200) ||
-          getStudentInternship(refreshedStudent),
-        receipt,
-        paymentStatus: "pending",
-      },
-    };
-  } catch (error) {
-    return errorResult(error);
-  }
-}
-
 export async function verifyPayment(
   input: VerifyPaymentInput,
-): Promise<
-  PaymentResult<{
-    studentId: string;
-    paymentStatus: "paid";
-    internshipStatus: string;
-    studentOpsStatus: string;
-    razorpayOrderId: string;
-    razorpayPaymentId: string;
-    amount: number;
-    currency: string;
-    verifiedAt: string;
-    receiptEmailSent: boolean;
-  }>
-> {
+): Promise<PaymentResult<VerifyPaymentData>> {
   try {
-    const studentId = normalizeStudentId(input?.studentId);
-    const order = cleanString(input?.razorpayOrderId, 100);
-    const payment = cleanString(input?.razorpayPaymentId, 100);
-    const signature = cleanString(input?.razorpaySignature, 128);
+    const studentId = normalizeStudentId(
+      input?.studentId,
+    );
+
+    const order = cleanString(
+      input?.razorpayOrderId,
+      100,
+    );
+
+    const payment = cleanString(
+      input?.razorpayPaymentId,
+      100,
+    );
+
+    const signature =
+      typeof input?.razorpaySignature === "string"
+        ? input.razorpaySignature.trim()
+        : "";
 
     if (!studentId) {
-      throw new PaymentServiceError(
+      fail(
         "STUDENT_ID_REQUIRED",
-        "Student ID is required.",
+        "A valid student ID is required.",
         400,
       );
     }
 
     if (
-      !/^order_[A-Za-z0-9]+$/.test(order) ||
-      !/^pay_[A-Za-z0-9]+$/.test(payment)
+      !ORDER_ID_PATTERN.test(order) ||
+      !PAYMENT_ID_PATTERN.test(payment)
     ) {
-      throw new PaymentServiceError(
+      fail(
         "RAZORPAY_IDENTIFIER_INVALID",
-        "Razorpay order or payment ID is invalid.",
+        "Invalid Razorpay order or payment identifier.",
         400,
       );
     }
 
-    if (!/^[a-f0-9]{64}$/i.test(signature)) {
-      throw new PaymentServiceError(
+    if (!SIGNATURE_PATTERN.test(signature)) {
+      fail(
         "RAZORPAY_SIGNATURE_INVALID",
-        "A valid Razorpay payment signature is required.",
+        "A valid payment signature is required.",
         400,
       );
     }
 
-    const student = await getStudent(studentId);
+    const student = await requireStudent(studentId);
 
-    if (!student) {
-      throw new PaymentServiceError(
-        "STUDENT_NOT_FOUND",
-        "Student account was not found.",
-        404,
-      );
-    }
-
-    const storedOrder = cleanString(student.razorpayOrderId, 100);
+    const storedOrder = cleanString(
+      student.razorpayOrderId,
+      100,
+    );
 
     if (!storedOrder || storedOrder !== order) {
-      throw new PaymentServiceError(
+      fail(
         "PAYMENT_ORDER_MISMATCH",
-        "Razorpay Order ID does not match the student's payment order.",
-        409,
+        "The payment order does not belong to this student.",
       );
     }
 
-    if (!verifyPaymentSignature(storedOrder, payment, signature)) {
-      throw new PaymentServiceError(
+    if (
+      !verifyPaymentSignature(
+        storedOrder,
+        payment,
+        signature,
+      )
+    ) {
+      fail(
         "INVALID_PAYMENT_SIGNATURE",
-        "Razorpay payment signature verification failed.",
+        "Payment signature verification failed.",
         400,
       );
     }
 
-    const planCode = getStudentPlan(student);
+    const plan = getPlan(
+      getStudentPlan(student),
+    );
 
-    if (!planCode) {
-      throw new PaymentServiceError(
-        "INVALID_STUDENT_PLAN",
-        "The selected internship plan is invalid.",
-        409,
-      );
-    }
+    assertStoredPlan(student, plan);
 
-    const plan = PAYMENT_PLANS[planCode];
-
-    if (toNumber(student.paymentAmount) !== plan.amount) {
-      throw new PaymentServiceError(
-        "STUDENT_PAYMENT_AMOUNT_MISMATCH",
-        "Stored student payment amount does not match the selected plan.",
-        409,
-      );
-    }
-
-    const [razorpayOrder, razorpayPayment] = await Promise.all([
+    const [
+      gatewayOrder,
+      gatewayPayment,
+    ] = await Promise.all([
       razorpayRequest<RazorpayOrder>(
         `/orders/${encodeURIComponent(storedOrder)}`,
       ),
@@ -1837,98 +2618,133 @@ export async function verifyPayment(
     ]);
 
     validateRazorpayOrder(
-      razorpayOrder,
+      gatewayOrder,
       plan,
-      studentId,
-      objectIdString(student._id),
+      student,
+      storedOrder,
     );
 
-    if (paymentId(razorpayPayment) !== payment) {
-      throw new PaymentServiceError(
-        "RAZORPAY_PAYMENT_ID_MISMATCH",
-        "Razorpay returned a different payment identifier.",
-        409,
+    validateGatewayPayment(
+      gatewayPayment,
+      storedOrder,
+      payment,
+      plan,
+    );
+
+    const ledger = await getPaymentLedger(
+      storedOrder,
+    );
+
+    if (!ledger) {
+      const deadline = getCheckoutDeadline(
+        student,
+        gatewayOrder,
+      );
+
+      if (!deadline) {
+        fail(
+          "PAYMENT_LEDGER_RECONCILIATION_REQUIRED",
+          "The payment ledger requires reconciliation. Do not pay again.",
+          503,
+        );
+      }
+
+      await persistPendingPaymentLedger({
+        student,
+        plan,
+        order: gatewayOrder,
+        receipt: cleanString(
+          gatewayOrder.receipt,
+          100,
+        ),
+        checkoutExpiresAt: deadline,
+      });
+    } else {
+      assertLedgerOwnership(
+        ledger,
+        student,
+        plan,
       );
     }
 
-    if (paymentOrderId(razorpayPayment) !== storedOrder) {
-      throw new PaymentServiceError(
-        "PAYMENT_OWNERSHIP_MISMATCH",
-        "Razorpay payment does not belong to this order.",
-        409,
-      );
-    }
+    const gatewayStatus = statusString(
+      gatewayPayment.status,
+    );
 
-    if (paymentAmount(razorpayPayment) !== plan.amountInPaise) {
-      throw new PaymentServiceError(
-        "PAYMENT_AMOUNT_MISMATCH",
-        "Captured payment amount does not match the selected plan.",
-        409,
-      );
-    }
-
-    if (paymentCurrency(razorpayPayment) !== plan.currency) {
-      throw new PaymentServiceError(
-        "PAYMENT_CURRENCY_MISMATCH",
-        "Captured payment currency does not match the selected plan.",
-        409,
-      );
-    }
-
-    const paymentGatewayStatus = cleanString(
-      razorpayPayment.status,
-    ).toLowerCase();
-
-    if (paymentGatewayStatus === "failed") {
-      await persistFailedPaymentAttempt({
+    if (gatewayStatus === "failed") {
+      await persistPaymentAttempt({
         student,
         plan,
         orderId: storedOrder,
-        payment: razorpayPayment,
+        payment: gatewayPayment,
       });
 
-      throw new PaymentServiceError(
+      fail(
         "PAYMENT_FAILED",
-        "Razorpay reports that this payment failed. You may retry using the active payment order.",
+        "The payment failed. Check the active checkout window before retrying.",
         402,
       );
     }
 
-    if (paymentGatewayStatus === "refunded") {
-      throw new PaymentServiceError(
+    if (
+      gatewayStatus === "refunded" ||
+      toNumber(gatewayPayment.amount_refunded) > 0
+    ) {
+      await Payment.updateOne({ orderId: storedOrder, studentId }, { $set: { reconciliationRequired: true, reconciliationStatus: "pending", reconciliationReason: "Gateway refund detected; Main Admin review required." } }, { runValidators: true }).exec();
+      fail(
         "PAYMENT_REFUNDED",
-        "This payment has been refunded.",
-        409,
+        "The payment has a refund and requires reconciliation.",
       );
     }
 
     if (
-      paymentGatewayStatus !== "captured" ||
-      razorpayPayment.captured !== true
+      gatewayStatus !== "captured" ||
+      gatewayPayment.captured !== true
     ) {
-      throw new PaymentServiceError(
+      await persistPaymentAttempt({
+        student,
+        plan,
+        orderId: storedOrder,
+        payment: gatewayPayment,
+      });
+
+      fail(
         "PAYMENT_NOT_CAPTURED",
-        "Payment has not been captured yet. Please try again after the payment is captured.",
-        409,
+        "Payment capture is pending. Do not create another payment.",
       );
     }
 
-    const paymentIdConflict = await Payment.findOne({
-      paymentId: payment,
-      orderId: { $ne: storedOrder },
-    })
-      .select("_id")
-      .lean()
-      .exec();
-
-    if (paymentIdConflict) {
-      throw new PaymentServiceError(
-        "PAYMENT_ID_ALREADY_LINKED",
-        "This Razorpay payment is already linked to another order.",
-        409,
+    if (
+      statusString(gatewayOrder.status) !== "paid" ||
+      toNumber(gatewayOrder.amount_paid) !==
+        plan.amountInPaise ||
+      toNumber(gatewayOrder.amount_due) !== 0
+    ) {
+      fail(
+        "RAZORPAY_ORDER_SETTLEMENT_PENDING",
+        "The gateway order is awaiting final confirmation. Do not pay again.",
       );
     }
 
+    await assertUniquePayment(
+      storedOrder,
+      payment,
+      student,
+    );
+
+    await syncSuccessfulPaymentLedger({
+      student,
+      plan,
+      orderId: storedOrder,
+      payment: gatewayPayment,
+      source: "razorpay_checkout",
+    });
+
+    const confirmedLedger = await getPaymentLedger(storedOrder);
+    if (!confirmedLedger || !hasVerifiedPaymentEvidence(confirmedLedger as unknown as IPayment)) {
+      fail("CAPTURED_PAYMENT_RECONCILIATION_REQUIRED", "Payment recorded. Main Admin reconciliation is required. Do not pay again.", 409);
+    }
+    await assertOfficialAssessment(student);
     const commit = await commitCapturedPayment({
       student,
       studentId,
@@ -1938,62 +2754,77 @@ export async function verifyPayment(
       signature,
     });
 
-    const updated = await getStudent(studentId);
-
-    if (!updated) {
-      throw new PaymentServiceError(
-        "STUDENT_REFRESH_FAILED",
-        "Payment was committed but the student could not be refreshed.",
-        500,
+    if (commit.reconciliationRequired) {
+      fail(
+        "CAPTURED_PAYMENT_RECONCILIATION_REQUIRED",
+        "Your payment has been captured and recorded. Main Admin reconciliation is required. Do not pay again.",
+        409,
       );
     }
 
-    await syncSuccessfulPaymentLedger({
-      student: updated,
-      plan,
-      orderId: storedOrder,
-      payment: razorpayPayment,
-      source: "razorpay_checkout",
-    });
+    const updated = await requireStudent(studentId);
 
-    const receipt = await sendPaymentReceipt(
-      updated,
-      plan,
-      storedOrder,
-      payment,
+    const verifiedAt = toDate(
+      updated.paymentVerifiedAt,
     );
 
-    const verifiedAtValue =
-      updated.paymentVerifiedAt ||
-      updated.paymentCompletedAt ||
-      new Date();
+    if (
+      statusString(updated.paymentStatus) !== "paid" ||
+      cleanString(updated.razorpayOrderId) !== storedOrder ||
+      cleanString(updated.razorpayPaymentId) !== payment ||
+      !verifiedAt
+    ) {
+      fail(
+        "PAYMENT_COMMIT_CONFIRMATION_FAILED",
+        "The payment was captured but requires student record reconciliation. Do not pay again.",
+        503,
+      );
+    }
 
-    const verifiedAt =
-      verifiedAtValue instanceof Date
-        ? verifiedAtValue
-        : new Date(verifiedAtValue as string | number);
+    let receipt: ReceiptResult = {
+      sent: updated.receiptEmailSent === true,
+      configured: true,
+    };
+
+    try {
+      receipt = await sendPaymentReceipt(
+        updated,
+        plan,
+        storedOrder,
+        payment,
+      );
+    } catch {
+      console.error(
+        "[PaymentService] Receipt processing requires retry.",
+      );
+    }
 
     return {
       success: true,
-      message: receipt.sent
-        ? "Payment verified successfully. Payment receipt has been sent."
-        : "Payment verified successfully. Student is now waiting for Student Operations approval.",
+      message: commit.duplicate
+        ? "Payment has already been verified."
+        : receipt.sent
+          ? "Payment verified successfully. Receipt sent."
+          : "Payment verified successfully. Receipt delivery is pending.",
       code: commit.duplicate
         ? "PAYMENT_ALREADY_VERIFIED"
         : "PAYMENT_VERIFIED",
       data: {
         studentId,
         paymentStatus: "paid",
-        internshipStatus: cleanString(updated.internshipStatus),
-        studentOpsStatus: cleanString(updated.studentOpsStatus),
+        internshipStatus: cleanString(
+          updated.internshipStatus,
+        ),
+        studentOpsStatus: cleanString(
+          updated.studentOpsStatus,
+        ),
         razorpayOrderId: storedOrder,
         razorpayPaymentId: payment,
         amount: plan.amount,
         currency: plan.currency,
-        verifiedAt: Number.isNaN(verifiedAt.getTime())
-          ? new Date().toISOString()
-          : verifiedAt.toISOString(),
+        verifiedAt: verifiedAt.toISOString(),
         receiptEmailSent: receipt.sent,
+        reconciliationRequired: false,
       },
     };
   } catch (error) {
@@ -2003,40 +2834,70 @@ export async function verifyPayment(
 
 export async function getPaymentStatus(
   studentIdInput: string,
-): Promise<
-  PaymentResult<{
-    studentId: string;
-    paymentStatus: string;
-    paymentAmount: number;
-    paymentCurrency: string;
-    razorpayOrderId: string;
-    razorpayPaymentId: string;
-    internshipPlan: string;
-    internshipStatus: string;
-    studentOpsStatus: string;
-    receiptEmailSent: boolean;
-  }>
-> {
+): Promise<PaymentResult<PaymentStatusData>> {
   try {
-    const studentId = normalizeStudentId(studentIdInput);
+    const studentId = normalizeStudentId(
+      studentIdInput,
+    );
 
     if (!studentId) {
-      throw new PaymentServiceError(
+      fail(
         "STUDENT_ID_REQUIRED",
-        "Student ID is required.",
+        "A valid student ID is required.",
         400,
       );
     }
 
-    const student = await getStudent(studentId);
+    const student = await requireStudent(studentId);
 
-    if (!student) {
-      throw new PaymentServiceError(
-        "STUDENT_NOT_FOUND",
-        "Student account was not found.",
-        404,
-      );
-    }
+    const selectionDeadline =
+      getSelectionDeadline(student);
+
+    const checkoutDeadline =
+      getCheckoutDeadline(student);
+
+    const paymentStatus = statusString(
+      student.paymentStatus,
+    );
+
+    const verifiedAt = toDate(
+      student.paymentVerifiedAt,
+    );
+
+    const plan = getPaymentPlan(
+      getStudentPlan(student),
+    );
+
+    const verificationSource = statusString(
+      student.paymentVerificationSource,
+    );
+
+    const ledger = plan && ORDER_ID_PATTERN.test(cleanString(student.razorpayOrderId)) ? await getPaymentLedger(cleanString(student.razorpayOrderId)) : null;
+    const paymentVerified = Boolean(
+      ledger && hasVerifiedPaymentEvidence(ledger as unknown as IPayment) &&
+      cleanString(ledger.studentId) === studentId && cleanString(ledger.applicationId) === cleanString(student.applicationId) &&
+      cleanString(ledger.email).toLowerCase() === getStudentEmail(student) && cleanString(ledger.paymentId) === cleanString(student.razorpayPaymentId) &&
+      plan &&
+      paymentStatus === "paid" &&
+      verifiedAt &&
+      verifiedAt.getTime() <= Date.now() &&
+      ORDER_ID_PATTERN.test(
+        cleanString(student.razorpayOrderId),
+      ) &&
+      PAYMENT_ID_PATTERN.test(
+        cleanString(student.razorpayPaymentId),
+      ) &&
+      toNumber(student.paymentAmount) === plan.amount &&
+      cleanString(student.paymentCurrency)
+        .toUpperCase() === plan.currency &&
+      [
+        "razorpay_checkout",
+        "razorpay_webhook",
+        "admin_reconciliation",
+      ].includes(verificationSource),
+    );
+
+    const amount = toNumber(student.paymentAmount);
 
     return {
       success: true,
@@ -2044,19 +2905,62 @@ export async function getPaymentStatus(
       code: "PAYMENT_STATUS_FETCHED",
       data: {
         studentId,
-        paymentStatus: cleanString(student.paymentStatus),
-        paymentAmount: toNumber(student.paymentAmount) || 0,
+        paymentStatus: paymentStatus === "paid" && !paymentVerified ? "pending" : paymentStatus,
+        paymentAmount:
+          Number.isFinite(amount) && amount >= 0
+            ? amount
+            : 0,
         paymentCurrency:
-          cleanString(student.paymentCurrency).toUpperCase() || INR,
-        razorpayOrderId: cleanString(student.razorpayOrderId, 100),
-        razorpayPaymentId: cleanString(student.razorpayPaymentId, 100),
+          cleanString(student.paymentCurrency)
+            .toUpperCase() || INR,
+        razorpayOrderId: cleanString(
+          student.razorpayOrderId,
+          100,
+        ),
+        razorpayPaymentId: cleanString(
+          student.razorpayPaymentId,
+          100,
+        ),
         internshipPlan:
           getStudentPlan(student) ||
           cleanString(student.internshipPlanCode) ||
           cleanString(student.internshipPlan),
-        internshipStatus: cleanString(student.internshipStatus),
-        studentOpsStatus: cleanString(student.studentOpsStatus),
-        receiptEmailSent: student.receiptEmailSent === true,
+        internshipStatus: cleanString(
+          student.internshipStatus,
+        ),
+        studentOpsStatus: cleanString(
+          student.studentOpsStatus,
+        ),
+        receiptEmailSent:
+          student.receiptEmailSent === true,
+        checkoutExpiresAt:
+          checkoutDeadline?.toISOString() || null,
+        checkoutExpired:
+          paymentStatus !== "paid" &&
+          (
+            !checkoutDeadline ||
+            checkoutDeadline.getTime() <= Date.now()
+          ),
+        checkoutExpiresInSeconds:
+          paymentStatus === "paid"
+            ? 0
+            : secondsRemaining(checkoutDeadline),
+        selectionDeadlineAt:
+          selectionDeadline?.toISOString() || null,
+        selectionWindowExpired:
+          student.internshipSelectionWindowExpired ===
+            true ||
+          !selectionDeadline ||
+          selectionDeadline.getTime() <= Date.now(),
+        paymentVerified,
+        studentOpsApprovalStatus: cleanString(
+          student.studentOpsApprovalStatus,
+        ),
+        dashboardStatus: cleanString(
+          student.dashboardStatus,
+        ),
+        dashboardLoginEnabled:
+          paymentVerified && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "active" && student.dashboardLoginEnabled === true,
       },
     };
   } catch (error) {
@@ -2072,35 +2976,111 @@ async function sendPaymentReceipt(
 ): Promise<ReceiptResult> {
   const email = getStudentEmail(student);
 
-  if (!email) {
+  if (
+    !email ||
+    student.emailVerified !== true ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+  ) {
     return {
       sent: false,
       configured: true,
-      errorCode: "STUDENT_EMAIL_MISSING",
+      errorCode: "STUDENT_EMAIL_INVALID",
     };
   }
 
   if (
-    student.receiptEmailSent === true &&
-    cleanString(student.razorpayPaymentId) === payment
+    statusString(student.paymentStatus) !== "paid" ||
+    cleanString(student.razorpayPaymentId) !== payment ||
+    cleanString(student.razorpayOrderId) !== order
   ) {
-    return { sent: true, configured: true };
+    return {
+      sent: false,
+      configured: true,
+      errorCode: "PAYMENT_NOT_CONFIRMED",
+    };
+  }
+
+  const verifiedAt = toDate(
+    student.paymentVerifiedAt,
+  );
+
+  if (!verifiedAt) {
+    return {
+      sent: false,
+      configured: true,
+      errorCode: "PAYMENT_VERIFICATION_MISSING",
+    };
+  }
+
+  const studentId = getStudentPublicId(student);
+
+  const ledger = await getPaymentLedger(order);
+
+  if (!ledger) {
+    return {
+      sent: false,
+      configured: true,
+      errorCode: "PAYMENT_LEDGER_NOT_FOUND",
+    };
+  }
+
+  assertLedgerOwnership(
+    ledger,
+    student,
+    plan,
+  );
+
+  if (
+    !hasVerifiedPaymentEvidence(ledger as unknown as IPayment) ||
+    cleanString(ledger.paymentId) !== payment
+  ) {
+    return {
+      sent: false,
+      configured: true,
+      errorCode: "PAYMENT_LEDGER_NOT_CONFIRMED",
+    };
+  }
+
+  if (
+    statusString(ledger.receiptEmailStatus) === "sent" ||
+    student.receiptEmailSent === true
+  ) {
+    return {
+      sent: true,
+      configured: true,
+    };
   }
 
   const now = new Date();
-  const staleBefore = new Date(now.getTime() - 10 * 60 * 1000);
+
+  const staleBefore = new Date(
+    now.getTime() - RECEIPT_RETRY_DELAY_MS,
+  );
 
   const claim = await Payment.findOneAndUpdate(
     {
       orderId: order,
       paymentId: payment,
+      studentId,
       status: "success",
-      receiptEmailStatus: { $in: ["pending", "failed"] },
-      receiptEmailAttempts: { $lt: 1000 },
+      receiptEmailStatus: {
+        $in: ["pending", "failed"],
+      },
+      receiptEmailAttempts: {
+        $lt: MAX_RECEIPT_ATTEMPTS,
+      },
       $or: [
         { receiptEmailLastAttemptAt: null },
-        { receiptEmailLastAttemptAt: { $exists: false } },
-        { receiptEmailLastAttemptAt: { $lte: staleBefore } },
+        {
+          receiptEmailLastAttemptAt: {
+            $exists: false,
+          },
+        },
+        {
+          receiptEmailLastAttemptAt: {
+            $lte: staleBefore,
+          },
+        },
       ],
     },
     {
@@ -2108,128 +3088,66 @@ async function sendPaymentReceipt(
         receiptEmailLastAttemptAt: now,
         receiptEmailError: "",
       },
-      $inc: { receiptEmailAttempts: 1 },
+      $inc: {
+        receiptEmailAttempts: 1,
+      },
     },
-    { new: true },
+    {
+      returnDocument: "after",
+      runValidators: true,
+    },
   )
     .select("_id")
     .lean()
     .exec();
 
   if (!claim) {
-    const latest = await Payment.findOne({
-      orderId: order,
-      paymentId: payment,
-      status: "success",
-    })
-      .select("receiptEmailStatus")
-      .lean()
-      .exec();
-
-    if (cleanString(latest?.receiptEmailStatus) === "sent") {
-      return { sent: true, configured: true };
-    }
+    const latest = await getPaymentLedger(order);
 
     return {
-      sent: false,
+      sent:
+        statusString(latest?.receiptEmailStatus) ===
+        "sent",
       configured: true,
-      errorCode: "RECEIPT_EMAIL_ALREADY_IN_PROGRESS",
     };
   }
-
-  const paidAtValue =
-    student.paymentVerifiedAt ||
-    student.paymentCompletedAt ||
-    now;
-
-  const paidAt =
-    paidAtValue instanceof Date
-      ? paidAtValue
-      : new Date(paidAtValue as string | number);
 
   try {
     await sendPaymentReceiptEmail({
       studentEmail: email,
       studentName: getStudentName(student),
-      studentId: getStudentPublicId(student),
+      studentId,
       paymentId: payment,
       orderId: order,
       amount: plan.amount,
       currency: plan.currency,
       planName: plan.name,
       planDuration: `${plan.durationDays} days`,
-      paidAt: Number.isNaN(paidAt.getTime()) ? now : paidAt,
+      paidAt:
+        toDate(student.paymentCompletedAt) ||
+        verifiedAt,
     });
-
-    const updateResult = await StudentModel.updateOne(
-      {
-        _id: student._id,
-        paymentStatus: "paid",
-        razorpayPaymentId: payment,
-      },
-      {
-        $set: {
-          receiptEmailSent: true,
-          receiptEmailSentAt: now,
-        },
-      },
-    ).exec();
-
+  } catch {
     await Payment.updateOne(
       {
         orderId: order,
         paymentId: payment,
+        studentId,
         status: "success",
+        receiptEmailStatus: {
+          $ne: "sent",
+        },
+        receiptEmailLastAttemptAt: now,
       },
       {
         $set: {
-          receiptEmailStatus: "sent",
-          receiptEmailSentAt: now,
-          receiptEmailLastAttemptAt: now,
-          receiptEmailError: "",
+          receiptEmailStatus: "failed",
+          receiptEmailError:
+            "Receipt email delivery failed.",
         },
       },
+      { runValidators: true },
     ).exec();
-
-    return {
-      sent: true,
-      configured: true,
-      ...(updateResult.matchedCount === 0
-        ? { errorCode: "RECEIPT_STATUS_UPDATE_MISSED" }
-        : {}),
-    };
-  } catch (error) {
-    console.error(
-      "[PaymentService] Receipt email delivery failed:",
-      error instanceof Error ? error.message : "Unknown email error",
-    );
-
-    await Promise.allSettled([
-      StudentModel.updateOne(
-        {
-          _id: student._id,
-          paymentStatus: "paid",
-          razorpayPaymentId: payment,
-        },
-        {
-          $set: { receiptEmailSent: false },
-        },
-      ).exec(),
-      Payment.updateOne(
-        {
-          orderId: order,
-          paymentId: payment,
-          status: "success",
-        },
-        {
-          $set: {
-            receiptEmailStatus: "failed",
-            receiptEmailLastAttemptAt: new Date(),
-            receiptEmailError: "Receipt email delivery failed.",
-          },
-        },
-      ).exec(),
-    ]);
 
     return {
       sent: false,
@@ -2237,6 +3155,64 @@ async function sendPaymentReceipt(
       errorCode: "RECEIPT_EMAIL_SEND_FAILED",
     };
   }
+
+  const sentAt = new Date();
+
+  const results = await Promise.allSettled([
+    Payment.updateOne(
+      {
+        orderId: order,
+        paymentId: payment,
+        studentId,
+        status: "success",
+      },
+      {
+        $set: {
+          receiptEmailStatus: "sent",
+          receiptEmailSentAt: sentAt,
+          receiptEmailError: "",
+        },
+      },
+      { runValidators: true },
+    ).exec(),
+
+    StudentModel.updateOne(
+      {
+        _id: student._id,
+        studentId,
+        paymentStatus: "paid",
+        razorpayOrderId: order,
+        razorpayPaymentId: payment,
+      },
+      {
+        $set: {
+          receiptEmailSent: true,
+          receiptEmailSentAt: sentAt,
+        },
+      },
+      { runValidators: true },
+    ).exec(),
+  ]);
+
+  const persistenceFailed = results.some(
+    (result) =>
+      result.status === "rejected" ||
+      (
+        result.status === "fulfilled" &&
+        result.value.matchedCount !== 1
+      ),
+  );
+
+  return {
+    sent: true,
+    configured: true,
+    ...(persistenceFailed
+      ? {
+          errorCode:
+            "RECEIPT_STATUS_RECONCILIATION_REQUIRED",
+        }
+      : {}),
+  };
 }
 
 const paymentService = {

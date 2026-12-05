@@ -1,9 +1,10 @@
+import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import mongoose from "mongoose";
 import connectDB from "@/lib/db";
-import StudentModel from "@/models/Student";
-import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel } from "@/models/AssessmentAttempt";
+import StudentModel, { hasStudentMainAdminApproval, canStudentSelectInternshipPlan, canStudentStartCheckout, hasStudentVerifiedPayment, canStudentAccessDashboard, getStudentInternshipPlan, STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 import {
   AUTH_COOKIE_NAME,
   STUDENT_AUTH_COOKIE_NAME,
@@ -128,22 +129,6 @@ function statusOf(value: unknown): string {
     .trim()
     .replace(/[\s_]+/g, "-");
 }
-function isApplicationApproved(value: unknown): boolean {
-  return ["approved", "admin-approved", "accepted"].includes(statusOf(value));
-}
-function normalizePlan(value: unknown): string {
-  const normalized = cleanString(value).toLowerCase().replace(/\s+/g, " ");
-  if (["1 month", "1-month", "1 months", "1-months"].includes(normalized)) return "1 Month";
-  if (["3 months", "3-months", "3 month", "3-month"].includes(normalized)) return "3 Months";
-  if (["6 months", "6-months", "6 month", "6-month"].includes(normalized)) return "6 Months";
-  return "";
-}
-function planPrice(plan: string): number {
-  if (plan === "1 Month") return 499;
-  if (plan === "3 Months") return 999;
-  if (plan === "6 Months") return 1699;
-  return 0;
-}
 function validScore(value: unknown): number | null {
   const score = numberOrNull(value);
   if (
@@ -181,9 +166,9 @@ async function authenticateStudent(): Promise<mongoose.Types.ObjectId | null> {
   if (!payload || cleanString(payload.role).toLowerCase() !== "student") return null;
   const claims = payload as unknown as AnyRecord;
   const sessionType = cleanString(claims.sessionType).toLowerCase();
-  if (sessionType === "admin" || sessionType === "student-dashboard") return null;
+  if (sessionType !== "student") return null;
   const rawUserId = cleanString(claims.userId ?? claims.sub ?? claims.id);
-  if (!rawUserId || !mongoose.isValidObjectId(rawUserId)) return null;
+  if (!rawUserId || !/^[a-f0-9]{24}$/i.test(rawUserId)) return null;
   return new mongoose.Types.ObjectId(rawUserId);
 }
 function answerCounts(attempt: AttemptRecord) {
@@ -229,6 +214,7 @@ function isFinalStatus(status: string): boolean {
 }
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
+    if (request.headers.get("sec-fetch-site") === "cross-site") return errorResponse("Cross-site requests are not allowed.", "CROSS_SITE_REQUEST", 403);
     const userId = await authenticateStudent();
     if (!userId) {
       return errorResponse(
@@ -265,7 +251,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           "paymentAmount",
           "paymentCurrency",
           "journeyExpired",
-          "journeyExpiresAt",
+          "journeyExpiresAt", "isActive", "adminApprovalStatus", "resultStatus", "assessmentPassingScore", "internshipPlanCode", "internshipSelectionAt", "internshipSelectionWindowStartedAt", "internshipSelectionDeadlineAt", "internshipSelectionWindowExpired", "internshipDurationMonths", "internshipDurationDays", "paymentCompletedAt", "paymentVerifiedAt", "paymentVerificationSource", "razorpayOrderId", "razorpayPaymentId", "studentOpsApprovalStatus", "studentOpsApprovedBy", "studentOpsApprovedAt", "studentOpsStatus", "dashboardStatus", "dashboardLoginEnabled", "dashboardCredentialsGenerated", "dashboardStudentId", "dashboardCredentialsExpiresAt", "dashboardDeactivatedAt", "dashboardAccountLocked", "dashboardLockedUntil", "internshipStartedAt", "internshipEndsAt", "credentialsExpiresAt", "credentialsGenerated",
         ].join(" "),
       )
       .lean()
@@ -277,13 +263,15 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     if (isLocked(student)) {
       return errorResponse("Your student account is temporarily locked.", "ACCOUNT_TEMPORARILY_LOCKED", 423);
     }
-    if (student.loginEnabled === false) {
+    if (student.loginEnabled !== true) {
       return errorResponse("Student login is currently disabled.", "LOGIN_DISABLED", 403);
     }
+    const credentialExpiry = dateOrNull(studentDoc.credentialsExpiresAt);
+    if (!credentialExpiry || new Date(credentialExpiry).getTime() <= Date.now() || studentDoc.credentialsGenerated !== true) return errorResponse("Student credentials have expired or are unavailable.", "CREDENTIALS_EXPIRED", 403);
     if (isJourneyExpired(student)) {
       return errorResponse("Your internship journey has expired.", "JOURNEY_EXPIRED", 403);
     }
-    if (!isApplicationApproved(student.applicationStatus)) {
+    if (!hasStudentMainAdminApproval(studentDoc)) {
       return errorResponse(
         "Your application is not approved for the assessment journey.",
         "APPLICATION_NOT_APPROVED",
@@ -294,7 +282,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const requestedAttemptId = request.nextUrl.searchParams.get("attemptId")?.trim();
     const attemptQuery: AnyRecord = { studentId: userId };
     if (requestedAttemptId) {
-      if (requestedAttemptId.length > 128) {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(requestedAttemptId)) {
         return errorResponse("Invalid assessment attempt ID.", "INVALID_ATTEMPT_ID", 400);
       }
       attemptQuery.attemptId = requestedAttemptId;
@@ -311,109 +299,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       );
     }
     const studentAssessmentStatus = statusOf(student.assessmentStatus);
-    const studentScore = validScore(student.assessmentScore);
     if (!attemptDoc) {
-      const studentHasFinalResult =
-        ["passed", "failed"].includes(studentAssessmentStatus) &&
-        studentScore !== null &&
-        Boolean(dateOrNull(student.assessmentEvaluatedAt) || dateOrNull(student.resultDeclaredAt));
-      if (!studentHasFinalResult) {
-        const pending =
-          ["submitted", "evaluating", "pending"].includes(studentAssessmentStatus) ||
-          Boolean(dateOrNull(student.assessmentSubmittedAt));
-        return jsonResponse({
-          success: true,
-          message: pending
-            ? "Assessment was submitted, but its final evaluated result is not available yet."
-            : "Assessment has not been started yet.",
-          data: {
-            available: false,
-            status: pending ? "evaluation-pending" : (studentAssessmentStatus || "not-started"),
-            attemptId: null,
-            assessment: {
-              ...baseAssessment(),
-              status: pending ? "evaluation-pending" : (studentAssessmentStatus || "not-started"),
-              score: null,
-              totalScore: null,
-              percentage: null,
-              result: pending ? "evaluation-pending" : null,
-              passed: false,
-              failed: false,
-              submittedAt: dateOrNull(student.assessmentSubmittedAt),
-              evaluatedAt: dateOrNull(student.assessmentEvaluatedAt),
-              resultDeclaredAt: dateOrNull(student.resultDeclaredAt),
-            },
-            eligibility: eligibilityPayload(false),
-          },
-        });
-      }
-      const fallbackVisibleAt = dateOrNull(student.resultVisibleAt);
-      if (fallbackVisibleAt && new Date(fallbackVisibleAt).getTime() > Date.now()) {
-        return jsonResponse({
-          success: true,
-          message: "Assessment has been evaluated. The result is scheduled to become visible later.",
-          data: {
-            available: false,
-            status: "result-scheduled",
-            resultVisibleAt: fallbackVisibleAt,
-            attemptId: null,
-          },
-        });
-      }
-      const passed = studentAssessmentStatus === "passed" && studentScore >= PASSING_MARKS;
-      const selectedPlan = normalizePlan(student.internshipPlan);
-      const paymentStatus = cleanString(student.paymentStatus) || "unpaid";
-      return jsonResponse({
-        success: true,
-        message: "Assessment result loaded successfully.",
-        data: {
-          available: true,
-          attemptId: null,
-          student: {
-            studentId: cleanString(student.studentId),
-            applicationId: cleanString(student.applicationId),
-            fullName: cleanString(student.fullName),
-            email: cleanString(student.email),
-          },
-          assessment: {
-            ...baseAssessment(),
-            status: passed ? "passed" : "failed",
-            score: studentScore,
-            totalScore: studentScore,
-            percentage: percentage(studentScore),
-            result: passed ? "passed" : "failed",
-            passed,
-            failed: !passed,
-            startedAt: dateOrNull(student.assessmentStartedAt),
-            submittedAt: dateOrNull(student.assessmentSubmittedAt),
-            evaluatedAt: dateOrNull(student.assessmentEvaluatedAt),
-            declaredAt: dateOrNull(student.resultDeclaredAt),
-            resultDeclaredAt: dateOrNull(student.resultDeclaredAt),
-            visibleAt: dateOrNull(student.resultVisibleAt),
-          },
-          eligibility: eligibilityPayload(passed),
-          internship: {
-            eligible: passed,
-            track: cleanString(student.internshipTrack),
-            selectedPlan,
-            status: cleanString(student.internshipStatus) || (passed ? "available" : "locked"),
-            selectionRequired: passed && !selectedPlan,
-            paymentRequired: passed && Boolean(selectedPlan) && paymentStatus.toLowerCase() !== "paid",
-          },
-          payment: {
-            status: paymentStatus,
-            amount: selectedPlan ? planPrice(selectedPlan) : numberOrNull(student.paymentAmount),
-            currency: cleanString(student.paymentCurrency).toUpperCase() || "INR",
-          },
-          score: studentScore,
-          percentage: percentage(studentScore),
-          passed,
-          failed: !passed,
-          result: passed ? "passed" : "failed",
-          totalMarks: TOTAL_MARKS,
-          passingMarks: PASSING_MARKS,
-        },
-      });
+      const status = ["passed", "failed"].includes(studentAssessmentStatus) ? "administrative-review" : studentAssessmentStatus || "not-started";
+      return jsonResponse({ success: true, message: "No authoritative assessment result is available.", data: { available: false, status, attemptId: null, assessment: { ...baseAssessment(), status, score: null, totalScore: null, percentage: null, passed: false, failed: false }, eligibility: eligibilityPayload(false) } });
     }
     const attempt = attemptDoc as unknown as AttemptRecord;
     if (String(attempt.studentId) !== String(userId)) {
@@ -452,7 +340,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
     const rawAttemptScore = validScore(attempt.totalScore);
     const pendingAttemptStatus = ["submitted", "evaluating", "pending"].includes(attemptStatus);
-    const score = pendingAttemptStatus ? null : (rawAttemptScore ?? studentScore);
+    const score = pendingAttemptStatus ? null : rawAttemptScore;
     if (pendingAttemptStatus) {
       if (score === null || pendingAttemptStatus) {
         return jsonResponse({
@@ -466,8 +354,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
             assessment: {
               ...baseAssessment(),
               status: "pending",
-              mcqScore: numberOrNull(attempt.mcqScore),
-              codingScore: numberOrNull(attempt.codingScore),
+              mcqScore: null,
+              codingScore: null,
               score,
               totalScore: score,
               percentage: score === null ? null : percentage(score),
@@ -484,13 +372,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
                 totalQuestions: MCQ_COUNT,
                 totalMarks: MCQ_TOTAL_MARKS,
                 answered: counts.mcqAnswered,
-                score: numberOrNull(attempt.mcqScore),
+                score: null,
               },
               coding: {
                 totalQuestions: CODING_COUNT,
                 totalMarks: CODING_TOTAL_MARKS,
                 answered: counts.codingAnswered,
-                score: numberOrNull(attempt.codingScore),
+                score: null,
                 status: "pending-evaluation",
               },
             },
@@ -499,14 +387,14 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         });
       }
     }
-    if (attemptStatus === "expired" && score === null) {
+    if (["expired", "cancelled"].includes(attemptStatus)) {
       return jsonResponse({
         success: true,
         message: "This assessment attempt has expired and does not have a final evaluated result.",
         data: {
           available: false,
           attemptId: cleanString(attempt.attemptId),
-          status: "expired",
+          status: attemptStatus,
           assessment: baseAssessment(),
           eligibility: eligibilityPayload(false),
         },
@@ -528,7 +416,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       );
     }
     const passed = attemptStatus === "passed";
-    if ((passed && score < PASSING_MARKS) || (!passed && score >= PASSING_MARKS)) {
+    if (attempt.passed !== passed || (passed && score < PASSING_MARKS) || (!passed && score >= PASSING_MARKS)) {
       return errorResponse(
         "The saved assessment status conflicts with its score. Please contact Student Operations for a result review.",
         "RESULT_SCORE_STATUS_MISMATCH",
@@ -536,7 +424,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       );
     }
     const declaredAt =
-      dateOrNull(attempt.resultDeclaredAt) ?? dateOrNull(student.resultDeclaredAt);
+      dateOrNull(attempt.resultDeclaredAt);
     const explicitVisibleAt = dateOrNull(student.resultVisibleAt);
     if (explicitVisibleAt && new Date(explicitVisibleAt).getTime() > Date.now()) {
       return jsonResponse({
@@ -560,16 +448,42 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       codingScoreRaw !== null && codingScoreRaw >= 0 && codingScoreRaw <= CODING_TOTAL_MARKS
         ? Number(codingScoreRaw.toFixed(2))
         : null;
-    const selectedPlan = normalizePlan(student.internshipPlan);
+    const now = new Date();
+    if (!declaredAt || new Date(declaredAt) > now || !dateOrNull(attempt.evaluatedAt) || mcqScore !== score || codingScore !== 0) return errorResponse("The stored result requires administrative review.", "INVALID_FINAL_RESULT", 409);
+    const latest = requestedAttemptId ? await AttemptModel.findOne({ studentId: userId }).sort({ createdAt: -1, _id: -1 }).select("_id").lean().exec() : attemptDoc;
+    const synchronized = String(latest?._id) === String(attemptDoc._id) && studentDoc.assessmentStatus === attemptStatus && studentDoc.resultStatus === attemptStatus && studentDoc.assessmentScore === score;
+    const window = getAssessmentPlanEligibility(attemptDoc, now);
+    const storedDeadline = dateOrNull(studentDoc.internshipSelectionDeadlineAt);
+    const deadline = window.selectionDeadline && storedDeadline ? new Date(Math.min(window.selectionDeadline.getTime(), new Date(storedDeadline).getTime())) : null;
+    const selectionExpired = window.expired || studentDoc.internshipSelectionWindowExpired === true || Boolean(deadline && deadline <= now);
+    const plan = getStudentInternshipPlan(studentDoc.internshipPlanCode || studentDoc.internshipPlan);
+    const selectedPlan = plan?.name ?? "";
+    const selected = Boolean(plan && studentDoc.internshipSelectionAt);
     const paymentStatus = cleanString(student.paymentStatus) || "unpaid";
-    const internshipStatus =
-      cleanString(student.internshipStatus) || (passed ? "available" : "locked");
+    const verified = passed && synchronized && selected && hasStudentVerifiedPayment(studentDoc);
+    const open = passed && synchronized && window.eligible && !selectionExpired && Boolean(deadline && deadline > now);
+    const selectionAllowed = open && !selected && canStudentSelectInternshipPlan(studentDoc, now);
+    const checkoutAllowed = open && selected && canStudentStartCheckout(studentDoc, now);
+    const dashboardAllowed = verified && canStudentAccessDashboard(studentDoc, now);
+    const internshipStatus = cleanString(student.internshipStatus) || "locked";
+    const planFlow = {
+      eligible: selectionAllowed, selectionAllowed, checkoutAllowed,
+      selectionDeadlineAt: deadline?.toISOString() ?? null,
+      selectionWindowHours: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
+      remainingSeconds: deadline && !selectionExpired ? Math.max(0, Math.ceil((deadline.getTime() - now.getTime()) / 1000)) : 0,
+      selectionWindowExpired: selectionExpired,
+      selectedPlanCode: plan?.code ?? "",
+      paymentRequired: checkoutAllowed, paymentVerified: verified,
+      operationsApprovalRequired: verified && studentDoc.studentOpsApprovalStatus !== "approved",
+      operationsApprovalStatus: verified ? studentDoc.studentOpsApprovalStatus : "pending",
+      dashboardAccessAllowed: dashboardAllowed,
+      plans: Object.values(STUDENT_INTERNSHIP_PLANS).map(p => ({ planCode: p.code, duration: p.name, durationMonths: p.months, durationDays: p.days, price: p.amount, priceInPaise: p.amountInPaise, currency: "INR" })),
+      nextStep: !passed ? "assessment-failed" : !synchronized ? "administrative-review" : dashboardAllowed ? "dashboard" : verified ? (studentDoc.studentOpsApprovalStatus === "approved" ? "dashboard-activation" : studentDoc.studentOpsApprovalStatus === "rejected" ? "administrative-review" : "operations-approval") : checkoutAllowed ? "payment-required" : selectionAllowed ? "select-internship-plan" : selectionExpired ? "plan-selection-expired" : "administrative-review",
+    };
     const resultStatus = passed ? "passed" : "failed";
     return jsonResponse({
       success: true,
-      message: passed
-        ? "Assessment result loaded successfully. Internship selection is available."
-        : "Assessment result loaded successfully.",
+      message: "Assessment result loaded successfully.",
       data: {
         available: true,
         attemptId: cleanString(attempt.attemptId),
@@ -616,21 +530,29 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         },
         eligibility: {
           ...eligibilityPayload(passed),
+          internshipEligible: selectionAllowed || checkoutAllowed || verified,
+          internshipSelectionUnlocked: selectionAllowed,
+          selectionDeadlineAt: planFlow.selectionDeadlineAt,
+          selectionWindowExpired: selectionExpired,
           achievedMarks: score,
         },
         internship: {
-          eligible: passed,
+          eligible: selectionAllowed || checkoutAllowed || verified,
           track: cleanString(attempt.internshipTrack) || cleanString(student.internshipTrack),
           selectedPlan,
           status: internshipStatus,
-          selectionRequired: passed && !selectedPlan,
-          paymentRequired: passed && Boolean(selectedPlan) && paymentStatus.toLowerCase() !== "paid",
+          selectionRequired: selectionAllowed,
+          paymentRequired: checkoutAllowed,
         },
         payment: {
           status: paymentStatus,
-          amount: selectedPlan ? planPrice(selectedPlan) : numberOrNull(student.paymentAmount),
+          amount: plan?.amount ?? null,
+          verified, checkoutAllowed,
           currency: cleanString(student.paymentCurrency).toUpperCase() || "INR",
         },
+        planFlow,
+        serverTime: now.toISOString(),
+        studentSyncPending: !synchronized,
         security: {
           tabSwitches: numberOrNull(attempt.tabSwitches) ?? 0,
           fullscreenExitCount: numberOrNull(attempt.fullscreenExitCount) ?? 0,
@@ -648,7 +570,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       },
     });
   } catch (error) {
-    console.error("[ASSESSMENT_RESULT_GET_ERROR]", error);
+    console.error("[ASSESSMENT_RESULT_GET_ERROR]", error instanceof Error ? error.name : "UnknownError");
     if (error instanceof mongoose.Error) {
       return errorResponse(
         "Database error while loading assessment result.",

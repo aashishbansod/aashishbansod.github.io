@@ -3,16 +3,16 @@ import mongoose from "mongoose";
 
 import { connectDB, connectStudentDB } from "@/lib/db";
 import {
-  AUTH_COOKIE_NAME,
-  verifyAccessToken,
+  ADMIN_AUTH_COOKIE_NAME,
   verifyAuthToken,
 } from "@/lib/auth";
 import AdminModel from "@/models/Admin";
-import { getStudentOperationsModel } from "@/models/StudentOperations";
+import { getStudentOperationsModel, getStudentOperationsInternshipPlan, normalizeStudentOperationsInternshipPlanCode } from "@/models/StudentOperations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const fetchCache = "force-no-store";
 
 const MAX_SEARCH_LENGTH = 120;
 const MAX_PAGE_SIZE = 100;
@@ -27,15 +27,6 @@ type AdminAuth = {
   email?: string;
 };
 
-type AdminRecord = {
-  _id: mongoose.Types.ObjectId;
-  adminId?: string;
-  email?: string;
-  role?: string;
-  isActive?: boolean;
-  active?: boolean;
-};
-
 type StudentOperationsCertificateRecord = {
   _id: mongoose.Types.ObjectId;
   mainStudentId?: string;
@@ -46,6 +37,13 @@ type StudentOperationsCertificateRecord = {
   email?: string;
   internshipTrack?: string;
   internshipPlan?: string;
+  internshipPlanCode?: string;
+  certificateGeneratedBy?: string;
+  certificateVerifiedAt?: Date | string | null;
+  certificateVerifiedBy?: string;
+  certificateRevokedAt?: Date | string | null;
+  certificateRevokedBy?: string;
+  certificateRevocationReason?: string;
   internshipDurationDays?: number;
   certificateStatus?: string;
   certificateId?: string;
@@ -75,7 +73,8 @@ function json(data: unknown, status = 200): NextResponse {
       "Cache-Control": "private, no-store, no-cache, must-revalidate, max-age=0",
       Pragma: "no-cache",
       Expires: "0",
-      Vary: "Cookie, Authorization",
+      Vary: "Cookie",
+      ...(status === 405 ? { Allow: "GET, HEAD, OPTIONS" } : {}),
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
@@ -98,12 +97,12 @@ function toRecord(value: unknown): JsonRecord | null {
 }
 
 function isValidObjectId(value: string): boolean {
-  return mongoose.Types.ObjectId.isValid(value);
+  return /^[a-f0-9]{24}$/i.test(value);
 }
 
 function getCookieToken(request: Request): string {
   const cookieHeader = request.headers.get("cookie") || "";
-  const prefix = `${AUTH_COOKIE_NAME}=`;
+  const prefix = `${ADMIN_AUTH_COOKIE_NAME}=`;
 
   for (const part of cookieHeader.split(";")) {
     const cookie = part.trim();
@@ -122,110 +121,31 @@ function getCookieToken(request: Request): string {
   return "";
 }
 
-async function verifyToken(token: string): Promise<JsonRecord | null> {
-  try {
-    return toRecord(await verifyAccessToken(token));
-  } catch {
-    try {
-      return toRecord(await verifyAuthToken(token));
-    } catch {
-      return null;
-    }
-  }
-}
-
 async function requireAdmin(request: Request): Promise<AdminAuth> {
-  const cookieToken = getCookieToken(request);
-  const authorization = request.headers.get("authorization") || "";
-  const bearerToken = authorization.toLowerCase().startsWith("bearer ")
-    ? authorization.slice(7).trim()
-    : "";
-  const token = cookieToken || bearerToken;
-
-  if (!token) {
-    throw new RouteError("Authentication required.", 401, "AUTH_REQUIRED");
+  const token = getCookieToken(request);
+  if (!token) throw new RouteError("Authentication required.", 401, "AUTH_REQUIRED");
+  const user = await verifyAuthToken(token).catch(() => null);
+  if (!user || user.role !== "admin" || user.sessionType !== "admin" || !isValidObjectId(user.id)) {
+    throw new RouteError("Invalid admin session.", 401, "AUTH_INVALID");
   }
-
-  const payload = await verifyToken(token);
-
-  if (!payload) {
-    throw new RouteError(
-      "Invalid or expired authentication token.",
-      401,
-      "AUTH_INVALID",
-    );
-  }
-
-  const tokenRole = cleanString(payload.role, 80).toLowerCase();
-  const userId = cleanString(
-    payload.userId ?? payload.id ?? payload.adminId ?? payload.sub,
-    150,
-  );
-  const email = cleanString(payload.email, 254).toLowerCase();
-
-  if (tokenRole !== "admin" || !userId) {
-    throw new RouteError("Admin access is required.", 403, "ADMIN_REQUIRED");
-  }
-
   await connectDB();
-
-  const lookup: JsonRecord[] = [];
-
-  if (isValidObjectId(userId)) {
-    lookup.push({ _id: new mongoose.Types.ObjectId(userId) });
+  const admin = await AdminModel.findById(user.id)
+    .select("_id email role isActive isEmailVerified permissions security.accountLocked security.lockedUntil security.passwordChangedAt")
+    .maxTimeMS(QUERY_TIMEOUT_MS).lean().exec();
+  const record = toRecord(admin);
+  if (!record) throw new RouteError("Admin account not found.", 403, "ADMIN_NOT_FOUND");
+  const security = toRecord(record.security);
+  const permissions = toRecord(record.permissions);
+  const role = cleanString(record.role, 80);
+  const lockedUntil = security?.lockedUntil ? new Date(String(security.lockedUntil)).getTime() : 0;
+  const passwordChangedAt = security?.passwordChangedAt ? new Date(String(security.passwordChangedAt)).getTime() : 0;
+  if (record.isActive !== true || record.isEmailVerified !== true || !security || security.accountLocked !== false || !Number.isFinite(lockedUntil) || lockedUntil > Date.now() || role !== user.adminRole || !Number.isFinite(passwordChangedAt) || (passwordChangedAt > 0 && (!user.issuedAt || Math.floor(passwordChangedAt / 1000) > user.issuedAt))) {
+    throw new RouteError("Admin access revoked.", 403, "ADMIN_ACCESS_REVOKED");
   }
-
-  lookup.push({ adminId: userId });
-
-  if (email) {
-    lookup.push({ email });
+  if (!["Super Admin", "Admin", "HR", "Support", "Assessment Manager", "Student Operations Admin"].includes(role) || (role !== "Super Admin" && permissions?.certificates !== true)) {
+    throw new RouteError("Certificate permission required.", 403, "ROLE_FORBIDDEN");
   }
-
-  const admin = await AdminModel.findOne({ $or: lookup })
-    .select("_id adminId email role isActive active")
-    .lean()
-    .exec();
-
-  if (!admin) {
-    throw new RouteError(
-      "Active admin account was not found.",
-      403,
-      "ADMIN_NOT_FOUND",
-    );
-  }
-
-  const adminRecord = admin as unknown as AdminRecord;
-
-  if (adminRecord.isActive === false || adminRecord.active === false) {
-    throw new RouteError("Admin account is inactive.", 403, "ADMIN_INACTIVE");
-  }
-
-  const role = cleanString(adminRecord.role, 80);
-  const normalizedRole = role.toLowerCase();
-
-  const allowedRoles = new Set([
-    "super admin",
-    "superadmin",
-    "admin",
-    "hr",
-    "support",
-    "assessment manager",
-    "student operations admin",
-  ]);
-
-  if (!allowedRoles.has(normalizedRole)) {
-    throw new RouteError(
-      "Your admin role cannot access certificate records.",
-      403,
-      "ROLE_FORBIDDEN",
-    );
-  }
-
-  return {
-    userId: cleanString(adminRecord.adminId, 150) || String(adminRecord._id),
-    role,
-    email: cleanString(adminRecord.email, 254).toLowerCase() || email || undefined,
-  };
+  return { userId: user.id, role, email: cleanString(record.email, 254) || undefined };
 }
 
 function parsePagination(request: Request) {
@@ -289,13 +209,13 @@ function buildStatusFilter(status: CertificateStatus): JsonRecord {
   if (status === "all") {
     return {
       certificateStatus: {
-        $in: ["generated", "eligible", "revoked"],
+        $in: ["generated", "verified", "eligible", "revoked"],
       },
     };
   }
 
   if (status === "issued") {
-    return { certificateStatus: "generated" };
+    return { certificateStatus: { $in: ["generated", "verified"] } };
   }
 
   if (status === "pending") {
@@ -335,7 +255,7 @@ function toIsoString(value: unknown): string | undefined {
 function mapCertificateStatus(value: unknown): Exclude<CertificateStatus, "all"> {
   const status = cleanString(value, 40).toLowerCase();
 
-  if (status === "generated" || status === "issued") return "issued";
+  if (status === "generated" || status === "verified" || status === "issued") return "issued";
   if (status === "eligible" || status === "pending") return "pending";
   if (status === "revoked") return "revoked";
   if (status === "expired") return "expired";
@@ -345,6 +265,11 @@ function mapCertificateStatus(value: unknown): Exclude<CertificateStatus, "all">
 
 function serializeCertificate(record: StudentOperationsCertificateRecord) {
   const status = mapCertificateStatus(record.certificateStatus);
+  const planCode = normalizeStudentOperationsInternshipPlanCode(record.internshipPlanCode ?? record.internshipPlan);
+  const plan = getStudentOperationsInternshipPlan(planCode);
+  const planConsistent = !!plan && record.internshipDurationDays === plan.durationDays && normalizeStudentOperationsInternshipPlanCode(record.internshipPlan) === planCode;
+  const issued = status === "issued" || status === "revoked";
+  const evidenceConsistent = !issued || (!!cleanString(record.certificateId, 100) && !!toIsoString(record.certificateGeneratedAt) && new Date(String(record.certificateGeneratedAt)).getTime() <= Date.now());
 
   return {
     id: String(record._id),
@@ -363,11 +288,21 @@ function serializeCertificate(record: StudentOperationsCertificateRecord) {
     status,
     verificationUrl: undefined,
     pdfUrl: undefined,
-    issuedBy: "Student Operations Admin",
+    issuedBy: cleanString(record.certificateGeneratedBy, 120) || "Student Operations Admin",
+    planCode,
+    internshipPlan: plan?.legacyLabel ?? cleanString(record.internshipPlan),
+    internshipDurationDays: record.internshipDurationDays ?? null,
+    planConsistent,
+    evidenceConsistent,
+    requiresReview: !planConsistent || !evidenceConsistent,
+    certificateVerifiedAt: toIsoString(record.certificateVerifiedAt),
+    certificateVerifiedBy: cleanString(record.certificateVerifiedBy, 120),
+    certificateRevokedAt: toIsoString(record.certificateRevokedAt),
+    certificateRevokedBy: cleanString(record.certificateRevokedBy, 120),
     source: "Student Operations",
     createdAt: toIsoString(record.createdAt),
     updatedAt: toIsoString(record.updatedAt),
-    revocationReason: "",
+    revocationReason: cleanString(record.certificateRevocationReason, 1000),
   };
 }
 
@@ -416,7 +351,8 @@ function handleError(error: unknown, operation: string): NextResponse {
     details.name.toLowerCase().includes("serverselection");
 
   console.error(`[ADMIN CERTIFICATES ${operation}]`, {
-    ...details,
+    name: details.name,
+    code: details.code,
     database: isStudentDatabaseError ? "student_operations" : "main_or_api",
   });
 
@@ -425,7 +361,7 @@ function handleError(error: unknown, operation: string): NextResponse {
       {
         success: false,
         message:
-          "Student Operations database is temporarily unavailable. Check its MongoDB connection, credentials, network access list and cluster status, then retry.",
+          "Student Operations database is temporarily unavailable. Please retry.",
         code: "STUDENT_OPERATIONS_DATABASE_UNAVAILABLE",
       },
       503,
@@ -487,7 +423,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     ] = await Promise.all([
       StudentOperations.find(filter)
         .select(
-          "_id mainStudentId applicationId studentId dashboardStudentId fullName email internshipTrack internshipPlan internshipDurationDays certificateStatus certificateId certificateGeneratedAt createdAt updatedAt",
+          "_id mainStudentId applicationId studentId dashboardStudentId fullName email internshipTrack internshipPlan internshipPlanCode internshipDurationDays certificateStatus certificateId certificateGeneratedAt certificateGeneratedBy certificateVerifiedAt certificateVerifiedBy certificateRevokedAt certificateRevokedBy certificateRevocationReason createdAt updatedAt",
         )
         .sort({ certificateGeneratedAt: -1, updatedAt: -1, _id: -1 })
         .skip(skip)
@@ -499,11 +435,11 @@ export async function GET(request: Request): Promise<NextResponse> {
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .exec(),
       StudentOperations.countDocuments({
-        certificateStatus: { $in: ["generated", "eligible", "revoked"] },
+        certificateStatus: { $in: ["generated", "verified", "eligible", "revoked"] },
       })
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .exec(),
-      StudentOperations.countDocuments({ certificateStatus: "generated" })
+      StudentOperations.countDocuments({ certificateStatus: { $in: ["generated", "verified"] } })
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .exec(),
       StudentOperations.countDocuments({ certificateStatus: "eligible" })
@@ -582,7 +518,7 @@ export async function HEAD(request: Request): Promise<NextResponse> {
     }
 
     const details = getErrorDetails(error);
-    console.error("[ADMIN CERTIFICATES HEAD]", details);
+    console.error("[ADMIN CERTIFICATES HEAD]", details.name, details.code);
 
     return new NextResponse(null, {
       status:
@@ -603,7 +539,6 @@ export async function OPTIONS(): Promise<NextResponse> {
     status: 204,
     headers: {
       Allow: "GET, HEAD, OPTIONS",
-      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
     },

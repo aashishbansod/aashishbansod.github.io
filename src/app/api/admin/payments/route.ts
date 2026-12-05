@@ -1,18 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import connectDB from "@/lib/db";
+import Admin from "@/models/Admin";
 import {
   ADMIN_AUTH_COOKIE_NAME,
   verifyAuthToken,
   isAdminSession,
-  hasAdminRole,
   type AuthUser,
 } from "@/lib/auth";
-import Payment, { type IPayment, type PaymentStatus } from "@/models/Payment";
+import Payment, { PAYMENT_PLAN_CONFIG, getPaymentPlanConfig, hasVerifiedPaymentEvidence, requiresPaymentReconciliation, type IPayment, type PaymentStatus } from "@/models/Payment";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const fetchCache = "force-no-store";
 
 const MAX_LIMIT = 500;
 const MAX_OFFSET = 100000;
@@ -77,51 +78,12 @@ function normalizeStatus(value: unknown): PaymentStatus | null {
 }
 
 function normalizePlan(value: unknown): PlanInfo {
-  const normalized = cleanString(value, 80)
-    .toUpperCase()
-    .replace(/[\s-]+/g, "_");
-
-  if (normalized === "ONE_MONTH" || normalized === "1_MONTH") {
-    return {
-      code: "ONE_MONTH",
-      name: "1 Month",
-      durationDays: 30,
-      expectedAmount: 499,
-    };
-  }
-
-  if (normalized === "THREE_MONTHS" || normalized === "3_MONTHS") {
-    return {
-      code: "THREE_MONTHS",
-      name: "3 Months",
-      durationDays: 90,
-      expectedAmount: 999,
-    };
-  }
-
-  if (normalized === "SIX_MONTHS" || normalized === "6_MONTHS") {
-    return {
-      code: "SIX_MONTHS",
-      name: "6 Months",
-      durationDays: 180,
-      expectedAmount: 1699,
-    };
-  }
-
-  return {
-    code: null,
-    name: cleanString(value) || "Unspecified",
-    durationDays: null,
-    expectedAmount: null,
-  };
+  const plan = getPaymentPlanConfig(value);
+  return plan ? { code: plan.code, name: plan.name, durationDays: plan.durationDays, expectedAmount: plan.amount } : { code: null, name: cleanString(value) || "Unspecified", durationDays: null, expectedAmount: null };
 }
 
 function isValidObjectId(value: string): boolean {
-  return mongoose.isValidObjectId(value);
-}
-
-function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  return /^[a-f0-9]{24}$/i.test(value);
 }
 
 function escapeRegex(value: string): string {
@@ -141,10 +103,10 @@ function getIdFromBody(body: Record<string, unknown>): string {
 }
 
 function isSafeMutationOrigin(request: NextRequest): boolean {
-  if (request.headers.get("sec-fetch-site") === "cross-site") return false;
+  if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") || "")) return false;
 
   const origin = request.headers.get("origin");
-  if (!origin) return true;
+  if (!origin) return false;
 
   try {
     return new URL(origin).origin === request.nextUrl.origin;
@@ -159,8 +121,10 @@ async function requireAdmin(request: NextRequest): Promise<AdminUser | null> {
 
   try {
     const user = await verifyAuthToken(token);
-    if (!user || !isAdminSession(user)) return null;
-    if (!hasAdminRole(user, [...PAYMENT_ADMIN_ROLES])) return null;
+    if (!user || !isAdminSession(user) || user.sessionType !== "admin" || !isValidObjectId(user.id)) return null;
+    await connectDB();
+    const record = await Admin.findById(user.id).select("role isActive isEmailVerified permissions.payments security.accountLocked security.lockedUntil").lean().exec();
+    if (!record || record.isActive !== true || record.isEmailVerified !== true || record.security?.accountLocked === true || (record.security?.lockedUntil && new Date(record.security.lockedUntil).getTime() > Date.now()) || record.role !== user.adminRole || !PAYMENT_ADMIN_ROLES.some(role => role === record.role) || (record.role !== "Super Admin" && record.permissions?.payments !== true)) return null;
     return user;
   } catch {
     return null;
@@ -169,7 +133,7 @@ async function requireAdmin(request: NextRequest): Promise<AdminUser | null> {
 
 async function readJsonBody(request: NextRequest): Promise<JsonBodyResult> {
   const contentType = request.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().includes("application/json")) {
+  if (contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
     return {
       success: false,
       response: apiResponse(
@@ -200,7 +164,23 @@ async function readJsonBody(request: NextRequest): Promise<JsonBodyResult> {
 
   let body: unknown;
   try {
-    body = await request.json();
+    const reader = request.body?.getReader();
+    if (!reader) throw new Error("Missing body");
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return { success: false, response: apiResponse({ success: false, message: "Request body is too large.", code: "PAYLOAD_TOO_LARGE" }, 413) };
+        }
+        chunks.push(value);
+      }
+    } finally { reader.releaseLock(); }
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
     return {
       success: false,
@@ -240,6 +220,14 @@ function serializePayment(payment: Record<string, unknown>) {
   return {
     id,
     _id: id,
+    applicationId: cleanString(payment.applicationId),
+    paymentVerified: hasVerifiedPaymentEvidence(payment as unknown as IPayment),
+    reconciliationRequired: requiresPaymentReconciliation(payment as unknown as IPayment),
+    reconciliationStatus: cleanString(payment.reconciliationStatus),
+    adminReviewStatus: cleanString(payment.adminReviewStatus),
+    selectionWindowExpiresAt: payment.selectionWindowExpiresAt ?? null,
+    gatewayPaymentCapturedAt: payment.gatewayPaymentCapturedAt ?? null,
+    totalRefundedAmount: Number(payment.totalRefundedAmount) || 0,
     paymentId: cleanString(payment.paymentId),
     orderId: cleanString(payment.orderId),
     attemptGroupId: cleanString(payment.attemptGroupId, 120),
@@ -356,6 +344,8 @@ export async function GET(request: NextRequest) {
       ];
     }
 
+    const statsFilter = { ...filter };
+    delete statsFilter.status;
     const [
       records,
       total,
@@ -373,13 +363,13 @@ export async function GET(request: NextRequest) {
         .lean()
         .exec(),
       Payment.countDocuments(filter).exec(),
-      Payment.countDocuments({ ...filter, status: "success" }).exec(),
-      Payment.countDocuments({ ...filter, status: "pending" }).exec(),
-      Payment.countDocuments({ ...filter, status: "failed" }).exec(),
-      Payment.countDocuments({ ...filter, status: "refunded" }).exec(),
-      Payment.countDocuments({ ...filter, status: "expired" }).exec(),
+      Payment.countDocuments({ ...statsFilter, status: "success" }).exec(),
+      Payment.countDocuments({ ...statsFilter, status: "pending" }).exec(),
+      Payment.countDocuments({ ...statsFilter, status: "failed" }).exec(),
+      Payment.countDocuments({ ...statsFilter, status: "refunded" }).exec(),
+      Payment.countDocuments({ ...statsFilter, status: "expired" }).exec(),
       Payment.aggregate([
-        { $match: { ...filter, status: "success" } },
+        { $match: { ...statsFilter, status: "success" } },
         { $group: { _id: null, revenue: { $sum: "$amount" } } },
       ]).exec(),
     ]);
@@ -395,7 +385,7 @@ export async function GET(request: NextRequest) {
       offset,
       hasMore: offset + records.length < total,
       stats: {
-        total,
+        total: successful + pending + failed + refunded + expired,
         successful,
         pending,
         failed,
@@ -403,11 +393,7 @@ export async function GET(request: NextRequest) {
         expired,
         revenue: Number(revenueAggregate[0]?.revenue ?? 0),
       },
-      planCatalog: [
-        { code: "ONE_MONTH", name: "1 Month", durationDays: 30, amount: 499, currency: "INR" },
-        { code: "THREE_MONTHS", name: "3 Months", durationDays: 90, amount: 999, currency: "INR" },
-        { code: "SIX_MONTHS", name: "6 Months", durationDays: 180, amount: 1699, currency: "INR" },
-      ],
+      planCatalog: Object.values(PAYMENT_PLAN_CONFIG).map(plan => ({ ...plan, currency: "INR" })),
     });
   } catch (error) {
     console.error("[ADMIN PAYMENTS GET]", getErrorMessage(error));
@@ -535,7 +521,6 @@ export async function PUT(request: NextRequest) {
       "paymentStatus",
       "amount",
       "paymentId",
-      "lookupPaymentId",
       "razorpayPaymentId",
       "orderId",
       "razorpayOrderId",
@@ -566,75 +551,11 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    const updates: Partial<
-      Pick<IPayment, "studentName" | "studentId" | "email" | "internship" | "notes">
-    > = {};
-
-    if (body.studentName !== undefined) {
-      const value = cleanString(body.studentName);
-      if (!value) {
-        return apiResponse(
-          { success: false, message: "Student name cannot be empty.", code: "INVALID_STUDENT_NAME" },
-          400,
-        );
-      }
-      updates.studentName = value;
-    }
-
-    if (body.studentId !== undefined) {
-      const value = cleanString(body.studentId);
-      if (!value) {
-        return apiResponse(
-          { success: false, message: "Student ID cannot be empty.", code: "INVALID_STUDENT_ID" },
-          400,
-        );
-      }
-      updates.studentId = value;
-    }
-
-    if (body.email !== undefined) {
-      const value = cleanString(body.email, 254).toLowerCase();
-      if (!isValidEmail(value)) {
-        return apiResponse(
-          { success: false, message: "Invalid email address.", code: "INVALID_EMAIL" },
-          400,
-        );
-      }
-      updates.email = value;
-    }
-
-    if (body.internship !== undefined) {
-      const value = cleanString(body.internship);
-      const plan = normalizePlan(value);
-      if (!value || !plan.code) {
-        return apiResponse(
-          {
-            success: false,
-            message: "Internship plan must be ONE_MONTH, THREE_MONTHS or SIX_MONTHS.",
-            code: "INVALID_PLAN",
-          },
-          400,
-        );
-      }
-      updates.internship = plan.name;
-    }
-
-    if (body.notes !== undefined) {
-      if (typeof body.notes !== "string") {
-        return apiResponse(
-          { success: false, message: "Notes must be a text value.", code: "INVALID_NOTES" },
-          400,
-        );
-      }
-      updates.notes = cleanString(body.notes, MAX_NOTES_LENGTH);
-    }
-
-    if (Object.keys(updates).length === 0) {
-      return apiResponse(
-        { success: false, message: "No editable fields were provided.", code: "NO_UPDATES" },
-        400,
-      );
-    }
+    if (admin.adminRole === "HR") return apiResponse({ success: false, code: "FORBIDDEN", message: "Read-only payment access." }, 403);
+    const allowed = new Set(["id", "_id", "lookupPaymentId", "studentName", "studentId", "email", "internship", "notes", "reason"]);
+    if (Object.keys(body).some(key => !allowed.has(key))) return apiResponse({ success: false, code: "INVALID_FIELDS", message: "Unsupported payment fields." }, 400);
+    if (typeof body.notes !== "string" || body.notes.length > MAX_NOTES_LENGTH) return apiResponse({ success: false, code: "INVALID_NOTES", message: "Valid notes are required." }, 400);
+    const updates = { notes: body.notes.trim() };
 
     const filter: PaymentFilter = id
       ? { _id: new mongoose.Types.ObjectId(id), archivedAt: null }
@@ -648,17 +569,11 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    if (updates.internship && updates.internship !== existing.internship) {
-      return apiResponse(
-        {
-          success: false,
-          message:
-            "The plan attached to a payment is immutable. Correct plan selection on the student record and create a new verified checkout attempt.",
-          code: "PAYMENT_PLAN_IMMUTABLE",
-        },
-        409,
-      );
+    for (const key of ["studentName", "studentId", "email", "internship"] as const) {
+      if (body[key] !== undefined && body[key] !== existing[key]) return apiResponse({ success: false, code: "PAYMENT_IDENTITY_IMMUTABLE", message: "Payment ownership and internship identity cannot be edited." }, 409);
     }
+    if (id && paymentIdLookup && existing.paymentId !== paymentIdLookup) return apiResponse({ success: false, code: "IDENTIFIER_CONFLICT", message: "Payment identifiers do not match." }, 409);
+    if (updates.notes === existing.notes) return apiResponse({ success: true, message: "No changes required.", data: serializePayment(existing as unknown as Record<string, unknown>) });
 
     const actorId = getAdminActor(admin);
     const actorRole = cleanString(admin.adminRole, 80);
@@ -671,7 +586,7 @@ export async function PUT(request: NextRequest) {
     }
 
     const updated = await Payment.findOneAndUpdate(
-      filter,
+      { ...filter, updatedAt: existing.updatedAt },
       {
         $set: {
           ...updates,
@@ -683,7 +598,7 @@ export async function PUT(request: NextRequest) {
           auditHistory: {
             $each: [
               {
-                action: "metadata_updated",
+                action: "payment_note_updated",
                 performedBy: actorId,
                 performedByRole: actorRole,
                 reason: cleanString(body.reason, 500),
@@ -696,15 +611,15 @@ export async function PUT(request: NextRequest) {
           },
         },
       },
-      { new: true, runValidators: true, context: "query" },
+      { returnDocument: "after", runValidators: true, context: "query" },
     )
       .lean()
       .exec();
 
     if (!updated) {
       return apiResponse(
-        { success: false, message: "Payment record not found.", code: "PAYMENT_NOT_FOUND" },
-        404,
+        { success: false, message: "Payment record changed. Refresh and retry.", code: "PAYMENT_UPDATE_CONFLICT" },
+        409,
       );
     }
 
@@ -772,10 +687,11 @@ export async function DELETE(request: NextRequest) {
 
     const actorId = getAdminActor(admin);
     const actorRole = cleanString(admin.adminRole, 80);
+    if (admin.adminRole !== "Super Admin") return apiResponse({ success: false, code: "FORBIDDEN", message: "Only Super Admin may archive payment records." }, 403);
     const archiveTime = new Date();
 
     const archived = await Payment.findOneAndUpdate(
-      { _id: new mongoose.Types.ObjectId(id), archivedAt: null },
+      { _id: new mongoose.Types.ObjectId(id), archivedAt: null, status: { $in: ["failed", "expired"] }, paymentId: { $in: [null, ""] }, reconciliationRequired: { $ne: true }, reconciliationStatus: { $nin: ["pending", "processing", "failed"] }, gatewayOrderStatus: { $ne: "paid" }, gatewayPaymentStatus: { $nin: ["authorized", "captured"] }, paymentAttempts: { $not: { $elemMatch: { status: { $in: ["authorized", "captured", "pending", "unknown"] } } } }, orderId: { $in: [null, ""] } },
       {
         $set: {
           archivedAt: archiveTime,
@@ -785,7 +701,7 @@ export async function DELETE(request: NextRequest) {
           auditHistory: {
             $each: [
               {
-                action: "archived",
+                action: "payment_archived",
                 performedBy: actorId,
                 performedByRole: actorRole,
                 reason: "Payment record archived from Main Admin.",
@@ -798,7 +714,7 @@ export async function DELETE(request: NextRequest) {
           },
         },
       },
-      { new: true, runValidators: true, context: "query" },
+      { returnDocument: "after", runValidators: true, context: "query" },
     )
       .lean()
       .exec();
@@ -807,10 +723,10 @@ export async function DELETE(request: NextRequest) {
       return apiResponse(
         {
           success: false,
-          message: "Payment record was not found or is already archived.",
-          code: "PAYMENT_NOT_FOUND",
+          message: "Payment record is unavailable or cannot safely be archived.",
+          code: "PAYMENT_ARCHIVE_CONFLICT",
         },
-        404,
+        409,
       );
     }
 

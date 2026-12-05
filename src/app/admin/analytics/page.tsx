@@ -6,7 +6,6 @@ import {
   Award,
   BarChart3,
   BriefcaseBusiness,
-  CheckCircle2,
   CircleDollarSign,
   ClipboardCheck,
   Database,
@@ -14,13 +13,10 @@ import {
   RefreshCw,
   ShieldCheck,
   Users,
-  Wifi,
-  WifiOff,
 } from "lucide-react";
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ElementType,
@@ -51,154 +47,50 @@ type MainStats = {
   failedAssessments: number;
 };
 
-type OperationsStats = {
-  totalStudents: number;
-  activeStudents: number;
-  pendingApplications: number;
-  pendingOperationsApprovals: number;
-  failedStudents: number;
-  totalRevenuePaise: number;
-  paidEnrollments: number;
-  pendingPayments: number;
-  tasksAssigned: number;
-  pendingSubmissions: number;
-  certificatesIssued: number;
-  placementReadyStudents: number;
-};
-
-type DatabaseUsage = {
-  connected: boolean;
-  databaseName: string;
-  dataSizeBytes: number;
-  storageSizeBytes: number;
-  indexSizeBytes: number;
-  totalSizeBytes: number;
-  collections: number;
-  objects: number;
-  refreshedAt: string;
-};
-
-type MainResponse = {
-  success?: boolean;
-  message?: string;
-  stats?: Partial<MainStats>;
-  database?: DatabaseUsage;
-  meta?: { generatedAt?: string; role?: string; refreshIntervalMs?: number };
-};
-
-type OperationsResponse = {
-  success?: boolean;
-  message?: string;
-  data?: {
-    stats?: Partial<OperationsStats>;
-    generatedAt?: string;
-    viewer?: { role?: string };
-  };
-};
-
-type SourceState = "loading" | "connected" | "error";
 type Tone = "blue" | "indigo" | "violet" | "green" | "amber" | "red";
-type MetricProps = {
-  label: string;
-  value: string;
-  detail: string;
-  icon: ElementType;
-  tone?: Tone;
-};
-
-const REFRESH_MS = 30_000;
-const MAIN_API = "/api/admin/dashboard";
-const OPERATIONS_API = "/api/student-admin/dashboard";
-
-const EMPTY_MAIN: MainStats = {
-  students: 0,
-  applications: 0,
-  assessments: 0,
-  internships: 0,
-  pendingApplications: 0,
-  assessmentPending: 0,
-  payments: 0,
-  paymentPending: 0,
-  paymentPaid: 0,
-  paymentFailed: 0,
-  paymentApprovalPending: 0,
-  activeStudents: 0,
-  expiredStudents: 0,
-  recentlyActiveStudents: 0,
-  expiringWithin3Days: 0,
-  certificates: 0,
-  revenue: 0,
-  activeInternships: 0,
-  approvedApplications: 0,
-  rejectedApplications: 0,
-  passedAssessments: 0,
-  failedAssessments: 0,
-};
-
-const EMPTY_OPERATIONS: OperationsStats = {
-  totalStudents: 0,
-  activeStudents: 0,
-  pendingApplications: 0,
-  pendingOperationsApprovals: 0,
-  failedStudents: 0,
-  totalRevenuePaise: 0,
-  paidEnrollments: 0,
-  pendingPayments: 0,
-  tasksAssigned: 0,
-  pendingSubmissions: 0,
-  certificatesIssued: 0,
-  placementReadyStudents: 0,
-};
-
-const EMPTY_DATABASE: DatabaseUsage = {
-  connected: false,
-  databaseName: "",
-  dataSizeBytes: 0,
-  storageSizeBytes: 0,
-  indexSizeBytes: 0,
-  totalSizeBytes: 0,
-  collections: 0,
-  objects: 0,
-  refreshedAt: "",
-};
-
-function safeNumber(value: unknown): number {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
-  }
-  return 0;
+type MetricProps = { label: string; value: string; detail: string; icon: ElementType; tone?: Tone };
+const MAIN_KEYS = ["students", "applications", "assessments", "internships", "pendingApplications", "assessmentPending", "payments", "paymentPending", "paymentPaid", "paymentFailed", "paymentApprovalPending", "activeStudents", "expiredStudents", "recentlyActiveStudents", "expiringWithin3Days", "certificates", "revenue", "activeInternships", "approvedApplications", "rejectedApplications", "passedAssessments", "failedAssessments"] as const;
+const FLOW_KEYS = ["students", "selected", "selectionOpen", "selectionExpired", "paymentPending", "paid", "verifiedPaid", "operationsPending", "dashboardActive", "completed", "unselected", "paidWithoutVerifiedPlan"] as const;
+const PLAN_KEYS = ["selected", "paymentPending", "paid", "verifiedPaid", "operationsPending", "dashboardActive", "completed"] as const;
+type Flow = Record<(typeof FLOW_KEYS)[number], number>;
+type Plan = Record<(typeof PLAN_KEYS)[number], number> & { code: string; name: string; durationMonths: number; durationDays: number; amount: number; amountInPaise: number };
+type Snapshot = { stats: MainStats; flow: Flow; plans: Plan[]; generatedAt: string; role: string; database: { connected: boolean; metricsAvailable: boolean; databaseName: string; dataSizeBytes: number; storageSizeBytes: number; indexSizeBytes: number; collections: number; objects: number } };
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid analytics response.");
+  return value as Record<string, unknown>;
 }
-
-function normalizeMain(value?: Partial<MainStats>): MainStats {
-  const result = { ...EMPTY_MAIN };
-  for (const key of Object.keys(result) as (keyof MainStats)[]) {
-    result[key] = safeNumber(value?.[key]);
-  }
-  return result;
+function count(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("Invalid analytics counter.");
+  return value;
 }
-
-function normalizeOperations(value?: Partial<OperationsStats>): OperationsStats {
-  const result = { ...EMPTY_OPERATIONS };
-  for (const key of Object.keys(result) as (keyof OperationsStats)[]) {
-    result[key] = safeNumber(value?.[key]);
-  }
-  return result;
+function amountValue(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("Invalid monetary value.");
+  return value;
 }
-
-function normalizeDatabase(value?: DatabaseUsage): DatabaseUsage {
-  return {
-    connected: Boolean(value?.connected),
-    databaseName: typeof value?.databaseName === "string" ? value.databaseName : "",
-    dataSizeBytes: safeNumber(value?.dataSizeBytes),
-    storageSizeBytes: safeNumber(value?.storageSizeBytes),
-    indexSizeBytes: safeNumber(value?.indexSizeBytes),
-    totalSizeBytes: safeNumber(value?.totalSizeBytes),
-    collections: safeNumber(value?.collections),
-    objects: safeNumber(value?.objects),
-    refreshedAt: typeof value?.refreshedAt === "string" ? value.refreshedAt : "",
-  };
+function textValue(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error("Incomplete analytics response.");
+  return value.trim();
+}
+function counters<K extends string>(value: Record<string, unknown>, keys: readonly K[]): Record<K, number> {
+  return Object.fromEntries(keys.map(key => [key, count(value[key])])) as Record<K, number>;
+}
+function parseSnapshot(value: unknown): Snapshot {
+  const root = record(value), meta = record(root.meta), stats = record(root.stats), flow = record(root.planFlow), db = record(root.database);
+  if (root.success !== true || meta.authenticated !== true || flow.currency !== "INR") throw new Error("Analytics authentication or currency validation failed.");
+  const generatedAt = textValue(meta.generatedAt);
+  if (!Number.isFinite(Date.parse(generatedAt))) throw new Error("Invalid analytics timestamp.");
+  if (!Array.isArray(flow.plans) || flow.plans.length !== 3) throw new Error("Incomplete internship plan catalogue.");
+  const plans = flow.plans.map((item: unknown): Plan => {
+    const p = record(item);
+    const plan = { ...counters(p, PLAN_KEYS), code: textValue(p.code), name: textValue(p.name), durationMonths: count(p.durationMonths), durationDays: count(p.durationDays), amount: count(p.amount), amountInPaise: count(p.amountInPaise) };
+    const expected = new Map([[1,499],[3,999],[6,1699]]).get(plan.durationMonths);
+    if (expected !== plan.amount || plan.durationDays !== plan.durationMonths * 30 || plan.amountInPaise !== plan.amount * 100) throw new Error("Internship plan configuration mismatch.");
+    return plan;
+  }).sort((a,b) => a.durationMonths-b.durationMonths);
+  if (new Set(plans.map(p => p.durationMonths)).size !== 3 || new Set(plans.map(p => p.code)).size !== 3) throw new Error("Duplicate internship plans.");
+  const normalized = Object.fromEntries(MAIN_KEYS.map(key => [key, key === "revenue" ? amountValue(stats[key]) : count(stats[key])])) as MainStats;
+  const metricsAvailable = db.metricsAvailable === true && db.connected === true;
+  return { stats: normalized, flow: counters(flow, FLOW_KEYS), plans, generatedAt, role: textValue(meta.role), database: { connected: db.connected === true, metricsAvailable, databaseName: metricsAvailable ? textValue(db.databaseName) : "", dataSizeBytes: metricsAvailable ? amountValue(db.dataSizeBytes) : 0, storageSizeBytes: metricsAvailable ? amountValue(db.storageSizeBytes) : 0, indexSizeBytes: metricsAvailable ? amountValue(db.indexSizeBytes) : 0, collections: metricsAvailable ? count(db.collections) : 0, objects: metricsAvailable ? count(db.objects) : 0 } };
 }
 
 function formatNumber(value: number): string {
@@ -209,7 +101,7 @@ function formatCurrency(value: number): string {
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
-    maximumFractionDigits: 0,
+    maximumFractionDigits: 2,
   }).format(value);
 }
 
@@ -282,10 +174,10 @@ function ProgressMetric({ label, value, total, detail, tone = "blue" }: {
           <p className="text-sm font-bold text-slate-800">{label}</p>
           <p className="mt-1 text-xs text-slate-500">{detail}</p>
         </div>
-        <span className="shrink-0 text-sm font-black text-slate-900">{amount.toFixed(1)}%</span>
+        <span className="shrink-0 text-sm font-black text-slate-900">{total > 0 && value <= total ? `${amount.toFixed(1)}%` : "—"}</span>
       </div>
       <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-200">
-        <div className={`h-full rounded-full transition-all duration-500 ${fills[tone]}`} style={{ width: `${amount}%` }} />
+        <div className={`h-full rounded-full transition-all duration-500 ${fills[tone]}`} style={{ width: `${total > 0 && value <= total ? amount : 0}%` }} />
       </div>
     </div>
   );
@@ -311,303 +203,57 @@ function SectionHeading({ eyebrow, title, description, icon: Icon }: {
   );
 }
 
-function SourceBadge({ state, label }: { state: SourceState; label: string }) {
-  const styles = state === "connected"
-    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-    : state === "loading"
-      ? "border-amber-200 bg-amber-50 text-amber-700"
-      : "border-red-200 bg-red-50 text-red-700";
-  const Icon = state === "connected" ? Wifi : state === "loading" ? RefreshCw : WifiOff;
-  return (
-    <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-bold ${styles}`}>
-      <Icon size={12} className={state === "loading" ? "animate-spin" : ""} />
-      {label}
-    </span>
-  );
-}
-
 export default function AdminAnalyticsPage() {
-  const [mainStats, setMainStats] = useState<MainStats>(EMPTY_MAIN);
-  const [operationsStats, setOperationsStats] = useState<OperationsStats>(EMPTY_OPERATIONS);
-  const [mainDatabase, setMainDatabase] = useState<DatabaseUsage>(EMPTY_DATABASE);
-  const [mainState, setMainState] = useState<SourceState>("loading");
-  const [operationsState, setOperationsState] = useState<SourceState>("loading");
-  const [mainError, setMainError] = useState("");
-  const [operationsError, setOperationsError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState("");
-  const mountedRef = useRef(false);
-  const requestRef = useRef<AbortController | null>(null);
-
-  const loadAnalytics = useCallback(async (manual = false) => {
-    requestRef.current?.abort();
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const [denied, setDenied] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const load = useCallback(async () => {
+    if (request.current) return;
     const controller = new AbortController();
-    requestRef.current = controller;
-
-    if (manual) setRefreshing(true);
-    else setLoading(true);
-
-    setMainState((current) => current === "connected" ? current : "loading");
-    setOperationsState((current) => current === "connected" ? current : "loading");
-
-    const fetchJson = async <T,>(url: string): Promise<T> => {
-      const response = await fetch(`${url}${url.includes("?") ? "&" : "?"}_=${Date.now()}`, {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        headers: { Accept: "application/json", "Cache-Control": "no-cache" },
-        signal: controller.signal,
-      });
-      const body = await response.json().catch(() => null) as (T & { success?: boolean; message?: string }) | null;
-      if (!response.ok || !body?.success) {
-        throw new Error(body?.message || `Request failed (${response.status}).`);
+    request.current = controller;
+    setBusy(true);
+    const timeout = window.setTimeout(() => controller.abort(), 25000);
+    try {
+      const response = await fetch("/api/admin/dashboard", { credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" }, signal: controller.signal });
+      if (request.current !== controller) return;
+      if (response.status === 401 || response.status === 403) {
+        setSnapshot(null); setDenied(true); setError(response.status === 401 ? "Administrator session expired." : "Analytics access denied.");
+        return;
       }
-      return body as T;
-    };
-
-    const [mainResult, operationsResult] = await Promise.allSettled([
-      fetchJson<MainResponse>(MAIN_API),
-      fetchJson<OperationsResponse>(OPERATIONS_API),
-    ]);
-
-    if (!mountedRef.current || controller.signal.aborted) return;
-
-    if (mainResult.status === "fulfilled") {
-      setMainStats(normalizeMain(mainResult.value.stats));
-      setMainDatabase(normalizeDatabase(mainResult.value.database));
-      setMainState("connected");
-      setMainError("");
-    } else {
-      setMainState("error");
-      setMainError(mainResult.reason instanceof Error ? mainResult.reason.message : "Main Admin analytics unavailable.");
+      if (!response.ok) throw new Error(`Analytics unavailable (${response.status}).`);
+      const next = parseSnapshot(await response.json());
+      if (request.current !== controller || controller.signal.aborted) return;
+      setSnapshot(next); setError(""); setDenied(false);
+    } catch (failure) {
+      if (request.current === controller) setError(controller.signal.aborted ? "Analytics request timed out." : failure instanceof Error ? failure.message : "Analytics unavailable.");
+    } finally {
+      window.clearTimeout(timeout);
+      if (request.current === controller) { request.current = null; setBusy(false); }
     }
-
-    if (operationsResult.status === "fulfilled") {
-      setOperationsStats(normalizeOperations(operationsResult.value.data?.stats));
-      setOperationsState("connected");
-      setOperationsError("");
-    } else {
-      setOperationsState("error");
-      setOperationsError(operationsResult.reason instanceof Error ? operationsResult.reason.message : "Student Operations analytics unavailable.");
-    }
-
-    setLastUpdated(new Date().toISOString());
-    setLoading(false);
-    setRefreshing(false);
   }, []);
-
   useEffect(() => {
-    mountedRef.current = true;
-    void loadAnalytics();
-
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadAnalytics();
-    }, REFRESH_MS);
-
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") void loadAnalytics();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-
-    return () => {
-      mountedRef.current = false;
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibility);
-      requestRef.current?.abort();
-    };
-  }, [loadAnalytics]);
-
-  const applicationTotal = mainStats.approvedApplications + mainStats.rejectedApplications + mainStats.pendingApplications;
-  const assessmentTotal = mainStats.passedAssessments + mainStats.failedAssessments + mainStats.assessmentPending;
-  const paymentTotal = mainStats.paymentPaid + mainStats.paymentPending + mainStats.paymentFailed;
-  const operationsApprovalTotal = operationsStats.activeStudents + operationsStats.pendingOperationsApprovals + operationsStats.failedStudents;
-  const anyConnected = mainState === "connected" || operationsState === "connected";
-  const allConnected = mainState === "connected" && operationsState === "connected";
-  const busy = loading || refreshing;
-
-  const platformCards: MetricProps[] = useMemo(() => [
-    { label: "Main database students", value: formatNumber(mainStats.students), detail: "Student records in Main Admin database", icon: Users, tone: "blue" },
-    { label: "Applications", value: formatNumber(mainStats.applications), detail: "All recorded applications", icon: FileCheck2, tone: "indigo" },
-    { label: "Assessments", value: formatNumber(mainStats.assessments), detail: "Assessment records", icon: ClipboardCheck, tone: "violet" },
-    { label: "Verified revenue", value: formatCurrency(mainStats.revenue), detail: "Paid payment records reported by Main Admin API", icon: CircleDollarSign, tone: "green" },
-  ], [mainStats]);
-
-  return (
-    <main className="min-h-full bg-slate-50 px-4 py-6 text-slate-900 sm:px-6 lg:px-8">
-      <div className="mx-auto w-full max-w-[1500px]">
-        <header className="overflow-hidden rounded-3xl bg-slate-950 px-5 py-6 text-white shadow-xl sm:px-8 sm:py-8">
-          <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
-            <div className="max-w-3xl">
-              <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.18em] text-blue-200">
-                <Activity size={13} /> CyberNet Intelligence
-              </div>
-              <h1 className="mt-4 text-3xl font-black tracking-tight sm:text-4xl">Platform Analytics</h1>
-              <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-300">
-                Unified operational view of Main Admin and Student Operations, with each database reported independently to prevent duplicate student totals.
-              </p>
-              <div className="mt-5 flex flex-wrap items-center gap-2">
-                <SourceBadge state={mainState} label={`Main Admin: ${mainState}`} />
-                <SourceBadge state={operationsState} label={`Student Operations: ${operationsState}`} />
-                <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-1 text-[10px] font-semibold text-slate-300">Auto refresh · 30 sec</span>
-              </div>
-            </div>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-              <div className="text-left sm:text-right">
-                <p className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">Last synchronized</p>
-                <p className="mt-1 text-xs font-semibold text-slate-200">{formatTime(lastUpdated)}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void loadAnalytics(true)}
-                disabled={busy}
-                className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-500 px-5 text-sm font-bold text-white transition hover:bg-blue-400 focus:outline-none focus:ring-4 focus:ring-blue-300/30 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                <RefreshCw size={16} className={refreshing ? "animate-spin" : ""} />
-                {refreshing ? "Syncing..." : "Refresh analytics"}
-              </button>
-            </div>
-          </div>
-          <div className="mt-7 grid gap-3 sm:grid-cols-3">
-            <div className="rounded-2xl border border-white/10 bg-white/[0.07] p-4">
-              <p className="text-xs text-slate-400">Data sources online</p>
-              <p className="mt-1 text-2xl font-black">{Number(mainState === "connected") + Number(operationsState === "connected")}/2</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-white/[0.07] p-4">
-              <p className="text-xs text-slate-400">Operations active students</p>
-              <p className="mt-1 text-2xl font-black">{formatNumber(operationsStats.activeStudents)}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-white/[0.07] p-4">
-              <p className="text-xs text-slate-400">Main Admin active students</p>
-              <p className="mt-1 text-2xl font-black">{formatNumber(mainStats.activeStudents)}</p>
-            </div>
-          </div>
-        </header>
-
-        {!anyConnected && !loading ? (
-          <div role="alert" className="mt-5 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
-            Both analytics sources are currently unavailable. Check the administrator session and both dashboard APIs, then retry.
-          </div>
-        ) : null}
-
-        {mainError ? (
-          <div role="alert" className="mt-5 flex flex-col gap-2 rounded-2xl border border-red-200 bg-red-50 p-4 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs font-medium text-red-800"><strong>Main Admin:</strong> {mainError}</p>
-            <button type="button" onClick={() => void loadAnalytics(true)} className="text-xs font-bold text-red-800 underline">Retry</button>
-          </div>
-        ) : null}
-        {operationsError ? (
-          <div role="alert" className="mt-3 flex flex-col gap-2 rounded-2xl border border-red-200 bg-red-50 p-4 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs font-medium text-red-800"><strong>Student Operations:</strong> {operationsError}</p>
-            <button type="button" onClick={() => void loadAnalytics(true)} className="text-xs font-bold text-red-800 underline">Retry</button>
-          </div>
-        ) : null}
-
-        <section className="mt-7">
-          <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
-            <SectionHeading eyebrow="Source 01 · Main database" title="Main Admin Analytics" description="Applications, assessments, internship catalogue, payment status and main student lifecycle." icon={ShieldCheck} />
-            <SourceBadge state={mainState} label={mainState === "connected" ? "Main DB connected" : mainState} />
-          </div>
-          {loading && mainState !== "connected" ? (
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[1, 2, 3, 4].map((item) => <div key={item} className="h-36 animate-pulse rounded-2xl border border-slate-200 bg-white" />)}</div>
-          ) : (
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{platformCards.map((card) => <MetricCard key={card.label} {...card} />)}</div>
-          )}
-          <div className="mt-4 grid gap-4 xl:grid-cols-2">
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-              <h3 className="text-sm font-black text-slate-900">Main Admin performance</h3>
-              <p className="mt-1 text-xs text-slate-500">Ratios calculated from the current API counts.</p>
-              <div className="mt-5 space-y-4">
-                <ProgressMetric label="Application approvals" value={mainStats.approvedApplications} total={applicationTotal} detail={`${formatNumber(mainStats.approvedApplications)} approved · ${formatNumber(applicationTotal)} classified`} tone="blue" />
-                <ProgressMetric label="Assessment pass rate" value={mainStats.passedAssessments} total={mainStats.passedAssessments + mainStats.failedAssessments} detail={`${formatNumber(mainStats.passedAssessments)} passed · ${formatNumber(mainStats.failedAssessments)} failed`} tone="green" />
-                <ProgressMetric label="Payment completion" value={mainStats.paymentPaid} total={paymentTotal} detail={`${formatNumber(mainStats.paymentPaid)} paid · ${formatNumber(mainStats.paymentPending)} pending · ${formatNumber(mainStats.paymentFailed)} failed`} tone="violet" />
-              </div>
-            </section>
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-              <h3 className="text-sm font-black text-slate-900">Main Admin operational queue</h3>
-              <p className="mt-1 text-xs text-slate-500">Records requiring review or attention.</p>
-              <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <MetricCard label="Pending applications" value={formatNumber(mainStats.pendingApplications)} detail="Awaiting application review" icon={FileCheck2} tone="amber" />
-                <MetricCard label="Assessment pending" value={formatNumber(mainStats.assessmentPending)} detail="Pending or in progress" icon={ClipboardCheck} tone="amber" />
-                <MetricCard label="Payment approvals" value={formatNumber(mainStats.paymentApprovalPending)} detail="Paid, awaiting approval" icon={CircleDollarSign} tone="amber" />
-                <MetricCard label="Expiring in 3 days" value={formatNumber(mainStats.expiringWithin3Days)} detail="Student access expiry window" icon={AlertTriangle} tone="red" />
-                <MetricCard label="Active internships" value={formatNumber(mainStats.activeInternships)} detail="Active catalogue entries" icon={BriefcaseBusiness} tone="green" />
-                <MetricCard label="Certificates" value={formatNumber(mainStats.certificates)} detail="Main database certificate count" icon={Award} tone="indigo" />
-              </div>
-            </section>
-          </div>
-          <section className="mt-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-black text-slate-900">Main database health</h3>
-                <p className="mt-1 text-xs text-slate-500">MongoDB statistics reported by the Main Admin API.</p>
-              </div>
-              <SourceBadge state={mainDatabase.connected ? "connected" : mainState === "error" ? "error" : "loading"} label={mainDatabase.connected ? "Connected" : "Unavailable"} />
-            </div>
-            <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <div className="rounded-xl bg-slate-50 p-4"><p className="text-[11px] text-slate-500">Database name</p><p className="mt-1 truncate text-sm font-bold">{mainDatabase.databaseName || "Unavailable"}</p></div>
-              <div className="rounded-xl bg-slate-50 p-4"><p className="text-[11px] text-slate-500">Data size</p><p className="mt-1 text-sm font-bold">{formatBytes(mainDatabase.dataSizeBytes)}</p></div>
-              <div className="rounded-xl bg-slate-50 p-4"><p className="text-[11px] text-slate-500">Storage + indexes</p><p className="mt-1 text-sm font-bold">{formatBytes(mainDatabase.storageSizeBytes + mainDatabase.indexSizeBytes)}</p></div>
-              <div className="rounded-xl bg-slate-50 p-4"><p className="text-[11px] text-slate-500">Collections / documents</p><p className="mt-1 text-sm font-bold">{formatNumber(mainDatabase.collections)} / {formatNumber(mainDatabase.objects)}</p></div>
-            </div>
-          </section>
-        </section>
-
-        <section className="mt-8">
-          <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
-            <SectionHeading eyebrow="Source 02 · Student operations database" title="Student Operations Analytics" description="Separate operational student records, approvals, paid enrollments and payment queue." icon={Database} />
-            <SourceBadge state={operationsState} label={operationsState === "connected" ? "Operations API connected" : operationsState} />
-          </div>
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <MetricCard label="Operations students" value={formatNumber(operationsStats.totalStudents)} detail="Student records from Student Operations service" icon={Users} tone="blue" />
-            <MetricCard label="Active operations students" value={formatNumber(operationsStats.activeStudents)} detail="Students with active operations status" icon={CheckCircle2} tone="green" />
-            <MetricCard label="Paid enrollments" value={formatNumber(operationsStats.paidEnrollments)} detail="Paid status from operations student service" icon={CircleDollarSign} tone="violet" />
-            <MetricCard label="Pending payments" value={formatNumber(operationsStats.pendingPayments)} detail="Awaiting payment completion" icon={AlertTriangle} tone="amber" />
-          </div>
-          <div className="mt-4 grid gap-4 lg:grid-cols-2">
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-              <h3 className="text-sm font-black text-slate-900">Operations approval pipeline</h3>
-              <p className="mt-1 text-xs text-slate-500">Separate operational approval lifecycle.</p>
-              <div className="mt-5 space-y-4">
-                <ProgressMetric label="Active operations students" value={operationsStats.activeStudents} total={operationsStats.totalStudents} detail={`${formatNumber(operationsStats.activeStudents)} active of ${formatNumber(operationsStats.totalStudents)} total`} tone="green" />
-                <ProgressMetric label="Approval queue" value={operationsStats.pendingOperationsApprovals} total={operationsApprovalTotal} detail={`${formatNumber(operationsStats.pendingOperationsApprovals)} paid students awaiting operations approval`} tone="amber" />
-                <ProgressMetric label="Paid enrollments" value={operationsStats.paidEnrollments} total={operationsStats.totalStudents} detail={`${formatNumber(operationsStats.paidEnrollments)} paid enrollments`} tone="violet" />
-              </div>
-            </section>
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-              <h3 className="text-sm font-black text-slate-900">Operations workflow counters</h3>
-              <p className="mt-1 text-xs text-slate-500">Only counters currently exposed by the Student Operations API are shown as measured values.</p>
-              <div className="mt-5 grid grid-cols-2 gap-3">
-                <MetricCard label="Pending applications" value={formatNumber(operationsStats.pendingApplications)} detail="Awaiting application action" icon={FileCheck2} tone="amber" />
-                <MetricCard label="Rejected students" value={formatNumber(operationsStats.failedStudents)} detail="Rejected operations records" icon={AlertTriangle} tone="red" />
-              </div>
-              <div className="mt-4 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4">
-                <p className="text-xs font-bold text-slate-700">Additional workflow analytics not exposed yet</p>
-                <p className="mt-1 text-xs leading-5 text-slate-500">Task assignments, pending submissions, issued certificates and placement-ready counts are currently returned as fixed zero values by the Student Operations API. They are intentionally not presented as verified live measurements here.</p>
-              </div>
-            </section>
-          </div>
-        </section>
-
-        <section className="mt-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-          <SectionHeading eyebrow="Source 03 · Student journey" title="Student Dashboard Overview" description="Student-facing dashboard activity is represented here only through the aggregate operational counters currently available to the admin API." icon={BarChart3} />
-          <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <MetricCard label="Students with active journey" value={formatNumber(operationsStats.activeStudents)} detail="Operations active status; not individual login activity" icon={Activity} tone="green" />
-            <MetricCard label="Students enrolled after payment" value={formatNumber(operationsStats.paidEnrollments)} detail="Paid enrollment count from operations service" icon={CheckCircle2} tone="blue" />
-            <MetricCard label="Awaiting operations approval" value={formatNumber(operationsStats.pendingOperationsApprovals)} detail="Dashboard activation remains subject to approval" icon={ShieldCheck} tone="amber" />
-            <MetricCard label="Payment still pending" value={formatNumber(operationsStats.pendingPayments)} detail="Enrollment payment not yet completed" icon={CircleDollarSign} tone="violet" />
-          </div>
-          <div className="mt-4 rounded-xl border border-blue-100 bg-blue-50/70 p-4">
-            <p className="text-xs font-bold text-blue-900">Student-level analytics limitation</p>
-            <p className="mt-1 text-xs leading-5 text-blue-800">The supplied Student Operations dashboard API does not currently return student login activity, attendance totals, learning progress, task completion or student assessment results. Those values need dedicated aggregate queries in the API before they can be displayed as real-time student dashboard analytics.</p>
-          </div>
-        </section>
-
-        <footer className="mt-6 flex flex-col gap-2 rounded-2xl border border-slate-200 bg-white px-5 py-4 text-xs text-slate-500 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-2"><Database size={14} /><span>{allConnected ? "Both analytics APIs responded successfully." : anyConnected ? "Partial analytics available; one source needs attention." : "Waiting for analytics sources."}</span></div>
-          <span>Updated: {formatTime(lastUpdated)} · Refresh interval: 30 seconds</span>
-        </footer>
-      </div>
-    </main>
-  );
+    const initialLoad = window.setTimeout(() => { void load(); }, 0);
+    const refresh = () => { if (document.visibilityState === "visible") void load(); };
+    const timer = window.setInterval(refresh, 30000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { window.clearTimeout(initialLoad); window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); const active = request.current; request.current = null; active?.abort(); };
+  }, [load]);
+  const s = snapshot?.stats, f = snapshot?.flow, db = snapshot?.database;
+  return <main className="min-h-full bg-slate-50 p-4 text-slate-900 sm:p-8"><div className="mx-auto max-w-[1500px] space-y-6">
+    <header className="rounded-3xl bg-slate-950 p-6 text-white sm:p-8"><div className="flex flex-wrap items-center justify-between gap-5"><div><p className="text-xs font-bold uppercase tracking-widest text-blue-300">CyberNet · Main Admin</p><h1 className="mt-3 text-3xl font-bold">Platform analytics</h1><p className="mt-2 text-sm text-slate-300">Enrollment, payments and internship lifecycle</p><p className="mt-3 text-xs text-slate-400" aria-live="polite">{snapshot ? `Snapshot: ${formatTime(snapshot.generatedAt)} · ${snapshot.role}` : "No authenticated snapshot"}{error && snapshot ? " · Stale data" : ""}</p></div><button type="button" disabled={busy} onClick={() => void load()} className="flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold disabled:opacity-50"><RefreshCw size={16} className={busy ? "animate-spin" : ""}/>{busy ? "Refreshing" : "Refresh analytics"}</button></div></header>
+    {error && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}{snapshot ? " Showing last successful snapshot." : ""}{denied && <a href="/admin/login" className="ml-3 font-bold underline">Admin login</a>}</div>}
+    {!snapshot && busy && <div role="status" className="grid gap-4 sm:grid-cols-4">{[1,2,3,4].map(i => <div key={i} className="h-32 animate-pulse rounded-2xl bg-slate-200"/>)}</div>}
+    {s && f && snapshot && <>
+    <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <MetricCard label="Students" value={formatNumber(s.students)} detail="Main database records" icon={Users}/><MetricCard label="Applications" value={formatNumber(s.applications)} detail="Recorded applications" icon={FileCheck2} tone="indigo"/><MetricCard label="Assessments" value={formatNumber(s.assessments)} detail="Assessment records" icon={ClipboardCheck} tone="violet"/><MetricCard label="Reported revenue" value={formatCurrency(s.revenue)} detail="API-reported paid amounts; not net settlement" icon={CircleDollarSign} tone="green"/>
+    </section>
+    <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6"><SectionHeading eyebrow="Enrollment intelligence" title="Internship plan lifecycle" description="90 MCQs · 36 marks to pass · 90 minutes · 72-hour plan selection. Counters may overlap." icon={BriefcaseBusiness}/><div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{([ ["Selection open",f.selectionOpen,"Eligible selection windows"], ["Selection expired",f.selectionExpired,"Expired unpaid windows"], ["Selected plans",f.selected,"Students with selected plans"], ["Payment pending",f.paymentPending,"Selected plans awaiting payment"], ["Paid evidence",f.verifiedPaid,"Student-record payment evidence"], ["Operations review",f.operationsPending,"Evidence present; approval pending"], ["Dashboard active",f.dashboardActive,"API-reported active dashboards"], ["Completed",f.completed,"Completed internships"] ] as const).map(([label,value,detail]) => <MetricCard key={label} label={label} value={formatNumber(value)} detail={detail} icon={Activity}/>)}</div>{f.paidWithoutVerifiedPlan > 0 && <p role="alert" className="mt-4 rounded-xl bg-amber-50 p-4 text-sm text-amber-900">{formatNumber(f.paidWithoutVerifiedPlan)} paid student records lack matching plan/payment evidence. Review in Payments.</p>}<p className="mt-4 text-xs text-slate-500">Payment evidence is based on student fields, not independent Razorpay reconciliation. Activation remains backend-controlled.</p></section>
+    <section className="grid gap-4 lg:grid-cols-3">{snapshot.plans.map(p => <article key={p.code} className="rounded-2xl border border-slate-200 bg-white p-5"><p className="text-xs font-semibold uppercase tracking-wider text-blue-700">{p.durationDays} days</p><h2 className="mt-2 text-xl font-bold">{p.name}</h2><p className="mt-2 text-3xl font-bold">{formatCurrency(p.amount)}</p><dl className="mt-5 divide-y divide-slate-100">{([ ["Selected",p.selected],["Pending payment",p.paymentPending],["Reported paid",p.paid],["Paid evidence",p.verifiedPaid],["Operations pending",p.operationsPending],["Dashboard active",p.dashboardActive],["Completed",p.completed] ] as const).map(([label,value]) => <div key={label} className="flex justify-between gap-2 py-2 text-sm"><dt className="text-slate-600">{label}</dt><dd className="font-semibold tabular-nums">{formatNumber(value)}</dd></div>)}</dl></article>)}</section>
+    <section className="grid gap-4 xl:grid-cols-2"><div className="rounded-2xl border border-slate-200 bg-white p-5"><SectionHeading eyebrow="Performance" title="Reported outcome ratios" description="Classified records only; unavailable ratios are not shown as zero." icon={BarChart3}/><div className="mt-5 space-y-3"><ProgressMetric label="Application approvals" value={s.approvedApplications} total={s.approvedApplications+s.rejectedApplications+s.pendingApplications} detail="Approved / classified applications"/><ProgressMetric label="Assessment pass rate" value={s.passedAssessments} total={s.passedAssessments+s.failedAssessments} detail="Passed / completed outcomes" tone="green"/><ProgressMetric label="Payment completion" value={s.paymentPaid} total={s.paymentPaid+s.paymentPending+s.paymentFailed} detail="Paid / classified payment records" tone="violet"/></div></div><div className="rounded-2xl border border-slate-200 bg-white p-5"><SectionHeading eyebrow="Operational queue" title="Review and access" description="Main Admin database counters" icon={ShieldCheck}/><div className="mt-5 grid gap-3 sm:grid-cols-2"><MetricCard label="Pending applications" value={formatNumber(s.pendingApplications)} detail="Awaiting review" icon={FileCheck2} tone="amber"/><MetricCard label="Assessment pending" value={formatNumber(s.assessmentPending)} detail="Pending or active" icon={ClipboardCheck} tone="amber"/><MetricCard label="Expiring in 3 days" value={formatNumber(s.expiringWithin3Days)} detail="Access expiry window" icon={AlertTriangle} tone="red"/><MetricCard label="Certificates" value={formatNumber(s.certificates)} detail="Main database count" icon={Award}/></div></div></section>
+    <section className="rounded-2xl border border-slate-200 bg-white p-5"><SectionHeading eyebrow="Infrastructure" title="Database health" description={db?.connected ? "Database connection reported available" : "Database connection unavailable"} icon={Database}/>{db?.metricsAvailable ? <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{[["Database",db.databaseName],["Data size",formatBytes(db.dataSizeBytes)],["Storage + indexes",formatBytes(db.storageSizeBytes+db.indexSizeBytes)],["Collections / documents",`${formatNumber(db.collections)} / ${formatNumber(db.objects)}`]].map(([label,value]) => <div key={label} className="rounded-xl bg-slate-50 p-4"><p className="text-xs text-slate-500">{label}</p><p className="mt-2 break-words font-bold">{value}</p></div>)}</div> : <p className="mt-4 text-sm text-slate-500">Detailed database metrics are unavailable or restricted.</p>}</section>
+    <footer className="rounded-xl border border-slate-200 bg-white p-4 text-xs leading-6 text-slate-500">Student Operations approval counts are sourced from Main Admin lifecycle records. Separate training, attendance, placement and login analytics require an authorized aggregate API. Refreshes every 30 seconds while visible.</footer>
+    </>}
+  </div></main>;
 }

@@ -1,3 +1,6 @@
+import "server-only";
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel } from "@/models/AssessmentAttempt";
 import mongoose, {
   type ClientSession,
 } from "mongoose";
@@ -5,7 +8,7 @@ import mongoose, {
 import crypto from "node:crypto";
 
 import StudentModelSource from "@/models/Student";
-import ApplicationModelSource from "@/models/Application";
+import ApplicationModelSource, { INTERNSHIP_PLAN_PRICES } from "@/models/Application";
 import { getStudentOperationsModel } from "@/models/StudentOperations";
 
 import connectDB from "@/lib/db";
@@ -19,8 +22,8 @@ import {
 } from "@/lib/email";
 
 
-const StudentModel: any = StudentModelSource;
-const ApplicationModel: any = ApplicationModelSource;
+const StudentModel = StudentModelSource;
+const ApplicationModel = ApplicationModelSource;
 
 
 const STUDENT_ID_PREFIX = "CN";
@@ -35,9 +38,9 @@ const MAIN_CREDENTIAL_EXPIRY_DAYS = 3;
 
 
 
-const INTERNSHIP_SELECTION_WINDOW_HOURS = 72;
+const INTERNSHIP_SELECTION_WINDOW_HOURS = ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS;
 
-const DEFAULT_PASSING_SCORE = 40;
+const DEFAULT_PASSING_SCORE = ASSESSMENT_CONSTANTS.PASSING_MARKS;
 
 const MAX_ID_ATTEMPTS = 30;
 
@@ -47,7 +50,7 @@ export const INTERNSHIP_PLANS = {
     name: "1 Month",
     durationMonths: 1,
     durationDays: 30,
-    amount: 499,
+    amount: INTERNSHIP_PLAN_PRICES.ONE_MONTH,
     currency: "INR",
   },
 
@@ -55,7 +58,7 @@ export const INTERNSHIP_PLANS = {
     name: "3 Months",
     durationMonths: 3,
     durationDays: 90,
-    amount: 999,
+    amount: INTERNSHIP_PLAN_PRICES.THREE_MONTHS,
     currency: "INR",
   },
 
@@ -63,7 +66,7 @@ export const INTERNSHIP_PLANS = {
     name: "6 Months",
     durationMonths: 6,
     durationDays: 180,
-    amount: 1699,
+    amount: INTERNSHIP_PLAN_PRICES.SIX_MONTHS,
     currency: "INR",
   },
 } as const;
@@ -254,7 +257,9 @@ type DatabaseRecord =
   Record<string, unknown>;
 
 
-type StudentDocument = any;
+type StudentDocument = NonNullable<
+  Awaited<ReturnType<typeof StudentModel.findOne>>
+>;
 
 
 export class StudentServiceError
@@ -533,7 +538,7 @@ async function ensureDatabase(): Promise<void> {
 
 
 async function syncStudentOperationsRecord(
-  student: Record<string, any>,
+  student: Record<string, unknown>,
 ): Promise<void> {
   const mainStudentId = objectIdString(student._id);
 
@@ -545,18 +550,16 @@ async function syncStudentOperationsRecord(
     );
   }
 
-  if (
-    !isStatus(student.paymentStatus, "paid") ||
-    !cleanString(student.razorpayOrderId) ||
-    !cleanString(student.razorpayPaymentId)
-  ) {
-    return;
-  }
-
   const studentId = normalizeId(student.studentId);
   const applicationId = normalizeId(student.applicationId);
-
   const OperationsModel = await getStudentOperationsModel();
+  if (student.paymentStatus !== "paid" && !(await OperationsModel.exists({ mainStudentId }))) return;
+  const orderId = cleanString(student.razorpayOrderId);
+  const paymentId = cleanString(student.razorpayPaymentId);
+  const records = orderId && paymentId ? await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).lean().exec() : [];
+  const ledger = records[0];
+  const valid = records.length === 1 && !!ledger && ledger.orderId === orderId && ledger.paymentId === paymentId && ledger.applicationId === applicationId && (ledger.studentId === studentId || ledger.studentId === mainStudentId) && normalizeEmail(ledger.email) === normalizeEmail(student.email) && hasVerifiedPaymentEvidence(ledger);
+  const accessAllowed = valid && student.paymentStatus === "paid";
   const now = new Date();
   const rawProjectStatus = cleanString(student.projectStatus);
   const projectStatus =
@@ -577,6 +580,28 @@ async function syncStudentOperationsRecord(
     phone: cleanString(student.phone),
     applicationStatus: cleanString(student.applicationStatus) || "pending",
     adminApprovalStatus: cleanString(student.adminApprovalStatus) || "pending",
+    adminApprovedAt: dateOrNull(student.adminApprovedAt),
+    resultDeclaredAt: dateOrNull(student.resultDeclaredAt),
+    internshipSelectionAt: dateOrNull(student.internshipSelectionAt),
+    internshipSelectionWindowStartedAt: dateOrNull(student.internshipSelectionWindowStartedAt),
+    internshipSelectionDeadlineAt: dateOrNull(student.internshipSelectionDeadlineAt),
+    internshipSelectionExpiredAt: dateOrNull(student.internshipSelectionExpiredAt),
+    razorpayCheckoutCreatedAt: dateOrNull(student.razorpayCheckoutCreatedAt),
+    studentOpsApprovedAt: dateOrNull(student.studentOpsApprovedAt),
+    adminApprovedBy: objectIdString(student.adminApprovedBy),
+    studentOpsApprovedBy: objectIdString(student.studentOpsApprovedBy),
+    assessmentPassingScore: numberValue(student.assessmentPassingScore, DEFAULT_PASSING_SCORE),
+    internshipSelectionWindowExpired: student.internshipSelectionWindowExpired === true,
+    razorpayOrderId: orderId,
+    razorpayPaymentId: paymentId,
+    paymentGatewayOrderStatus: cleanString(ledger?.gatewayOrderStatus),
+    paymentGatewayPaymentStatus: cleanString(ledger?.gatewayPaymentStatus),
+    paymentReconciliationRequired: !valid,
+    paymentRefundAmount: numberValue(ledger?.totalRefundedAmount),
+    paymentRefundedAt: dateOrNull(ledger?.refundedAt || student.paymentRefundedAt),
+    paymentReconciledBy: objectIdString(ledger?.adminReviewedBy),
+    paymentReconciledAt: dateOrNull(ledger?.adminReviewedAt),
+    dashboardSessionVersion: numberValue(student.dashboardSessionVersion),
     assessmentStatus: cleanString(student.assessmentStatus) || "not-started",
     assessmentScore:
       student.assessmentScore == null
@@ -609,14 +634,14 @@ async function syncStudentOperationsRecord(
       cleanString(student.studentOpsApprovalStatus) || "pending",
     operationsApprovalStatus:
       cleanString(student.studentOpsApprovalStatus) || "pending",
-    operationsApprovedBy: cleanString(student.studentOpsApprovedBy),
+    operationsApprovedBy: objectIdString(student.studentOpsApprovedBy),
     operationsApprovedAt: dateOrNull(student.studentOpsApprovedAt),
     operationsReviewedAt: dateOrNull(student.studentOpsReviewedAt),
     operationsRejectionReason: cleanString(student.studentOpsRejectionReason),
     studentOpsStatus: cleanString(student.studentOpsStatus) || "not-ready",
     operationsStatus: cleanString(student.studentOpsStatus) || "not-ready",
-    dashboardStatus: cleanString(student.dashboardStatus) || "locked",
-    dashboardLoginEnabled: student.dashboardLoginEnabled === true,
+    dashboardStatus: accessAllowed ? cleanString(student.dashboardStatus) || "locked" : "locked",
+    dashboardLoginEnabled: accessAllowed && student.dashboardLoginEnabled === true,
     dashboardLoginEnabledAt: dateOrNull(student.dashboardLoginEnabledAt),
     dashboardCredentialsGenerated:
       student.dashboardCredentialsGenerated === true,
@@ -1150,21 +1175,6 @@ async function findStudentById(
   const query = StudentModel.findOne({
     $or: lookupConditions,
   });
-
-  if (session) {
-    query.session(session);
-  }
-
-  return query.exec();
-}
-
-
-async function findStudentByObjectId(
-  id: string,
-  session?: ClientSession,
-): Promise<StudentDocument | null> {
-  const query =
-    StudentModel.findById(id);
 
   if (session) {
     query.session(session);
@@ -1794,6 +1804,8 @@ export async function approveApplication(
               ),
 
             studentId,
+
+            internshipTrack: cleanString(application.internshipTrack),
 
             loginPasswordHash:
               passwordHash,
@@ -2540,17 +2552,13 @@ export async function submitAssessmentResult(
       };
     }
 
-    const passingScore = input.passingScore ??
-      numberValue(student.assessmentPassingScore, DEFAULT_PASSING_SCORE);
-
-    if (!Number.isFinite(passingScore) || passingScore < 0 || passingScore > 100) {
-      return {
-        success: false,
-        message: "Passing score must be between 0 and 100.",
-        code: "INVALID_PASSING_SCORE",
-      };
+    const passingScore = ASSESSMENT_CONSTANTS.PASSING_MARKS;
+    const Attempt = await getAssessmentAttemptModel();
+    const attempt = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).lean().exec();
+    const declaredAt = dateOrNull(attempt?.resultDeclaredAt);
+    if (!Number.isSafeInteger(score) || score > ASSESSMENT_CONSTANTS.TOTAL_MARKS || (input.passingScore != null && input.passingScore !== passingScore) || !attempt || !declaredAt || declaredAt.getTime() > Date.now() || attempt.totalScore !== score || attempt.status !== (score >= passingScore ? "passed" : "failed")) {
+      return { success: false, message: "Official finalized assessment evidence is required.", code: "ASSESSMENT_EVIDENCE_INVALID" };
     }
-
 
     const passed = score >= passingScore;
 
@@ -2577,10 +2585,10 @@ export async function submitAssessmentResult(
       new Date();
 
     student.resultDeclaredAt =
-      new Date();
+      declaredAt;
 
     student.resultVisibleAt =
-      new Date();
+      declaredAt;
 
     student.internshipApplicationAllowed =
       passed;
@@ -2588,7 +2596,7 @@ export async function submitAssessmentResult(
     if (passed) {
 
       if (!dateOrNull(student.internshipSelectionDeadlineAt)) {
-        const now = new Date();
+        const now = declaredAt;
         student.internshipSelectionWindowStartedAt = now;
         student.internshipSelectionDeadlineAt = createHoursExpiryDate(
           INTERNSHIP_SELECTION_WINDOW_HOURS,
@@ -2769,6 +2777,9 @@ export async function selectInternship(
       };
     }
 
+    if (!cleanString(input.track) && !cleanString(student.internshipTrack)) {
+      return { success: false, message: "An internship track is required.", code: "INTERNSHIP_TRACK_REQUIRED" };
+    }
     const selectedPlan = INTERNSHIP_PLANS[plan];
     const selectedAt = new Date();
     const selectionStartedAt =
@@ -2784,7 +2795,7 @@ export async function selectInternship(
       assessmentStatus: "passed",
       resultStatus: "passed",
       internshipApplicationAllowed: true,
-      paymentStatus: { $ne: "paid" },
+      paymentStatus: { $nin: ["paid", "refunded"] },
       $and: [
         {
           $or: [
@@ -2808,7 +2819,7 @@ export async function selectInternship(
       atomicFilter,
       {
         $set: {
-          internshipTrack: cleanString(input.track),
+          internshipTrack: cleanString(input.track) || cleanString(student.internshipTrack),
           internshipPlan: plan,
           internshipPlanCode: getInternshipPlanCode(plan),
           internshipDurationMonths: selectedPlan.durationMonths,
@@ -3046,6 +3057,9 @@ export async function markPaymentPending(
 
     const studentId = assertNonEmpty(input.studentId, "Student ID");
     const orderId = assertNonEmpty(input.razorpayOrderId, "Razorpay Order ID");
+    if (!/^order_[A-Za-z0-9]+$/.test(orderId)) {
+      return { success: false, message: "Invalid Razorpay order ID.", code: "INVALID_PAYMENT_ORDER" };
+    }
     const amount = numberValue(input.amount, -1);
     const currency = cleanString(input.currency).toUpperCase() || "INR";
 
@@ -3180,6 +3194,9 @@ export async function markPaymentPending(
         accountLocked: { $ne: true },
         journeyExpired: { $ne: true },
         emailVerified: true,
+        paymentAmount: officialPlan.amount,
+        paymentCurrency: officialPlan.currency,
+        internshipPlanCode: getInternshipPlanCode(selectedPlan),
         $and: [
           {
             $or: [
@@ -3270,6 +3287,10 @@ export async function recordVerifiedPayment(
         input.razorpayPaymentId,
         "Razorpay Payment ID",
       );
+
+    if (!/^order_[A-Za-z0-9]+$/.test(orderId) || !/^pay_[A-Za-z0-9]+$/.test(paymentId)) {
+      return { success: false, message: "Invalid payment identifiers.", code: "INVALID_PAYMENT_IDENTIFIERS" };
+    }
 
     const student =
       await findStudentById(
@@ -3475,6 +3496,10 @@ export async function recordVerifiedPayment(
       paymentUpdate.razorpaySignature = input.razorpaySignature;
     }
 
+    const evidenceStudent = StudentModel.hydrate(student.toObject());
+    evidenceStudent.set(paymentUpdate);
+    await assertOperationsPaymentEvidence(evidenceStudent);
+
     const verifiedStudent = await StudentModel.findOneAndUpdate(
       {
         _id: student._id,
@@ -3486,6 +3511,8 @@ export async function recordVerifiedPayment(
         paymentStatus: { $nin: ["paid", "refunded"] },
         paymentAmount: officialPlan.amount,
         paymentCurrency: officialPlan.currency,
+        internshipPlanCode: getInternshipPlanCode(selectedPlan),
+        internshipSelectionWindowExpired: { $ne: true },
       },
       {
         $set: paymentUpdate,
@@ -3598,6 +3625,53 @@ export async function recordVerifiedPayment(
 }
 
 
+async function assertOperationsPaymentEvidence(student: StudentDocument): Promise<void> {
+  const planKey = normalizeInternshipPlan(student.internshipPlanCode || student.internshipPlan);
+  const now = Date.now();
+  const approvedAt = dateOrNull(student.adminApprovedAt);
+  const verifiedAt = dateOrNull(student.paymentVerifiedAt);
+  const score = student.assessmentScore;
+  const passingScore = numberValue((student.toObject() as DatabaseRecord).assessmentPassingScore, DEFAULT_PASSING_SCORE);
+  if (!planKey || student.applicationStatus !== "approved" || student.adminApprovalStatus !== "approved" ||
+      !student.adminApprovedBy || !approvedAt || approvedAt.getTime() > now ||
+      student.assessmentStatus !== "passed" || student.resultStatus !== "passed" ||
+      typeof score !== "number" || !Number.isSafeInteger(score) || passingScore !== DEFAULT_PASSING_SCORE || score < passingScore || score > ASSESSMENT_CONSTANTS.TOTAL_MARKS ||
+      student.paymentStatus !== "paid" || !verifiedAt || verifiedAt.getTime() > now) {
+    throw new StudentServiceError("STUDENT_NOT_ELIGIBLE", "Main Admin approval, passed assessment and verified payment are required.", 409);
+  }
+  const plan = INTERNSHIP_PLANS[planKey];
+  const orderId = cleanString(student.razorpayOrderId);
+  const paymentId = cleanString(student.razorpayPaymentId);
+  if (!/^order_[A-Za-z0-9]+$/.test(orderId) || !/^pay_[A-Za-z0-9]+$/.test(paymentId) ||
+      student.paymentAmount !== plan.amount || student.paymentCurrency !== plan.currency ||
+      student.internshipDurationDays !== plan.durationDays || !cleanString(student.internshipTrack)) {
+    throw new StudentServiceError("PAYMENT_PLAN_MISMATCH", "Payment and internship plan details do not match.", 409);
+  }
+  const records = await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).lean().exec();
+  const payment = records[0];
+  const source = cleanString(payment?.verificationSource);
+  const ledgerVerifiedAt = dateOrNull(payment?.verifiedAt);
+  const evidence = payment as unknown as DatabaseRecord | undefined;
+  const captures = Array.isArray(payment?.paymentAttempts) ? payment.paymentAttempts.filter(attempt => attempt.status === "captured") : [];
+  const capture = captures[0];
+  const capturedAt = dateOrNull(capture?.capturedAt);
+  const validSource = source === "razorpay_checkout" || source === "razorpay_webhook" ||
+    (source === "admin_reconciliation" && evidence?.adminReviewStatus === "approved" && Boolean(evidence.adminReviewedBy) && Boolean(dateOrNull(evidence.adminReviewedAt)) && Boolean(cleanString(evidence.adminReviewReason)));
+  if (records.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || normalizeEmail(payment.email) !== normalizeEmail(student.email) || payment.status !== "success" || payment.archivedAt ||
+      evidence?.reconciliationRequired === true || payment.studentId !== student.studentId ||
+      payment.applicationId !== student.applicationId || !student.applicationId ||
+      payment.orderId !== orderId || payment.paymentId !== paymentId ||
+      payment.planCode !== getInternshipPlanCode(planKey) || payment.planDurationDays !== plan.durationDays ||
+      payment.amount !== plan.amount || payment.currency !== plan.currency ||
+      !ledgerVerifiedAt || ledgerVerifiedAt.getTime() > now || !validSource || source !== student.paymentVerificationSource ||
+      payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured" ||
+      numberValue(payment.totalRefundedAmount) > 0 || numberValue(payment.totalRefundedAmountInPaise) > 0 || payment.refundedAt ||
+      captures.length !== 1 || !capture || capture.paymentId !== paymentId || capture.amountInPaise !== plan.amount * 100 ||
+      capture.currency !== plan.currency || !capturedAt || capturedAt.getTime() > now) {
+    throw new StudentServiceError("PAYMENT_EVIDENCE_INVALID", "Payment ledger requires verification or reconciliation before access can be granted.", 409);
+  }
+}
+
 export async function approveStudentOperations(
   input: StudentOperationsApprovalInput,
 ): Promise<ServiceResult> {
@@ -3673,6 +3747,8 @@ export async function approveStudentOperations(
       };
     }
 
+    await assertOperationsPaymentEvidence(student);
+
     const selectedPlan = normalizeInternshipPlan(
       student.internshipPlanCode || student.internshipPlan,
     );
@@ -3736,6 +3812,10 @@ export async function approveStudentOperations(
       };
     }
 
+    if (student.studentOpsApprovalStatus !== "pending") {
+      throw new StudentServiceError("STUDENT_OPS_ALREADY_REVIEWED", "This application has already been reviewed. Refresh before taking another action.", 409);
+    }
+
     const now =
       new Date();
 
@@ -3752,7 +3832,7 @@ export async function approveStudentOperations(
         "rejected";
 
       student.studentOpsApprovedBy =
-        input.actor.id;
+        new mongoose.Types.ObjectId(input.actor.id);
 
       student.studentOpsApprovedAt =
         now;
@@ -3828,7 +3908,7 @@ export async function approveStudentOperations(
       "approved";
 
     student.studentOpsApprovedBy =
-      input.actor.id;
+      new mongoose.Types.ObjectId(input.actor.id);
 
     student.studentOpsApprovedAt =
       now;
@@ -3847,7 +3927,7 @@ export async function approveStudentOperations(
 
 
     const dashboardStudentId =
-      student.dashboardStudentId ||
+      cleanString(student.dashboardStudentId) ||
       await generateUniqueDashboardStudentId(
         student.internshipTrack || student.internshipPlan,
       );
@@ -3901,7 +3981,7 @@ export async function approveStudentOperations(
       internshipEndsAt;
 
     student.dashboardCredentialsExpiresAt =
-      internshipEndsAt;
+      createExpiryDate(MAIN_CREDENTIAL_EXPIRY_DAYS, new Date());
 
     student.dashboardLoginEnabled =
       false;
@@ -4005,10 +4085,9 @@ export async function approveStudentOperations(
       try {
         await syncStudentOperationsRecord(student.toObject());
       } catch (syncError) {
-        console.error(
-          "[StudentService] Student Operations mirror sync failed after credential email status update:",
-          syncError,
-        );
+        console.error("[StudentService] Dashboard synchronization failed:", syncError);
+        await StudentModel.updateOne({ _id: student._id }, { $set: { dashboardLoginEnabled: false, dashboardStatus: "locked" } }).exec();
+        throw new StudentServiceError("STUDENT_OPERATIONS_SYNC_FAILED", "Dashboard access remains locked until synchronization succeeds.", 503);
       }
 
       return {
@@ -4021,7 +4100,7 @@ export async function approveStudentOperations(
           studentId:
             student.studentId,
 
-          dashboardStudentId,
+          dashboardStudentId: cleanString(dashboardStudentId),
 
           studentOpsApprovalStatus:
             student.studentOpsApprovalStatus,
@@ -4167,6 +4246,8 @@ export async function generateDashboardCredentials(
       };
     }
 
+    await assertOperationsPaymentEvidence(student);
+
     const selectedPlan = normalizeInternshipPlan(student.internshipPlanCode || student.internshipPlan);
     if (!selectedPlan) {
       return {
@@ -4191,7 +4272,7 @@ export async function generateDashboardCredentials(
     }
 
     const dashboardStudentId =
-      student.dashboardStudentId ||
+      cleanString(student.dashboardStudentId) ||
       await generateUniqueDashboardStudentId(
         student.internshipTrack || student.internshipPlan,
       );
@@ -4250,7 +4331,7 @@ export async function generateDashboardCredentials(
       internshipEndsAt;
 
     student.dashboardCredentialsExpiresAt =
-      internshipEndsAt;
+      createExpiryDate(MAIN_CREDENTIAL_EXPIRY_DAYS, new Date());
 
     student.dashboardLoginEnabled =
       false;
@@ -4341,10 +4422,9 @@ export async function generateDashboardCredentials(
         try {
           await syncStudentOperationsRecord(student.toObject());
         } catch (syncError) {
-          console.error(
-            "[StudentService] Student Operations mirror sync failed after dashboard credential email status update:",
-            syncError,
-          );
+          console.error("[StudentService] Dashboard synchronization failed:", syncError);
+          await StudentModel.updateOne({ _id: student._id }, { $set: { dashboardLoginEnabled: false, dashboardStatus: "locked" } }).exec();
+          throw new StudentServiceError("STUDENT_OPERATIONS_SYNC_FAILED", "Dashboard access remains locked until synchronization succeeds.", 503);
         }
 
         return {
@@ -4450,12 +4530,13 @@ export async function updateDashboardStatus(
         };
       }
 
+      await assertOperationsPaymentEvidence(student);
       const credentialExpiry = dateOrNull(student.dashboardCredentialsExpiresAt);
       const internshipExpiry = dateOrNull(student.internshipEndsAt);
       if (
         student.dashboardCredentialsGenerated !== true ||
         student.dashboardCredentialsEmailSent !== true ||
-        (credentialExpiry !== null && credentialExpiry.getTime() <= Date.now()) ||
+        (student.dashboardMustChangePassword !== false && (!credentialExpiry || credentialExpiry.getTime() <= Date.now())) ||
         (internshipExpiry !== null && internshipExpiry.getTime() <= Date.now())
       ) {
         return {
@@ -4572,6 +4653,18 @@ export async function canAccessDashboard(
       };
     }
 
+    try {
+      await assertOperationsPaymentEvidence(student);
+    } catch (error) {
+      if (!(error instanceof StudentServiceError)) throw error;
+      return { success: true, message: error.message, code: error.code, data: { allowed: false, reason: error.message } };
+    }
+    const internshipEnd = dateOrNull(student.internshipEndsAt);
+    const internshipStart = dateOrNull(student.internshipStartedAt);
+    if (!internshipStart || !internshipEnd || internshipStart.getTime() > Date.now() || internshipEnd.getTime() <= Date.now() || student.dashboardAccountLocked === true || student.dashboardDeactivatedAt) {
+      return { success: true, message: "Dashboard access is unavailable.", code: "DASHBOARD_ACCESS_UNAVAILABLE", data: { allowed: false, reason: "Dashboard access is unavailable." } };
+    }
+
     const checks: Array<
       [boolean, string, string]
     > = [
@@ -4674,9 +4767,8 @@ export async function canAccessDashboard(
       );
 
     if (
-      expiry &&
-      expiry.getTime() <=
-        Date.now()
+      student.dashboardMustChangePassword !== false &&
+      (!expiry || expiry.getTime() <= Date.now())
     ) {
       return {
         success: true,
@@ -4806,8 +4898,11 @@ export async function updateLearningProgress(
       }
     }
 
+    const learningProgressPercentage =
+      Number(student.learningProgressPercentage);
+
     if (
-      student.learningProgressPercentage >
+      learningProgressPercentage >
       0 &&
       student.learningStatus ===
         "not-started"
@@ -4817,7 +4912,7 @@ export async function updateLearningProgress(
     }
 
     if (
-      student.learningProgressPercentage >=
+      learningProgressPercentage >=
       100
     ) {
       student.learningStatus =
@@ -5066,7 +5161,14 @@ export async function updateProjectStatus(
     }
 
     student.projectStatus =
-      input.status;
+      input.status === "locked" ||
+      input.status === "available"
+        ? "not-started"
+        : input.status === "review"
+          ? "under-review"
+          : input.status === "approved"
+            ? "completed"
+            : input.status;
 
     if (
       input.projectName !==
@@ -5085,7 +5187,9 @@ export async function updateProjectStatus(
       )
     ) {
       student.currentProjectId =
-        input.projectId;
+        new mongoose.Types.ObjectId(
+          input.projectId,
+        );
     }
 
     if (
@@ -5100,7 +5204,7 @@ export async function updateProjectStatus(
     if (
       input.status ===
         "completed" ||
-      student.projectCompletionPercentage >=
+      Number(student.projectCompletionPercentage) >=
         100
     ) {
       student.projectCompletedAt =
@@ -5226,6 +5330,11 @@ export async function completeInternship(
 
     student.certificateStatus =
       "eligible";
+
+    if (!cleanString(student.certificateId)) {
+      student.certificateId =
+        await generateUniqueCertificateId();
+    }
 
     await student.save();
 
@@ -5996,7 +6105,7 @@ export interface StudentOperationsDashboardStudent {
 }
 
 function sanitizeOperationsDashboardStudent(
-  value: Record<string, any>,
+  value: Record<string, unknown>,
 ): StudentOperationsDashboardStudent {
   return {
     id: objectIdString(value._id),
@@ -6229,7 +6338,7 @@ export async function listStudentOperationsDashboardRecords(
       success: true,
       message: "Student Operations records loaded successfully.",
       data: {
-        students: records.map((record: Record<string, any>) =>
+        students: records.map((record: Record<string, unknown>) =>
           sanitizeOperationsDashboardStudent(record),
         ),
         total,

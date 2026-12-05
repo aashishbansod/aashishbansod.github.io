@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { useRouter } from "next/navigation";
 
@@ -188,7 +188,8 @@ function resolvePlan(v: unknown, months: unknown): PlanCode | null {
 
 }
 
-function normalizeProgram(r: RawProgram): Program | null {
+function normalizeProgram(r: RawProgram, official: Map<PlanCode, number>): Program | null {
+  if (!r || typeof r !== "object") return null;
 
   const s = status(r.status);
 
@@ -214,7 +215,11 @@ function normalizeProgram(r: RawProgram): Program | null {
 
     const code = resolvePlan(p.planCode, p.durationMonths);
 
-    if (!code || map.has(code)) continue;
+    if (!code || map.has(code) || !official.has(code)) continue;
+    const price = official.get(code)!;
+    const advertised = num(p.price);
+    const paise = num(p.priceInPaise);
+    if ((advertised !== null && advertised !== price) || (paise !== null && paise !== price * 100) || (p.currency && p.currency !== "INR")) continue;
 
     const config = PLAN_INFO[code];
 
@@ -223,7 +228,7 @@ function normalizeProgram(r: RawProgram): Program | null {
       planCode: code,
       duration: config.label,
       months: config.months,
-      price: config.price,
+      price,
       currency: "INR",
       stipend: p.stipend,
     });
@@ -360,19 +365,26 @@ export default function StudentInternshipsPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const [formError, setFormError] = useState("");
-  const [backingOut, setBackingOut] = useState(false);
+  const backingOut = false;
   const [clockNow, setClockNow] = useState(() => Date.now());
-  const [sessionError, setSessionError] = useState("");
+  const sessionError = "";
+  const [flow, setFlow] = useState<{ deadline: number; received: number; remaining: number; selection: boolean; checkout: boolean; verified: boolean; dashboard: boolean; expired: boolean } | null>(null);
+  const loadLock = useRef(false);
+  const submitLock = useRef(false);
 
   const loadData = useCallback(async (refresh = false) => {
 
-    refresh ? setRefreshing(true) : setLoading(true);
+    if (loadLock.current || submitLock.current) return;
+    loadLock.current = true;
+    if (refresh) setRefreshing(true);
+    else setLoading(true);
+    setFlow(null);
 
     setError("");
 
     try {
 
-      const pr = await fetch("/api/student/profile", { credentials: "include", cache: "no-store", headers: { Accept: "application/json" } });
+      const pr = await fetch("/api/student/profile", { credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json" } });
 
       const pp: unknown = await pr.json().catch(() => null);
 
@@ -400,6 +412,23 @@ export default function StudentInternshipsPage() {
         return;
       }
 
+      const rr = await fetch("/api/assessment/result", { credentials: "same-origin", cache: "no-store", redirect: "error", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(15000) });
+      if (rr.status === 401) { router.replace("/login?next=/student/internships"); return; }
+      const rp = await rr.json();
+      const rd = rp?.data;
+      const f = rd?.planFlow;
+      if (!rr.ok || rp?.success !== true || rd?.available !== true || rd?.studentSyncPending !== false || rd?.assessment?.passed !== true || !f) throw new Error("Your official result could not be verified.");
+      const deadline = Date.parse(f.selectionDeadlineAt);
+      const serverTime = Date.parse(rd.serverTime);
+      const remaining = Number.isFinite(deadline) && Number.isFinite(serverTime) && typeof f.remainingSeconds === "number" && Number.isFinite(f.remainingSeconds) ? Math.max(0, Math.min(259200, f.remainingSeconds, Math.floor((deadline - serverTime) / 1000))) : 0;
+      const nextFlow = { deadline, received: Date.now(), remaining, selection: f.selectionAllowed === true && rd.eligibility?.internshipSelectionUnlocked === true, checkout: f.checkoutAllowed === true, verified: f.paymentVerified === true, dashboard: f.paymentVerified === true && f.operationsApprovalStatus === "approved" && f.dashboardAccessAllowed === true, expired: f.selectionWindowExpired === true };
+      setFlow(nextFlow);
+      if (!nextFlow.selection || nextFlow.expired || remaining <= 0) return;
+      const official = new Map<PlanCode, number>();
+      if (Array.isArray(f.plans)) for (const plan of f.plans) {
+        const code = resolvePlan(plan?.planCode, plan?.durationMonths);
+        if (code && plan.currency === "INR" && plan.price === PLAN_INFO[code].price && plan.priceInPaise === plan.price * 100) official.set(code, plan.price);
+      }
       const eligibilityResponse = await fetch("/api/student/internships", {
         credentials: "include",
         cache: "no-store",
@@ -432,7 +461,7 @@ export default function StudentInternshipsPage() {
         return;
       }
 
-      const ir = await fetch("/api/internships", { credentials: "include", cache: "no-store", headers: { Accept: "application/json" } });
+      const ir = await fetch("/api/internships", { credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json" } });
 
       const ip: unknown = await ir.json().catch(() => null);
 
@@ -440,7 +469,7 @@ export default function StudentInternshipsPage() {
 
       if (!ir.ok) throw new Error(getError(ip, "Unable to load internship programs."));
 
-      setPrograms(getPrograms(ip).map(normalizeProgram).filter((x): x is Program => x !== null));
+      setPrograms(getPrograms(ip).map(program => normalizeProgram(program, official)).filter((x): x is Program => x !== null));
 
     } catch (e) {
 
@@ -448,11 +477,14 @@ export default function StudentInternshipsPage() {
 
       setError(e instanceof Error ? e.message : "Unable to load internship information.");
 
-    } finally { setLoading(false); setRefreshing(false); }
+    } finally { loadLock.current = false; setLoading(false); setRefreshing(false); }
 
   }, [router]);
 
-  useEffect(() => { void loadData(); }, [loadData]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void loadData(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadData]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
@@ -464,14 +496,8 @@ export default function StudentInternshipsPage() {
     };
   }, [loadData]);
 
-  const deadlineMs = profile?.internshipSelectionDeadlineAt
-    ? profile.internshipSelectionDeadlineAt instanceof Date
-      ? profile.internshipSelectionDeadlineAt.getTime()
-      : new Date(profile.internshipSelectionDeadlineAt).getTime()
-    : Number.NaN;
-  const serverSessionExpired = profile?.internshipSelectionWindowExpired === true ||
-    Boolean(profile?.internshipSelectionExpiredAt) ||
-    (Number.isFinite(deadlineMs) && deadlineMs <= clockNow);
+  const deadlineMs = flow?.deadline ?? Number.NaN;
+  const serverSessionExpired = flow?.expired === true || profile?.internshipSelectionWindowExpired === true || Boolean(profile?.internshipSelectionExpiredAt) || Boolean(flow && flow.remaining * 1000 <= Math.max(0, clockNow - flow.received));
   const paymentInProgress = Boolean(
     profile &&
     !["paid", "refunded"].includes(status(profile.paymentStatus)) &&
@@ -486,64 +512,19 @@ export default function StudentInternshipsPage() {
     !["paid", "refunded"].includes(status(profile.paymentStatus)) &&
     !str(profile.razorpayPaymentId)
   );
-  const remainingSeconds = Number.isFinite(deadlineMs)
-    ? Math.max(0, Math.floor((deadlineMs - clockNow) / 1000))
-    : 0;
+  const remainingSeconds = flow && Number.isFinite(deadlineMs) ? Math.max(0, Math.floor(flow.remaining - Math.max(0, clockNow - flow.received) / 1000)) : 0;
   const countdown = `${String(Math.floor(remainingSeconds / 3600)).padStart(2, "0")}:${String(Math.floor((remainingSeconds % 3600) / 60)).padStart(2, "0")}:${String(remainingSeconds % 60).padStart(2, "0")}`;
 
-  const expireSelectionSession = useCallback(async () => {
-    if (!hasUnpaidSession) return true;
-    setBackingOut(true);
-    setSessionError("");
-    try {
-      const response = await fetch("/api/student/internships/select", {
-        method: "DELETE",
-        credentials: "include",
-        cache: "no-store",
-        headers: { Accept: "application/json" },
-      });
-      const payload: unknown = await response.json().catch(() => null);
-      if (response.status === 401) {
-        router.replace("/login?next=/student/internships");
-        return false;
-      }
-      if (!response.ok || !payload || typeof payload !== "object" || (payload as Payload).success !== true) {
-        throw new Error(getError(payload, "Unable to expire the internship selection session."));
-      }
-      setProfile(current => current ? {
-        ...current,
-        internshipSelectionWindowExpired: true,
-        internshipSelectionExpiredAt: new Date().toISOString(),
-        internshipApplicationAllowed: false,
-      } : current);
-      return true;
-    } catch (e) {
-      const message = e instanceof Error ? e.message : "Unable to expire the session.";
-      setSessionError(message);
-      setFormError(message);
-      return false;
-    } finally {
-      setBackingOut(false);
-    }
-  }, [hasUnpaidSession, router]);
-
-  const handleBack = useCallback(async () => {
-    if (submitting || backingOut) return;
-    if (paymentInProgress) {
-      setSessionError("A Razorpay order is already linked to this selection. Its final payment status must be reconciled before the session can be expired.");
-      return;
-    }
-    const expired = await expireSelectionSession();
-    if (!expired) return;
-    if (typeof window !== "undefined" && window.history.length > 1) router.back();
-    else router.push("/student/dashboard");
-  }, [submitting, backingOut, paymentInProgress, expireSelectionSession, router]);
+  const handleBack = useCallback(() => {
+    if (!submitLock.current) router.push("/student/assessment/result");
+  }, [router]);
 
   const canSelect = Boolean(
     profile &&
     approved(profile) &&
     passed(profile) &&
     eligibility?.eligible === true &&
+    flow?.selection === true && remainingSeconds > 0 && !refreshing && !error &&
     !serverSessionExpired &&
     !paymentInProgress &&
     !["paid", "refunded"].includes(status(profile.paymentStatus))
@@ -611,9 +592,9 @@ export default function StudentInternshipsPage() {
 
   function openProgram(p: Program) {
 
-    if (!canSelect) { router.replace("/student/assessment"); return; }
+    if (!canSelect) return;
 
-    setChosenProgram(p); setChosenPlan(p.plans.find(plan => plan.planCode === "THREE_MONTHS") || p.plans[0] || null);
+    setChosenProgram(p); setChosenPlan(null);
 
     setDob(typeof profile?.dateOfBirth === "string" ? profile.dateOfBirth.slice(0, 10) : "");
 
@@ -630,7 +611,7 @@ export default function StudentInternshipsPage() {
 
   async function submitSelection(e: FormEvent<HTMLFormElement>) {
 
-    e.preventDefault(); setFormError("");
+    e.preventDefault(); if (submitLock.current || loadLock.current) return; setFormError("");
 
     if (!profile || !chosenProgram || !chosenPlan) { setFormError("Choose an internship and duration."); return; }
 
@@ -638,13 +619,14 @@ export default function StudentInternshipsPage() {
 
     if (!validDob(dob)) { setFormError("Enter a valid date of birth."); return; }
 
+    submitLock.current = true;
     setSubmitting(true);
 
     try {
 
       const response = await fetch("/api/student/internships/select", {
 
-        method: "POST", credentials: "include", cache: "no-store",
+        method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000),
 
         headers: { "Content-Type": "application/json", Accept: "application/json" },
 
@@ -660,7 +642,7 @@ export default function StudentInternshipsPage() {
 
       if (response.status === 401) { router.replace("/login?next=/student/internships"); return; }
 
-      if (!response.ok || !payload || typeof payload !== "object" || (payload as Payload).success === false) {
+      if (!response.ok || !payload || typeof payload !== "object" || (payload as Payload).success !== true) {
 
         throw new Error(getError(payload, "Unable to save internship selection. Please try again."));
 
@@ -674,7 +656,7 @@ export default function StudentInternshipsPage() {
 
       setFormError(e instanceof Error ? e.message : "Unable to continue. Please try again.");
 
-    } finally { setSubmitting(false); }
+    } finally { submitLock.current = false; setSubmitting(false); }
 
   }
 
@@ -688,9 +670,13 @@ export default function StudentInternshipsPage() {
 
   if (paymentInProgress) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-amber-200 bg-white p-8 text-center shadow-xl"><Clock3 className="mx-auto text-amber-600" size={34}/><p className="mt-4 text-xs font-black uppercase tracking-[.2em] text-blue-700">Payment reconciliation</p><h1 className="mt-3 text-2xl font-black">Payment status is being confirmed</h1><p className="mt-3 text-sm leading-6 text-slate-600">A Razorpay order is already linked to your internship selection. Do not create another order or select a different plan until the existing payment is reconciled. Refresh this page after confirmation.</p><button onClick={() => void loadData(true)} disabled={refreshing} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white disabled:opacity-60"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""}/>Refresh payment status</button></section></main>;
 
-  if (["paid", "refunded"].includes(status(profile.paymentStatus))) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-emerald-200 bg-white p-8 text-center shadow-xl"><ShieldCheck className="mx-auto text-emerald-600" size={34}/><p className="mt-4 text-xs font-black uppercase tracking-[.2em] text-emerald-700">Enrollment status</p><h1 className="mt-3 text-2xl font-black">{status(profile.paymentStatus) === "paid" ? "Payment verified" : "Payment refunded"}</h1><p className="mt-3 text-sm leading-6 text-slate-600">{status(profile.paymentStatus) === "paid" ? "Your payment has been recorded. Student Operations approval is still required before dashboard credentials are issued." : "This payment is marked as refunded. Contact support for the next step."}</p><button onClick={() => router.push("/student/dashboard")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white">Continue <ArrowRight size={16}/></button></section></main>;
+  if (["paid", "refunded"].includes(status(profile.paymentStatus))) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-emerald-200 bg-white p-8 text-center shadow-xl"><ShieldCheck className="mx-auto text-emerald-600" size={34}/><p className="mt-4 text-xs font-black uppercase tracking-[.2em] text-emerald-700">Enrollment status</p><h1 className="mt-3 text-2xl font-black">{status(profile.paymentStatus) === "paid" ? "Payment verified" : "Payment refunded"}</h1><p className="mt-3 text-sm leading-6 text-slate-600">{status(profile.paymentStatus) === "paid" ? "Your payment has been recorded. Student Operations approval is still required before dashboard credentials are issued." : "This payment is marked as refunded. Contact support for the next step."}</p><button onClick={() => router.push(flow?.dashboard ? "/student/dashboard" : "/student/assessment/result")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white">Continue <ArrowRight size={16}/></button></section></main>;
 
-  if (!passed(profile) || eligibility?.eligible !== true) return <main className="grid min-h-screen place-items-center bg-gradient-to-b from-blue-50 via-slate-50 to-white p-4 sm:p-8"><section className="w-full max-w-2xl overflow-hidden rounded-[2rem] border border-slate-200 bg-white shadow-2xl shadow-blue-950/10"><div className="bg-gradient-to-br from-slate-950 via-blue-950 to-blue-700 p-8 text-white sm:p-10"><div className="flex items-center gap-3"><div className="grid h-12 w-12 place-items-center rounded-2xl bg-white/10"><LockKeyhole size={25}/></div><div><p className="text-xs font-black uppercase tracking-[.2em] text-blue-200">Student pathway</p><p className="mt-1 text-sm font-bold">Internship selection locked</p></div></div><h1 className="mt-8 text-3xl font-black sm:text-4xl">{!passed(profile) ? "Pass your assessment to unlock internships" : "Internship selection is not available yet"}</h1><p className="mt-4 max-w-xl text-sm leading-7 text-blue-100">{eligibility?.reason || (!passed(profile) ? "Active programs and paid plans stay hidden until your official result is recorded as Passed. A pending result does not unlock selection." : "Your eligibility is being checked against the official student record. Refresh your status or contact support if this continues.")}</p></div><div className="grid gap-3 p-6 sm:grid-cols-3 sm:p-8">{[{title:"Complete",body:"Finish the technical assessment."},{title:"Result verified",body:"Wait until the official result says Passed."},{title:"Select program",body:"Choose a domain and duration after unlock."}].map((x,i)=><div key={x.title} className="rounded-2xl border border-slate-200 p-4"><BadgeCheck className="text-blue-600" size={21}/><p className="mt-3 text-sm font-extrabold">{i+1}. {x.title}</p><p className="mt-1 text-xs leading-5 text-slate-500">{x.body}</p></div>)}</div><div className="flex flex-col gap-3 border-t bg-slate-50 p-6 sm:flex-row sm:justify-between sm:p-8"><button onClick={() => void loadData(true)} disabled={refreshing} className="inline-flex items-center justify-center gap-2 rounded-xl border bg-white px-5 py-3 text-sm font-bold disabled:opacity-60"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""}/> Refresh result</button><button onClick={() => !passed(profile) ? router.push("/student/assessment") : void loadData(true)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-extrabold text-white hover:bg-blue-700">{!passed(profile) ? "Go to assessment" : "Check eligibility again"} <ArrowRight size={17}/></button></div></section></main>;
+  if (flow?.checkout && !serverSessionExpired && !paymentInProgress) return <LockedScreen title="Plan already selected" message="Continue from your verified assessment result to resume payment." action="View result" onAction={() => router.push("/student/assessment/result")} refreshing={false}/>;
+
+  if (serverSessionExpired) return <LockedScreen title="Selection window expired" message="Contact Student Operations for assistance." action="View result" onAction={() => router.push("/student/assessment/result")} refreshing={false}/>;
+
+  if (!passed(profile) || eligibility?.eligible !== true || !flow?.selection) return <main className="grid min-h-screen place-items-center bg-gradient-to-b from-blue-50 via-slate-50 to-white p-4 sm:p-8"><section className="w-full max-w-2xl overflow-hidden rounded-[2rem] border border-slate-200 bg-white shadow-2xl shadow-blue-950/10"><div className="bg-gradient-to-br from-slate-950 via-blue-950 to-blue-700 p-8 text-white sm:p-10"><div className="flex items-center gap-3"><div className="grid h-12 w-12 place-items-center rounded-2xl bg-white/10"><LockKeyhole size={25}/></div><div><p className="text-xs font-black uppercase tracking-[.2em] text-blue-200">Student pathway</p><p className="mt-1 text-sm font-bold">Internship selection locked</p></div></div><h1 className="mt-8 text-3xl font-black sm:text-4xl">{!passed(profile) ? "Pass your assessment to unlock internships" : "Internship selection is not available yet"}</h1><p className="mt-4 max-w-xl text-sm leading-7 text-blue-100">{eligibility?.reason || (!passed(profile) ? "Active programs and paid plans stay hidden until your official result is recorded as Passed. A pending result does not unlock selection." : "Your eligibility is being checked against the official student record. Refresh your status or contact support if this continues.")}</p></div><div className="grid gap-3 p-6 sm:grid-cols-3 sm:p-8">{[{title:"Complete",body:"Finish the technical assessment."},{title:"Result verified",body:"Wait until the official result says Passed."},{title:"Select program",body:"Choose a domain and duration after unlock."}].map((x,i)=><div key={x.title} className="rounded-2xl border border-slate-200 p-4"><BadgeCheck className="text-blue-600" size={21}/><p className="mt-3 text-sm font-extrabold">{i+1}. {x.title}</p><p className="mt-1 text-xs leading-5 text-slate-500">{x.body}</p></div>)}</div><div className="flex flex-col gap-3 border-t bg-slate-50 p-6 sm:flex-row sm:justify-between sm:p-8"><button onClick={() => void loadData(true)} disabled={refreshing} className="inline-flex items-center justify-center gap-2 rounded-xl border bg-white px-5 py-3 text-sm font-bold disabled:opacity-60"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""}/> Refresh result</button><button onClick={() => !passed(profile) ? router.push("/student/assessment") : void loadData(true)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-extrabold text-white hover:bg-blue-700">{!passed(profile) ? "Go to assessment" : "Check eligibility again"} <ArrowRight size={17}/></button></div></section></main>;
 
   return <main className="min-h-screen bg-slate-50 text-slate-950">
 
@@ -718,7 +704,7 @@ export default function StudentInternshipsPage() {
 
           <div className="mt-5 flex flex-wrap justify-center gap-2">
           <button onClick={() => void handleBack()} disabled={backingOut || submitting} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-bold text-slate-700 hover:border-red-200 hover:text-red-700 disabled:opacity-60">
-            {backingOut ? <LoaderCircle size={16} className="animate-spin"/> : <ArrowRight size={16} className="rotate-180"/>} Back & expire session
+            {backingOut ? <LoaderCircle size={16} className="animate-spin"/> : <ArrowRight size={16} className="rotate-180"/>} Back to result
           </button>
           <button onClick={() => void loadData(true)} disabled={refreshing} className="mt-5 inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-bold shadow-sm hover:border-blue-200 hover:text-blue-700 disabled:opacity-60">
 
@@ -737,7 +723,7 @@ export default function StudentInternshipsPage() {
 
           <Stat label="Your domain" value={assignedDomain} detail={`${domainPrograms.length} matching active program${domainPrograms.length === 1 ? "" : "s"}`}/>
 
-          <Stat label="Plans" value="₹499 · ₹999 · ₹1,699" detail="1, 3 or 6 months when offered"/>
+          <Stat label="Plans" value="1 · 3 · 6 months" detail="1, 3 or 6 months when offered"/>
 
         </div>
 
@@ -747,7 +733,7 @@ export default function StudentInternshipsPage() {
 
     <section className="mx-auto w-full max-w-6xl px-4 py-7 sm:px-6 lg:px-8 lg:py-9"><div className="mb-7 grid gap-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm sm:p-4 lg:grid-cols-[minmax(240px,1fr)_250px_190px]"><label className="relative"><span className="sr-only">Search programs</span><Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={18}/><input value={search} onChange={e => setSearch(e.target.value)} type="search" placeholder="Search domains, skills or technologies…" className="h-12 w-full rounded-xl border bg-slate-50 pl-11 pr-4 text-sm outline-none focus:border-blue-500 focus:bg-white focus:ring-4 focus:ring-blue-500/10"/></label><label className="relative"><span className="sr-only">Domain filter</span><select value={domainFilter} onChange={e => setDomainFilter(e.target.value)} className="h-12 w-full appearance-none rounded-xl border bg-white px-4 pr-9 text-sm font-semibold outline-none focus:border-blue-500"><option value="ALL">All domains</option>{domains.map(d => <option key={d} value={d}>{d}</option>)}</select><ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" size={16}/></label><label className="relative"><span className="sr-only">Mode filter</span><select value={modeFilter} onChange={e => setModeFilter(e.target.value)} className="h-12 w-full appearance-none rounded-xl border bg-white px-4 pr-9 text-sm font-semibold outline-none focus:border-blue-500"><option value="ALL">All modes</option><option value="REMOTE">Remote</option><option value="ONSITE">On-site</option><option value="HYBRID">Hybrid</option><option value="OTHER">Other</option></select><ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" size={16}/></label></div>
 
-    {domainPrograms.length === 0 ? <Empty title={`No active programs for ${assignedDomain}`} message="Only programs matching your assigned domain can be shown. Ask Student Operations to check domain mapping or program availability." onClick={() => void loadData(true)} /> : filtered.length === 0 ? <Empty title="No matching programs" message="Try another search or clear the filters." onClick={() => {setSearch("");setDomainFilter("ALL");setModeFilter("ALL");}}/> : <div className="space-y-10">{groups.map(([domain, items]) => { const Icon = iconFor(domain); const assigned = Boolean(assignedDomain && domain.toLowerCase() === assignedDomain.toLowerCase()); return <section key={domain}><div className="mb-4 flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-end sm:justify-between"><div className="flex items-start gap-3"><div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-700/15"><Icon size={23}/></div><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-xl font-black tracking-tight sm:text-2xl">{domain}</h2>{assigned && <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-black uppercase tracking-wider text-emerald-700">Your assessment domain</span>}</div><p className="mt-1 text-sm text-slate-500">{items.length} available {items.length === 1 ? "program" : "programs"}</p></div></div><span className="inline-flex items-center gap-1.5 self-start rounded-full border bg-white px-3 py-1.5 text-xs font-bold text-slate-600 sm:self-auto"><ShieldCheck size={14} className="text-emerald-600"/> Active programs only</span></div><div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">{items.map(p => {const cheapest = Math.min(...p.plans.map(x => x.price)); const isPopular = p.plans.some(x => x.planCode === "THREE_MONTHS"); return <article key={p.id} className={`group relative flex min-w-0 flex-col overflow-hidden rounded-3xl border bg-white shadow-sm transition duration-200 hover:-translate-y-1 hover:shadow-xl hover:shadow-blue-950/10 ${isPopular ? "border-blue-500 ring-2 ring-blue-500/20 shadow-lg shadow-blue-600/10" : "border-slate-200 hover:border-blue-200"}`}><div className={`h-2 ${isPopular ? "bg-gradient-to-r from-blue-700 via-indigo-600 to-cyan-400" : "bg-gradient-to-r from-slate-300 via-slate-200 to-slate-300"}`}/>{isPopular && <div className="flex items-center justify-center gap-2 bg-gradient-to-r from-blue-700 via-indigo-600 to-blue-700 px-3 py-2.5 text-center text-xs font-black uppercase tracking-[.12em] text-white shadow-sm"><Sparkles size={15} className="shrink-0"/> Most Popular Internship <span className="rounded-full bg-white/20 px-2 py-0.5 text-[10px] tracking-normal">₹999 · 3 Months</span></div>}<div className="flex flex-1 flex-col p-5 sm:p-6"><div className="flex items-start gap-3"><div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-blue-50 text-blue-700"><Icon size={22}/></div><div className="min-w-0"><h3 className="break-words text-lg font-black leading-snug">{p.title}</h3><p className="mt-1 text-xs font-bold text-blue-700">{p.domain}</p></div></div><p className="mt-4 line-clamp-3 text-sm leading-6 text-slate-600">{p.description}</p><div className="mt-4 grid grid-cols-2 gap-2"><div className="rounded-xl bg-slate-50 p-3"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400"><Laptop size={13} className="mr-1 inline"/> Mode</p><p className="mt-1 text-sm font-bold">{modeName(p.mode)}</p></div><div className="rounded-xl bg-slate-50 p-3"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400"><MapPin size={13} className="mr-1 inline"/> Location</p><p className="mt-1 truncate text-sm font-bold">{p.location}</p></div></div>{(p.skills.length > 0 || p.technologies.length > 0) && <div className="mt-4"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Skills & technologies</p><div className="mt-2 flex flex-wrap gap-1.5">{[...p.skills,...p.technologies].filter((s,i,a)=>a.indexOf(s)===i).slice(0,5).map(s=><span key={s} className="rounded-lg border bg-white px-2 py-1 text-[11px] font-semibold text-slate-600">{s}</span>)}</div></div>}<div className="mt-5 flex items-end justify-between gap-3 border-t border-slate-100 pt-4"><div><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Plans from</p><p className="mt-1 text-2xl font-black tracking-tight">{money(cheapest,p.plans[0]?.currency || "INR")}</p><p className="mt-1 text-xs text-slate-500">{p.plans.length} duration option{p.plans.length===1?"":"s"}</p>{isPopular && <p className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-extrabold text-blue-800"><Sparkles size={12}/> Best value · 3-month plan available</p>}</div><button onClick={()=>openProgram(p)} disabled={!canSelect} className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-lg shadow-blue-600/15 hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">Select <ArrowRight size={16}/></button></div></div></article>})}</div></section>})}</div>}
+    {domainPrograms.length === 0 ? <Empty title={`No active programs for ${assignedDomain}`} message="Only programs matching your assigned domain can be shown. Ask Student Operations to check domain mapping or program availability." onClick={() => void loadData(true)} /> : filtered.length === 0 ? <Empty title="No matching programs" message="Try another search or clear the filters." onClick={() => {setSearch("");setDomainFilter("ALL");setModeFilter("ALL");}}/> : <div className="space-y-10">{groups.map(([domain, items]) => { const Icon = iconFor(domain); const assigned = Boolean(assignedDomain && domain.toLowerCase() === assignedDomain.toLowerCase()); return <section key={domain}><div className="mb-4 flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-end sm:justify-between"><div className="flex items-start gap-3"><div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-700/15"><Icon size={23}/></div><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-xl font-black tracking-tight sm:text-2xl">{domain}</h2>{assigned && <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-black uppercase tracking-wider text-emerald-700">Your assessment domain</span>}</div><p className="mt-1 text-sm text-slate-500">{items.length} available {items.length === 1 ? "program" : "programs"}</p></div></div><span className="inline-flex items-center gap-1.5 self-start rounded-full border bg-white px-3 py-1.5 text-xs font-bold text-slate-600 sm:self-auto"><ShieldCheck size={14} className="text-emerald-600"/> Active programs only</span></div><div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">{items.map(p => {const cheapest = Math.min(...p.plans.map(x => x.price)); const isPopular = p.plans.some(x => x.planCode === "THREE_MONTHS"); return <article key={p.id} className={`group relative flex min-w-0 flex-col overflow-hidden rounded-3xl border bg-white shadow-sm transition duration-200 hover:-translate-y-1 hover:shadow-xl hover:shadow-blue-950/10 ${isPopular ? "border-blue-500 ring-2 ring-blue-500/20 shadow-lg shadow-blue-600/10" : "border-slate-200 hover:border-blue-200"}`}><div className={`h-2 ${isPopular ? "bg-gradient-to-r from-blue-700 via-indigo-600 to-cyan-400" : "bg-gradient-to-r from-slate-300 via-slate-200 to-slate-300"}`}/>{isPopular && <div className="flex items-center justify-center gap-2 bg-gradient-to-r from-blue-700 via-indigo-600 to-blue-700 px-3 py-2.5 text-center text-xs font-black uppercase tracking-[.12em] text-white shadow-sm"><Sparkles size={15} className="shrink-0"/> 3-month option <span className="rounded-full bg-white/20 px-2 py-0.5 text-[10px] tracking-normal">3 Months</span></div>}<div className="flex flex-1 flex-col p-5 sm:p-6"><div className="flex items-start gap-3"><div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-blue-50 text-blue-700"><Icon size={22}/></div><div className="min-w-0"><h3 className="break-words text-lg font-black leading-snug">{p.title}</h3><p className="mt-1 text-xs font-bold text-blue-700">{p.domain}</p></div></div><p className="mt-4 line-clamp-3 text-sm leading-6 text-slate-600">{p.description}</p><div className="mt-4 grid grid-cols-2 gap-2"><div className="rounded-xl bg-slate-50 p-3"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400"><Laptop size={13} className="mr-1 inline"/> Mode</p><p className="mt-1 text-sm font-bold">{modeName(p.mode)}</p></div><div className="rounded-xl bg-slate-50 p-3"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400"><MapPin size={13} className="mr-1 inline"/> Location</p><p className="mt-1 truncate text-sm font-bold">{p.location}</p></div></div>{(p.skills.length > 0 || p.technologies.length > 0) && <div className="mt-4"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Skills & technologies</p><div className="mt-2 flex flex-wrap gap-1.5">{[...p.skills,...p.technologies].filter((s,i,a)=>a.indexOf(s)===i).slice(0,5).map(s=><span key={s} className="rounded-lg border bg-white px-2 py-1 text-[11px] font-semibold text-slate-600">{s}</span>)}</div></div>}<div className="mt-5 flex items-end justify-between gap-3 border-t border-slate-100 pt-4"><div><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Plans from</p><p className="mt-1 text-2xl font-black tracking-tight">{money(cheapest,p.plans[0]?.currency || "INR")}</p><p className="mt-1 text-xs text-slate-500">{p.plans.length} duration option{p.plans.length===1?"":"s"}</p>{isPopular && <p className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-extrabold text-blue-800"><Sparkles size={12}/> 3-month plan available</p>}</div><button onClick={()=>openProgram(p)} disabled={!canSelect} className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-lg shadow-blue-600/15 hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">Select <ArrowRight size={16}/></button></div></div></article>})}</div></section>})}</div>}
 
     <div className="mt-10 flex gap-3 rounded-2xl border border-blue-100 bg-blue-50 p-4 text-sm leading-6 text-blue-950"><ShieldCheck className="mt-0.5 shrink-0 text-blue-700" size={19}/><p><strong>Secure enrollment:</strong> selecting a plan does not activate your dashboard. Payment must be verified and Student Operations must approve your profile. Your Internship ID and temporary password are generated securely by the server after approval.</p></div>
 
@@ -755,9 +741,9 @@ export default function StudentInternshipsPage() {
 
     {chosenProgram && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)closeModal();}}><section role="dialog" aria-modal="true" aria-labelledby="selection-title" className="max-h-[88vh] w-full max-w-xl overflow-y-auto rounded-3xl bg-white shadow-2xl" style={{ width: "100%", maxWidth: "640px" }}><div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b bg-white/95 p-5 backdrop-blur sm:p-6"><div><p className="text-[10px] font-black uppercase tracking-[.18em] text-blue-700">Confirm selection</p><h2 id="selection-title" className="mt-2 text-xl font-black sm:text-2xl">{chosenProgram.title}</h2><p className="mt-1 text-sm text-slate-500">{chosenProgram.domain}</p></div><button type="button" onClick={closeModal} disabled={submitting} aria-label="Close" className="grid h-10 w-10 place-items-center rounded-xl border text-slate-500 hover:bg-slate-50 disabled:opacity-50"><X size={18}/></button></div><form onSubmit={submitSelection} className="space-y-6 p-5 sm:p-6"><div><div className="mb-3 flex items-center justify-between"><h3 className="text-sm font-extrabold">Choose duration</h3><span className="text-xs text-slate-500">Select one plan</span></div><div className="grid gap-3 sm:grid-cols-3">{chosenProgram.plans.map(plan=>{const cfg=PLAN_INFO[plan.planCode];const active=chosenPlan?.planCode===plan.planCode;return <button type="button" key={plan.planCode} onClick={()=>{setChosenPlan(plan);setFormError("");}} className={`relative rounded-2xl border p-4 pt-7 text-left transition focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-200 ${plan.planCode === "THREE_MONTHS" ? (active ? "border-blue-600 bg-blue-50 ring-2 ring-blue-600/15 shadow-lg shadow-blue-600/10" : "border-blue-400 bg-blue-50/50 shadow-md shadow-blue-600/5") : (active ? "border-blue-600 bg-blue-50 ring-2 ring-blue-600/10" : "border-slate-200 hover:border-blue-200 hover:bg-slate-50")}`}>
 
-{plan.planCode === "THREE_MONTHS" && <span className="absolute inset-x-0 top-0 flex items-center justify-center rounded-t-[14px] bg-gradient-to-r from-blue-600 to-indigo-600 py-1 text-[10px] font-black uppercase tracking-wider text-white"><Sparkles size={11} className="mr-1"/> Most popular</span>}
+{plan.planCode === "THREE_MONTHS" && <span className="absolute inset-x-0 top-0 flex items-center justify-center rounded-t-[14px] bg-gradient-to-r from-blue-600 to-indigo-600 py-1 text-[10px] font-black uppercase tracking-wider text-white"><Sparkles size={11} className="mr-1"/> 3-month option</span>}
 
-<p className={`text-xs font-bold ${plan.planCode === "THREE_MONTHS" ? "text-blue-700" : "text-slate-500"}`}>{cfg.tier}</p><p className="mt-2 text-sm font-extrabold">{plan.duration}</p><p className="mt-2 text-2xl font-black">{money(plan.price,plan.currency)}</p><p className="mt-2 flex items-center gap-1 text-xs font-semibold text-slate-500"><Clock3 size={13}/>{plan.months} month{plan.months===1?"":"s"}</p>{active&&<span className="absolute right-3 bottom-3 grid h-5 w-5 place-items-center rounded-full bg-blue-600 text-white"><Check size={12}/></span>}</button>})}</div></div><div><label htmlFor="student-dob" className="mb-2 block text-sm font-extrabold">Date of birth</label><input id="student-dob" type="date" required max={localToday()} value={dob} onChange={e=>setDob(e.target.value)} className="h-12 w-full rounded-xl border border-slate-200 px-4 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10"/><p className="mt-2 text-xs leading-5 text-slate-500">Sent in the secure request body, never in the URL. Your date of birth will not be used as your login password.</p></div>{formError&&<div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">{formError}</div>}<div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900"><p className="flex items-center gap-2 font-extrabold"><CreditCard size={15}/> Payment is next</p><p className="mt-1">Dashboard access stays locked until payment verification and Student Operations approval. Your Internship ID and a temporary login credential are issued only after approval.</p>{hasUnpaidSession && <p className="mt-2 font-bold">Your selection window has {countdown} remaining.</p>}</div><div className="flex flex-col-reverse gap-3 border-t pt-5 sm:flex-row sm:justify-end"><button type="button" onClick={closeModal} disabled={submitting} className="rounded-xl border px-5 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancel</button><button type="submit" disabled={submitting||!chosenPlan||!validDob(dob)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-extrabold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">{submitting?<><LoaderCircle size={17} className="animate-spin"/> Saving selection…</>:<>Continue to payment <ArrowRight size={17}/></>}</button></div></form></section></div>}
+<p className={`text-xs font-bold ${plan.planCode === "THREE_MONTHS" ? "text-blue-700" : "text-slate-500"}`}>{cfg.tier}</p><p className="mt-2 text-sm font-extrabold">{plan.duration}</p><p className="mt-2 text-2xl font-black">{money(plan.price,plan.currency)}</p><p className="mt-2 flex items-center gap-1 text-xs font-semibold text-slate-500"><Clock3 size={13}/>{plan.months} month{plan.months===1?"":"s"}</p>{active&&<span className="absolute right-3 bottom-3 grid h-5 w-5 place-items-center rounded-full bg-blue-600 text-white"><Check size={12}/></span>}</button>})}</div></div><div><label htmlFor="student-dob" className="mb-2 block text-sm font-extrabold">Date of birth</label><input id="student-dob" type="date" required max={localToday()} value={dob} onChange={e=>setDob(e.target.value)} className="h-12 w-full rounded-xl border border-slate-200 px-4 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10"/><p className="mt-2 text-xs leading-5 text-slate-500">Sent in the secure request body, never in the URL. Your date of birth will not be used as your login password.</p></div>{formError&&<div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">{formError}</div>}<div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900"><p className="flex items-center gap-2 font-extrabold"><CreditCard size={15}/> Payment is next</p><p className="mt-1">Dashboard access stays locked until payment verification and Student Operations approval. Your Internship ID and a temporary login credential are issued only after approval.</p>{hasUnpaidSession && <p className="mt-2 font-bold">Your selection window has {countdown} remaining.</p>}</div><div className="flex flex-col-reverse gap-3 border-t pt-5 sm:flex-row sm:justify-end"><button type="button" onClick={closeModal} disabled={submitting} className="rounded-xl border px-5 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancel</button><button type="submit" disabled={submitting||!canSelect||!chosenPlan||!validDob(dob)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-extrabold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">{submitting?<><LoaderCircle size={17} className="animate-spin"/> Saving selection…</>:<>Continue to payment <ArrowRight size={17}/></>}</button></div></form></section></div>}
 
   </main>;
 

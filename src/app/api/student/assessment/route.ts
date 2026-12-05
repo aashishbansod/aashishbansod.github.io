@@ -19,6 +19,8 @@ import getAssessmentAttemptModel, {
   type MCQAnswer,
 } from "@/models/AssessmentAttempt";
 
+import { finalizeAssessmentAttempt } from "@/services/assessment.service";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -66,14 +68,23 @@ const INTERNSHIP_PLANS = Object.freeze([
   },
 ] as const);
 
-function getInternshipPlanFlow(passed: boolean) {
+function getInternshipPlanFlow(passed: boolean, student: AnyRecord = {}) {
+  const deadline = safeDate(student.internshipSelectionDeadlineAt);
+  const remainingSeconds = deadline ? Math.max(0, Math.ceil((deadline.getTime() - Date.now()) / 1000)) : 0;
+  const selected = Boolean(student.internshipPlanCode || student.internshipSelectionAt);
+  const expired = student.internshipSelectionWindowExpired === true || Boolean(deadline && remainingSeconds === 0);
+  const allowed = passed && student.resultStatus === "passed" && student.internshipApplicationAllowed === true && student.loginEnabled === true && student.adminApprovalStatus === "approved" && student.applicationStatus === "approved" && student.journeyExpired !== true && !selected && !expired && remainingSeconds > 0;
   return {
-    eligible: passed,
-    selectionAllowed: passed,
-    paymentRequired: passed,
+    eligible: allowed,
+    selectionAllowed: allowed,
+    paymentRequired: (allowed || selected) && student.paymentStatus !== "paid",
+    selectionDeadlineAt: deadline?.toISOString() ?? null,
+    remainingSeconds,
+    selectionWindowExpired: expired,
+    selectedPlanCode: text(student.internshipPlanCode, 40),
     operationsApprovalRequired: true,
     plans: INTERNSHIP_PLANS,
-    nextStep: passed ? "select-internship-plan" : "assessment-required",
+    nextStep: allowed ? "select-internship-plan" : selected ? (student.paymentStatus === "paid" ? "operations-approval" : "payment-required") : passed ? "administrative-review" : "assessment-required",
   };
 }
 
@@ -234,7 +245,7 @@ function serializeAssessment(assessment: AnyRecord): AnyRecord {
   };
 }
 
-function serializeResult(attempt: AnyRecord): AnyRecord {
+function serializeResult(attempt: AnyRecord, student: AnyRecord = {}): AnyRecord {
   const score = Number.isFinite(Number(attempt.totalScore))
     ? Number(attempt.totalScore)
     : 0;
@@ -251,7 +262,7 @@ function serializeResult(attempt: AnyRecord): AnyRecord {
     message: passed
       ? "Congratulations! You have passed the assessment."
       : "Your assessment has been evaluated. Please check your dashboard for the next steps.",
-    internship: getInternshipPlanFlow(passed),
+    internship: getInternshipPlanFlow(passed, student),
   };
 }
 
@@ -286,7 +297,7 @@ async function getStudentContext(request: NextRequest): Promise<
 
   const student = await StudentModel.findById(user.id)
     .select(
-      "_id fullName email studentId loginEnabled accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus assessmentStatus assessmentScore assessmentStartedAt assessmentSubmittedAt assessmentEvaluatedAt resultDeclaredAt resultVisibleAt resultStatus internshipApplicationAllowed internshipTrack",
+      "_id fullName email studentId loginEnabled accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus assessmentStatus assessmentScore assessmentStartedAt assessmentSubmittedAt assessmentEvaluatedAt resultDeclaredAt resultVisibleAt resultStatus internshipApplicationAllowed internshipTrack internshipSelectionDeadlineAt internshipSelectionWindowExpired internshipSelectionAt internshipPlanCode paymentStatus internshipStatus",
     )
     .lean()
     .exec() as unknown as AnyRecord | null;
@@ -415,6 +426,7 @@ async function getActiveAttempt(studentId: Types.ObjectId): Promise<AnyRecord | 
     status: { $in: [...ACTIVE_STATUSES] },
   })
     .sort({ createdAt: -1 })
+    .select("+answerKey")
     .lean()
     .exec();
 
@@ -433,7 +445,7 @@ async function createAttempt(
     isActive: true,
     type: "mcq",
   })
-    .select("questionId section difficulty question options marks negativeMarks")
+    .select("questionId section difficulty question options marks negativeMarks +correctOption")
     .lean()
     .exec() as unknown as AnyRecord[];
 
@@ -452,6 +464,7 @@ async function createAttempt(
         effectiveDifficulty === difficulty &&
         Number(question.marks) === CONFIG.marksPerQuestion &&
         Number(question.negativeMarks) === 0 &&
+        ["A", "B", "C", "D"].includes(text(question.correctOption, 5).toUpperCase()) &&
         text(question.question, 20_000).length >= 5 &&
         options.length === 4 &&
         new Set(options.filter(isRecord).map((option) => text(option.optionId, 5).toUpperCase())).size === 4 &&
@@ -529,6 +542,7 @@ async function createAttempt(
     status: "in-progress",
     currentPhase: "mcq",
     questions: orderedQuestions,
+    answerKey: Object.fromEntries(selected.map(question => [text(question.questionId, 256), text(question.correctOption, 5).toUpperCase()])),
     startedAt: now,
     mcqStartedAt: now,
     mcqDeadline: deadline,
@@ -631,7 +645,11 @@ async function finalizeAttempt(
   submittedBy: "student" | "system" = "student",
 ): Promise<AnyRecord> {
   const Attempt = await getAssessmentAttemptModel();
-  const mergedAnswers = mergeAnswers(attempt.mcqAnswers, incomingAnswers ?? []);
+  const deadlineAt = safeDate(attempt.finalDeadline);
+  if (!deadlineAt) throw new Error("INVALID_ATTEMPT_DEADLINE");
+  const expired = deadlineAt.getTime() <= Date.now();
+  if (expired) submittedBy = "system";
+  const mergedAnswers = mergeAnswers(attempt.mcqAnswers, expired || submittedBy === "system" ? [] : incomingAnswers ?? []);
   const attemptQuestions = Array.isArray(attempt.questions) ? attempt.questions : [];
   const questionIds = attemptQuestions.map((question: unknown) =>
     isRecord(question) ? text(question.questionId, 256) : "",
@@ -667,26 +685,10 @@ async function finalizeAttempt(
     throw new Error("ASSESSMENT_ATTEMPT_ASSESSMENT_ID_INVALID");
   }
 
-  const questionDocuments = await Question.find({
-    assessmentId: new Types.ObjectId(assessmentId),
-    questionId: { $in: questionIds },
-  })
-    .select("+correctOption questionId")
-    .lean()
-    .exec() as unknown as AnyRecord[];
-
-  if (questionDocuments.length !== CONFIG.questionCount) {
+  const rawKey = attempt.answerKey;
+  const answerKey = rawKey instanceof Map ? new Map<string, string>(rawKey) : new Map<string, string>(isRecord(rawKey) ? Object.entries(rawKey).map(([key, value]) => [key, text(value, 5)]) : []);
+  if (answerKey.size !== CONFIG.questionCount || questionIds.some(id => !["A", "B", "C", "D"].includes(answerKey.get(id) ?? ""))) {
     throw new Error("ASSESSMENT_ANSWER_KEY_UNAVAILABLE");
-  }
-
-  const answerKey = new Map<string, string>();
-  for (const question of questionDocuments) {
-    const questionId = text(question.questionId, 256);
-    const correctOption = text(question.correctOption, 5).toUpperCase();
-    if (!questionId || !["A", "B", "C", "D"].includes(correctOption)) {
-      throw new Error("ASSESSMENT_ANSWER_KEY_INVALID");
-    }
-    answerKey.set(questionId, correctOption);
   }
 
   const snapshotQuestionIds = new Set(questionIds);
@@ -711,7 +713,7 @@ async function finalizeAttempt(
   const score = submittedAnswers.reduce((total, answer) => total + answer.marksAwarded, 0);
   const percentage = Math.round((score / CONFIG.totalMarks) * 10000) / 100;
   const passed = score >= CONFIG.passingMarks;
-  const status = passed ? "passed" : "failed";
+  const status = "evaluating";
   const deadline = safeDate(attempt.finalDeadline);
   const effectiveSubmitter = submittedBy === "system" || (deadline !== null && now >= deadline)
     ? "system"
@@ -722,7 +724,9 @@ async function finalizeAttempt(
       _id: attempt._id,
       studentId,
       status: "in-progress",
-    } as any,
+      updatedAt: attempt.updatedAt,
+      ...(submittedBy === "student" ? { finalDeadline: { $gt: now } } : {}),
+    } as mongoose.QueryFilter<AnyRecord>,
     {
       $set: {
         status,
@@ -738,8 +742,6 @@ async function finalizeAttempt(
         submittedAt: now,
         submittedBy: effectiveSubmitter,
         evaluationStartedAt: now,
-        evaluatedAt: now,
-        resultDeclaredAt: now,
         lastActivityAt: now,
       },
     },
@@ -763,7 +765,7 @@ async function finalizeAttempt(
     finalAttempt = await (Attempt.findOne({
       _id: attemptObjectId,
       studentId,
-    } as any)
+    } as mongoose.QueryFilter<AnyRecord>)
       .lean()
       .exec()) as unknown as AnyRecord | null;
   }
@@ -772,51 +774,30 @@ async function finalizeAttempt(
     throw new Error("ASSESSMENT_ATTEMPT_NOT_FOUND_AFTER_SUBMISSION");
   }
 
-  if (["passed", "failed"].includes(text(finalAttempt.status, 30))) {
-    const finalScore = Number(finalAttempt.totalScore) || 0;
-    const finalPassed = finalAttempt.status === "passed";
-
-    if (!Number.isFinite(finalScore) || finalScore < 0 || finalScore > CONFIG.totalMarks) {
-      throw new Error("ASSESSMENT_FINAL_SCORE_INVALID");
-    }
-
-    const eligibilityFilter: AnyRecord = finalPassed
-      ? {
-          _id: studentId,
-          loginEnabled: true,
-          adminApprovalStatus: "approved",
-          applicationStatus: "approved",
-          journeyExpired: { $ne: true },
-          $or: [
-            { journeyExpiresAt: null },
-            { journeyExpiresAt: { $exists: false } },
-            { journeyExpiresAt: { $gt: now } },
-          ],
-        }
-      : { _id: studentId };
-
-    const studentSync = await StudentModel.updateOne(
-      eligibilityFilter as any,
-      {
-        $set: {
-          assessmentStatus: finalPassed ? "passed" : "failed",
-          assessmentScore: finalScore,
-          assessmentSubmittedAt: finalAttempt.submittedAt ?? now,
-          assessmentEvaluatedAt: finalAttempt.evaluatedAt ?? now,
-          resultDeclaredAt: finalAttempt.resultDeclaredAt ?? now,
-          resultVisibleAt: finalAttempt.resultDeclaredAt ?? now,
-          resultStatus: finalPassed ? "passed" : "failed",
-          internshipApplicationAllowed: finalPassed,
-        },
-      },
-    ).exec();
-
-    if (Number(studentSync.matchedCount ?? 0) !== 1) {
-      throw new Error("ASSESSMENT_STUDENT_RESULT_SYNC_FAILED");
-    }
+  if (!["evaluating", "passed", "failed"].includes(text(finalAttempt.status, 40))) {
+    throw new Error("ASSESSMENT_FINALIZATION_CONFLICT");
   }
+  return synchronizeResult(finalAttempt, studentId);
+}
 
-  return finalAttempt;
+async function synchronizeResult(attempt: AnyRecord, studentId: Types.ObjectId): Promise<AnyRecord> {
+  const student = await StudentModel.findById(studentId).select("studentId").lean().exec();
+  if (!student) throw new Error("ASSESSMENT_STUDENT_RESULT_SYNC_FAILED");
+  const score = Number(attempt.totalScore);
+  if (!Number.isInteger(score) || score < 0 || score > CONFIG.totalMarks) throw new Error("ASSESSMENT_FINAL_SCORE_INVALID");
+  const result = await finalizeAssessmentAttempt({ studentId: String(student.studentId), attemptId: text(attempt.attemptId, 100), score, mcqScore: score, codingScore: 0 });
+  if (!result.success) throw new Error("ASSESSMENT_STUDENT_RESULT_SYNC_FAILED");
+  const Attempt = await getAssessmentAttemptModel();
+  const refreshed = await Attempt.findOne({ attemptId: text(attempt.attemptId, 100), studentId }).lean().exec() as unknown as AnyRecord | null;
+  if (!refreshed || !["passed", "failed"].includes(text(refreshed.status, 40))) throw new Error("ASSESSMENT_STUDENT_RESULT_SYNC_FAILED");
+  await Attempt.updateOne({ attemptId: text(attempt.attemptId, 100), studentId, resultSynchronizedAt: { $exists: false } }, { $set: { resultSynchronizedAt: new Date() } }).exec();
+  return refreshed;
+}
+
+async function freshStudent(studentId: Types.ObjectId): Promise<AnyRecord> {
+  return await StudentModel.findById(studentId).select("loginEnabled adminApprovalStatus applicationStatus resultStatus internshipApplicationAllowed journeyExpired internshipSelectionDeadlineAt internshipSelectionWindowExpired internshipSelectionAt internshipPlanCode paymentStatus internshipStatus").lean().exec() as unknown as AnyRecord ?? {};
+
+
 }
 
 async function loadAttemptForStudent(
@@ -824,7 +805,8 @@ async function loadAttemptForStudent(
   studentId: Types.ObjectId,
 ): Promise<AnyRecord | null> {
   const Attempt = await getAssessmentAttemptModel();
-  const attempt = await Attempt.findOne({ attemptId })
+  const attempt = await Attempt.findOne({ attemptId, studentId })
+    .select("+answerKey")
     .lean()
     .exec() as unknown as AnyRecord | null;
 
@@ -943,6 +925,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const { student } = auth;
     let activeAttempt = await getActiveAttempt(student.id);
 
+    if (!activeAttempt && ["in-progress", "submitted", "evaluated"].includes(text(student.record.assessmentStatus, 40))) {
+      const Attempt = await getAssessmentAttemptModel();
+      const terminal = await Attempt.findOne({ studentId: student.id, status: { $in: ["passed", "failed"] } }).sort({ createdAt: -1 }).lean().exec() as unknown as AnyRecord | null;
+      if (terminal) activeAttempt = await synchronizeResult(terminal, student.id);
+    }
     if (activeAttempt && (!Array.isArray(activeAttempt.questions) || activeAttempt.questions.length !== CONFIG.questionCount)) {
       return failure("An older assessment attempt is incompatible with the frozen 90-MCQ format. Contact the administrator to resolve the existing attempt before continuing.", "LEGACY_ATTEMPT_REQUIRES_REVIEW", 409);
     }
@@ -994,8 +981,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
             attempt: null,
             result: status === "cancelled"
               ? { status: "failed", score: Number(activeAttempt.totalScore) || 0, percentage: Number(activeAttempt.percentage) || 0, passed: false, message: "This assessment attempt is no longer active." }
-              : serializeResult(activeAttempt),
-            internship: getInternshipPlanFlow(status === "passed" && student.record.adminApprovalStatus === "approved" && student.record.applicationStatus === "approved"),
+              : serializeResult(activeAttempt, await freshStudent(student.id)),
+            internship: getInternshipPlanFlow(status === "passed", await freshStudent(student.id)),
           },
           "Assessment result loaded.",
         );
@@ -1028,43 +1015,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       const storedScore = Number.isFinite(Number(student.record.assessmentScore)) ? Number(student.record.assessmentScore) : null;
       const storedStatus = ["passed", "failed"].includes(text(student.record.resultStatus, 30)) ? text(student.record.resultStatus, 30) : text(student.record.assessmentStatus, 30);
       const passed = storedStatus === "passed";
-      let internshipEligible = passed && student.record.adminApprovalStatus === "approved" && student.record.applicationStatus === "approved";
-
-      if (internshipEligible) {
-        const now = new Date();
-        const eligibilitySync = await StudentModel.updateOne(
-          {
-            _id: student.id,
-            loginEnabled: true,
-            adminApprovalStatus: "approved",
-            applicationStatus: "approved",
-            journeyExpired: { $ne: true },
-            $or: [
-              { journeyExpiresAt: null },
-              { journeyExpiresAt: { $exists: false } },
-              { journeyExpiresAt: { $gt: now } },
-            ],
-          },
-          {
-            $set: {
-              assessmentStatus: "passed",
-              resultStatus: "passed",
-              internshipApplicationAllowed: true,
-              resultVisibleAt: student.record.resultVisibleAt ?? student.record.resultDeclaredAt ?? now,
-            },
-          },
-        ).exec();
-        internshipEligible = Number(eligibilitySync.matchedCount ?? 0) === 1;
-      }
-
-      if (!internshipEligible && passed) {
-        await StudentModel.updateOne(
-          { _id: student.id },
-          { $set: { internshipApplicationAllowed: false } },
-        ).exec();
-      }
-
-      const internship = getInternshipPlanFlow(internshipEligible);
+      const internship = getInternshipPlanFlow(passed, student.record);
+      const internshipEligible = internship.selectionAllowed;
       return success(
         {
           student: {
@@ -1208,7 +1160,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           }
           if (deadline <= new Date()) {
             const finalized = await finalizeAttempt(existingAttempt, student.id, [], "system");
-            return success({ result: serializeResult(finalized), attempt: null }, "Assessment time expired and the attempt was submitted.");
+            return success({ result: serializeResult(finalized, await freshStudent(student.id)), attempt: null }, "Assessment time expired and the attempt was submitted.");
           }
         }
 
@@ -1312,7 +1264,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const status = text(attempt.status, 40);
     if (status !== "in-progress") {
       if (["passed", "failed", "expired"].includes(status)) {
-        return success({ result: serializeResult(attempt), attempt: null }, "Assessment has already been submitted.");
+        return success({ result: serializeResult(["passed", "failed"].includes(status) ? await synchronizeResult(attempt, student.id) : attempt, await freshStudent(student.id)), attempt: null }, "Assessment has already been submitted.");
       }
       return failure("This assessment attempt is not accepting answers.", "ATTEMPT_NOT_ACTIVE", 409);
     }
@@ -1342,14 +1294,14 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       const finalized = await finalizeAttempt(
         attempt,
         student.id,
-        parsedAnswers.answers,
+        deadline <= new Date() ? [] : parsedAnswers.answers,
         deadline <= new Date() || body.autoSubmitted === true ? "system" : "student",
       );
       return success(
         {
-          result: serializeResult(finalized),
+          result: serializeResult(finalized, await freshStudent(student.id)),
           attempt: null,
-          internship: getInternshipPlanFlow(finalized.status === "passed"),
+          internship: getInternshipPlanFlow(finalized.status === "passed", await freshStudent(student.id)),
         },
         deadline <= new Date()
           ? "Assessment time expired. Your saved answers were submitted automatically."
@@ -1370,12 +1322,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const Attempt = await getAssessmentAttemptModel();
     const saved = await Attempt.findOneAndUpdate(
       {
-        _id: attempt._id,
+        _id: attempt._id as Types.ObjectId,
         attemptId,
         studentId: student.id,
         status: "in-progress",
         finalDeadline: { $gt: new Date() },
-      } as any,
+        updatedAt: attempt.updatedAt as Date,
+      },
       {
         $set: {
           mcqAnswers: records,
@@ -1407,6 +1360,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) {
       return failure("Assessment data failed validation. Please refresh and try again.", "ASSESSMENT_VALIDATION_ERROR", 400);
     }
+
+    if (error instanceof Error && error.message === "ASSESSMENT_FINALIZATION_CONFLICT") return failure("The attempt changed during submission. Refresh and retry.", "ATTEMPT_FINALIZATION_CONFLICT", 409);
 
     if (error instanceof Error && error.message === "ASSESSMENT_STUDENT_STATE_CONFLICT") {
       return failure("Your student assessment status changed while the attempt was starting. Refresh the page and contact support if the issue continues.", "ASSESSMENT_STUDENT_STATE_CONFLICT", 409);

@@ -1,0 +1,115 @@
+import "server-only";
+import { Types, type HydratedDocument } from "mongoose";
+import { connectDB } from "@/lib/db";
+import { verifyAuthToken, getVerifiedAdminFromToken } from "@/lib/auth";
+import StudentModel, { canStudentAccessInitialPortal } from "@/models/Student";
+import { getAssessmentAttemptModel } from "@/models/AssessmentAttempt";
+import { getProctoringSessionModel, PROCTORING_LIMITS, PROCTORING_MEDIA_STATUSES, PROCTORING_CONNECTION_STATUSES, isProctoringSessionLive, hasProctoringViewerLease, type IProctoringSession, type ProctoringMediaStatus, type ProctoringConnectionStatus } from "@/models/ProctoringSession";
+
+type Session = HydratedDocument<IProctoringSession>;
+export class ProctoringError extends Error {
+  constructor(public readonly code: string, public readonly status: number, message: string) { super(message); this.name = "ProctoringError"; }
+}
+function fail(code: string, status: number, message: string): never { throw new ProctoringError(code, status, message); }
+function id(value: unknown): Types.ObjectId {
+  if (typeof value !== "string" || !/^[a-f0-9]{24}$/i.test(value)) fail("INVALID_ID", 400, "Invalid reference.");
+  return new Types.ObjectId(value);
+}
+async function studentIdentity(token: string) {
+  const user = await verifyAuthToken(token);
+  if (!user || user.role !== "student" || user.sessionType !== "student") fail("UNAUTHORIZED", 401, "Student authentication required.");
+  await connectDB();
+  const student = await StudentModel.findById(id(user.id)).lean().exec();
+  if (!student || !canStudentAccessInitialPortal(student) || student.isActive !== true || student.email.toLowerCase() !== user.identifier.toLowerCase() && student.studentId?.toLowerCase() !== user.identifier.toLowerCase()) fail("FORBIDDEN", 403, "Student access unavailable.");
+  return id(user.id);
+}
+async function adminIdentity(token: string) {
+  const admin = await getVerifiedAdminFromToken(token);
+  if (!admin || admin.sessionType !== "admin") fail("UNAUTHORIZED", 401, "Main Admin authentication required.");
+  if (admin.adminRole !== "Super Admin" && (admin.adminRole !== "Assessment Manager" || admin.permissions.assessment !== true)) fail("FORBIDDEN", 403, "Live monitoring permission required.");
+  return id(admin.id);
+}
+async function activeAttempt(studentId: Types.ObjectId, attemptId: Types.ObjectId) {
+  const Attempt = await getAssessmentAttemptModel();
+  const attempt = await Attempt.findOne({ _id: attemptId, studentId, status: "in-progress", currentPhase: "mcq", finalDeadline: { $gt: new Date() } }).select("_id studentId assessmentId startedAt finalDeadline").lean().exec();
+  if (!attempt || !(attempt.startedAt instanceof Date) || !(attempt.finalDeadline instanceof Date) || attempt.startedAt > new Date() || attempt.finalDeadline.getTime() - attempt.startedAt.getTime() > PROCTORING_LIMITS.MAX_SESSION_SECONDS * 1000) fail("ASSESSMENT_INACTIVE", 409, "No active assessment is available.");
+  return attempt;
+}
+function serialize(s: Session) {
+  return { id: String(s._id), studentId: String(s.studentId), attemptId: String(s.attemptId), assessmentId: s.assessmentId, status: s.status, cameraStatus: s.cameraStatus, connectionStatus: s.connectionStatus, startedAt: s.startedAt.toISOString(), expiresAt: s.expiresAt.toISOString(), lastHeartbeatAt: s.lastHeartbeatAt.toISOString(), live: isProctoringSessionLive(s), viewerAssigned: Boolean(s.viewerAdminId && s.viewerLeaseExpiresAt && s.viewerLeaseExpiresAt > new Date()), sessionVersion: s.sessionVersion, endedAt: s.endedAt?.toISOString() ?? null, heartbeatIntervalSeconds: PROCTORING_LIMITS.HEARTBEAT_INTERVAL_SECONDS };
+}
+async function save(s: Session) {
+  if (s.sessionVersion >= Number.MAX_SAFE_INTEGER) fail("VERSION_LIMIT", 409, "Session version exhausted.");
+  s.sessionVersion += 1;
+  try { await s.save(); } catch (error) { if (error instanceof Error && error.name === "VersionError") fail("SESSION_CONFLICT", 409, "Session changed. Refresh and retry."); throw error; }
+  return serialize(s);
+}
+async function terminate(s: Session, status: "ended" | "expired" | "revoked", reason: string, adminId: Types.ObjectId | null = null) {
+  if (s.status !== "active") return serialize(s);
+  s.status = status; s.endedAt = new Date(); s.endReason = reason; s.revokedBy = adminId; s.cameraStatus = "stopped"; s.connectionStatus = "closed"; s.viewerAdminId = null; s.viewerLeaseExpiresAt = null;
+  return save(s);
+}
+async function requireSession(sessionId: string, studentId?: Types.ObjectId) {
+  const Model = await getProctoringSessionModel();
+  const s = await Model.findOne({ _id: id(sessionId), ...(studentId ? { studentId } : {}) }).exec();
+  if (!s) fail("NOT_FOUND", 404, "Monitoring session not found.");
+  return s;
+}
+async function requireActive(s: Session) {
+  if (s.status !== "active") fail("SESSION_CLOSED", 409, "Monitoring session is closed.");
+  if (s.expiresAt <= new Date()) { await terminate(s, "expired", "Assessment deadline reached"); fail("SESSION_EXPIRED", 409, "Monitoring session expired."); }
+  await activeAttempt(s.studentId, s.attemptId);
+}
+export async function startProctoringSession(token: string, input: { attemptId: string; consent: boolean; consentVersion: string }) {
+  const studentId = await studentIdentity(token);
+  if (input.consent !== true || input.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
+  const attemptId = id(input.attemptId);
+  const attempt = await activeAttempt(studentId, attemptId);
+  const Model = await getProctoringSessionModel();
+  const existing = await Model.findOne({ attemptId, studentId }).exec();
+  if (existing) { await requireActive(existing); return serialize(existing); }
+  const now = new Date();
+  const old = await Model.findOne({ studentId, status: "active" }).exec();
+  if (old) { if (old.expiresAt > now) fail("SESSION_EXISTS", 409, "Another monitoring session is active."); await terminate(old, "expired", "Assessment deadline reached"); }
+  try {
+    const s = await Model.create({ studentId, attemptId, assessmentId: attempt.assessmentId, consentVersion: input.consentVersion, consentedAt: now, startedAt: now, expiresAt: attempt.finalDeadline, purgeAt: new Date(attempt.finalDeadline.getTime() + PROCTORING_LIMITS.RETENTION_DAYS * 86400000), lastHeartbeatAt: now });
+    return serialize(s);
+  } catch (error) { if ((error as { code?: number } | null)?.code === 11000) fail("SESSION_CONFLICT", 409, "Monitoring session already exists. Retry."); throw error; }
+}
+export async function heartbeatProctoringSession(token: string, sessionId: string, input: { cameraStatus: ProctoringMediaStatus; connectionStatus: ProctoringConnectionStatus }) {
+  const s = await requireSession(sessionId, await studentIdentity(token));
+  await requireActive(s);
+  if (!PROCTORING_MEDIA_STATUSES.includes(input.cameraStatus) || !PROCTORING_CONNECTION_STATUSES.includes(input.connectionStatus)) fail("INVALID_MEDIA_STATE", 400, "Invalid monitoring state.");
+  const now = new Date();
+  if (now.getTime() - s.lastHeartbeatAt.getTime() < 2000) fail("RATE_LIMIT", 429, "Heartbeat sent too frequently.");
+  s.lastHeartbeatAt = now; s.cameraStatus = input.cameraStatus; s.connectionStatus = input.cameraStatus === "granted" ? input.connectionStatus : "disconnected";
+  if (s.cameraStatus !== "granted" || (s.viewerLeaseExpiresAt && s.viewerLeaseExpiresAt <= now)) { s.viewerAdminId = null; s.viewerLeaseExpiresAt = null; }
+  return save(s);
+}
+export async function endProctoringSession(token: string, sessionId: string) { return terminate(await requireSession(sessionId, await studentIdentity(token)), "ended", "Student stopped monitoring"); }
+export async function claimProctoringViewer(token: string, sessionId: string) {
+  const adminId = await adminIdentity(token); const s = await requireSession(sessionId); await requireActive(s);
+  const now = new Date();
+  if (!isProctoringSessionLive(s, now) || s.cameraStatus !== "granted") fail("MEDIA_UNAVAILABLE", 409, "Student camera is unavailable.");
+  if (s.viewerAdminId && s.viewerLeaseExpiresAt && s.viewerLeaseExpiresAt > now && !s.viewerAdminId.equals(adminId)) fail("VIEWER_BUSY", 409, "Another authorized viewer is assigned.");
+  s.viewerAdminId = adminId; s.viewerLeaseExpiresAt = new Date(Math.min(s.expiresAt.getTime(), now.getTime() + 30000));
+  return save(s);
+}
+export async function releaseProctoringViewer(token: string, sessionId: string) {
+  const adminId = await adminIdentity(token); const s = await requireSession(sessionId);
+  if (!s.viewerAdminId?.equals(adminId)) fail("FORBIDDEN", 403, "Viewer assignment required.");
+  s.viewerAdminId = null; s.viewerLeaseExpiresAt = null; return save(s);
+}
+export async function authorizeProctoringViewer(token: string, sessionId: string) {
+  const adminId = await adminIdentity(token); const s = await requireSession(sessionId); await requireActive(s);
+  if (!hasProctoringViewerLease(s, adminId) || s.cameraStatus !== "granted") fail("VIEWER_LEASE_REQUIRED", 403, "Active viewer lease required.");
+  return { ...serialize(s), viewerAdminId: String(adminId) };
+}
+export async function revokeProctoringSession(token: string, sessionId: string) { const adminId = await adminIdentity(token); return terminate(await requireSession(sessionId), "revoked", "Monitoring revoked by authorized admin", adminId); }
+export async function listProctoringSessions(token: string, limit = 50) {
+  await adminIdentity(token);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("INVALID_LIMIT", 400, "Invalid session limit.");
+  const Model = await getProctoringSessionModel();
+  const sessions = await Model.find({ status: "active", expiresAt: { $gt: new Date() } }).sort({ lastHeartbeatAt: -1, _id: -1 }).limit(limit).exec();
+  return sessions.map(serialize);
+}

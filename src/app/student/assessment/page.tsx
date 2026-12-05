@@ -1,22 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import StudentCamera from "@/components/proctoring/StudentCamera";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Clock3,
-  FileQuestion,
   GraduationCap,
   LoaderCircle,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
-  Target,
   XCircle,
-  Camera,
-  Mic,
   Maximize2,
   AlertTriangle,
   Monitor,
@@ -72,22 +68,10 @@ type Attempt = {
   startedAt: string;
 };
 
-type InternshipPlan = {
-  id: string;
-  name: string;
-  durationMonths: number;
-  durationDays: number;
-  price: number;
-  amountInPaise: number;
-};
-
 type InternshipFlow = {
-  eligible: boolean;
   selectionAllowed: boolean;
-  paymentRequired: boolean;
-  operationsApprovalRequired: boolean;
+  selectionDeadlineAt: string;
   nextStep: string;
-  plans: InternshipPlan[];
 };
 
 type AssessmentResult = {
@@ -171,11 +155,11 @@ function normalizeQuestion(value: unknown, index: number): Question {
   return {
     id: asString(
       raw.questionId ?? raw.id ?? raw._id,
-      `question-${index + 1}`,
+      "",
     ),
     question: asString(
       raw.question ?? raw.questionText ?? raw.text,
-      `Question ${index + 1}`,
+      "",
     ),
     options: normalizeOptions(raw.options ?? raw.choices),
     difficulty: normalizeDifficulty(raw.difficulty ?? raw.section),
@@ -342,45 +326,13 @@ function isAnswered(value: string | undefined): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-const DEFAULT_INTERNSHIP_PLANS: InternshipPlan[] = [
-  { id: "ONE_MONTH", name: "1 Month", durationMonths: 1, durationDays: 30, price: 499, amountInPaise: 49900 },
-  { id: "THREE_MONTHS", name: "3 Months", durationMonths: 3, durationDays: 90, price: 999, amountInPaise: 99900 },
-  { id: "SIX_MONTHS", name: "6 Months", durationMonths: 6, durationDays: 180, price: 1699, amountInPaise: 169900 },
-];
-
 function normalizeInternshipFlow(value: unknown): InternshipFlow | null {
   if (!value || typeof value !== "object") return null;
-
   const raw = asRecord(value);
-  const rawPlans = asArray(raw.plans);
-  const plans = rawPlans
-    .map((item) => {
-      const plan = asRecord(item);
-      const id = asString(plan.id ?? plan.planId ?? plan.planCode ?? plan.key ?? plan.code).toUpperCase();
-      const fallback = DEFAULT_INTERNSHIP_PLANS.find((candidate) => candidate.id === id);
-      const amountInPaise = asNumber(
-        plan.amountInPaise ?? plan.priceInPaise ?? plan.amount,
-        fallback?.amountInPaise ?? 0,
-      );
-      const priceValue = asNumber(plan.price ?? plan.priceInRupees, amountInPaise / 100);
-      return {
-        id: id || fallback?.id || "",
-        name: asString(plan.name ?? plan.title ?? plan.label ?? plan.duration, fallback?.name ?? ""),
-        durationMonths: asNumber(plan.durationMonths ?? plan.months, fallback?.durationMonths ?? 0),
-        durationDays: asNumber(plan.durationDays ?? plan.days, fallback?.durationDays ?? 0),
-        price: priceValue,
-        amountInPaise: amountInPaise || Math.round(priceValue * 100),
-      };
-    })
-    .filter((plan) => Boolean(plan.id && plan.name && plan.durationDays > 0 && plan.amountInPaise > 0));
-
   return {
-    eligible: raw.eligible === true,
     selectionAllowed: raw.selectionAllowed === true,
-    paymentRequired: raw.paymentRequired !== false,
-    operationsApprovalRequired: raw.operationsApprovalRequired !== false,
-    nextStep: asString(raw.nextStep, "assessment-required"),
-    plans: plans.length ? plans : DEFAULT_INTERNSHIP_PLANS,
+    selectionDeadlineAt: asString(raw.selectionDeadlineAt),
+    nextStep: asString(raw.nextStep),
   };
 }
 
@@ -388,7 +340,7 @@ function extractInternshipFlow(...values: unknown[]): InternshipFlow | null {
   for (const value of values) {
     const record = asRecord(value);
     const nested = normalizeInternshipFlow(
-      record.internship ?? record.internshipFlow ?? record.planFlow ?? record.eligibility,
+      record.planFlow ?? record.internshipFlow ?? record.internship ?? record.eligibility,
     );
     if (nested) return nested;
   }
@@ -455,10 +407,6 @@ export default function StudentAssessmentPage() {
   const [saveState, setSaveState] = useState<"saved" | "saving" | "unsaved">("saved");
   const [confirmSubmit, setConfirmSubmit] = useState(false);
   const [activeSection, setActiveSection] = useState<Difficulty>("easy");
-  const [deviceReady, setDeviceReady] = useState(false);
-  const [deviceError, setDeviceError] = useState("");
-  const [cameraActive, setCameraActive] = useState(false);
-  const [microphoneActive, setMicrophoneActive] = useState(false);
   const [fullscreenActive, setFullscreenActive] = useState(false);
   const [proctorWarning, setProctorWarning] = useState("");
 
@@ -468,11 +416,15 @@ export default function StudentAssessmentPage() {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastSavedRef = useRef("");
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const resumeAttemptRef = useRef(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [resumeAttempt, setResumeAttempt] = useState(false);
+  const startLockRef = useRef(false);
+  const eventQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const eventTimesRef = useRef<Record<string, number>>({});
+  const [integrityError, setIntegrityError] = useState(false);
+  const [online, setOnline] = useState(true);
+  const [selectionSeconds, setSelectionSeconds] = useState(0);
 
-  const questions = attempt?.questions ?? [];
+  const questions = useMemo(() => attempt?.questions ?? [], [attempt?.questions]);
   const sectionOrder: Difficulty[] = ["easy", "medium", "hard"];
   const sectionPosition = sectionOrder.indexOf(activeSection);
   const currentQuestion = questions[currentIndex] ?? null;
@@ -532,6 +484,7 @@ export default function StudentAssessmentPage() {
         method,
         credentials: "include",
         cache: "no-store",
+        signal: AbortSignal.timeout(20000),
         headers: {
           Accept: "application/json",
           ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
@@ -541,7 +494,7 @@ export default function StudentAssessmentPage() {
 
       const payload = await parseResponse(response);
 
-      if (!response.ok) {
+      if (!response.ok || payload.success !== true) {
         throw new Error(
           getErrorMessage(payload, `Assessment request failed (${response.status}).`),
         );
@@ -554,132 +507,99 @@ export default function StudentAssessmentPage() {
 
 
 
-  const stopMedia = useCallback(() => {
-    const stream = mediaStreamRef.current;
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      mediaStreamRef.current = null;
-    }
-    setCameraActive(false);
-    setMicrophoneActive(false);
+  const [monitorStatus, setMonitorStatus] = useState<"idle" | "monitoring" | "stopped" | "error">("idle");
+  const [monitorConsent, setMonitorConsent] = useState(false);
+  const stopMedia = useCallback(() => setMonitorStatus("idle"), []);
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine);
+    update();
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
   }, []);
 
-  const requestDevicePermissions = useCallback(async () => {
-    setDeviceError("");
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setDeviceError("This browser does not support camera and microphone access. Please use an updated browser over HTTPS or localhost.");
-      return false;
-    }
-    try {
-      const existing = mediaStreamRef.current;
-      if (existing?.getVideoTracks().some((track) => track.readyState === "live") &&
-          existing?.getAudioTracks().some((track) => track.readyState === "live")) {
-        setDeviceReady(true);
-        setCameraActive(true);
-        setMicrophoneActive(true);
-        return true;
-      }
-      stopMedia();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 320 }, height: { ideal: 240 } },
-        audio: { echoCancellation: true, noiseSuppression: true },
-      });
-      mediaStreamRef.current = stream;
-      setDeviceReady(true);
-      setCameraActive(stream.getVideoTracks().some((track) => track.readyState === "live"));
-      setMicrophoneActive(stream.getAudioTracks().some((track) => track.readyState === "live"));
-      setProctorWarning("");
-      return true;
-    } catch (cause) {
-      stopMedia();
-      const name = cause instanceof DOMException ? cause.name : "";
-      const message = name === "NotAllowedError" || name === "PermissionDeniedError"
-        ? "Camera and microphone permission is required. Allow both in your browser's site settings, then try again."
-        : name === "NotFoundError"
-          ? "A working camera and microphone could not be found on this device."
-          : name === "NotReadableError"
-            ? "The camera or microphone is already being used by another application. Close it and retry."
-            : "Unable to access the camera and microphone. Check device connections and browser permissions.";
-      setDeviceReady(false);
-      setDeviceError(message);
-      return false;
-    }
-  }, [stopMedia]);
-
-  useEffect(() => () => stopMedia(), [stopMedia]);
+  const reportEvent = useCallback((event: "tab-switch" | "fullscreen-exit" | "copy" | "paste" | "shortcut") => {
+    const active = attemptRef.current;
+    if (!active || submittingRef.current || Date.now() >= Date.parse(active.deadline)) return;
+    const now = Date.now();
+    if (now - (eventTimesRef.current[event] ?? 0) < 750) return;
+    eventTimesRef.current[event] = now;
+    eventQueueRef.current = eventQueueRef.current.catch(() => undefined).then(async () => {
+      try {
+        const response = await fetch("/api/student/assessment/attempt", {
+          method: "POST", credentials: "include", cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ attemptId: active.attemptId, event }),
+          keepalive: true,
+        });
+        if (!response.ok) throw new Error("Activity sync failed");
+        setIntegrityError(false);
+      } catch { setIntegrityError(true); }
+    });
+  }, []);
 
   useEffect(() => {
-    const stream = mediaStreamRef.current;
-    const video = videoRef.current;
-    if (stream && video && video.srcObject !== stream) {
-      video.srcObject = stream;
-      void video.play().catch(() => undefined);
-    }
-  }, [deviceReady, screen]);
-
-  useEffect(() => {
-    if (!deviceReady || !mediaStreamRef.current) return;
-    const stream = mediaStreamRef.current;
-    const videoTrack = stream.getVideoTracks()[0];
-    const audioTrack = stream.getAudioTracks()[0];
-    const handleTrackChange = () => {
-      const videoLive = videoTrack?.readyState === "live" && videoTrack.enabled;
-      const audioLive = audioTrack?.readyState === "live" && audioTrack.enabled;
-      setCameraActive(Boolean(videoLive));
-      setMicrophoneActive(Boolean(audioLive));
-      if (!videoLive || !audioLive) {
-        setDeviceReady(false);
-        setProctorWarning("Camera or microphone access was interrupted. Re-enable both devices to continue securely.");
-      }
-    };
-    videoTrack?.addEventListener("ended", handleTrackChange);
-    audioTrack?.addEventListener("ended", handleTrackChange);
-    videoTrack?.addEventListener("mute", handleTrackChange);
-    audioTrack?.addEventListener("mute", handleTrackChange);
-    return () => {
-      videoTrack?.removeEventListener("ended", handleTrackChange);
-      audioTrack?.removeEventListener("ended", handleTrackChange);
-      videoTrack?.removeEventListener("mute", handleTrackChange);
-      audioTrack?.removeEventListener("mute", handleTrackChange);
-    };
-  }, [deviceReady]);
-
-  useEffect(() => {
-    const handleFullscreen = () => {
+    const fullscreen = () => {
       const active = Boolean(document.fullscreenElement);
       setFullscreenActive(active);
-      if (screen === "assessment" && !active) {
-        setProctorWarning("Full-screen mode was exited. Return to full screen to continue the exam.");
-      } else if (active) {
-        setProctorWarning("");
+      if (screen === "assessment" && !active) reportEvent("fullscreen-exit");
+    };
+    const visibility = () => {
+      if (screen === "assessment" && document.hidden) reportEvent("tab-switch");
+    };
+    const copy = (event: ClipboardEvent) => { event.preventDefault(); reportEvent("copy"); };
+    const paste = (event: ClipboardEvent) => { event.preventDefault(); reportEvent("paste"); };
+    const key = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && ["p", "s", "u"].includes(event.key.toLowerCase()) || event.key === "F12") {
+        event.preventDefault(); reportEvent("shortcut");
       }
     };
-    const handleVisibility = () => {
-      if (screen === "assessment" && document.visibilityState === "hidden") {
-        setProctorWarning("The assessment tab is not visible. Return to this tab and continue in full-screen mode.");
-      } else if (screen === "assessment" && document.visibilityState === "visible") {
-        setProctorWarning("");
-      }
-    };
-    document.addEventListener("fullscreenchange", handleFullscreen);
-    document.addEventListener("visibilitychange", handleVisibility);
+    fullscreen();
+    document.addEventListener("fullscreenchange", fullscreen);
+    document.addEventListener("visibilitychange", visibility);
+    if (screen === "assessment") {
+      document.addEventListener("copy", copy);
+      document.addEventListener("paste", paste);
+      document.addEventListener("keydown", key);
+    }
     return () => {
-      document.removeEventListener("fullscreenchange", handleFullscreen);
-      document.removeEventListener("visibilitychange", handleVisibility);
+      document.removeEventListener("fullscreenchange", fullscreen);
+      document.removeEventListener("visibilitychange", visibility);
+      document.removeEventListener("copy", copy);
+      document.removeEventListener("paste", paste);
+      document.removeEventListener("keydown", key);
     };
-  }, [screen]);
+  }, [screen, reportEvent]);
+
+  useEffect(() => {
+    if (screen !== "result") return;
+    const update = () => setSelectionSeconds(getRemainingSeconds(internshipFlow?.selectionDeadlineAt ?? ""));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [screen, internshipFlow]);
 
   useEffect(() => {
     if (screen === "result" || screen === "error") {
-      stopMedia();
       if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     }
-  }, [screen, stopMedia]);
+  }, [screen]);
 
 
   const loadAssessment = useCallback(async () => {
+    setMonitorStatus("idle");
+    setMonitorConsent(false);
+    setResumeAttempt(false);
+    attemptRef.current = null;
+    setAttempt(null);
     setScreen("loading");
     setError("");
+    setResult(null);
+    setInternshipFlow(null);
+    submittingRef.current = false;
 
     try {
       const payload = await requestApi("GET");
@@ -730,7 +650,9 @@ export default function StudentAssessmentPage() {
 
         if (
           !existingAttempt.attemptId ||
-          !existingAttempt.deadline ||
+          !Number.isFinite(Date.parse(existingAttempt.deadline)) ||
+          new Set(existingAttempt.questions.map((q) => q.id)).size !== CONFIG.questionCount ||
+          existingAttempt.questions.some((q) => !q.id || !q.question || q.options.length !== 4 || new Set(q.options.map((o) => o.id)).size !== 4) ||
           existingAttempt.questions.length !== CONFIG.questionCount
         ) {
           throw new Error(
@@ -750,7 +672,7 @@ export default function StudentAssessmentPage() {
         setCurrentIndex(initialIndex);
         setActiveSection(existingAttempt.questions[initialIndex]?.difficulty ?? "easy");
         setTimeLeft(getRemainingSeconds(existingAttempt.deadline));
-        resumeAttemptRef.current = true;
+        setResumeAttempt(true);
         setScreen("instructions");
         return;
       }
@@ -767,7 +689,14 @@ export default function StudentAssessmentPage() {
   }, [requestApi]);
 
   useEffect(() => {
-    void loadAssessment();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void loadAssessment();
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [loadAssessment]);
 
   const saveAnswers = useCallback(
@@ -781,16 +710,14 @@ export default function StudentAssessmentPage() {
       const answerSnapshot = snapshot ?? answersRef.current;
       const serialized = JSON.stringify(answerSnapshot);
 
-      if (serialized === lastSavedRef.current) {
-        setSaveState("saved");
-        return Promise.resolve();
-      }
 
       setSaveState("saving");
 
       const operation = async () => {
         try {
-          await requestApi("POST", {
+          await eventQueueRef.current.catch(() => undefined);
+          if (serialized === lastSavedRef.current) { setSaveState("saved"); return; }
+          const saved = await requestApi("POST", {
             action: "save",
             attemptId: activeAttempt.attemptId,
             answers: Object.entries(answerSnapshot).map(([questionId, answer]) => ({
@@ -799,6 +726,13 @@ export default function StudentAssessmentPage() {
             })),
           });
 
+          const finalized = asRecord(saved.data).result;
+          if (finalized) {
+            setResult(normalizeResult(finalized));
+            setInternshipFlow(extractInternshipFlow(finalized, saved.data));
+            setScreen("result");
+            return;
+          }
           lastSavedRef.current = serialized;
           setSaveState("saved");
         } catch (cause) {
@@ -840,44 +774,23 @@ export default function StudentAssessmentPage() {
     };
   }, [answers, attempt, screen, saveAnswers]);
 
-  useEffect(() => {
-    if (screen !== "assessment" || !attempt?.deadline) return;
-
-    const updateTimer = () => {
-      const remaining = getRemainingSeconds(attempt.deadline);
-      setTimeLeft(remaining);
-
-      if (remaining <= 0 && !submittingRef.current) {
-        void submitAssessment(true);
-      }
-    };
-
-    updateTimer();
-
-    const interval = window.setInterval(updateTimer, 1000);
-
-    return () => window.clearInterval(interval);
-  }, [screen, attempt]);
-
   const startAssessment = async () => {
-    if (busy || submittingRef.current) return;
-    const activeStream = mediaStreamRef.current;
-    const hasLiveCamera = Boolean(activeStream?.getVideoTracks().some((track) => track.readyState === "live" && track.enabled));
-    const hasLiveMicrophone = Boolean(activeStream?.getAudioTracks().some((track) => track.readyState === "live" && track.enabled));
-    if (!deviceReady || !hasLiveCamera || !hasLiveMicrophone) {
-      setDeviceReady(false);
-      setDeviceError("Camera and microphone must both be enabled before starting the assessment.");
-      return;
-    }
+    if (busy || submittingRef.current || startLockRef.current || !online) return;
+    if (!monitorConsent) return;
+    setMonitorStatus("idle");
+    startLockRef.current = true;
     if (document.documentElement.requestFullscreen) {
       try {
         await document.documentElement.requestFullscreen();
       } catch {
-        setProctorWarning("Full-screen mode could not be enabled. Use the full-screen control and continue.");
+        setError("Enable full screen before starting.");
+        startLockRef.current = false;
+        return;
       }
     }
-    if (resumeAttemptRef.current && attemptRef.current) {
-      resumeAttemptRef.current = false;
+    if (resumeAttempt && attemptRef.current) {
+      startLockRef.current = false;
+      setResumeAttempt(false);
       setTimeLeft(getRemainingSeconds(attemptRef.current.deadline));
       setScreen("assessment");
       return;
@@ -893,6 +806,13 @@ export default function StudentAssessmentPage() {
 
       const root = asRecord(payload);
       const data = asRecord(root.data);
+      if (data.result ?? root.result) {
+        const finalResult = data.result ?? root.result;
+        setResult(normalizeResult(finalResult));
+        setInternshipFlow(extractInternshipFlow(finalResult, data, root));
+        setScreen("result");
+        return;
+      }
       const source = data.attempt ?? root.attempt;
       const startedAttempt = normalizeAttempt(source);
 
@@ -904,7 +824,7 @@ export default function StudentAssessmentPage() {
         throw new Error("The assessment attempt ID is missing.");
       }
 
-      if (!startedAttempt.deadline) {
+      if (!Number.isFinite(Date.parse(startedAttempt.deadline))) {
         throw new Error("The server did not return the assessment deadline.");
       }
 
@@ -938,7 +858,7 @@ export default function StudentAssessmentPage() {
           question.options.some((option) => !option.id || !option.text),
       );
 
-      if (invalidQuestion) {
+      if (invalidQuestion || new Set(startedAttempt.questions.map((q) => q.id)).size !== CONFIG.questionCount) {
         throw new Error(
           "Some assessment questions have invalid options. Please contact support.",
         );
@@ -964,12 +884,14 @@ export default function StudentAssessmentPage() {
           : "Unable to start your assessment.",
       );
     } finally {
+      startLockRef.current = false;
       setBusy(false);
     }
   };
 
   const selectAnswer = (questionId: string, optionId: string) => {
-    if (submittingRef.current || !attemptRef.current?.attemptId) return;
+    if (submittingRef.current || !attemptRef.current?.attemptId || monitorStatus !== "monitoring" || !fullscreenActive || !online || getRemainingSeconds(attemptRef.current.deadline) <= 0) return;
+    if (!attemptRef.current.questions.some((q) => q.id === questionId && q.options.some((o) => o.id === optionId))) return;
 
     const next = {
       ...answersRef.current,
@@ -980,7 +902,7 @@ export default function StudentAssessmentPage() {
     setAnswers(next);
     setSaveState("saving");
     setError("");
-    void saveAnswers(next).catch(() => undefined);
+
   };
 
   const submitAssessment = useCallback(
@@ -994,9 +916,14 @@ export default function StudentAssessmentPage() {
         return;
       }
 
+      if (!automatic && activeAttempt.questions.filter(q => q.options.some(o => o.id === answersRef.current[q.id])).length !== CONFIG.questionCount) {
+        setError("Answer all 90 questions before submitting.");
+        return;
+      }
       submittingRef.current = true;
       setBusy(true);
       setConfirmSubmit(false);
+      setMonitorStatus("idle");
       setScreen("submitting");
       setError("");
 
@@ -1007,6 +934,7 @@ export default function StudentAssessmentPage() {
         }
 
         await saveQueueRef.current.catch(() => undefined);
+        await eventQueueRef.current.catch(() => undefined);
 
         const payload = await requestApi("POST", {
           action: "submit",
@@ -1015,7 +943,7 @@ export default function StudentAssessmentPage() {
             questionId,
             answer,
           })),
-          autoSubmitted: automatic,
+          autoSubmitted: automatic && getRemainingSeconds(activeAttempt.deadline) === 0,
         });
 
         const root = asRecord(payload);
@@ -1049,8 +977,27 @@ export default function StudentAssessmentPage() {
         setBusy(false);
       }
     },
-    [requestApi],
+    [requestApi, stopMedia],
   );
+
+  useEffect(() => {
+    if (screen !== "assessment" || !attempt?.deadline) return;
+
+    const updateTimer = () => {
+      const remaining = getRemainingSeconds(attempt.deadline);
+      setTimeLeft(remaining);
+
+      if (remaining <= 0 && !submittingRef.current) {
+        void submitAssessment(true);
+      }
+    };
+
+    updateTimer();
+
+    const interval = window.setInterval(updateTimer, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [screen, attempt, submitAssessment]);
 
   const changeSection = (section: Difficulty) => {
     const requestedIndex = sectionOrder.indexOf(section);
@@ -1108,12 +1055,7 @@ export default function StudentAssessmentPage() {
   };
 
   const continueAfterResult = () => {
-    if (result?.passed && internshipFlow?.selectionAllowed) {
-      router.push("/student/internships");
-      return;
-    }
-
-    router.push("/student/dashboard");
+    if (result?.passed && internshipFlow?.selectionAllowed && selectionSeconds > 0) router.push("/student/internships");
   };
 
   if (screen === "loading") {
@@ -1155,124 +1097,20 @@ export default function StudentAssessmentPage() {
     return (
       <main className="min-h-screen bg-slate-50 px-4 py-8 sm:px-6">
         <section className="mx-auto max-w-3xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
-          <header className="relative overflow-hidden bg-gradient-to-br from-[#1237a8] via-blue-700 to-indigo-700 px-6 py-8 text-white sm:px-10 sm:py-10">
-            <div className="pointer-events-none absolute -right-16 -top-24 h-72 w-72 rounded-full border-[36px] border-white/5" />
-            <div className="pointer-events-none absolute -bottom-28 right-24 h-64 w-64 rounded-full bg-cyan-300/10 blur-3xl" />
-            <div className="relative">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="flex items-center gap-3">
-                  <div className="grid h-12 w-12 place-items-center rounded-2xl border border-white/20 bg-white/10 shadow-lg backdrop-blur">
-                    <ShieldCheck className="h-6 w-6" />
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-blue-100">
-                      CyberNet Careers
-                    </p>
-                    <h1 className="mt-1 text-2xl font-extrabold tracking-tight sm:text-3xl">
-                      Technical Assessment
-                    </h1>
-                  </div>
-                </div>
-                <span className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/10 px-3 py-2 text-xs font-semibold text-blue-50 backdrop-blur">
-                  <Sparkles className="h-3.5 w-3.5" />
-                  Candidate evaluation
-                </span>
-              </div>
-
-              <p className="mt-7 text-sm text-blue-100">Welcome back,</p>
-              <p className="mt-1 text-xl font-bold">{studentName}</p>
-              <div className="mt-5 flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-sm font-semibold">
-                  <GraduationCap className="h-4 w-4 text-cyan-200" />
-                  {assessment?.domain || studentDomain || "Domain not assigned"}
-                </span>
-                <span className="rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-xs font-medium text-blue-50">
-                  {assessment?.title || "Internship eligibility assessment"}
-                </span>
-              </div>
-            </div>
+          <header className="bg-slate-900 px-6 py-6 text-white sm:px-9">
+            <p className="text-xs font-semibold tracking-widest text-blue-200">CYBERNET CAREERS</p>
+            <h1 className="mt-2 text-2xl font-bold">Technical Assessment</h1>
+            <p className="mt-2 text-sm text-slate-300">{studentName} · {assessment?.domain || studentDomain || "Technical Assessment"}</p>
           </header>
-
-          <div className="p-5 sm:p-9">
-            <div className="mb-6 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-xs font-bold uppercase tracking-[0.16em] text-blue-700">Assessment overview</p>
-                <h2 className="mt-1 text-xl font-extrabold tracking-tight text-slate-900">Your evaluation details</h2>
-              </div>
-              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-700">
-                Ready to begin
-              </span>
+          <div className="p-5 sm:p-8">
+            <div className="grid grid-cols-3 gap-3 text-center">
+              {[["Questions", "90 MCQs"], ["Duration", "90 min"], ["Passing marks", "36/90"]].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-lg font-bold text-slate-900">{value}</p></div>)}
             </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="group rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-blue-50/70 p-5 transition hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-lg hover:shadow-blue-900/5">
-                <div className="flex items-center justify-between">
-                  <div className="grid h-11 w-11 place-items-center rounded-xl bg-blue-100 text-blue-700">
-                    <FileQuestion className="h-5 w-5" />
-                  </div>
-                  <span className="text-xs font-semibold text-slate-400">01 / QUESTIONS</span>
-                </div>
-                <h3 className="mt-5 text-2xl font-extrabold text-slate-900">90 MCQs</h3>
-                <p className="mt-1 text-sm text-slate-500">One mark for each correct answer</p>
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <span className="rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700">30 Easy</span>
-                  <span className="rounded-lg bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-700">30 Medium</span>
-                  <span className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-bold text-rose-700">30 Hard</span>
-                </div>
-              </div>
-
-              <div className="group rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-indigo-50/70 p-5 transition hover:-translate-y-0.5 hover:border-indigo-200 hover:shadow-lg hover:shadow-indigo-900/5">
-                <div className="flex items-center justify-between">
-                  <div className="grid h-11 w-11 place-items-center rounded-xl bg-indigo-100 text-indigo-700">
-                    <Clock3 className="h-5 w-5" />
-                  </div>
-                  <span className="text-xs font-semibold text-slate-400">02 / DURATION</span>
-                </div>
-                <h3 className="mt-5 text-2xl font-extrabold text-slate-900">90 Minutes</h3>
-                <p className="mt-1 text-sm text-slate-500">One continuous, server-controlled timer</p>
-                <div className="mt-4 flex items-center gap-2 text-sm font-bold text-indigo-700">
-                  <Target className="h-4 w-4" />
-                  40% passing score · 36 marks
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-6 rounded-2xl border border-blue-100 bg-blue-50/70 p-5 sm:p-6">
-              <div className="flex items-center gap-3">
-                <div className="grid h-9 w-9 place-items-center rounded-xl bg-white text-blue-700 shadow-sm">
-                  <ShieldCheck className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="font-bold text-slate-900">Important assessment instructions</h2>
-                  <p className="text-xs text-slate-500">Please read before you start</p>
-                </div>
-              </div>
-              <div className="mt-4 grid gap-x-8 gap-y-3 text-sm leading-6 text-slate-700 sm:grid-cols-2">
-                <p className="flex gap-2"><CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-blue-600" />Each question carries one mark.</p>
-                <p className="flex gap-2"><CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-blue-600" />Select one correct option per question.</p>
-                <p className="flex gap-2"><CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-blue-600" />Answers are automatically saved.</p>
-                <p className="flex gap-2"><CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-blue-600" />Use the question palette to navigate.</p>
-                <p className="flex gap-2"><CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-blue-600" />The assessment auto-submits when time expires.</p>
-                <p className="flex gap-2"><CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-blue-600" />The server controls the official timer and score.</p>
-                <p className="flex gap-2 sm:col-span-2"><CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-blue-600" />Once submitted, the attempt cannot be restarted.</p>
-              </div>
-            </div>
-
+            <p className="mt-5 text-sm leading-6 text-slate-600">30 questions per section. Answer all questions before submitting. Answers are saved automatically; the timer continues during interruptions.</p>
             <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-5">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-bold text-slate-900">Camera & microphone check</h2>
-                  <p className="mt-1 text-xs leading-5 text-slate-500">Both devices are required before the exam starts. Live preview only; this page does not record or upload audio/video.</p>
-                </div>
-                <span className={`rounded-full px-3 py-1.5 text-xs font-bold ${deviceReady ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-700"}`}>{deviceReady ? "Ready" : "Required"}</span>
-              </div>
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <span className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold ${cameraActive ? "bg-emerald-100 text-emerald-700" : "bg-white text-slate-600"}`}><Camera className="h-4 w-4" /> Camera {cameraActive ? "Allowed" : "Not allowed"}</span>
-                <span className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold ${microphoneActive ? "bg-emerald-100 text-emerald-700" : "bg-white text-slate-600"}`}><Mic className="h-4 w-4" /> Microphone {microphoneActive ? "Allowed" : "Not allowed"}</span>
-                <button type="button" onClick={() => void requestDevicePermissions()} className="rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-blue-700">{deviceReady ? "Check devices again" : "Allow camera & microphone"}</button>
-              </div>
-              {deviceError && <p role="alert" className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs leading-5 text-red-700">{deviceError}</p>}
-              {deviceReady && <div className="mt-4 flex items-center gap-3 rounded-xl bg-slate-900 p-3 text-white"><video ref={videoRef} autoPlay muted playsInline className="h-20 w-28 scale-x-[-1] rounded-lg bg-slate-700 object-cover" /><p className="text-xs leading-5 text-slate-300">Live camera preview. Your browser may remember permission, but you can revoke it any time in site settings.</p></div>}
+              <h2 className="font-bold text-slate-900">Live assessment monitoring</h2>
+              <p className="mt-2 text-sm leading-6 text-slate-600">Authorized assessment reviewers may view your live video during the assessment. Microphone access is not required. You can stop sharing at any time; answering will be unavailable until monitoring resumes. The official timer continues running. Camera access ends when you submit or leave this page.</p>
+              <label className="mt-4 flex items-start gap-3 text-sm font-medium"><input type="checkbox" checked={monitorConsent} onChange={event => setMonitorConsent(event.target.checked)} />I understand the monitoring requirements and wish to proceed.</label>
             </div>
 
             {error && (
@@ -1283,7 +1121,7 @@ export default function StudentAssessmentPage() {
 
             <button
               type="button"
-              disabled={busy || !deviceReady}
+              disabled={busy || !monitorConsent || !online}
               onClick={() => void startAssessment()}
               className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-700 to-indigo-700 px-5 py-4 text-sm font-bold text-white shadow-lg shadow-blue-700/20 transition hover:-translate-y-0.5 hover:from-blue-800 hover:to-indigo-800 hover:shadow-xl disabled:cursor-not-allowed disabled:opacity-60"
             >
@@ -1294,7 +1132,7 @@ export default function StudentAssessmentPage() {
                 </>
               ) : (
                 <>
-                  Start Assessment
+                  {resumeAttempt ? "Resume Assessment" : "Start Assessment"}
                   <ArrowRight className="h-4 w-4" />
                 </>
               )}
@@ -1381,44 +1219,14 @@ export default function StudentAssessmentPage() {
             </div>
           </div>
 
-          {result.passed && (
-            <div className="mt-7 text-left">
-              <div className="mb-4">
-                <p className="text-xs font-extrabold uppercase tracking-[0.16em] text-blue-700">Next step</p>
-                <h2 className="mt-1 text-lg font-extrabold text-slate-900">Choose your internship plan</h2>
-                <p className="mt-1 text-xs leading-5 text-slate-500">Your assessment result makes you eligible to proceed. Select a plan on the internship page to continue to secure payment.</p>
-              </div>
-              {internshipFlow?.selectionAllowed ? (
-                <div className="grid gap-3 sm:grid-cols-3">
-                  {internshipFlow.plans.map((plan) => (
-                    <div key={plan.id} className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-center">
-                      <p className="text-xs font-bold text-slate-500">{plan.name}</p>
-                      <p className="mt-1 text-xl font-extrabold text-slate-900">₹{plan.price.toLocaleString("en-IN")}</p>
-                      <p className="mt-1 text-[11px] text-slate-500">{plan.durationDays} days access</p>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-5 text-amber-800">
-                  Your result is recorded, but the server has not enabled plan selection yet. Refresh your assessment status or contact support. Do not make a payment until the internship page confirms your eligibility.
-                </div>
-              )}
-              <div className="mt-4 rounded-xl border border-blue-100 bg-blue-50 p-4 text-xs leading-5 text-blue-900">
-                <p className="font-bold">After plan selection</p>
-                <p className="mt-1">Payment must be verified successfully. Student Operations approval is a separate required step before your dashboard is activated and credentials are issued.</p>
-              </div>
+          {result.passed && internshipFlow?.selectionAllowed && selectionSeconds > 0 ? (
+            <div className="mt-6 space-y-3">
+              <p className="text-sm text-slate-600">Selection closes in <strong className="font-mono text-slate-900">{formatTime(selectionSeconds)}</strong></p>
+              <button type="button" onClick={continueAfterResult} className="w-full rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white">Continue to Internship Selection</button>
             </div>
+          ) : (
+            <button type="button" onClick={() => void loadAssessment()} className="mt-6 w-full rounded-xl border border-slate-200 px-5 py-3 text-sm font-bold text-slate-700">Refresh result</button>
           )}
-
-          <button
-            type="button"
-            onClick={continueAfterResult}
-            disabled={Boolean(result.passed && !internshipFlow?.selectionAllowed)}
-            className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-3.5 text-sm font-bold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {result.passed ? "Continue to Internship Plans" : "Go to Dashboard"}
-            <ArrowRight className="h-4 w-4" />
-          </button>
         </section>
       </main>
     );
@@ -1445,8 +1253,7 @@ export default function StudentAssessmentPage() {
             <Clock3 className="h-4 w-4" />{formatTime(timeLeft)}
           </div>
           <button type="button" onClick={() => {
-            if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
-            else void document.documentElement.requestFullscreen?.().catch(() => undefined);
+            if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.().catch(() => undefined);
           }} className="hidden items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 sm:flex">
             <Maximize2 className="h-4 w-4" /> Full screen
           </button>
@@ -1495,7 +1302,7 @@ export default function StudentAssessmentPage() {
               {currentQuestion.options.map((option, optionIndex) => {
                 const selected = answers[currentQuestion.id] === option.id;
                 return (
-                  <button key={`${currentQuestion.id}-${option.id}`} type="button" onClick={() => selectAnswer(currentQuestion.id, option.id)} disabled={busy} aria-pressed={selected} className={`flex w-full items-start gap-3 rounded-xl border p-4 text-left transition sm:p-5 ${selected ? "border-blue-600 bg-blue-50 ring-2 ring-blue-100" : "border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50"}`}>
+                  <button key={`${currentQuestion.id}-${option.id}`} type="button" onClick={() => selectAnswer(currentQuestion.id, option.id)} disabled={busy || monitorStatus !== "monitoring" || !online || !fullscreenActive} aria-pressed={selected} className={`flex w-full items-start gap-3 rounded-xl border p-4 text-left transition sm:p-5 ${selected ? "border-blue-600 bg-blue-50 ring-2 ring-blue-100" : "border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50"}`}>
                     <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full border text-sm font-extrabold ${selected ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-slate-600"}`}>{String.fromCharCode(65 + optionIndex)}</span>
                     <span className="pt-1 text-sm leading-7 text-slate-800 sm:text-base">{option.text}</span>
                   </button>
@@ -1559,70 +1366,31 @@ export default function StudentAssessmentPage() {
             <span className="text-slate-500">Answer sync</span>
             <strong className={saveState === "saved" ? "text-emerald-700" : saveState === "saving" ? "text-blue-700" : "text-red-600"}>{saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving..." : "Not saved"}</strong>
           </div>
-          <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-2">
-            <div className="flex items-center gap-2 text-[11px]">
-              <span className={`h-2 w-2 rounded-full ${cameraActive ? "bg-emerald-500" : "bg-red-500"}`} />
-              <span>Camera {cameraActive ? "On" : "Off"}</span>
-              <span className={`ml-2 h-2 w-2 rounded-full ${microphoneActive ? "bg-emerald-500" : "bg-red-500"}`} />
-              <span>Mic {microphoneActive ? "On" : "Off"}</span>
-            </div>
-            <span className="text-[10px] font-semibold text-slate-400">Live only</span>
+          <div className="mt-3">
+            <StudentCamera key={attempt.attemptId} attemptId={attempt.attemptId} active={timeLeft > 0} onStatusChange={setMonitorStatus} />
+            {monitorStatus !== "monitoring" && <p role="status" className="mt-2 text-xs text-amber-700">Enable live monitoring above to unlock answers. Your timer continues.</p>}
           </div>
-          <div className="mt-3 flex min-h-[94px] items-center gap-3 rounded-xl bg-slate-900 p-2 text-white">
-            <div className="relative h-[78px] w-[104px] shrink-0 overflow-hidden rounded-lg bg-slate-700">
-              <video ref={videoRef} autoPlay muted playsInline className="h-full w-full scale-x-[-1] object-cover" />
-              {!cameraActive && <div className="absolute inset-0 grid place-items-center"><Camera className="h-6 w-6 text-slate-300" /></div>}
-              {cameraActive && <span className="absolute left-1.5 top-1.5 rounded bg-red-600 px-1.5 py-0.5 text-[9px] font-bold">LIVE</span>}
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-bold">Candidate preview</p>
-              <p className="mt-1 text-[10px] leading-4 text-slate-300">Camera preview is not recorded or uploaded by this page.</p>
-            </div>
-          </div>
+          {integrityError && <p role="alert" className="mt-2 text-xs text-amber-700">Activity sync interrupted.</p>}
+          {!online && <p role="alert" className="mt-2 text-xs text-red-700">Offline. Reconnect to save answers.</p>}
+          {saveState === "unsaved" && <button type="button" onClick={() => void retrySave()} className="mt-2 text-xs font-bold text-blue-700">Retry saving</button>}
           {proctorWarning && <div role="alert" className="mt-3 flex gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] leading-4 text-amber-800"><AlertTriangle className="h-4 w-4 shrink-0" />{proctorWarning}</div>}
-          <button type="button" onClick={() => setConfirmSubmit(true)} className="mt-3 w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-extrabold text-slate-700 hover:bg-slate-50">Finish Assessment</button>
+          <button type="button" disabled={answeredCount !== CONFIG.questionCount || busy} onClick={() => setConfirmSubmit(true)} className="mt-3 w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-extrabold text-slate-700 hover:bg-slate-50">Finish Assessment</button>
         </aside>
       </div>
 
-      {(!fullscreenActive || !deviceReady || !cameraActive || !microphoneActive) && (
-        <div className="fixed inset-0 z-[65] grid place-items-center bg-slate-950/85 p-5 backdrop-blur-sm">
-          <section className="w-full max-w-md rounded-2xl bg-white p-6 text-center shadow-2xl">
-            {!fullscreenActive ? (
-              <>
-                <Monitor className="mx-auto h-9 w-9 text-blue-600" />
-                <h2 className="mt-3 text-lg font-extrabold text-slate-900">Full-screen mode required</h2>
-                <p className="mt-2 text-sm leading-6 text-slate-600">Return to full screen to continue. Your official assessment timer continues running.</p>
-              </>
-            ) : (
-              <>
-                <Camera className="mx-auto h-9 w-9 text-blue-600" />
-                <h2 className="mt-3 text-lg font-extrabold text-slate-900">Camera and microphone required</h2>
-                <p className="mt-2 text-sm leading-6 text-slate-600">The exam is paused until both devices are available. Your official timer continues running. Allow access in your browser if prompted.</p>
-                <div className="mt-4 flex justify-center gap-3 text-xs font-bold">
-                  <span className={cameraActive ? "text-emerald-700" : "text-red-600"}>Camera {cameraActive ? "On" : "Off"}</span>
-                  <span className={microphoneActive ? "text-emerald-700" : "text-red-600"}>Microphone {microphoneActive ? "On" : "Off"}</span>
-                </div>
-              </>
-            )}
-            {deviceError && <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-xs leading-5 text-red-700">{deviceError}</p>}
-            <button
-              type="button"
-              onClick={() => {
-                if (!fullscreenActive) {
-                  void document.documentElement.requestFullscreen?.().catch(() => setProctorWarning("Your browser did not allow full-screen mode. Retry using the button."));
-                } else {
-                  void requestDevicePermissions();
-                }
-              }}
-              className="mt-5 w-full rounded-xl bg-blue-600 px-4 py-3 text-sm font-bold text-white"
-            >
-              {!fullscreenActive ? "Return to full screen" : "Enable camera and microphone"}
-            </button>
+      {!fullscreenActive && (
+        <div className="fixed inset-0 z-[65] grid place-items-center bg-slate-950/85 p-5">
+          <section className="w-full max-w-md rounded-2xl bg-white p-6 text-center">
+            <Monitor className="mx-auto h-9 w-9 text-blue-600" />
+            <h2 className="mt-3 text-lg font-bold">Full-screen mode required</h2>
+            <p className="mt-2 text-sm">Your assessment timer continues running.</p>
+            <button type="button" onClick={() => void document.documentElement.requestFullscreen?.().catch(() => setProctorWarning("Full screen unavailable. Please retry."))} className="mt-5 rounded-xl bg-blue-600 px-4 py-3 text-white">Return to full screen</button>
+            {proctorWarning && <p role="alert">{proctorWarning}</p>}
           </section>
         </div>
       )}
 
-      {confirmSubmit && (
+      {confirmSubmit && fullscreenActive && monitorStatus === "monitoring" && (
         <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/60 p-4 backdrop-blur-sm">
           <section role="dialog" aria-modal="true" aria-labelledby="submit-title" className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
             <h2 id="submit-title" className="text-xl font-extrabold text-slate-900">Submit assessment?</h2>
@@ -1630,7 +1398,7 @@ export default function StudentAssessmentPage() {
             <p className="mt-3 text-sm font-semibold text-amber-700">You cannot restart after submission.</p>
             <div className="mt-6 flex gap-3">
               <button type="button" disabled={busy} onClick={() => setConfirmSubmit(false)} className="flex-1 rounded-xl border border-slate-200 px-4 py-3 text-sm font-semibold text-slate-700">Continue Exam</button>
-              <button type="button" disabled={busy} onClick={() => void submitAssessment(false)} className="flex-1 rounded-xl bg-blue-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-50">Submit Now</button>
+              <button type="button" disabled={busy || !online || answeredCount !== CONFIG.questionCount} onClick={() => void submitAssessment(false)} className="flex-1 rounded-xl bg-blue-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-50">Submit Now</button>
             </div>
           </section>
         </div>

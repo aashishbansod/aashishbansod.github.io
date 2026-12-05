@@ -1,6 +1,8 @@
+import "server-only";
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
+  verifyAccessToken,
   AUTH_COOKIE_NAME,
   AUTH_COOKIE_OPTIONS,
   ADMIN_AUTH_COOKIE_NAME,
@@ -88,6 +90,7 @@ function emptyResponse(status: number, requestId: string): NextResponse {
 }
 
 function isSameOriginRequest(request: NextRequest): boolean {
+  if (request.headers.get("sec-fetch-site")?.toLowerCase() === "cross-site") return false;
   const origin = request.headers.get("origin")?.trim();
 
   if (origin) {
@@ -109,7 +112,7 @@ function isSameOriginRequest(request: NextRequest): boolean {
   }
 
   const fetchSite = request.headers.get("sec-fetch-site")?.toLowerCase();
-  return fetchSite === "same-origin" || fetchSite === "same-site";
+  return fetchSite === "same-origin";
 }
 
 async function readBody(request: NextRequest): Promise<string | null> {
@@ -167,11 +170,11 @@ async function readBody(request: NextRequest): Promise<string | null> {
 }
 
 function normalizeScope(value: unknown): LogoutScope | null {
-  if (value === undefined || value === null || value === "") return "all";
+  if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string") return null;
 
   const normalized = value.trim().toLowerCase();
-  if (!normalized) return "all";
+  if (!normalized) return null;
 
   return (LOGOUT_SCOPES as readonly string[]).includes(normalized)
     ? (normalized as LogoutScope)
@@ -194,36 +197,75 @@ function expireCookie(
   });
 }
 
+const PORTAL_COOKIES = {
+  admin: [ADMIN_AUTH_COOKIE_NAME, ADMIN_AUTH_COOKIE_OPTIONS],
+  "student-admin": [STUDENT_ADMIN_AUTH_COOKIE_NAME, STUDENT_ADMIN_AUTH_COOKIE_OPTIONS],
+  student: [STUDENT_AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_OPTIONS],
+  "student-dashboard": [STUDENT_DASHBOARD_AUTH_COOKIE_NAME, STUDENT_DASHBOARD_AUTH_COOKIE_OPTIONS],
+} as const;
+
+type PortalScope = Exclude<LogoutScope, "all">;
+
+function inferScope(request: NextRequest): PortalScope | null {
+  const referer = request.headers.get("referer");
+  if (referer) {
+    try {
+      const url = new URL(referer);
+      if (url.origin === request.nextUrl.origin) {
+        const path = url.pathname;
+        if (/^\/student-admin(?:\/|$)/.test(path)) return "student-admin";
+        if (/^\/admin(?:\/|$)/.test(path)) return "admin";
+        if (/^\/student\/dashboard(?:\/|$)/.test(path)) return "student-dashboard";
+        if (/^\/student(?:\/|$)/.test(path)) {
+          const dashboard = request.cookies.has(STUDENT_DASHBOARD_AUTH_COOKIE_NAME);
+          const student = request.cookies.has(STUDENT_AUTH_COOKIE_NAME);
+          if (dashboard && student) return null;
+          return dashboard ? "student-dashboard" : "student";
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  const scopes = (Object.keys(PORTAL_COOKIES) as PortalScope[]).filter(
+    (scope) => request.cookies.has(PORTAL_COOKIES[scope][0]),
+  );
+  if (scopes.includes("student-admin") && scopes.includes("admin")) {
+    const ops = request.cookies.get(STUDENT_ADMIN_AUTH_COOKIE_NAME)?.value;
+    const admin = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value;
+    if (ops && ops === admin) scopes.splice(scopes.indexOf("admin"), 1);
+  }
+  return scopes.length === 1 ? scopes[0] : null;
+}
+
 function applyLogoutScope(
+  request: NextRequest,
   response: NextResponse,
   scope: LogoutScope,
 ): void {
-  if (scope === "admin" || scope === "all") {
-    expireCookie(response, ADMIN_AUTH_COOKIE_NAME, ADMIN_AUTH_COOKIE_OPTIONS);
+  if (scope === "all") {
+    for (const [name, options] of Object.values(PORTAL_COOKIES)) {
+      expireCookie(response, name, options);
+    }
+    expireCookie(response, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS);
+    return;
   }
-
-  if (scope === "student-admin" || scope === "all") {
-    expireCookie(
-      response,
-      STUDENT_ADMIN_AUTH_COOKIE_NAME,
-      STUDENT_ADMIN_AUTH_COOKIE_OPTIONS,
-    );
-    expireCookie(response, ADMIN_AUTH_COOKIE_NAME, ADMIN_AUTH_COOKIE_OPTIONS);
+  const [name, options] = PORTAL_COOKIES[scope];
+  const token = request.cookies.get(name)?.value;
+  expireCookie(response, name, options);
+  const legacy = request.cookies.get(AUTH_COOKIE_NAME)?.value;
+  if (legacy) {
+    const payload = verifyAccessToken(legacy);
+    if ((token && token === legacy) || payload?.sessionType === scope) {
+      expireCookie(response, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS);
+    }
   }
-
-  if (scope === "student" || scope === "all") {
-    expireCookie(response, STUDENT_AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_OPTIONS);
+  if (scope === "student-admin") {
+    const alias = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value;
+    if (alias && ((token && alias === token) || verifyAccessToken(alias)?.sessionType === "student-admin")) {
+      expireCookie(response, ADMIN_AUTH_COOKIE_NAME, ADMIN_AUTH_COOKIE_OPTIONS);
+    }
   }
-
-  if (scope === "student-dashboard" || scope === "all") {
-    expireCookie(
-      response,
-      STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
-      STUDENT_DASHBOARD_AUTH_COOKIE_OPTIONS,
-    );
-  }
-
-  expireCookie(response, AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS);
 }
 
 function methodNotAllowed(request: NextRequest): NextResponse {
@@ -278,10 +320,14 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   try {
-    let scope: LogoutScope = "all";
+    let scope: LogoutScope | null = null;
+    const rawBody = await readBody(request);
+    if (rawBody && contentType !== "application/json") {
+      return jsonResponse({ success: false, code: "INVALID_CONTENT_TYPE", message: "JSON content type required.", requestId }, 415, requestId);
+    }
 
     if (contentType === "application/json") {
-      const rawBody = await readBody(request);
+
 
       if (rawBody) {
         let parsed: unknown;
@@ -336,7 +382,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
         const normalizedScope = normalizeScope(data.scope);
 
-        if (!normalizedScope) {
+        if (!normalizedScope && Object.prototype.hasOwnProperty.call(data, "scope")) {
           return jsonResponse(
             {
               success: false,
@@ -353,6 +399,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       }
     }
 
+    scope = scope ?? inferScope(request);
+    if (!scope) {
+      return jsonResponse({ success: false, code: "LOGOUT_SCOPE_REQUIRED", message: "Specify the portal logout scope explicitly.", requestId }, 400, requestId);
+    }
+
     const response = jsonResponse(
       {
         success: true,
@@ -365,7 +416,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       requestId,
     );
 
-    applyLogoutScope(response, scope);
+    applyLogoutScope(request, response, scope);
     return response;
   } catch (error) {
     const code = error instanceof Error ? error.message : "LOGOUT_ERROR";

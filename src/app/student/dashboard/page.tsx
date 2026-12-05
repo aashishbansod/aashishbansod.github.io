@@ -1,214 +1,1028 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   ArrowRight,
+  ArrowUpRight,
   Award,
   BookOpenCheck,
   BriefcaseBusiness,
   CalendarDays,
   CheckCircle2,
-  ChevronRight,
   CircleHelp,
   Clock3,
   Code2,
-  CreditCard,
   GraduationCap,
-  LayoutDashboard,
+  Layers3,
   LockKeyhole,
-  LogOut,
-  Menu,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Target,
+  TrendingUp,
   UserRound,
-  X,
+  Zap,
 } from "lucide-react";
 
-type Profile = {
-  fullName?: string;
-  email?: string;
-  phone?: string;
-  studentId?: string;
-  collegeName?: string;
-  university?: string;
-  course?: string;
-  branchStream?: string;
-  year?: string;
-  semester?: string;
-  applicationStatus?: string;
-  assessmentStatus?: string;
-  assessmentScore?: number | null;
-  assessmentStartedAt?: string;
-  assessmentSubmittedAt?: string;
-  assessmentEvaluatedAt?: string;
-  internshipApplicationAllowed?: boolean;
-  internshipTrack?: string;
-  internshipPlan?: string;
-  internshipStatus?: string;
-  paymentStatus?: string;
-  paymentAmount?: number;
-  paymentCurrency?: string;
-  paymentId?: string;
-  adminApprovalStatus?: string;
-  dashboardStatus?: string;
-  dashboardActivatedAt?: string;
-  certificateStatus?: string;
-  certificateId?: string;
-  internshipStartedAt?: string;
-  internshipEndsAt?: string;
-  internshipDurationDays?: number;
-  dashboardCredentialsExpiresAt?: string;
-  loginEnabled?: boolean;
-  lastLoginAt?: string;
-  journeyExpired?: boolean;
+type DataRecord = Record<string, unknown>;
+
+type PlanCode =
+  | "ONE_MONTH"
+  | "THREE_MONTHS"
+  | "SIX_MONTHS";
+
+type StudentProfile = {
+  sessionExpiresAt: string;
+  workspaceActive: boolean;
+  workspaceCompleted: boolean;
+  fullName: string;
+  studentId: string;
+  internId: string;
+  domain: string;
+  planCode: PlanCode | null;
+  durationDays: number | null;
+  currentDay: number | null;
+  startedAt: string;
+  endsAt: string;
+  dashboardStatus: string;
+  internshipStatus: string;
+  operationsStatus: string;
+  loginEnabled: boolean;
+  accountLocked: boolean;
+  learningProgress: number | null;
+  overallProgress: number | null;
+  taskProgress: number | null;
+  assignedTasks: number | null;
+  approvedTasks: number | null;
+  submittedTasks: number | null;
+  attendancePercentage: number | null;
+  presentDays: number | null;
+  absentDays: number | null;
+  attendanceDate: string;
+  attendanceStatus: string;
+  attendancePersisted: boolean;
+  attendanceMarkedAt: string;
+  codingCompleted: number | null;
+  codingAssigned: number | null;
+  nextAssessmentDate: string;
+  weeklyAssessmentsPassed: number | null;
+  weeklyAssessmentsAssigned: number | null;
+  projectStatus: string;
+  projectProgress: number | null;
+  certificateStatus: string;
+  certificateUnlocked: boolean;
+  permissions: DataRecord;
+  capabilities: DataRecord;
+  todayTasks: TaskItem[];
+  taskFeedAvailable: boolean;
 };
 
-type ApiPayload = {
-  success?: boolean;
-  message?: string;
-  code?: string;
-  data?: unknown;
-  student?: unknown;
-  profile?: unknown;
+type TaskItem = {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  difficulty: string;
+  estimatedMinutes: number | null;
+  dueAt: string;
 };
 
-type TabId =
-  | "overview"
-  | "tasks"
-  | "coding"
-  | "attendance"
-  | "leave"
-  | "progress"
-  | "certificate";
+type DashboardState = {
+  profile: StudentProfile | null;
+  loading: boolean;
+  refreshing: boolean;
+  error: string;
+  restricted: boolean;
+  updatedAt: number | null;
+};
 
-const PROFILE_API = "/api/student/profile";
-const LOGIN_ROUTE = "/login";
-const ASSESSMENT_ROUTE = "/student/assessment";
-const INTERNSHIPS_ROUTE = "/student/internships";
-const PAYMENT_ROUTE = "/student/payment";
-const RESULT_ROUTE = "/student/assessment/result";
-const CERTIFICATE_ROUTE = "/certificate";
+const PROFILE_API = "/api/student/dashboard";
 
-const TABS: { id: TabId; label: string; icon: typeof LayoutDashboard; description: string }[] = [
-  { id: "overview", label: "Overview", icon: LayoutDashboard, description: "Your internship at a glance" },
-  { id: "tasks", label: "Daily Tasks", icon: BookOpenCheck, description: "Assigned work and reviews" },
-  { id: "coding", label: "Coding Practice", icon: Code2, description: "Daily programming challenges" },
-  { id: "attendance", label: "Attendance", icon: CalendarDays, description: "Your attendance record" },
-  { id: "leave", label: "Leave & Holidays", icon: Clock3, description: "Leave requests and holidays" },
-  { id: "progress", label: "My Progress", icon: Activity, description: "Approved work and milestones" },
-  { id: "certificate", label: "Certificate", icon: Award, description: "Eligibility and certificate status" },
-];
+const REFRESH_INTERVAL = 60_000;
 
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value.trim() || fallback : fallback;
+const REQUEST_TIMEOUT = 25_000;
+
+const DAY_MS = 86_400_000;
+
+const TIME_ZONE = "Asia/Kolkata";
+
+const PLANS = {
+  ONE_MONTH: {
+    name: "1 Month",
+    days: 30,
+  },
+  THREE_MONTHS: {
+    name: "3 Months",
+    days: 90,
+  },
+  SIX_MONTHS: {
+    name: "6 Months",
+    days: 180,
+  },
+} as const;
+
+const PANEL =
+  "dashboard-panel min-w-0 rounded-[22px] border border-slate-200/80 bg-white shadow-[0_3px_15px_rgba(15,23,42,0.035)]";
+
+const PRIMARY_BUTTON =
+  "inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-all duration-200 hover:bg-blue-700 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50";
+
+const SECONDARY_BUTTON =
+  "inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50";
+
+function asObject(value: unknown): DataRecord {
+  return value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+    ? (value as DataRecord)
+    : {};
 }
 
-function number(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
+function text(value: unknown): string {
+  return typeof value === "string"
+    ? value.trim()
+    : "";
+}
+
+function firstText(...values: unknown[]): string {
+  for (const value of values) {
+    const result = text(value);
+
+    if (result) {
+      return result;
+    }
   }
-  return null;
+
+  return "";
 }
 
-function normalizeProfile(value: unknown): Profile | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  return {
-    fullName: text(record.fullName),
-    email: text(record.email),
-    phone: text(record.phone),
-    studentId: text(record.studentId),
-    collegeName: text(record.collegeName),
-    university: text(record.university),
-    course: text(record.course),
-    branchStream: text(record.branchStream),
-    year: text(record.year),
-    semester: text(record.semester),
-    applicationStatus: text(record.applicationStatus),
-    assessmentStatus: text(record.assessmentStatus).toLowerCase().replace(/_/g, "-"),
-    assessmentScore: number(record.assessmentScore),
-    assessmentStartedAt: text(record.assessmentStartedAt),
-    assessmentSubmittedAt: text(record.assessmentSubmittedAt),
-    assessmentEvaluatedAt: text(record.assessmentEvaluatedAt),
-    internshipApplicationAllowed: record.internshipApplicationAllowed === true,
-    internshipTrack: text(record.internshipTrack),
-    internshipPlan: text(record.internshipPlan),
-    internshipStatus: text(record.internshipStatus).toLowerCase(),
-    paymentStatus: text(record.paymentStatus).toLowerCase(),
-    paymentAmount: number(record.paymentAmount) ?? undefined,
-    paymentCurrency: text(record.paymentCurrency, "INR"),
-    paymentId: text(record.paymentId),
-    adminApprovalStatus: text(record.adminApprovalStatus).toLowerCase(),
-    dashboardStatus: text(record.dashboardStatus).toLowerCase(),
-    dashboardActivatedAt: text(record.dashboardActivatedAt),
-    certificateStatus: text(record.certificateStatus).toLowerCase(),
-    certificateId: text(record.certificateId),
-    internshipStartedAt: text(record.internshipStartedAt),
-    internshipEndsAt: text(record.internshipEndsAt),
-    internshipDurationDays: number(record.internshipDurationDays) ?? undefined,
-    dashboardCredentialsExpiresAt: text(record.dashboardCredentialsExpiresAt),
-    loginEnabled: record.loginEnabled !== false,
-    lastLoginAt: text(record.lastLoginAt),
-    journeyExpired: record.journeyExpired === true,
+function normalizeStatus(value: unknown): string {
+  return text(value)
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
+}
+
+function numeric(value: unknown): number | null {
+  if (
+    typeof value !== "number" &&
+    typeof value !== "string"
+  ) {
+    return null;
+  }
+
+  if (
+    typeof value === "string" &&
+    value.trim() === ""
+  ) {
+    return null;
+  }
+
+  const parsed = Number(value);
+
+  return Number.isFinite(parsed) && parsed >= 0
+    ? parsed
+    : null;
+}
+
+function integer(value: unknown): number | null {
+  const parsed = numeric(value);
+
+  return parsed !== null &&
+    Number.isSafeInteger(parsed)
+    ? parsed
+    : null;
+}
+
+function percentage(value: unknown): number | null {
+  const parsed = numeric(value);
+
+  return parsed !== null && parsed <= 100
+    ? parsed
+    : null;
+}
+
+function normalizePlan(
+  value: unknown,
+): PlanCode | null {
+  const key = text(value)
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+
+  const aliases: Record<string, PlanCode> = {
+    ONE_MONTH: "ONE_MONTH",
+    "1_MONTH": "ONE_MONTH",
+    "1_MONTHS": "ONE_MONTH",
+    "30_DAYS": "ONE_MONTH",
+    THREE_MONTHS: "THREE_MONTHS",
+    THREE_MONTH: "THREE_MONTHS",
+    "3_MONTHS": "THREE_MONTHS",
+    "3_MONTH": "THREE_MONTHS",
+    "90_DAYS": "THREE_MONTHS",
+    SIX_MONTHS: "SIX_MONTHS",
+    SIX_MONTH: "SIX_MONTHS",
+    "6_MONTHS": "SIX_MONTHS",
+    "6_MONTH": "SIX_MONTHS",
+    "180_DAYS": "SIX_MONTHS",
   };
+
+  return Object.prototype.hasOwnProperty.call(
+    aliases,
+    key,
+  )
+    ? aliases[key]
+    : null;
 }
 
-function payloadMessage(value: unknown, fallback: string): string {
-  if (!value || typeof value !== "object") return fallback;
-  const root = value as ApiPayload;
-  return text(root.message, fallback);
+function timestamp(value: string): number | null {
+  if (!value) {
+    return null;
+  }
+
+  const parsed = Date.parse(value);
+
+  return Number.isFinite(parsed)
+    ? parsed
+    : null;
 }
 
-function date(value?: string): string {
-  if (!value) return "Not available";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return "Not available";
+function formatDate(value: number | string): string {
+  const parsed =
+    typeof value === "number"
+      ? value
+      : timestamp(value);
+
+  if (parsed === null || !Number.isFinite(parsed)) {
+    return "Not scheduled";
+  }
+
   return new Intl.DateTimeFormat("en-IN", {
-    day: "2-digit",
+    day: "numeric",
     month: "short",
     year: "numeric",
+    timeZone: TIME_ZONE,
   }).format(parsed);
 }
 
-function currency(value?: number, unit = "INR"): string {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "—";
-  try {
-    return new Intl.NumberFormat("en-IN", {
-      style: "currency",
-      currency: unit,
-      maximumFractionDigits: 0,
-    }).format(value);
-  } catch {
-    return `₹${Math.round(value)}`;
+function formatTime(value: number | string): string {
+  const parsed =
+    typeof value === "number"
+      ? value
+      : timestamp(value);
+
+  if (parsed === null || !Number.isFinite(parsed)) {
+    return "—";
   }
+
+  return new Intl.DateTimeFormat("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+    timeZone: TIME_ZONE,
+  }).format(parsed);
 }
 
-function initials(value?: string): string {
-  const parts = text(value).split(/\s+/).filter(Boolean);
-  if (!parts.length) return "CN";
-  return parts.length === 1
-    ? parts[0].slice(0, 2).toUpperCase()
-    : `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+function formatWeekday(value: number): string {
+  return new Intl.DateTimeFormat("en-IN", {
+    weekday: "long",
+    timeZone: TIME_ZONE,
+  }).format(value);
 }
 
-function titleCase(value?: string): string {
-  return text(value, "Not set")
-    .replace(/[-_]+/g, " ")
-    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+function istDate(value: number): string {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(value);
+
+  const year = parts.find(
+    (part) => part.type === "year",
+  )?.value;
+
+  const month = parts.find(
+    (part) => part.type === "month",
+  )?.value;
+
+  const day = parts.find(
+    (part) => part.type === "day",
+  )?.value;
+
+  return `${year}-${month}-${day}`;
 }
 
-function StatusPill({ value, positive = false }: { value: string; positive?: boolean }) {
+function greeting(now: number): string {
+  const hour = Number(
+    new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      hourCycle: "h23",
+      timeZone: TIME_ZONE,
+    }).format(now),
+  );
+
+  if (hour < 12) {
+    return "Good morning";
+  }
+
+  if (hour < 17) {
+    return "Good afternoon";
+  }
+
+  return "Good evening";
+}
+
+function displayNumber(
+  value: number | null,
+  suffix = "",
+): string {
+  if (value === null) {
+    return "—";
+  }
+
+  return `${value.toLocaleString("en-IN", {
+    maximumFractionDigits: 1,
+  })}${suffix}`;
+}
+
+function displayRatio(
+  completed: number | null,
+  total: number | null,
+): string {
+  if (completed === null) {
+    return "—";
+  }
+
+  if (total === null) {
+    return displayNumber(completed);
+  }
+
+  return `${completed}/${total}`;
+}
+
+function titleCase(value: string): string {
+  return value
+    ? value
+        .replace(/[-_]+/g, " ")
+        .replace(/\b\w/g, (letter) =>
+          letter.toUpperCase(),
+        )
+    : "Not available";
+}
+
+function normalizeTasks(value: unknown): TaskItem[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+
+  const tasks: TaskItem[] = [];
+
+  for (const item of value.slice(0, 50)) {
+    const source = asObject(item);
+
+    const id = firstText(
+      source.id,
+      source._id,
+      source.taskId,
+    );
+
+    const title = firstText(
+      source.title,
+      source.taskTitle,
+    );
+
+    if (!id || !title || seen.has(id)) {
+      continue;
+    }
+
+    seen.add(id);
+
+    tasks.push({
+      id,
+      title,
+      description: firstText(
+        source.description,
+        source.summary,
+      ),
+      status: normalizeStatus(source.status),
+      difficulty: normalizeStatus(
+        source.difficulty,
+      ),
+      estimatedMinutes: integer(
+        source.estimatedMinutes,
+      ),
+      dueAt: text(source.dueAt),
+    });
+  }
+
+  return tasks;
+}
+
+function normalizeProfile(
+  payload: unknown,
+): StudentProfile {
+  const root = asObject(payload);
+
+  if (root.success !== true) {
+    throw new Error(
+      "Unable to verify your student workspace.",
+    );
+  }
+
+  const data = asObject(
+    root.data ??
+      root.student ??
+      root.profile ??
+      root,
+  );
+
+  const source = asObject(
+    data.student ??
+      data.profile ??
+      data,
+  );
+
+  const attendance = asObject(
+    source.attendance ?? data.attendance,
+  );
+
+  const todayAttendance = asObject(
+    attendance.today ??
+      source.todayAttendance ??
+      attendance,
+  );
+
+  const progress = asObject(
+    source.progress ?? data.progress,
+  );
+
+  const coding = asObject(
+    source.coding ?? data.coding,
+  );
+
+  const assessments = asObject(
+    source.weeklyAssessments ??
+      data.weeklyAssessments,
+  );
+
+  const project = asObject(
+    source.project ?? data.project,
+  );
+
+  const certificate = asObject(
+    source.certificate ?? data.certificate,
+  );
+
+  const permissions = asObject(
+    source.permissions ?? data.permissions,
+  );
+
+  const capabilities = asObject(
+    source.capabilities ?? data.capabilities,
+  );
+
+  const authorization = asObject(source.authorization);
+  const account = asObject(source.account);
+  const sessionExpiresAt = text(account.sessionExpiresAt);
+  const expiry = timestamp(sessionExpiresAt);
+
+  if (
+    authorization.mainAdminApproved !== true ||
+    authorization.assessmentPassed !== true ||
+    authorization.paymentVerified !== true ||
+    authorization.studentOperationsApproved !== true ||
+    authorization.restricted !== false ||
+    !Array.isArray(authorization.blockers) ||
+    authorization.blockers.length !== 0 ||
+    permissions.dashboard !== true ||
+    expiry === null ||
+    expiry <= Date.now() ||
+    !(
+      (source.workspaceActive === true && authorization.active === true &&
+        source.workspaceCompleted === false && authorization.completed === false) ||
+      (source.workspaceCompleted === true && authorization.completed === true &&
+        source.workspaceActive === false && authorization.active === false)
+    )
+  ) {
+    throw new Error("Your workspace authorization could not be confirmed.");
+  }
+
+  const fullName = firstText(
+    source.fullName,
+    source.name,
+  );
+
+  const studentId = firstText(
+    source.studentId,
+    source.id,
+    source._id,
+  );
+
+  const internId = firstText(
+    source.dashboardStudentId,
+    source.internId,
+    source.permanentInternId,
+  );
+
+  if (!fullName || !internId) {
+    throw new Error(
+      "Your student profile is incomplete.",
+    );
+  }
+
+  const rawTasks =
+    source.todayTasks ??
+    data.todayTasks;
+
+  return {
+    sessionExpiresAt,
+    workspaceActive: source.workspaceActive === true,
+    workspaceCompleted: source.workspaceCompleted === true,
+    fullName,
+    studentId,
+    internId,
+    domain: firstText(
+      source.selectedInternshipDomain,
+      source.internshipDomain,
+      source.internshipTrack,
+      source.domain,
+    ),
+    planCode: normalizePlan(
+      firstText(
+        source.internshipPlanCode,
+        source.internshipPlan,
+      ),
+    ),
+    durationDays: integer(
+      source.internshipDurationDays,
+    ),
+    currentDay: integer(
+      source.calendarDay ?? source.currentLearningDay ??
+        progress.currentLearningDay,
+    ),
+    startedAt: firstText(
+      source.internshipStartedAt,
+      source.internshipStartDate,
+    ),
+    endsAt: firstText(
+      source.internshipEndsAt,
+      source.internshipEndDate,
+    ),
+    dashboardStatus: normalizeStatus(
+      source.dashboardStatus,
+    ),
+    internshipStatus: normalizeStatus(
+      source.internshipStatus,
+    ),
+    operationsStatus: normalizeStatus(
+      firstText(
+        source.studentOpsApprovalStatus,
+        source.operationsApprovalStatus,
+      ),
+    ),
+    loginEnabled:
+      source.dashboardLoginEnabled === true ||
+      (
+        source.dashboardLoginEnabled === undefined &&
+        source.loginEnabled === true
+      ),
+    accountLocked:
+      source.dashboardAccountLocked === true ||
+      source.accountLocked === true ||
+      source.journeyExpired === true,
+    learningProgress: percentage(
+      source.learningProgressPercentage ??
+        progress.learningProgressPercentage,
+    ),
+    overallProgress: percentage(
+      source.overallProgressPercentage ??
+        progress.overallProgressPercentage,
+    ),
+    taskProgress: percentage(
+      source.taskCompletionPercentage ??
+        progress.taskCompletionPercentage,
+    ),
+    assignedTasks: integer(
+      source.totalTasksAssigned ??
+        progress.totalTasksAssigned,
+    ),
+    approvedTasks: integer(
+      source.totalTasksApproved ??
+        progress.totalTasksApproved,
+    ),
+    submittedTasks: integer(
+      source.totalTasksSubmitted ??
+        progress.totalTasksSubmitted,
+    ),
+    attendancePercentage: percentage(
+      source.attendancePercentage ??
+        attendance.percentage,
+    ),
+    presentDays: integer(
+      source.attendanceDaysPresent ??
+        attendance.presentDays,
+    ),
+    absentDays: integer(
+      source.attendanceDaysAbsent ??
+        attendance.absentDays,
+    ),
+    attendanceDate: firstText(
+      todayAttendance.date,
+      source.lastAttendanceDate,
+    ),
+    attendanceStatus: normalizeStatus(
+      todayAttendance.status ??
+        source.todayAttendanceStatus,
+    ),
+    attendancePersisted:
+      todayAttendance.persisted === true ||
+      todayAttendance.saved === true,
+    attendanceMarkedAt: firstText(
+      todayAttendance.markedAt,
+      source.lastAttendanceMarkedAt,
+    ),
+    codingCompleted: integer(
+      source.totalCodingProblemsApproved ??
+        coding.approved ??
+        coding.completed,
+    ),
+    codingAssigned: integer(
+      source.totalCodingProblemsAssigned ??
+        coding.assigned,
+    ),
+    nextAssessmentDate: text(assessments.nextAssessmentDate),
+    weeklyAssessmentsPassed: integer(
+      source.totalPassedWeeklyAssessments ??
+        assessments.passed,
+    ),
+    weeklyAssessmentsAssigned: integer(
+      source.totalRequiredWeeklyAssessments ??
+        assessments.assigned,
+    ),
+    projectStatus: normalizeStatus(
+      source.projectStatus ??
+        project.status,
+    ),
+    projectProgress: percentage(
+      source.projectCompletionPercentage ??
+        project.progressPercentage,
+    ),
+    certificateStatus: normalizeStatus(
+      source.certificateStatus ??
+        certificate.status,
+    ),
+    certificateUnlocked:
+      source.dashboardCertificateUnlocked === true ||
+      certificate.unlocked === true,
+    permissions,
+    capabilities,
+    todayTasks: normalizeTasks(rawTasks),
+    taskFeedAvailable: Array.isArray(rawTasks),
+  };
+}
+
+function deriveWorkspace(
+  profile: StudentProfile,
+  now: number,
+) {
+  const plan = profile.planCode
+    ? PLANS[profile.planCode]
+    : null;
+
+  const start = timestamp(profile.startedAt);
+
+  const end = timestamp(profile.endsAt);
+
+  const duration =
+    plan?.days ??
+    profile.durationDays;
+
+  const validDuration =
+    plan !== null &&
+    (
+      profile.durationDays === plan.days
+    );
+
+  const restricted =
+    profile.accountLocked ||
+    (timestamp(profile.sessionExpiresAt) ?? 0) <= now ||
+    !validDuration ||
+    start === null || end === null || end <= start ||
+    !profile.loginEnabled ||
+    profile.operationsStatus !== "approved" ||
+    (!profile.workspaceActive && !profile.workspaceCompleted) ||
+    ["suspended", "disabled", "revoked", "locked"].includes(
+      profile.dashboardStatus,
+    ) ||
+    ["suspended", "cancelled", "terminated"].includes(
+      profile.internshipStatus,
+    );
+
+  const completed =
+    !restricted && profile.workspaceCompleted &&
+    profile.internshipStatus === "completed";
+
+  const periodActive =
+    start !== null &&
+    end !== null &&
+    now >= start &&
+    now < end;
+
+  const active =
+    !restricted &&
+    !completed &&
+    profile.workspaceActive &&
+    validDuration &&
+    periodActive &&
+    profile.dashboardStatus === "active" &&
+    profile.internshipStatus === "active" &&
+    profile.loginEnabled &&
+    profile.operationsStatus === "approved";
+
+  const calendarDay =
+    duration !== null &&
+    duration > 0 &&
+    start !== null &&
+    now >= start
+      ? Math.min(
+          duration,
+          Math.floor((now - start) / DAY_MS) + 1,
+        )
+      : null;
+
+  const currentDay =
+    profile.currentDay !== null &&
+    profile.currentDay > 0 &&
+    (
+      duration === null ||
+      profile.currentDay <= duration
+    )
+      ? profile.currentDay
+      : calendarDay;
+
+  const markedAt = timestamp(
+    profile.attendanceMarkedAt,
+  );
+
+  const attendanceConfirmed =
+    profile.attendancePersisted &&
+    profile.attendanceStatus === "present" &&
+    profile.attendanceDate === istDate(now) &&
+    markedAt !== null &&
+    markedAt <= now;
+
+  const attendanceToday =
+    profile.attendanceDate === istDate(now) &&
+    profile.attendancePersisted
+      ? profile.attendanceStatus
+      : "";
+
+  return {
+    active,
+    completed,
+    restricted,
+    duration,
+    currentDay,
+    attendanceConfirmed,
+    attendanceToday,
+    canOpenTasks:
+      !restricted && (active || completed) &&
+      profile.permissions.tasks === true &&
+      profile.capabilities.dailyTaskWorkspace === true,
+    canOpenProgress:
+      !restricted && (active || completed) &&
+      profile.permissions.progress === true,
+    canOpenCertificate:
+      !restricted && completed &&
+      profile.overallProgress === 100 &&
+      profile.certificateUnlocked &&
+      profile.permissions.certificates === true &&
+      profile.capabilities.certificateWorkspace === true,
+  };
+}
+
+function AnimatedNumber({
+  value,
+  suffix = "",
+}: {
+  value: number | null;
+  suffix?: string;
+}) {
+  const [display, setDisplay] =
+    useState<number | null>(value);
+
+  const current = useRef<number | null>(value);
+
+  useEffect(() => {
+    if (value === null) {
+      current.current = null;
+      return;
+    }
+
+    if (
+      window.matchMedia(
+        "(prefers-reduced-motion: reduce)",
+      ).matches
+    ) {
+      current.current = value;
+        const frame = requestAnimationFrame(() => {
+          setDisplay(value);
+        });
+
+        return () => cancelAnimationFrame(frame);
+    }
+
+    const from = current.current ?? 0;
+
+    const started = performance.now();
+
+    let frame = 0;
+
+    const animate = (time: number) => {
+      const progress = Math.min(
+        1,
+        (time - started) / 650,
+      );
+
+      const eased =
+        1 - Math.pow(1 - progress, 3);
+
+      const next =
+        from + (value - from) * eased;
+
+      current.current = next;
+
+      setDisplay(next);
+
+      if (progress < 1) {
+        frame = requestAnimationFrame(animate);
+      } else {
+        current.current = value;
+
+        setDisplay(value);
+      }
+    };
+
+    frame = requestAnimationFrame(animate);
+
+    return () => {
+      cancelAnimationFrame(frame);
+    };
+  }, [value]);
+
   return (
-    <span className={`inline-flex items-center rounded-full px-2.5 py-1 text-[10px] font-extrabold ${positive ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>
-      <span className={`mr-1.5 h-1.5 w-1.5 rounded-full ${positive ? "bg-emerald-500" : "bg-amber-500"}`} />
+    <span className="tabular-nums">
+      {value === null || display === null
+        ? "—"
+        : `${Math.round(display * 10) / 10}${suffix}`}
+    </span>
+  );
+}
+
+function StatusTag({
+  value,
+  positive = false,
+}: {
+  value: string;
+  positive?: boolean;
+}) {
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+        positive
+          ? "bg-emerald-50 text-emerald-700"
+          : "bg-slate-100 text-slate-600"
+      }`}
+    >
+      <span
+        className={`h-1.5 w-1.5 rounded-full ${
+          positive
+            ? "bg-emerald-500"
+            : "bg-slate-400"
+        }`}
+      />
+
       {value}
     </span>
+  );
+}
+
+function ProgressBar({
+  label,
+  value,
+  color = "bg-blue-600",
+}: {
+  label: string;
+  value: number | null;
+  color?: string;
+}) {
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-sm font-medium text-slate-600">
+          {label}
+        </span>
+
+        <span className="text-sm font-bold text-slate-900">
+          <AnimatedNumber
+            value={value}
+            suffix="%"
+          />
+        </span>
+      </div>
+
+      <div
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={value ?? undefined}
+        className="mt-2.5 h-2 overflow-hidden rounded-full bg-slate-100"
+      >
+        <div
+          className={`dashboard-progress h-full rounded-full ${color}`}
+          style={{
+            width: `${value ?? 0}%`,
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function ProgressRing({
+  value,
+}: {
+  value: number | null;
+}) {
+  const radius = 58;
+
+  const circumference =
+    2 * Math.PI * radius;
+
+  const offset =
+    circumference *
+    (1 - (value ?? 0) / 100);
+
+  return (
+    <div
+      role="img"
+      aria-label={
+        value === null
+          ? "Overall progress unavailable"
+          : `${value}% internship completed`
+      }
+      className="relative mx-auto h-40 w-40 shrink-0"
+    >
+      <svg
+        viewBox="0 0 144 144"
+        className="h-full w-full -rotate-90"
+        aria-hidden="true"
+      >
+        <circle
+          cx="72"
+          cy="72"
+          r={radius}
+          fill="none"
+          stroke="#e9eff8"
+          strokeWidth="11"
+        />
+
+        <circle
+          cx="72"
+          cy="72"
+          r={radius}
+          fill="none"
+          stroke="#2563eb"
+          strokeWidth="11"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={offset}
+          className="dashboard-ring"
+        />
+      </svg>
+
+      <div className="absolute inset-0 flex flex-col items-center justify-center">
+        <span className="text-3xl font-black tracking-tight text-slate-950">
+          <AnimatedNumber
+            value={value}
+            suffix="%"
+          />
+        </span>
+
+        <span className="mt-1 text-[11px] font-medium text-slate-500">
+          Completed
+        </span>
+      </div>
+    </div>
   );
 }
 
@@ -217,449 +1031,1885 @@ function MetricCard({
   value,
   detail,
   icon: Icon,
-  tone = "blue",
+  tone,
+  progress,
+  delay = 0,
 }: {
   label: string;
   value: string;
   detail: string;
   icon: typeof Activity;
-  tone?: "blue" | "green" | "violet" | "orange";
+  tone: "blue" | "green" | "violet" | "orange";
+  progress?: number | null;
+  delay?: number;
 }) {
   const tones = {
-    blue: "bg-blue-50 text-blue-600",
-    green: "bg-emerald-50 text-emerald-600",
-    violet: "bg-violet-50 text-violet-600",
-    orange: "bg-orange-50 text-orange-600",
+    blue: {
+      icon: "bg-blue-50 text-blue-600",
+      bar: "bg-blue-600",
+    },
+    green: {
+      icon: "bg-emerald-50 text-emerald-600",
+      bar: "bg-emerald-500",
+    },
+    violet: {
+      icon: "bg-violet-50 text-violet-600",
+      bar: "bg-violet-500",
+    },
+    orange: {
+      icon: "bg-amber-50 text-amber-600",
+      bar: "bg-amber-500",
+    },
   };
+
   return (
-    <article className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md sm:p-5">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="text-[11px] font-bold text-slate-500">{label}</p>
-          <p className="mt-2 text-xl font-black tracking-tight text-slate-950">{value}</p>
-          <p className="mt-1 text-[10px] font-medium text-slate-400">{detail}</p>
-        </div>
-        <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${tones[tone]}`}>
+    <article
+      className={`${PANEL} dashboard-enter dashboard-hover flex flex-col p-4 sm:p-5`}
+      style={{
+        animationDelay: `${delay}ms`,
+      }}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <span
+          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${tones[tone].icon}`}
+        >
           <Icon className="h-5 w-5" />
         </span>
+
+        <TrendingUp className="h-4 w-4 text-slate-300" />
       </div>
+
+      <p className="mt-4 text-xs font-medium text-slate-500 sm:text-sm">
+        {label}
+      </p>
+
+      <p className="mt-1.5 break-words text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
+        {value}
+      </p>
+
+      <p className="mt-2 text-[11px] leading-5 text-slate-500">
+        {detail}
+      </p>
+
+      {progress !== undefined && (
+        <div className="mt-auto pt-4">
+          <div className="h-1.5 overflow-hidden rounded-full bg-slate-100">
+            <div
+              className={`dashboard-progress h-full rounded-full ${tones[tone].bar}`}
+              style={{
+                width: `${progress ?? 0}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
     </article>
   );
 }
 
-function SectionEmpty({
-  icon: Icon,
+function SectionHeading({
   title,
   description,
+  icon: Icon,
 }: {
-  icon: typeof Activity;
   title: string;
-  description: string;
+  description?: string;
+  icon: typeof Activity;
 }) {
   return (
-    <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 px-5 py-10 text-center">
-      <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-white text-blue-600 shadow-sm">
+    <div className="flex min-w-0 items-start gap-3">
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
         <Icon className="h-5 w-5" />
       </span>
-      <h3 className="mt-4 text-sm font-black text-slate-800">{title}</h3>
-      <p className="mx-auto mt-2 max-w-md text-xs leading-6 text-slate-500">{description}</p>
+
+      <div className="min-w-0">
+        <h2 className="text-base font-bold tracking-tight text-slate-950 sm:text-lg">
+          {title}
+        </h2>
+
+        {description && (
+          <p className="mt-1 text-xs leading-5 text-slate-500">
+            {description}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
 
-function LoadingScreen() {
+function TrainingCard({
+  title,
+  description,
+  value,
+  icon: Icon,
+  tone,
+  href,
+  enabled,
+  delay = 0,
+}: {
+  title: string;
+  description: string;
+  value: string;
+  icon: typeof Activity;
+  tone: "blue" | "violet" | "green" | "orange";
+  href?: string;
+  enabled: boolean;
+  delay?: number;
+}) {
+  const colors = {
+    blue: "bg-blue-50 text-blue-600",
+    violet: "bg-violet-50 text-violet-600",
+    green: "bg-emerald-50 text-emerald-600",
+    orange: "bg-amber-50 text-amber-600",
+  };
+
   return (
-    <main className="min-h-screen bg-slate-50 p-4 sm:p-8">
-      <div className="mx-auto max-w-7xl animate-pulse space-y-5">
-        <div className="h-16 rounded-2xl bg-white" />
-        <div className="h-48 rounded-3xl bg-slate-200" />
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, index) => <div key={index} className="h-28 rounded-2xl bg-white" />)}
-        </div>
-        <div className="h-80 rounded-3xl bg-white" />
+    <article
+      className={`${PANEL} dashboard-enter dashboard-hover flex h-full flex-col p-5`}
+      style={{
+        animationDelay: `${delay}ms`,
+      }}
+    >
+      <div className="flex items-center justify-between gap-3">
+        <span
+          className={`flex h-12 w-12 items-center justify-center rounded-2xl ${colors[tone]}`}
+        >
+          <Icon className="h-6 w-6" />
+        </span>
+
+        {enabled && href ? (
+          <ArrowUpRight className="h-5 w-5 text-slate-400" />
+        ) : (
+          <LockKeyhole className="h-4 w-4 text-slate-300" />
+        )}
       </div>
-    </main>
+
+      <h3 className="mt-5 text-base font-bold text-slate-950">
+        {title}
+      </h3>
+
+      <p className="mt-2 flex-1 text-xs leading-6 text-slate-500">
+        {description}
+      </p>
+
+      <div className="mt-5 rounded-xl bg-slate-50 px-3.5 py-3">
+        <p className="text-xs font-semibold text-slate-700">
+          {value}
+        </p>
+      </div>
+
+      {enabled && href ? (
+        <Link
+          href={href}
+          className="mt-4 inline-flex min-h-10 items-center justify-between gap-2 rounded-xl bg-blue-50 px-3.5 py-2.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-100"
+        >
+          Open workspace
+
+          <ArrowRight className="h-4 w-4" />
+        </Link>
+      ) : (
+        <div className="mt-4 flex min-h-10 items-center gap-2 rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-500">
+          <LockKeyhole className="h-3.5 w-3.5" />
+
+          Currently unavailable
+        </div>
+      )}
+    </article>
+  );
+}
+
+function TaskRow({
+  task,
+}: {
+  task: TaskItem;
+}) {
+  const approved = [
+    "approved",
+    "completed",
+    "verified",
+  ].includes(task.status);
+
+  return (
+    <div className="flex flex-col gap-3 rounded-2xl border border-slate-100 bg-slate-50/70 p-4 sm:flex-row sm:items-center">
+      <span
+        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+          approved
+            ? "bg-emerald-100 text-emerald-600"
+            : "bg-white text-blue-600"
+        }`}
+      >
+        {approved ? (
+          <CheckCircle2 className="h-5 w-5" />
+        ) : (
+          <BookOpenCheck className="h-5 w-5" />
+        )}
+      </span>
+
+      <div className="min-w-0 flex-1">
+        <h3 className="break-words text-sm font-semibold text-slate-900">
+          {task.title}
+        </h3>
+
+        {task.description && (
+          <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">
+            {task.description}
+          </p>
+        )}
+
+        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
+          {task.difficulty && (
+            <span>
+              {titleCase(task.difficulty)}
+            </span>
+          )}
+
+          {task.estimatedMinutes !== null && (
+            <span className="inline-flex items-center gap-1">
+              <Clock3 className="h-3 w-3" />
+
+              {task.estimatedMinutes} min
+            </span>
+          )}
+
+          {task.dueAt && (
+            <span>
+              Due {formatDate(task.dueAt)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <StatusTag
+        value={titleCase(task.status)}
+        positive={approved}
+      />
+    </div>
+  );
+}
+
+function LoadingDashboard() {
+  return (
+    <div
+      role="status"
+      aria-label="Loading student dashboard"
+      className="mx-auto max-w-[1600px] space-y-5 p-4 sm:p-6"
+    >
+      <div className="h-56 animate-pulse rounded-3xl bg-slate-200" />
+
+      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+        {Array.from(
+          { length: 4 },
+          (_, index) => (
+            <div
+              key={index}
+              className="h-40 animate-pulse rounded-2xl bg-slate-200"
+            />
+          ),
+        )}
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-2">
+        <div className="h-80 animate-pulse rounded-2xl bg-slate-200" />
+
+        <div className="h-80 animate-pulse rounded-2xl bg-slate-200" />
+      </div>
+    </div>
   );
 }
 
 export default function StudentDashboardPage() {
-  const router = useRouter();
-  const pathname = usePathname();
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState("");
-  const [activeTabId, setActiveTab] = useState<TabId>("overview");
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [loggingOut, setLoggingOut] = useState(false);
+  const [state, setState] =
+    useState<DashboardState>({
+      profile: null,
+      loading: true,
+      refreshing: false,
+      error: "",
+      restricted: false,
+      updatedAt: null,
+    });
 
-  const loadProfile = useCallback(async (refresh = false) => {
-    if (refresh) setRefreshing(true);
-    else setLoading(true);
-    setError("");
-    try {
-      const response = await fetch(PROFILE_API, {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        headers: { Accept: "application/json" },
-      });
-      const payload: unknown = await response.json().catch(() => null);
-      if (response.status === 401) {
-        router.replace(`${LOGIN_ROUTE}?next=${encodeURIComponent("/student/dashboard")}`);
+  const [now, setNow] = useState(
+    () => Date.now(),
+  );
+
+  const [online, setOnline] =
+    useState(true);
+
+  const controllerRef =
+    useRef<AbortController | null>(null);
+
+  const sequenceRef = useRef(0);
+
+  const lastRequestRef = useRef(0);
+
+  const retryAfterRef = useRef(0);
+
+  const loadProfile = useCallback(
+    async (manual = false) => {
+      if (
+        controllerRef.current ||
+        Date.now() < retryAfterRef.current
+      ) {
         return;
       }
-      if (!response.ok) throw new Error(payloadMessage(payload, "Unable to load your student dashboard."));
-      const root = payload as ApiPayload;
-      let candidate: unknown = root?.data ?? root?.student ?? root?.profile ?? payload;
-      if (candidate && typeof candidate === "object" && "student" in candidate) {
-        candidate = (candidate as Record<string, unknown>).student;
+
+      const controller =
+        new AbortController();
+
+      controllerRef.current = controller;
+
+      const sequence =
+        ++sequenceRef.current;
+
+      lastRequestRef.current = Date.now();
+
+      let timedOut = false;
+
+      const timeout = window.setTimeout(() => {
+        timedOut = true;
+
+        controller.abort();
+      }, REQUEST_TIMEOUT);
+
+      setState((previous) => ({
+        ...previous,
+        loading: !previous.profile,
+        refreshing: Boolean(previous.profile),
+        error: manual ? "" : previous.error,
+      }));
+
+      try {
+        const response = await fetch(
+          PROFILE_API,
+          {
+            method: "GET",
+            credentials: "include",
+            cache: "no-store",
+            signal: controller.signal,
+            headers: {
+              Accept: "application/json",
+            },
+          },
+        );
+
+        const payload: unknown =
+          await response.json().catch(
+            () => null,
+          );
+
+        if (
+          sequence !== sequenceRef.current
+        ) {
+          return;
+        }
+
+        if (controller.signal.aborted) {
+          if (timedOut) {
+            throw new Error(
+              "The workspace service took too long to respond.",
+            );
+          }
+
+          return;
+        }
+
+        if (response.status === 401) {
+          setState({
+            profile: null,
+            loading: false,
+            refreshing: false,
+            error: "Your session has expired.",
+            restricted: true,
+            updatedAt: null,
+          });
+
+          window.location.replace(
+            `/login?next=${encodeURIComponent(
+              "/student/dashboard",
+            )}`,
+          );
+
+          return;
+        }
+
+        if ([403, 409, 423].includes(response.status)) {
+          setState({
+            profile: null,
+            loading: false,
+            refreshing: false,
+            error:
+              firstText(asObject(payload).message) ||
+              "Your workspace access is currently restricted.",
+            restricted: true,
+            updatedAt: null,
+          });
+
+          return;
+        }
+
+        if (response.status === 429) {
+          const retryHeader =
+            response.headers.get(
+              "Retry-After",
+            );
+
+          const seconds = retryHeader
+            ? Number(retryHeader)
+            : NaN;
+
+          const retryDate = retryHeader
+            ? Date.parse(retryHeader)
+            : NaN;
+
+          const wait = Number.isFinite(seconds)
+            ? seconds * 1000
+            : Number.isFinite(retryDate)
+              ? retryDate - Date.now()
+              : 30_000;
+
+          retryAfterRef.current =
+            Date.now() +
+            Math.max(1000, wait);
+
+          throw new Error(
+            "Please wait before refreshing again.",
+          );
+        }
+
+        if (!response.ok) {
+          throw new Error(
+            "Unable to synchronize your workspace.",
+          );
+        }
+
+        let profile: StudentProfile;
+        try {
+          profile = normalizeProfile(payload);
+        } catch {
+          setState({
+            profile: null,
+            loading: false,
+            refreshing: false,
+            error: "The dashboard returned an invalid or unauthorized workspace.",
+            restricted: true,
+            updatedAt: null,
+          });
+          return;
+        }
+
+        const synchronizedAt =
+          Date.now();
+
+        setNow(synchronizedAt);
+
+        setState({
+          profile,
+          loading: false,
+          refreshing: false,
+          error: "",
+          restricted: false,
+          updatedAt: synchronizedAt,
+        });
+      } catch (error) {
+        if (
+          sequence !== sequenceRef.current
+        ) {
+          return;
+        }
+
+        if (
+          controller.signal.aborted &&
+          !timedOut
+        ) {
+          return;
+        }
+
+        setState((previous) => ({
+          ...previous,
+          loading: false,
+          refreshing: false,
+          error: timedOut
+            ? "Workspace synchronization timed out."
+            : error instanceof Error
+              ? error.message
+              : "Unable to connect to your workspace.",
+        }));
+      } finally {
+        window.clearTimeout(timeout);
+
+        if (
+          controllerRef.current === controller
+        ) {
+          controllerRef.current = null;
+        }
       }
-      const normalized = normalizeProfile(candidate);
-      if (!normalized) throw new Error("The student profile response is invalid.");
-      setProfile(normalized);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to load your dashboard.");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [router]);
+    },
+    [],
+  );
 
   useEffect(() => {
+    const requestSequenceRef = sequenceRef;
+
+    setOnline(navigator.onLine);
+
     void loadProfile();
+
+    const updateClock = window.setInterval(
+      () => setNow(Date.now()),
+      15_000,
+    );
+
+    const refresh = () => {
+      if (
+        document.visibilityState !== "visible" ||
+        !navigator.onLine ||
+        controllerRef.current ||
+        Date.now() - lastRequestRef.current <
+          15_000
+      ) {
+        return;
+      }
+
+      void loadProfile();
+    };
+
+    const handleOnline = () => {
+      setOnline(true);
+
+      refresh();
+    };
+
+    const handleOffline = () => {
+      setOnline(false);
+    };
+
+    const interval = window.setInterval(
+      refresh,
+      REFRESH_INTERVAL,
+    );
+
+    window.addEventListener(
+      "focus",
+      refresh,
+    );
+
+    window.addEventListener(
+      "online",
+      handleOnline,
+    );
+
+    window.addEventListener(
+      "offline",
+      handleOffline,
+    );
+
+    document.addEventListener(
+      "visibilitychange",
+      refresh,
+    );
+
+    return () => {
+      ++requestSequenceRef.current;
+
+      controllerRef.current?.abort();
+
+      controllerRef.current = null;
+
+      window.clearInterval(updateClock);
+
+      window.clearInterval(interval);
+
+      window.removeEventListener(
+        "focus",
+        refresh,
+      );
+
+      window.removeEventListener(
+        "online",
+        handleOnline,
+      );
+
+      window.removeEventListener(
+        "offline",
+        handleOffline,
+      );
+
+      document.removeEventListener(
+        "visibilitychange",
+        refresh,
+      );
+    };
   }, [loadProfile]);
 
-  useEffect(() => {
-    setSidebarOpen(false);
-  }, [pathname]);
+  if (state.loading && !state.profile) {
+    return <LoadingDashboard />;
+  }
 
-  useEffect(() => {
-    if (!sidebarOpen) return;
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSidebarOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.body.style.overflow = previous;
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [sidebarOpen]);
-
-  const logout = async () => {
-    if (loggingOut) return;
-    setLoggingOut(true);
-    try {
-      await fetch("/api/auth/logout", {
-        method: "POST",
-        credentials: "include",
-        cache: "no-store",
-        headers: { Accept: "application/json" },
-      });
-    } finally {
-      router.replace(LOGIN_ROUTE);
-      router.refresh();
-    }
-  };
-
-  const state = useMemo(() => {
-    const assessment = text(profile?.assessmentStatus, "not-started").toLowerCase();
-    const payment = text(profile?.paymentStatus, "unpaid").toLowerCase();
-    const approval = text(profile?.adminApprovalStatus, "pending").toLowerCase();
-    const dashboard = text(profile?.dashboardStatus, "locked").toLowerCase();
-    const passed = assessment === "passed";
-    const selected = Boolean(profile?.internshipPlan);
-    const paid = payment === "paid";
-    const activated = dashboard === "active" && approval === "approved";
-    let step = 1;
-    let heading = "Complete your assessment";
-    let detail = "Your technical assessment is the first step toward internship activation.";
-    let href = ASSESSMENT_ROUTE;
-    let action = "Open assessment";
-    if (profile?.journeyExpired) {
-      step = 0;
-      heading = "Application journey expired";
-      detail = "Your application window has expired. Contact support for assistance.";
-      href = "mailto:cybernet.tech.india@gmail.com";
-      action = "Contact support";
-    } else if (passed && !selected) {
-      step = 2;
-      heading = "Choose your internship";
-      detail = "Your assessment is passed. Select your domain and internship duration.";
-      href = INTERNSHIPS_ROUTE;
-      action = "Choose internship";
-    } else if (passed && selected && !paid) {
-      step = 3;
-      heading = "Complete your payment";
-      detail = "Your selected internship plan is waiting for payment confirmation.";
-      href = PAYMENT_ROUTE;
-      action = "Continue payment";
-    } else if (passed && selected && paid && !activated) {
-      step = 4;
-      heading = "Approval in progress";
-      detail = "Payment is recorded. Student Operations approval is required before dashboard work begins.";
-      href = "/student/dashboard";
-      action = "View status";
-    } else if (activated) {
-      step = 5;
-      heading = "Your internship is active";
-      detail = "Your student workspace is active. Complete assigned work and wait for admin reviews.";
-      href = "/student/dashboard";
-      action = "View workspace";
-    }
-    return { assessment, payment, approval, dashboard, passed, selected, paid, activated, step, heading, detail, href, action };
-  }, [profile]);
-
-  const progress = state.activated ? 100 : state.step <= 1 ? 20 : state.step * 20;
-  const displayName = text(profile?.fullName, "Student").split(/\s+/)[0];
-
-  if (loading && !profile) return <LoadingScreen />;
-
-  if (!profile) {
+  if (!state.profile) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-950 p-4">
-        <section className="w-full max-w-md rounded-3xl bg-white p-7 text-center shadow-2xl">
-          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-50 text-rose-600">
-            <ShieldCheck className="h-7 w-7" />
+      <main className="flex min-h-[60vh] items-center justify-center p-4">
+        <section className={`${PANEL} w-full max-w-md p-7 text-center`}>
+          <span className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
+            <ShieldCheck className="h-8 w-8" />
           </span>
-          <h1 className="mt-5 text-xl font-black text-slate-950">Dashboard unavailable</h1>
-          <p className="mt-2 text-sm leading-6 text-slate-500">{error || "We could not verify your student account."}</p>
-          <div className="mt-6 grid gap-3 sm:grid-cols-2">
-            <button onClick={() => void loadProfile()} className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 text-xs font-black text-white hover:bg-blue-700">
-              <RefreshCw className="h-4 w-4" /> Try again
-            </button>
-            <Link href={LOGIN_ROUTE} className="inline-flex h-11 items-center justify-center rounded-xl border border-slate-200 px-4 text-xs font-black text-slate-700">Back to login</Link>
-          </div>
+
+          <h1 className="mt-5 text-xl font-bold text-slate-950">
+            Workspace unavailable
+          </h1>
+
+          <p
+            role="alert"
+            className="mt-3 text-sm leading-6 text-slate-500"
+          >
+            {state.error ||
+              "Your student workspace could not be loaded."}
+          </p>
+
+          <button
+            type="button"
+            onClick={() =>
+              void loadProfile(true)
+            }
+            className={`${PRIMARY_BUTTON} mt-6 w-full`}
+          >
+            <RefreshCw className="h-4 w-4" />
+
+            Try again
+          </button>
+
+          <Link
+            href="/login"
+            className="mt-4 inline-flex text-sm font-semibold text-blue-700 hover:underline"
+          >
+            Return to sign in
+          </Link>
         </section>
       </main>
     );
   }
 
-  const activeTabMeta = TABS.find((tab) => tab.id === activeTabId) ?? TABS[0];
+  const profile = state.profile;
+
+  const workspace =
+    deriveWorkspace(profile, now);
+
+  const stale =
+    state.updatedAt === null ||
+    now - state.updatedAt > 180_000;
+
+  const actionsEnabled =
+    online &&
+    !stale &&
+    !state.error &&
+    !state.restricted &&
+    !workspace.restricted &&
+    (workspace.active || workspace.completed);
+
+  if (workspace.restricted || (!workspace.active && !workspace.completed) || stale) {
+    return (
+      <main className="flex min-h-[60vh] items-center justify-center p-4">
+        <section className={`${PANEL} w-full max-w-md p-7 text-center`}>
+          <ShieldCheck className="mx-auto h-10 w-10 text-blue-600" />
+          <h1 className="mt-4 text-xl font-bold">Workspace verification required</h1>
+          <p role="alert" className="mt-3 text-sm text-slate-600">
+            Refresh your workspace or sign in again to confirm access.
+          </p>
+          <button type="button" disabled={state.refreshing || !online}
+            onClick={() => void loadProfile(true)} className={`${PRIMARY_BUTTON} mt-5 w-full`}>
+            Refresh workspace
+          </button>
+          <Link href="/login" className="mt-4 inline-block text-sm font-semibold text-blue-700">
+            Return to sign in
+          </Link>
+        </section>
+      </main>
+    );
+  }
+
+  const firstName =
+    profile.fullName.split(/\s+/)[0];
+
+  const attendanceLabel =
+    workspace.attendanceConfirmed
+      ? "Present"
+      : workspace.attendanceToday
+        ? titleCase(
+            workspace.attendanceToday,
+          )
+        : "Not confirmed";
+
+  const pendingTasks =
+    profile.assignedTasks !== null &&
+    profile.approvedTasks !== null &&
+    profile.approvedTasks <=
+      profile.assignedTasks
+      ? profile.assignedTasks -
+        profile.approvedTasks
+      : null;
+
+  const saturday = timestamp(profile.nextAssessmentDate);
+
+  const saturdayToday =
+    saturday !== null && istDate(saturday) === istDate(now);
+
+  const codingHref =
+    profile.capabilities.codingWorkspace === true
+      ? "/student/coding"
+      : undefined;
+
+  const assessmentHref =
+    profile.capabilities.weeklyAssessmentWorkspace === true
+      ? "/student/assessments"
+      : undefined;
+
+  const projectsHref =
+    profile.capabilities.projectWorkspace === true
+      ? "/student/projects"
+      : undefined;
 
   return (
-    <div className="min-h-screen bg-[#f4f7fb] text-slate-900">
-      {sidebarOpen && <button aria-label="Close navigation overlay" onClick={() => setSidebarOpen(false)} className="fixed inset-0 z-40 bg-slate-950/50 backdrop-blur-sm lg:hidden" />}
-      <aside className={`fixed inset-y-0 left-0 z-50 flex w-[276px] flex-col bg-[#0b1425] text-white shadow-2xl transition-transform duration-300 lg:translate-x-0 ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
-        <div className="flex h-[78px] items-center gap-3 border-b border-white/10 px-5">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 to-cyan-400 shadow-lg shadow-blue-500/20"><ShieldCheck className="h-6 w-6" /></div>
-          <div className="min-w-0">
-            <p className="truncate text-sm font-black tracking-tight">CyberNet Careers</p>
-            <p className="mt-0.5 text-[9px] font-black uppercase tracking-[0.2em] text-cyan-300">Student workspace</p>
+    <main className="dashboard-root mx-auto min-w-0 max-w-[1600px] space-y-5 px-3 py-4 text-slate-900 sm:space-y-6 sm:px-5 sm:py-6 xl:px-6">
+      <style jsx global>{`
+        @keyframes dashboardEnter {
+          from {
+            opacity: 0;
+            transform: translateY(12px);
+          }
+
+          to {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+
+        @keyframes dashboardFloat {
+          0%,
+          100% {
+            transform: translateY(0);
+          }
+
+          50% {
+            transform: translateY(-10px);
+          }
+        }
+
+        @keyframes dashboardPulse {
+          0%,
+          100% {
+            opacity: 0.9;
+            transform: scale(1);
+          }
+
+          50% {
+            opacity: 0.5;
+            transform: scale(1.08);
+          }
+        }
+
+        @keyframes dashboardShine {
+          0% {
+            transform: translateX(-150%);
+          }
+
+          100% {
+            transform: translateX(350%);
+          }
+        }
+
+        .dashboard-root .dashboard-enter {
+          animation: dashboardEnter 0.55s
+            cubic-bezier(0.22, 1, 0.36, 1)
+            both;
+        }
+
+        .dashboard-root .dashboard-hover {
+          transition:
+            transform 220ms ease,
+            box-shadow 220ms ease,
+            border-color 220ms ease;
+        }
+
+        .dashboard-root .dashboard-progress {
+          transition: width 900ms
+            cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        .dashboard-root .dashboard-ring {
+          transition: stroke-dashoffset 900ms
+            cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        .dashboard-root .dashboard-float {
+          animation: dashboardFloat 5s
+            ease-in-out infinite;
+        }
+
+        .dashboard-root .dashboard-pulse {
+          animation: dashboardPulse 3s
+            ease-in-out infinite;
+        }
+
+        .dashboard-root .dashboard-shine {
+          animation: dashboardShine 5s
+            ease-in-out infinite;
+        }
+
+        @media (hover: hover) {
+          .dashboard-root
+            .dashboard-hover:hover {
+            transform: translateY(-4px);
+            border-color: #bfdbfe;
+            box-shadow: 0 14px 30px
+              rgba(37, 99, 235, 0.08);
+          }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+          .dashboard-root *,
+          .dashboard-root *::before,
+          .dashboard-root *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.01ms !important;
+          }
+        }
+      `}</style>
+
+      <header className="dashboard-enter flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-blue-600">
+              My workspace
+            </span>
+
+            <span className="h-1 w-1 rounded-full bg-slate-300" />
+
+            <span className="text-xs font-medium text-slate-500">
+              {formatWeekday(now)}
+            </span>
           </div>
-          <button onClick={() => setSidebarOpen(false)} aria-label="Close menu" className="ml-auto rounded-lg p-2 text-white/60 hover:bg-white/10 lg:hidden"><X className="h-5 w-5" /></button>
+
+          <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
+            Your internship dashboard
+          </h1>
+
+          <p className="mt-1.5 text-sm text-slate-500">
+            Learn. Build. Improve. Repeat.
+          </p>
         </div>
 
-        <div className="border-b border-white/10 p-4">
-          <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/5 p-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-500 to-cyan-400 text-xs font-black">{initials(profile.fullName)}</div>
-            <div className="min-w-0">
-              <p className="truncate text-xs font-extrabold">{profile.fullName || "Student"}</p>
-              <p className="mt-1 truncate text-[10px] text-white/45">{profile.studentId || "Student account"}</p>
-            </div>
-          </div>
-        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span
+            className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-semibold ${
+              online &&
+              !state.error &&
+              !stale
+                ? "border-emerald-100 bg-emerald-50 text-emerald-700"
+                : "border-slate-200 bg-white text-slate-500"
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                online &&
+                !state.error &&
+                !stale
+                  ? "dashboard-pulse bg-emerald-500"
+                  : "bg-slate-400"
+              }`}
+            />
 
-        <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-5">
-          <p className="mb-3 px-3 text-[9px] font-black uppercase tracking-[0.2em] text-white/35">Workspace</p>
-          {TABS.map((tab) => {
-            const Icon = tab.icon;
-            const selected = activeTabId === tab.id;
-            const locked = !state.activated && tab.id !== "overview";
-            return (
-              <button key={tab.id} type="button" onClick={() => { setActiveTab(tab.id); setSidebarOpen(false); }} className={`group flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition ${selected ? "bg-blue-600 text-white shadow-lg shadow-blue-950/30" : "text-white/65 hover:bg-white/7 hover:text-white"} ${locked ? "opacity-55" : ""}`}>
-                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${selected ? "bg-white/15" : "bg-white/5 group-hover:bg-white/10"}`}><Icon className="h-4 w-4" /></span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-xs font-bold">{tab.label}</span>
-                  <span className={`mt-0.5 block truncate text-[9px] ${selected ? "text-white/65" : "text-white/35"}`}>{tab.description}</span>
-                </span>
-                {locked ? <LockKeyhole className="h-3.5 w-3.5" /> : selected ? <ChevronRight className="h-3.5 w-3.5" /> : null}
-              </button>
-            );
-          })}
-        </nav>
+            {!online
+              ? "Offline"
+              : state.refreshing
+                ? "Syncing"
+                : state.error || stale
+                  ? "Sync pending"
+                  : "Connected"}
+          </span>
 
-        <div className="border-t border-white/10 p-3">
-          <button type="button" onClick={logout} disabled={loggingOut} className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-white/65 transition hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-50">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/5"><LogOut className="h-4 w-4" /></span>
-            <span className="text-xs font-bold">{loggingOut ? "Signing out..." : "Sign out"}</span>
+          <button
+            type="button"
+            onClick={() =>
+              void loadProfile(true)
+            }
+            disabled={
+              state.refreshing || !online
+            }
+            className={SECONDARY_BUTTON}
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${
+                state.refreshing
+                  ? "animate-spin"
+                  : ""
+              }`}
+            />
+
+            <span className="hidden sm:inline">
+              Refresh
+            </span>
           </button>
         </div>
-      </aside>
+      </header>
 
-      <div className="min-h-screen lg:pl-[276px]">
-        <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-xl">
-          <div className="flex h-[70px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
-            <div className="flex min-w-0 items-center gap-3">
-              <button type="button" onClick={() => setSidebarOpen(true)} aria-label="Open navigation" className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-600 lg:hidden"><Menu className="h-5 w-5" /></button>
-              <div className="min-w-0">
-                <p className="text-[9px] font-black uppercase tracking-[0.18em] text-blue-600">Student portal</p>
-                <h1 className="truncate text-base font-black tracking-tight text-slate-950 sm:text-lg">{activeTabMeta.label}</h1>
-              </div>
+      {(state.error || !online || stale) && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3"
+        >
+          <p className="text-xs leading-5 text-amber-800">
+            {!online
+              ? "You are offline. Showing your last synchronized workspace."
+              : state.error ||
+                "Your workspace information needs to be synchronized."}
+          </p>
+
+          <button
+            type="button"
+            onClick={() =>
+              void loadProfile(true)
+            }
+            disabled={
+              state.refreshing || !online
+            }
+            className="text-xs font-bold text-amber-800 underline underline-offset-4 disabled:opacity-50"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      <section className="dashboard-enter relative isolate overflow-hidden rounded-[28px] bg-gradient-to-br from-[#08142e] via-[#10265c] to-[#1748a8] p-5 text-white shadow-[0_15px_35px_rgba(15,40,100,0.15)] sm:p-7 xl:p-8">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
+        >
+          <div className="dashboard-float absolute -right-16 -top-24 h-80 w-80 rounded-full border border-white/10" />
+
+          <div className="absolute -right-8 -top-16 h-64 w-64 rounded-full border border-white/10" />
+
+          <div className="dashboard-pulse absolute -bottom-32 right-1/4 h-80 w-80 rounded-full bg-blue-400/20 blur-3xl" />
+
+          <div className="absolute -left-24 -top-28 h-64 w-64 rounded-full bg-cyan-400/10 blur-3xl" />
+
+          <div className="dashboard-shine absolute inset-y-0 left-0 w-1/3 skew-x-[-20deg] bg-gradient-to-r from-transparent via-white/[0.025] to-transparent" />
+        </div>
+
+        <div className="relative grid items-center gap-7 xl:grid-cols-[minmax(0,1fr)_290px]">
+          <div className="min-w-0">
+            <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-[11px] font-semibold text-blue-100">
+              <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+
+              CyberNet Internship Program
+            </span>
+
+            <h2 className="mt-5 break-words text-3xl font-bold tracking-tight sm:text-4xl xl:text-[42px]">
+              {greeting(now)}, {firstName}!
+            </h2>
+
+            <p className="mt-3 max-w-xl text-sm leading-7 text-blue-100/80">
+              Keep building your skills, take on new challenges and make meaningful progress in your internship.
+            </p>
+
+            <div className="mt-5 flex flex-wrap gap-2">
+              <span className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-xs font-medium">
+                <Code2 className="h-4 w-4 text-cyan-300" />
+
+                {profile.domain ||
+                  "Internship workspace"}
+              </span>
+
+              {workspace.currentDay !== null &&
+                workspace.duration !== null && (
+                  <span className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-xs font-medium">
+                    <Zap className="h-4 w-4 text-amber-300" />
+
+                    Day {workspace.currentDay} of{" "}
+                    {workspace.duration}
+                  </span>
+                )}
+
+              {profile.internId && (
+                <span className="inline-flex items-center gap-2 break-all rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-xs font-medium">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-300" />
+
+                  {profile.internId}
+                </span>
+              )}
             </div>
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={() => void loadProfile(true)} disabled={refreshing} aria-label="Refresh profile" className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 transition hover:border-blue-200 hover:text-blue-600 disabled:opacity-50">
-                <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
-              </button>
-              <div className="hidden h-8 w-px bg-slate-200 sm:block" />
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-br from-blue-600 to-cyan-500 text-[10px] font-black text-white">{initials(profile.fullName)}</div>
-                <div className="hidden sm:block">
-                  <p className="max-w-[160px] truncate text-xs font-extrabold text-slate-800">{profile.fullName || "Student"}</p>
-                  <p className="max-w-[160px] truncate text-[10px] text-slate-400">{profile.studentId || profile.email}</p>
-                </div>
-              </div>
+
+            <div className="mt-6 flex flex-wrap gap-3">
+              {workspace.canOpenTasks &&
+              actionsEnabled ? (
+                <Link
+                  href="/student/tasks"
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-bold text-blue-950 shadow-lg transition hover:bg-blue-50 active:scale-[0.98]"
+                >
+                  Continue learning
+
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+              ) : (
+                <span className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-white/15 bg-white/10 px-4 py-3 text-xs font-semibold text-blue-100">
+                  <LockKeyhole className="h-4 w-4" />
+
+                  Training access unavailable
+                </span>
+              )}
+
+              {workspace.canOpenProgress &&
+                actionsEnabled && (
+                  <Link
+                    href="/student/progress"
+                    className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-white/20 bg-white/5 px-4 py-3 text-sm font-semibold text-white transition hover:bg-white/10"
+                  >
+                    <Activity className="h-4 w-4" />
+
+                    My progress
+                  </Link>
+                )}
             </div>
           </div>
-        </header>
 
-        <main className="mx-auto max-w-[1600px] space-y-6 px-4 py-5 sm:px-6 sm:py-7 lg:px-8">
-          {error && <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700"><span>{error}</span><button onClick={() => void loadProfile(true)} className="shrink-0 underline">Retry</button></div>}
+          <div className="rounded-[24px] border border-white/15 bg-white/[0.09] p-5 backdrop-blur-xl">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/10">
+                <CalendarDays className="h-5 w-5 text-blue-200" />
+              </span>
 
-          <section className="relative overflow-hidden rounded-[28px] bg-[#0b1425] p-5 text-white shadow-xl sm:p-7">
-            <div aria-hidden="true" className="pointer-events-none absolute -right-20 -top-28 h-72 w-72 rounded-full bg-blue-500/20 blur-3xl" />
-            <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 left-1/3 h-64 w-64 rounded-full bg-cyan-400/10 blur-3xl" />
-            <div className="relative flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
-              <div className="max-w-2xl">
-                <span className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-[9px] font-black uppercase tracking-[0.18em] text-cyan-300"><Sparkles className="h-3.5 w-3.5" /> Your learning journey</span>
-                <h2 className="mt-4 text-2xl font-black tracking-tight sm:text-3xl">Welcome back, {displayName}.</h2>
-                <p className="mt-2 max-w-xl text-xs leading-6 text-white/60 sm:text-sm">{state.detail}</p>
-                <div className="mt-5 flex flex-wrap gap-2">
-                  {profile.internshipTrack && <span className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-[10px] font-bold text-white/80"><Code2 className="mr-1.5 inline h-3.5 w-3.5 text-cyan-300" />{profile.internshipTrack}</span>}
-                  {profile.internshipPlan && <span className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-[10px] font-bold text-white/80"><Clock3 className="mr-1.5 inline h-3.5 w-3.5 text-blue-300" />{profile.internshipPlan}</span>}
-                  <span className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-[10px] font-bold text-white/80"><ShieldCheck className="mr-1.5 inline h-3.5 w-3.5 text-emerald-300" />{state.activated ? "Workspace active" : "Account verified"}</span>
-                </div>
-              </div>
-              {state.step > 0 && state.step < 5 && (
-                <Link href={state.href} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-xs font-black text-slate-950 shadow-lg transition hover:-translate-y-0.5">
-                  {state.action}<ArrowRight className="h-4 w-4" />
+              <span className="text-[10px] font-medium uppercase tracking-wider text-blue-200">
+                Today
+              </span>
+            </div>
+
+            <p className="mt-4 text-xs font-medium text-blue-200">
+              Daily attendance
+            </p>
+
+            <div className="mt-2 flex items-center gap-2.5">
+              {workspace.attendanceConfirmed ? (
+                <CheckCircle2 className="h-6 w-6 text-emerald-300" />
+              ) : (
+                <Clock3 className="h-6 w-6 text-blue-200" />
+              )}
+
+              <h3 className="text-xl font-bold">
+                {attendanceLabel}
+              </h3>
+            </div>
+
+            <p className="mt-2 text-xs text-blue-200/80">
+              {formatDate(now)}
+            </p>
+
+            <div className="my-4 h-px bg-white/10" />
+
+            <p className="text-xs leading-5 text-blue-100/80">
+              {workspace.attendanceConfirmed
+                ? `Recorded at ${formatTime(
+                    profile.attendanceMarkedAt,
+                  )} IST`
+                : "Waiting for today's attendance record."}
+            </p>
+
+            <button
+              type="button"
+              onClick={() =>
+                void loadProfile(true)
+              }
+              disabled={
+                state.refreshing || !online
+              }
+              className="mt-4 inline-flex items-center gap-2 text-xs font-semibold text-white/90 transition hover:text-white disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${
+                  state.refreshing
+                    ? "animate-spin"
+                    : ""
+                }`}
+              />
+
+              Check attendance
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section
+        aria-label="Performance metrics"
+        className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4"
+      >
+        <MetricCard
+          label="Learning progress"
+          value={displayNumber(
+            profile.learningProgress,
+            "%",
+          )}
+          detail="Your recorded learning performance"
+          icon={TrendingUp}
+          tone="blue"
+          progress={profile.learningProgress}
+          delay={80}
+        />
+
+        <MetricCard
+          label="Tasks completed"
+          value={displayRatio(
+            profile.approvedTasks,
+            profile.assignedTasks,
+          )}
+          detail="Approved practical assignments"
+          icon={BookOpenCheck}
+          tone="green"
+          progress={profile.taskProgress}
+          delay={140}
+        />
+
+        <MetricCard
+          label="Attendance"
+          value={displayNumber(
+            profile.attendancePercentage,
+            "%",
+          )}
+          detail={
+            profile.presentDays !== null
+              ? `${profile.presentDays} recorded present days`
+              : "Daily participation record"
+          }
+          icon={CalendarDays}
+          tone="violet"
+          progress={
+            profile.attendancePercentage
+          }
+          delay={200}
+        />
+
+        <MetricCard
+          label="Coding challenges"
+          value={displayRatio(
+            profile.codingCompleted,
+            profile.codingAssigned,
+          )}
+          detail="Evaluated programming practice"
+          icon={Code2}
+          tone="orange"
+          delay={260}
+        />
+      </section>
+
+      <section className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+        <article
+          className={`${PANEL} dashboard-enter p-4 sm:p-6`}
+          style={{
+            animationDelay: "180ms",
+          }}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <SectionHeading
+              title="Today's work"
+              description="Focus on your assigned practical activities."
+              icon={Target}
+            />
+
+            {workspace.canOpenTasks &&
+              actionsEnabled && (
+                <Link
+                  href="/student/tasks"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 hover:underline"
+                >
+                  View all tasks
+
+                  <ArrowRight className="h-3.5 w-3.5" />
                 </Link>
               )}
-              {state.step === 5 && <button onClick={() => setActiveTab("tasks")} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-xs font-black text-slate-950 shadow-lg">Open workspace<ArrowRight className="h-4 w-4" /></button>}
+          </div>
+
+          <div className="mt-6 grid grid-cols-3 gap-2.5">
+            {[
+              {
+                label: "Assigned",
+                value: profile.assignedTasks,
+                color: "text-blue-700",
+                background: "bg-blue-50",
+              },
+              {
+                label: "Submitted",
+                value: profile.submittedTasks,
+                color: "text-violet-700",
+                background: "bg-violet-50",
+              },
+              {
+                label: "Approved",
+                value: profile.approvedTasks,
+                color: "text-emerald-700",
+                background: "bg-emerald-50",
+              },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className={`rounded-xl p-3 sm:p-4 ${item.background}`}
+              >
+                <p className="text-[11px] font-medium text-slate-600">
+                  {item.label}
+                </p>
+
+                <p
+                  className={`mt-2 text-xl font-bold ${item.color}`}
+                >
+                  <AnimatedNumber
+                    value={item.value}
+                  />
+                </p>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-5 space-y-3">
+            {profile.todayTasks.length > 0 ? (
+              profile.todayTasks
+                .slice(0, 4)
+                .map((task) => (
+                  <TaskRow
+                    key={task.id}
+                    task={task}
+                  />
+                ))
+            ) : (
+              <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-7 text-center">
+                <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-white text-blue-600 shadow-sm">
+                  <BookOpenCheck className="h-6 w-6" />
+                </span>
+
+                <h3 className="mt-4 text-sm font-bold text-slate-800">
+                  {profile.taskFeedAvailable
+                    ? "No tasks listed for today"
+                    : "Your daily task workspace"}
+                </h3>
+
+                <p className="mx-auto mt-2 max-w-sm text-xs leading-6 text-slate-500">
+                  {profile.taskFeedAvailable
+                    ? "Check your task workspace for existing assignments and submission updates."
+                    : "Open your task workspace to check assigned work and review updates."}
+                </p>
+
+                {workspace.canOpenTasks &&
+                  actionsEnabled && (
+                    <Link
+                      href="/student/tasks"
+                      className={`${PRIMARY_BUTTON} mt-4`}
+                    >
+                      Open daily tasks
+
+                      <ArrowRight className="h-4 w-4" />
+                    </Link>
+                  )}
+              </div>
+            )}
+          </div>
+
+          {pendingTasks !== null && (
+            <div className="mt-4 flex items-center gap-2 rounded-xl bg-blue-50 px-3.5 py-3">
+              <Activity className="h-4 w-4 shrink-0 text-blue-600" />
+
+              <p className="text-xs leading-5 text-blue-800">
+                {pendingTasks === 0
+                  ? "All recorded assignments have been approved."
+                  : `${pendingTasks} recorded assignments are not yet approved.`}
+              </p>
             </div>
-          </section>
-
-          <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <MetricCard label="Assessment" value={state.passed ? "Passed" : titleCase(state.assessment)} detail={profile.assessmentScore != null ? `Score: ${profile.assessmentScore}` : "Result status"} icon={GraduationCap} tone={state.passed ? "green" : "blue"} />
-            <MetricCard label="Internship plan" value={profile.internshipPlan || "Not selected"} detail={profile.internshipTrack || "Select after passing assessment"} icon={BriefcaseBusiness} tone="violet" />
-            <MetricCard label="Payment" value={titleCase(state.payment)} detail={profile.paymentAmount != null ? currency(profile.paymentAmount, profile.paymentCurrency || "INR") : "Payment record"} icon={CreditCard} tone={state.paid ? "green" : "orange"} />
-            <MetricCard label="Workspace" value={state.activated ? "Active" : titleCase(state.dashboard)} detail={state.activated ? "Student Operations approved" : "Waiting for activation"} icon={ShieldCheck} tone={state.activated ? "green" : "blue"} />
-          </section>
-
-          {activeTabId === "overview" && (
-            <>
-              <section className="grid gap-5 xl:grid-cols-[minmax(0,1.5fr)_minmax(300px,.7fr)]">
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-                  <div className="flex flex-wrap items-end justify-between gap-3">
-                    <div><p className="text-[9px] font-black uppercase tracking-[0.18em] text-blue-600">Milestone tracker</p><h3 className="mt-1 text-lg font-black text-slate-950">Your onboarding progress</h3><p className="mt-1 text-xs text-slate-500">Complete each stage to unlock the next step.</p></div>
-                    <span className="text-sm font-black text-blue-700">{progress}%</span>
-                  </div>
-                  <div className="mt-5 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-gradient-to-r from-blue-600 to-cyan-400 transition-all" style={{ width: `${progress}%` }} /></div>
-                  <div className="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                    {[
-                      { label: "Assessment", done: state.passed, active: state.step === 1 },
-                      { label: "Internship selection", done: state.selected, active: state.step === 2 },
-                      { label: "Payment", done: state.paid, active: state.step === 3 },
-                      { label: "Admin approval", done: state.activated, active: state.step === 4 },
-                    ].map((item, index) => (
-                      <div key={item.label} className={`rounded-xl border p-3 ${item.done ? "border-emerald-200 bg-emerald-50/70" : item.active ? "border-blue-200 bg-blue-50/70" : "border-slate-100 bg-slate-50"}`}>
-                        <div className="flex items-center justify-between"><span className={`flex h-7 w-7 items-center justify-center rounded-lg text-[10px] font-black ${item.done ? "bg-emerald-500 text-white" : item.active ? "bg-blue-600 text-white" : "bg-white text-slate-400"}`}>{item.done ? <CheckCircle2 className="h-4 w-4" /> : `0${index + 1}`}</span>{!item.done && <LockKeyhole className="h-3.5 w-3.5 text-slate-300" />}</div>
-                        <p className="mt-3 text-[11px] font-extrabold text-slate-800">{item.label}</p>
-                        <p className="mt-1 text-[9px] font-semibold text-slate-400">{item.done ? "Completed" : item.active ? "Current step" : "Locked / pending"}</p>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="mt-5 rounded-xl border border-blue-100 bg-blue-50/70 p-4">
-                    <div className="flex items-start gap-3"><ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-blue-600" /><div><p className="text-xs font-black text-slate-800">{state.heading}</p><p className="mt-1 text-[11px] leading-5 text-slate-500">{state.detail}</p></div></div>
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-                  <div className="flex items-center justify-between"><div><p className="text-[9px] font-black uppercase tracking-[0.18em] text-blue-600">Internship period</p><h3 className="mt-1 text-lg font-black text-slate-950">Program timeline</h3></div><CalendarDays className="h-5 w-5 text-slate-300" /></div>
-                  <div className="mt-5 space-y-4">
-                    <div className="flex items-start gap-3"><span className="mt-0.5 flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600"><CheckCircle2 className="h-4 w-4" /></span><div><p className="text-[10px] font-bold text-slate-400">Internship starts</p><p className="mt-1 text-xs font-black text-slate-800">{date(profile.internshipStartedAt)}</p></div></div>
-                    <div className="flex items-start gap-3"><span className="mt-0.5 flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 text-blue-600"><Clock3 className="h-4 w-4" /></span><div><p className="text-[10px] font-bold text-slate-400">Internship ends</p><p className="mt-1 text-xs font-black text-slate-800">{date(profile.internshipEndsAt)}</p></div></div>
-                    <div className="flex items-start gap-3"><span className="mt-0.5 flex h-8 w-8 items-center justify-center rounded-lg bg-violet-50 text-violet-600"><ShieldCheck className="h-4 w-4" /></span><div><p className="text-[10px] font-bold text-slate-400">Dashboard access expiry</p><p className="mt-1 text-xs font-black text-slate-800">{date(profile.dashboardCredentialsExpiresAt)}</p></div></div>
-                  </div>
-                  <div className="mt-5 rounded-xl bg-slate-50 p-3"><p className="text-[10px] font-bold text-slate-500">Program duration</p><p className="mt-1 text-sm font-black text-slate-900">{profile.internshipDurationDays ? `${profile.internshipDurationDays} days` : "Not assigned"}</p></div>
-                </div>
-              </section>
-
-              <section className="grid gap-5 lg:grid-cols-2">
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                  <div className="flex items-center gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-600"><BookOpenCheck className="h-5 w-5" /></span><div><h3 className="text-sm font-black text-slate-900">Daily tasks</h3><p className="mt-0.5 text-[10px] text-slate-400">One assigned task each day</p></div></div>
-                  <p className="mt-4 text-xs leading-6 text-slate-500">Your assigned task, submission status and Student Operations review will appear here once the student task API is connected.</p>
-                  <button onClick={() => setActiveTab("tasks")} className="mt-4 inline-flex items-center gap-2 text-xs font-black text-blue-700">Open daily tasks<ArrowRight className="h-3.5 w-3.5" /></button>
-                </div>
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                  <div className="flex items-center gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-50 text-violet-600"><Code2 className="h-5 w-5" /></span><div><h3 className="text-sm font-black text-slate-900">Daily coding challenge</h3><p className="mt-0.5 text-[10px] text-slate-400">One coding problem each day</p></div></div>
-                  <p className="mt-4 text-xs leading-6 text-slate-500">Your daily problem, code submission and approval-based unlock will appear here when the student coding API is connected.</p>
-                  <button onClick={() => setActiveTab("coding")} className="mt-4 inline-flex items-center gap-2 text-xs font-black text-blue-700">Open coding practice<ArrowRight className="h-3.5 w-3.5" /></button>
-                </div>
-              </section>
-            </>
           )}
+        </article>
 
-          {activeTabId === "tasks" && <SectionEmpty icon={BookOpenCheck} title="Daily task workspace" description="This page is ready for the student task feed, task instructions, submission form, review status and next-task lock. The existing project files confirm the Student Operations admin task manager, but the student-facing task API contract has not yet been supplied. No demo tasks or fake completion states are shown." />}
-          {activeTabId === "coding" && <SectionEmpty icon={Code2} title="Daily coding workspace" description="This section is reserved for the assigned daily coding problem, editor or solution upload, test details, submission history and approval-based unlock. The Student Operations coding manager exists; the student-facing coding API must be connected before submissions can be enabled." />}
-          {activeTabId === "attendance" && <SectionEmpty icon={CalendarDays} title="Attendance record" description="Your daily attendance, present days, absent days and attendance percentage will appear here after the attendance API and attendance policy are connected. No attendance values are fabricated." />}
-          {activeTabId === "leave" && <SectionEmpty icon={Clock3} title="Leave and holiday calendar" description="Your leave balance, leave applications, approval status and published holidays will appear here after the Student Operations leave and holiday endpoints are connected." />}
-          {activeTabId === "progress" && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-              <div className="flex items-center justify-between gap-3"><div><p className="text-[9px] font-black uppercase tracking-[0.18em] text-blue-600">Learning analytics</p><h2 className="mt-1 text-lg font-black text-slate-950">Internship progress</h2></div><Activity className="h-5 w-5 text-slate-300" /></div>
-              <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                <MetricCard label="Approved tasks" value="—" detail="Awaiting task API" icon={CheckCircle2} tone="green" />
-                <MetricCard label="Coding problems" value="—" detail="Awaiting coding API" icon={Code2} tone="violet" />
-                <MetricCard label="Attendance" value="—" detail="Awaiting attendance API" icon={CalendarDays} tone="blue" />
-                <MetricCard label="Overall progress" value="—" detail="Calculated from approved work" icon={Activity} tone="orange" />
-              </div>
-              <p className="mt-5 rounded-xl bg-slate-50 p-4 text-xs leading-6 text-slate-500">Progress must increase only when Student Operations approves the corresponding task or coding submission. This page does not calculate completion from a student-side click.</p>
-            </section>
-          )}
-          {activeTabId === "certificate" && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-center gap-3"><span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-600"><Award className="h-6 w-6" /></span><div><p className="text-[9px] font-black uppercase tracking-[0.18em] text-blue-600">Certificate center</p><h2 className="mt-1 text-lg font-black text-slate-950">Internship certificate</h2></div></div>
-                <StatusPill value={titleCase(profile.certificateStatus || "not eligible")} positive={["eligible", "generated", "verified"].includes(profile.certificateStatus || "")} />
-              </div>
-              <div className="mt-5 grid gap-3 sm:grid-cols-2">
-                <div className="rounded-xl bg-slate-50 p-4"><p className="text-[10px] font-bold text-slate-400">Certificate ID</p><p className="mt-1 text-xs font-black text-slate-800">{profile.certificateId || "Not generated"}</p></div>
-                <div className="rounded-xl bg-slate-50 p-4"><p className="text-[10px] font-bold text-slate-400">Eligibility</p><p className="mt-1 text-xs font-black text-slate-800">{titleCase(profile.certificateStatus || "not eligible")}</p></div>
-              </div>
-              {["eligible", "generated", "verified"].includes(profile.certificateStatus || "") ? <Link href={CERTIFICATE_ROUTE} className="mt-5 inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 text-xs font-black text-white hover:bg-blue-700">Open certificate<ArrowRight className="h-4 w-4" /></Link> : <div className="mt-5 flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs font-semibold text-slate-500"><LockKeyhole className="h-4 w-4" /> Certificate remains locked until eligibility and admin approval are complete.</div>}
-            </section>
-          )}
+        <article
+          className={`${PANEL} dashboard-enter p-4 sm:p-6`}
+          style={{
+            animationDelay: "240ms",
+          }}
+        >
+          <SectionHeading
+            title="My performance"
+            description="Progress based on your recorded work."
+            icon={Activity}
+          />
 
-          <section className="grid gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(280px,.8fr)]">
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <div className="flex items-center gap-2"><UserRound className="h-4 w-4 text-blue-600" /><h3 className="text-sm font-black text-slate-900">Student profile</h3></div>
-              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {[
-                  ["Student ID", profile.studentId],
-                  ["Email", profile.email],
-                  ["College", profile.collegeName || profile.university],
-                  ["Course", profile.course],
-                  ["Branch", profile.branchStream],
-                  ["Application", titleCase(profile.applicationStatus)],
-                ].map(([label, value]) => <div key={label} className="min-w-0 rounded-xl border border-slate-100 bg-slate-50/70 p-3"><p className="text-[9px] font-black uppercase tracking-wider text-slate-400">{label}</p><p className="mt-1.5 truncate text-xs font-bold text-slate-800">{value || "—"}</p></div>)}
-              </div>
+          <div className="mt-5 flex flex-col items-center gap-5 sm:flex-row xl:flex-col 2xl:flex-row">
+            <ProgressRing
+              value={profile.overallProgress}
+            />
+
+            <div className="w-full min-w-0 flex-1 space-y-4">
+              <ProgressBar
+                label="Learning"
+                value={profile.learningProgress}
+                color="bg-blue-600"
+              />
+
+              <ProgressBar
+                label="Practical tasks"
+                value={profile.taskProgress}
+                color="bg-emerald-500"
+              />
+
+              <ProgressBar
+                label="Attendance"
+                value={
+                  profile.attendancePercentage
+                }
+                color="bg-violet-500"
+              />
+
+              <ProgressBar
+                label="Project work"
+                value={profile.projectProgress}
+                color="bg-amber-500"
+              />
             </div>
-            <div className="rounded-2xl bg-gradient-to-br from-blue-600 to-cyan-500 p-5 text-white shadow-lg shadow-blue-500/10">
-              <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/15"><CircleHelp className="h-5 w-5" /></span>
-              <h3 className="mt-4 text-sm font-black">Need assistance?</h3>
-              <p className="mt-1 text-[11px] leading-5 text-white/70">For account, internship or dashboard access issues, contact the CyberNet Careers support team.</p>
-              <a href="mailto:cybernet.tech.india@gmail.com" className="mt-4 inline-flex items-center gap-2 text-xs font-black underline underline-offset-4">Contact support<ArrowRight className="h-3.5 w-3.5" /></a>
-            </div>
-          </section>
+          </div>
 
-          <footer className="flex flex-col gap-2 border-t border-slate-200 py-4 text-[10px] font-semibold text-slate-400 sm:flex-row sm:items-center sm:justify-between">
-            <span>CyberNet Careers · Student Workspace</span>
-            <span className="inline-flex items-center gap-1.5"><ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> Private student session</span>
-          </footer>
-        </main>
-      </div>
-    </div>
+          <div className="mt-6 flex items-start gap-3 rounded-2xl bg-slate-50 p-4">
+            <TrendingUp className="mt-0.5 h-5 w-5 shrink-0 text-blue-600" />
+
+            <div>
+              <p className="text-sm font-semibold text-slate-800">
+                Build consistency
+              </p>
+
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Complete your practical work and keep track of reviewed submissions.
+              </p>
+            </div>
+          </div>
+
+          {workspace.canOpenProgress &&
+            actionsEnabled && (
+              <Link
+                href="/student/progress"
+                className={`${SECONDARY_BUTTON} mt-5 w-full`}
+              >
+                View detailed performance
+
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            )}
+        </article>
+      </section>
+
+      <section className="dashboard-enter">
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-[0.17em] text-blue-600">
+              Skill development
+            </p>
+
+            <h2 className="mt-1.5 text-xl font-bold tracking-tight text-slate-950">
+              Your training workspace
+            </h2>
+
+            <p className="mt-1.5 text-xs leading-5 text-slate-500 sm:text-sm">
+              Develop practical skills through structured internship activities.
+            </p>
+          </div>
+
+          <Layers3 className="hidden h-6 w-6 text-slate-400 sm:block" />
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <TrainingCard
+            title="Daily practical tasks"
+            description="Work on domain-specific assignments and submit your solutions for review."
+            value={
+              profile.approvedTasks !== null
+                ? `${profile.approvedTasks} approved assignments`
+                : "Assignment workspace"
+            }
+            icon={BookOpenCheck}
+            tone="blue"
+            href="/student/tasks"
+            enabled={
+              actionsEnabled &&
+              workspace.canOpenTasks
+            }
+            delay={80}
+          />
+
+          <TrainingCard
+            title="Coding practice"
+            description="Improve problem-solving skills with structured programming challenges."
+            value={
+              profile.codingCompleted !== null
+                ? `${profile.codingCompleted} evaluated challenges`
+                : "Programming workspace"
+            }
+            icon={Code2}
+            tone="violet"
+            href={codingHref}
+            enabled={
+              actionsEnabled &&
+              workspace.active &&
+              profile.permissions.coding === true &&
+              Boolean(codingHref)
+            }
+            delay={140}
+          />
+
+          <TrainingCard
+            title="Weekly assessments"
+            description="Evaluate your technical knowledge through scheduled weekly assessments."
+            value={
+              profile.weeklyAssessmentsPassed !==
+              null
+                ? `${profile.weeklyAssessmentsPassed} assessments passed`
+                : "Saturday evaluation"
+            }
+            icon={GraduationCap}
+            tone="orange"
+            href={assessmentHref}
+            enabled={
+              actionsEnabled &&
+              workspace.active &&
+              profile.permissions.assessments ===
+                true &&
+              Boolean(assessmentHref)
+            }
+            delay={200}
+          />
+
+          <TrainingCard
+            title="Internship projects"
+            description="Apply your technical skills to practical projects and reviewed deliverables."
+            value={
+              profile.projectStatus
+                ? titleCase(
+                    profile.projectStatus,
+                  )
+                : "Project workspace"
+            }
+            icon={BriefcaseBusiness}
+            tone="green"
+            href={projectsHref}
+            enabled={
+              actionsEnabled &&
+              workspace.active &&
+              profile.permissions.projects ===
+                true &&
+              Boolean(projectsHref)
+            }
+            delay={260}
+          />
+          <TrainingCard
+            title="Placement preparation"
+            description="Practice interview questions and prepare for career opportunities."
+            value="Interview preparation"
+            icon={BriefcaseBusiness}
+            tone="blue"
+            href="/student/placement"
+            enabled={actionsEnabled && workspace.active &&
+              profile.permissions.placement === true &&
+              profile.capabilities.placementWorkspace === true}
+            delay={320}
+          />
+        </div>
+      </section>
+
+      <section className="grid gap-5 xl:grid-cols-2">
+        <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <SectionHeading
+              title="Weekly assessment"
+              description="Your weekly technical evaluation."
+              icon={GraduationCap}
+            />
+
+            <StatusTag
+              value={
+                saturdayToday
+                  ? "Saturday"
+                  : saturday === null ? "Not scheduled" : "Upcoming Saturday"
+              }
+            />
+          </div>
+
+          <div className="mt-5 flex items-center gap-4 rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-white p-4">
+            {saturday !== null && <div className="flex h-[76px] w-[70px] shrink-0 flex-col items-center justify-center overflow-hidden rounded-xl border border-blue-100 bg-white shadow-sm">
+              <div className="w-full bg-blue-600 py-1 text-center text-[10px] font-bold uppercase tracking-wider text-white">
+                {new Intl.DateTimeFormat(
+                  "en-IN",
+                  {
+                    month: "short",
+                    timeZone: TIME_ZONE,
+                  },
+                ).format(saturday ?? now)}
+              </div>
+
+              <span className="flex flex-1 items-center text-2xl font-black text-blue-700">
+                {new Intl.DateTimeFormat(
+                  "en-IN",
+                  {
+                    day: "numeric",
+                    timeZone: TIME_ZONE,
+                  },
+                ).format(saturday ?? now)}
+              </span>
+            </div>}
+
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-slate-900">
+                Saturday assessment schedule
+              </h3>
+
+              <p className="mt-1.5 text-xs text-slate-600">
+                {saturday === null ? "Schedule not available" : formatDate(saturday)}
+              </p>
+
+              <p className="mt-2 text-xs leading-5 text-slate-500">
+                Your assigned assessment and attempt window will be confirmed by the assessment service.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <div className="rounded-xl bg-slate-50 p-4">
+              <p className="text-xs text-slate-500">
+                Assessments passed
+              </p>
+
+              <p className="mt-2 text-xl font-bold text-slate-950">
+                <AnimatedNumber
+                  value={
+                    profile.weeklyAssessmentsPassed
+                  }
+                />
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 p-4">
+              <p className="text-xs text-slate-500">
+                Required assessments
+              </p>
+
+              <p className="mt-2 text-xl font-bold text-slate-950">
+                <AnimatedNumber
+                  value={
+                    profile.weeklyAssessmentsAssigned
+                  }
+                />
+              </p>
+            </div>
+          </div>
+
+          {actionsEnabled &&
+          workspace.active &&
+          profile.permissions.assessments ===
+            true &&
+          assessmentHref ? (
+            <Link
+              href={assessmentHref}
+              className={`${PRIMARY_BUTTON} mt-5 w-full`}
+            >
+              Open assessment workspace
+
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+          ) : (
+            <div className="mt-5 flex items-center gap-2 text-xs text-slate-500">
+              <LockKeyhole className="h-4 w-4" />
+
+              Assessment access is not currently available.
+            </div>
+          )}
+        </article>
+
+        <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
+          <SectionHeading
+            title="Attendance overview"
+            description="Your recorded daily participation."
+            icon={CalendarDays}
+          />
+
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <div className="rounded-2xl bg-emerald-50 p-4">
+              <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+
+              <p className="mt-3 text-xs font-medium text-emerald-700">
+                Present days
+              </p>
+
+              <p className="mt-1 text-2xl font-bold text-emerald-800">
+                <AnimatedNumber
+                  value={profile.presentDays}
+                />
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-slate-50 p-4">
+              <CalendarDays className="h-5 w-5 text-slate-500" />
+
+              <p className="mt-3 text-xs font-medium text-slate-600">
+                Absent days
+              </p>
+
+              <p className="mt-1 text-2xl font-bold text-slate-800">
+                <AnimatedNumber
+                  value={profile.absentDays}
+                />
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5">
+            <ProgressBar
+              label="Attendance performance"
+              value={
+                profile.attendancePercentage
+              }
+              color="bg-emerald-500"
+            />
+          </div>
+
+          <div className="mt-5 flex items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50 p-3.5">
+            <div>
+              <p className="text-xs font-semibold text-slate-700">
+                Today&apos;s record
+              </p>
+
+              <p className="mt-1 text-[11px] text-slate-500">
+                {formatDate(now)}
+              </p>
+            </div>
+
+            <StatusTag
+              value={attendanceLabel}
+              positive={
+                workspace.attendanceConfirmed
+              }
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              void loadProfile(true)
+            }
+            disabled={
+              state.refreshing || !online
+            }
+            className={`${SECONDARY_BUTTON} mt-5 w-full`}
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${
+                state.refreshing
+                  ? "animate-spin"
+                  : ""
+              }`}
+            />
+
+            Refresh attendance
+          </button>
+        </article>
+      </section>
+
+      <section className="grid gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+        <article className={`${PANEL} dashboard-enter relative overflow-hidden p-5 sm:p-6`}>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -right-12 -top-16 h-48 w-48 rounded-full bg-amber-50 blur-2xl"
+          />
+
+          <div className="relative">
+            <div className="flex items-start justify-between gap-4">
+              <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-amber-600">
+                <Award className="h-7 w-7" />
+              </span>
+
+              <StatusTag
+                value={
+                  workspace.canOpenCertificate
+                    ? "Available"
+                    : "In progress"
+                }
+                positive={
+                  workspace.canOpenCertificate
+                }
+              />
+            </div>
+
+            <h2 className="mt-5 text-lg font-bold text-slate-950">
+              Your internship achievement
+            </h2>
+
+            <p className="mt-2 max-w-lg text-sm leading-6 text-slate-500">
+              Complete your required learning activities, practical assignments and evaluations to qualify for your internship certificate.
+            </p>
+
+            <div className="mt-5">
+              <ProgressBar
+                label="Overall completion"
+                value={profile.overallProgress}
+                color="bg-amber-500"
+              />
+            </div>
+
+            {workspace.canOpenCertificate &&
+            actionsEnabled ? (
+              <Link
+                href="/student/certificates"
+                className={`${PRIMARY_BUTTON} mt-5`}
+              >
+                Open certificate center
+
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            ) : (
+              <div className="mt-5 flex items-center gap-2 text-xs text-slate-500">
+                <LockKeyhole className="h-4 w-4 shrink-0" />
+
+                Certificate access requires verified completion and approval.
+              </div>
+            )}
+          </div>
+        </article>
+
+        <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
+          <SectionHeading
+            title="Quick access"
+            description="Everything you need for your workspace."
+            icon={Zap}
+          />
+
+          <div className="mt-5 space-y-2.5">
+            {[
+              {
+                title: "My profile",
+                detail:
+                  "Manage your student information",
+                href: "/student/profile",
+                icon: UserRound,
+                enabled: actionsEnabled && profile.permissions.profile === true,
+              },
+              {
+                title: "Learning progress",
+                detail:
+                  "Review your performance records",
+                href: "/student/progress",
+                icon: Activity,
+                enabled:
+                  actionsEnabled &&
+                  workspace.canOpenProgress,
+              },
+              {
+                title: "Daily assignments",
+                detail:
+                  "Access practical internship work",
+                href: "/student/tasks",
+                icon: BookOpenCheck,
+                enabled:
+                  actionsEnabled &&
+                  workspace.canOpenTasks,
+              },
+              {
+                title: "Certificate center",
+                detail:
+                  "Your internship achievement",
+                href: "/student/certificates",
+                icon: Award,
+                enabled:
+                  actionsEnabled &&
+                  workspace.canOpenCertificate,
+              },
+            ].map((item) => {
+              const Icon = item.icon;
+
+              const content = (
+                <>
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-blue-600 shadow-sm">
+                    <Icon className="h-4 w-4" />
+                  </span>
+
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-semibold text-slate-800">
+                      {item.title}
+                    </span>
+
+                    <span className="mt-1 block text-[11px] leading-5 text-slate-500">
+                      {item.detail}
+                    </span>
+                  </span>
+
+                  {item.enabled ? (
+                    <ArrowRight className="h-4 w-4 shrink-0 text-slate-400" />
+                  ) : (
+                    <LockKeyhole className="h-4 w-4 shrink-0 text-slate-400" />
+                  )}
+                </>
+              );
+
+              const className =
+                "flex items-center gap-3 rounded-xl border border-slate-100 bg-slate-50/80 p-3 transition";
+
+              return item.enabled ? (
+                <Link
+                  key={item.title}
+                  href={item.href}
+                  className={`${className} hover:border-blue-100 hover:bg-blue-50`}
+                >
+                  {content}
+                </Link>
+              ) : (
+                <div
+                  key={item.title}
+                  className={`${className} opacity-65`}
+                >
+                  {content}
+                </div>
+              );
+            })}
+          </div>
+        </article>
+      </section>
+
+      <section className="dashboard-enter flex flex-col gap-4 rounded-[22px] border border-blue-100 bg-gradient-to-r from-blue-50 to-white p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-3">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white text-blue-600 shadow-sm">
+            <CircleHelp className="h-6 w-6" />
+          </span>
+
+          <div>
+            <h2 className="text-sm font-bold text-slate-950">
+              Need help with your internship?
+            </h2>
+
+            <p className="mt-1 text-xs leading-6 text-slate-500">
+              Connect with the support team for assistance with your tasks, learning activities or workspace.
+            </p>
+          </div>
+        </div>
+
+        <a
+          href="mailto:cybernet.tech.india@gmail.com"
+          className={`${PRIMARY_BUTTON} shrink-0`}
+        >
+          Get support
+
+          <ArrowRight className="h-4 w-4" />
+        </a>
+      </section>
+
+      <footer className="flex flex-col gap-3 border-t border-slate-200 py-4 text-[11px] text-slate-500 sm:flex-row sm:items-center sm:justify-between">
+        <span>
+          CyberNet Technology · Student Workspace
+        </span>
+
+        <span className="inline-flex items-center gap-2">
+          <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
+
+          {state.updatedAt
+            ? `Last synchronized ${formatTime(
+                state.updatedAt,
+              )} IST`
+            : "Synchronization pending"}
+        </span>
+      </footer>
+    </main>
   );
 }

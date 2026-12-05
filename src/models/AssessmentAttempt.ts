@@ -22,6 +22,7 @@ export const ASSESSMENT_CONSTANTS = {
   MCQ_DURATION_SECONDS: 5400,
   CODING_DURATION_SECONDS: 0,
   TOTAL_DURATION_SECONDS: 5400,
+  PLAN_SELECTION_WINDOW_HOURS: 72,
 } as const;
 
 export const ASSESSMENT_ATTEMPT_STATUS = [
@@ -132,6 +133,8 @@ export interface IAssessmentAttempt {
   ipHash?: string;
   userAgent?: string;
   questionBankVersion?: string;
+  answerKey?: Record<string, string>;
+  resultSynchronizedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -498,6 +501,7 @@ export const AssessmentAttemptSchema = new Schema<IAssessmentAttempt>(
       default: "mcq",
     },
     questions: {
+      immutable: true,
       type: [AttemptQuestionSchema],
       required: true,
       validate: {
@@ -704,6 +708,18 @@ export const AssessmentAttemptSchema = new Schema<IAssessmentAttempt>(
     questionBankVersion: {
       type: String,
       maxlength: 100,
+      immutable: true,
+    },
+    answerKey: {
+      type: Map,
+      of: { type: String, enum: OPTION_IDS },
+      default: undefined,
+      select: false,
+      immutable: true,
+    },
+    resultSynchronizedAt: {
+      type: Date,
+      validate: { validator: validDate },
     },
   },
   {
@@ -714,6 +730,15 @@ export const AssessmentAttemptSchema = new Schema<IAssessmentAttempt>(
     collection: "assessmentattempts",
     autoIndex: process.env.NODE_ENV !== "production",
     minimize: true,
+    toJSON: {
+      transform: (_document, result) => {
+        Reflect.deleteProperty(result, "answerKey");
+        Reflect.deleteProperty(result, "ipHash");
+        Reflect.deleteProperty(result, "userAgent");
+        Reflect.deleteProperty(result, "evaluationError");
+        return result;
+      },
+    },
   },
 );
 
@@ -725,6 +750,22 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
   const questions = Array.isArray(document.questions) ? document.questions : [];
   const questionIds = new Set(questions.map((question) => question.questionId));
   const answers = Array.isArray(document.mcqAnswers) ? document.mcqAnswers : [];
+  if (document.answerKey) {
+    const entries = document.answerKey instanceof Map
+      ? Array.from(document.answerKey.entries())
+      : Object.entries(document.answerKey);
+    if (entries.length !== C.MCQ_COUNT || entries.some(([id, option]) =>
+      !questionIds.has(id) || !OPTION_IDS.includes(option as (typeof OPTION_IDS)[number])
+    )) {
+      document.invalidate("answerKey", "The answer key must match the complete question snapshot.");
+    }
+  }
+  if (document.passed && document.status !== "passed") {
+    document.invalidate("passed", "Only a passed assessment may grant eligibility.");
+  }
+  if (document.status === "in-progress" && (document.currentPhase !== "mcq" || document.totalScore !== 0 || answers.some((answer) => answer.marksAwarded !== 0))) {
+    document.invalidate("status", "An active attempt cannot contain a final score.");
+  }
 
   for (const answer of answers) {
     if (!questionIds.has(answer.questionId)) {
@@ -762,7 +803,7 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
     document.invalidate("mcqAnswers", "Every MCQ answer must have a valid timestamp and an integer mark from zero to one.");
   }
 
-  if (document.mcqScore !== document.mcqAnswers.reduce(
+  if (document.mcqScore !== answers.reduce(
     (total, answer) => total + (safeNonNegativeInteger(answer.marksAwarded) ? answer.marksAwarded : 0),
     0,
   ) && ["passed", "failed"].includes(document.status)) {
@@ -844,7 +885,23 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
   }
 });
 
+export function getAssessmentPlanEligibility(
+  attempt: Pick<IAssessmentAttempt, "status" | "passed" | "totalScore" | "resultDeclaredAt">,
+  now: Date = new Date(),
+): { eligible: boolean; selectionDeadline: Date | null; expired: boolean } {
+  const passed = attempt.status === "passed" && attempt.passed === true &&
+    safeInteger(attempt.totalScore) && attempt.totalScore >= C.PASSING_MARKS &&
+    attempt.totalScore <= C.TOTAL_MARKS;
+  if (!passed || !validDate(attempt.resultDeclaredAt) || !validDate(now)) {
+    return { eligible: false, selectionDeadline: null, expired: false };
+  }
+  const selectionDeadline = new Date(attempt.resultDeclaredAt.getTime() + C.PLAN_SELECTION_WINDOW_HOURS * 3600000);
+  const expired = now.getTime() >= selectionDeadline.getTime();
+  return { eligible: !expired && now >= attempt.resultDeclaredAt, selectionDeadline, expired };
+}
+
 AssessmentAttemptSchema.index({ studentId: 1, createdAt: -1 });
+AssessmentAttemptSchema.index({ status: 1, finalDeadline: 1 });
 AssessmentAttemptSchema.index({ assessmentId: 1, domain: 1, status: 1 });
 AssessmentAttemptSchema.index({ status: 1, submittedAt: 1 });
 AssessmentAttemptSchema.index(

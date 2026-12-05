@@ -1,465 +1,2555 @@
+import "server-only";
+
 import { NextRequest, NextResponse } from "next/server";
-import crypto from "node:crypto";
-import { Schema, type Connection, type Model } from "mongoose";
+import mongoose from "mongoose";
+import { randomUUID } from "node:crypto";
+
+import connectDB from "@/lib/db";
+import { connectStudentDB } from "@/lib/db";
+
+import Student from "@/models/Student";
+import Internship from "@/models/Internship";
+import Payment, {
+  hasVerifiedPaymentEvidence,
+} from "@/models/Payment";
+
 import {
-  ADMIN_AUTH_COOKIE_NAME,
-  AUTH_COOKIE_NAME,
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  verifyAccessToken,
-} from "@/lib/auth";
-import { connectStudentDB } from "@/lib/student-db";
-import { getStudentOperationsModel } from "@/models/StudentOperations";
+  requireStudentAdminPermissions,
+  assertStudentAdminRequestOrigin,
+  isStudentAdminAuthError,
+  createStudentAdminAuthErrorResponse,
+} from "@/lib/student-admin-auth";
+
+import {
+  STUDENT_TASK_PLAN_CONFIG,
+  STUDENT_TASK_PLAN_CODES,
+  STUDENT_TASK_STATUSES,
+  STUDENT_TASK_TYPES,
+  STUDENT_TASK_DIFFICULTIES,
+  StudentTaskModelError,
+  getStudentTaskModel,
+  getStudentTaskPlan,
+  normalizeStudentTaskDomain,
+  createStudentTask,
+  updateStudentTask,
+  publishStudentTask,
+  archiveStudentTask,
+  type StudentTaskActor,
+  type StudentTaskEnrollment,
+  type StudentTaskPlanCode,
+  type CreateStudentTaskInput,
+  type UpdateStudentTaskInput,
+  type StudentTaskDocument,
+} from "@/models/StudentTask";
+
+import {
+  STUDENT_SUBMISSION_STATUSES,
+  STUDENT_SUBMISSION_REVIEW_ACTIONS,
+  StudentSubmissionModelError,
+  getStudentSubmissionModel,
+  listAdminStudentSubmissions,
+  getAdminStudentSubmissionById,
+  getStudentSubmissionStatistics,
+  reviewStudentSubmission,
+  serializeAdminStudentSubmission,
+  type ReviewStudentSubmissionInput,
+  type StudentSubmissionStatus,
+} from "@/models/StudentSubmission";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const COLLECTION_NAME = "studenttasks";
-const DEFAULT_LIMIT = 12;
-const MAX_LIMIT = 100;
-const MAX_PAGE = 100000;
-const MAX_BODY_BYTES = 100000;
-const MAX_REQUIREMENTS = 40;
-const MAX_TEXT_LENGTH = 20000;
-const DOMAINS = [
-  "MERN Stack Developer",
-  "Java Full Stack Developer",
-  "Frontend Developer",
-  "Backend Developer",
-  "Python Developer",
-  "Data Analyst",
-  "Software Developer",
+const TIME_ZONE = "Asia/Kolkata";
+
+const MAX_BODY_BYTES = 131072;
+const MAX_PAGE = 10000;
+const MAX_LIMIT = 50;
+const QUERY_TIMEOUT = 8000;
+const DAY_MS = 86400000;
+
+const REQUIRED_PERMISSIONS = [
+  "internships",
+  "manageInternshipTasks",
 ] as const;
 
-type Difficulty = "Easy" | "Medium" | "Hard";
-type TaskStatus = "Draft" | "Published" | "Archived";
+const PUBLICATION_PERMISSIONS = [
+  "internships",
+  "manageInternshipTasks",
+  "settings",
+] as const;
+
+const EDITABLE_FIELDS = [
+  "title",
+  "description",
+  "instructions",
+  "topic",
+  "taskType",
+  "difficulty",
+  "learningObjectives",
+  "resources",
+  "expectedOutcome",
+  "estimatedMinutes",
+  "maximumPoints",
+  "passingPoints",
+  "evaluationRubric",
+  "submissionType",
+  "submissionRequired",
+  "reviewRequired",
+  "requiredForCompletion",
+  "allowResubmission",
+  "maximumAttempts",
+  "allowLateSubmission",
+  "submissionWindowDays",
+] as const;
+
+const CREATE_FIELDS = [
+  ...EDITABLE_FIELDS,
+  "domain",
+  "planCode",
+  "dayNumber",
+  "sequence",
+] as const;
+
 type JsonRecord = Record<string, unknown>;
 
-interface StudentTaskRecord {
-  title: string;
-  domain: string;
-  topic: string;
-  dayNumber: number;
-  durationDays: number;
-  difficulty: Difficulty;
-  estimatedMinutes: number;
-  points: number;
-  problemStatement: string;
-  instructions: string;
-  requirements: string[];
-  starterHtml: string;
-  starterCss: string;
-  starterJs: string;
-  expectedOutput: string;
-  status: TaskStatus;
-  createdBy: string;
-  updatedBy: string;
-  publishedAt?: Date | null;
-  archivedAt?: Date | null;
-  createdAt: Date;
-  updatedAt: Date;
+type Administrator = Awaited<
+  ReturnType<typeof requireStudentAdminPermissions>
+>;
+
+type StudentConnection = NonNullable<
+  Parameters<typeof getStudentTaskModel>[0]
+>;
+
+class RouteError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly statusCode = 400,
+  ) {
+    super(message);
+    this.name = "RouteError";
+  }
 }
 
-type AuthResult =
-  | { ok: true; userId: string }
-  | { ok: false; response: NextResponse };
-
-const taskSchema = new Schema<StudentTaskRecord>(
-  {
-    title: { type: String, required: true, trim: true, minlength: 5, maxlength: 180 },
-    domain: { type: String, required: true, trim: true, enum: [...DOMAINS], maxlength: 120 },
-    topic: { type: String, required: true, trim: true, minlength: 2, maxlength: 120 },
-    dayNumber: { type: Number, required: true, min: 1, max: 365 },
-    durationDays: { type: Number, required: true, min: 1, max: 365 },
-    difficulty: { type: String, required: true, enum: ["Easy", "Medium", "Hard"] },
-    estimatedMinutes: { type: Number, required: true, min: 5, max: 1440 },
-    points: { type: Number, required: true, min: 1, max: 1000 },
-    problemStatement: { type: String, required: true, trim: true, minlength: 20, maxlength: 5000 },
-    instructions: { type: String, required: true, trim: true, minlength: 10, maxlength: 8000 },
-    requirements: { type: [String], required: true, validate: [(value: string[]) => value.length > 0 && value.length <= MAX_REQUIREMENTS, "Invalid requirements count"] },
-    starterHtml: { type: String, maxlength: 50000, default: "" },
-    starterCss: { type: String, maxlength: 30000, default: "" },
-    starterJs: { type: String, maxlength: 30000, default: "" },
-    expectedOutput: { type: String, maxlength: 4000, default: "" },
-    status: { type: String, required: true, enum: ["Draft", "Published", "Archived"], default: "Draft" },
-    createdBy: { type: String, required: true, maxlength: 150 },
-    updatedBy: { type: String, required: true, maxlength: 150 },
-    publishedAt: { type: Date, default: null },
-    archivedAt: { type: Date, default: null },
-  },
-  {
-    timestamps: true,
-    strict: "throw",
-    versionKey: false,
-    collection: COLLECTION_NAME,
-    autoIndex: process.env.NODE_ENV !== "production",
-  },
-);
-
-taskSchema.index({ status: 1, createdAt: -1 });
-taskSchema.index({ domain: 1, durationDays: 1, dayNumber: 1, status: 1 });
-taskSchema.index({ domain: 1, status: 1, difficulty: 1 });
-
-function clean(value: unknown, max = 500): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+function fail(
+  code: string,
+  message: string,
+  statusCode = 400,
+): never {
+  throw new RouteError(code, message, statusCode);
 }
 
-function cleanMultiline(value: unknown, max: number): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").slice(0, max);
+function headers(requestId: string): HeadersInit {
+  return {
+    "Cache-Control":
+      "private, no-store, no-cache, must-revalidate, max-age=0",
+    Pragma: "no-cache",
+    Expires: "0",
+    Vary: "Cookie",
+    "X-Content-Type-Options": "nosniff",
+    "X-Request-Id": requestId,
+  };
 }
 
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function success(
+  requestId: string,
+  data: unknown,
+  status = 200,
+) {
+  return NextResponse.json(
+    {
+      success: true,
+      data,
+      requestId,
+      generatedAt: new Date().toISOString(),
+    },
+    {
+      status,
+      headers: headers(requestId),
+    },
+  );
 }
 
-function positiveInteger(value: string | null, fallback: number, maximum: number): number {
-  if (!value) return fallback;
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, maximum) : fallback;
+function failure(
+  requestId: string,
+  code: string,
+  message: string,
+  status: number,
+) {
+  return NextResponse.json(
+    {
+      success: false,
+      code,
+      message,
+      requestId,
+    },
+    {
+      status,
+      headers: {
+        ...headers(requestId),
+        ...(status === 503
+          ? { "Retry-After": "5" }
+          : {}),
+      },
+    },
+  );
 }
 
-function secure(body: unknown, status = 200, requestId: string = crypto.randomUUID()): NextResponse {
-  const result = NextResponse.json(body, { status });
-  result.headers.set("Cache-Control", "private, no-store, no-cache, must-revalidate");
-  result.headers.set("Pragma", "no-cache");
-  result.headers.set("Expires", "0");
-  result.headers.set("X-Content-Type-Options", "nosniff");
-  result.headers.set("X-Frame-Options", "DENY");
-  result.headers.set("Referrer-Policy", "no-referrer");
-  result.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-  result.headers.set("X-Request-Id", requestId);
-  result.headers.set("Vary", "Cookie, Origin");
+function handleError(
+  error: unknown,
+  requestId: string,
+) {
+  if (isStudentAdminAuthError(error)) {
+    return createStudentAdminAuthErrorResponse(
+      error,
+      requestId,
+    );
+  }
+
+  if (
+    error instanceof RouteError ||
+    error instanceof StudentTaskModelError ||
+    error instanceof StudentSubmissionModelError
+  ) {
+    return failure(
+      requestId,
+      error.code,
+      error.message,
+      error.statusCode,
+    );
+  }
+
+  if (
+    error instanceof mongoose.Error.ValidationError ||
+    error instanceof mongoose.Error.CastError ||
+    error instanceof mongoose.Error.StrictModeError
+  ) {
+    return failure(
+      requestId,
+      "VALIDATION_FAILED",
+      "The supplied task or submission data is invalid.",
+      400,
+    );
+  }
+
+  if (error instanceof mongoose.Error.VersionError) {
+    return failure(
+      requestId,
+      "VERSION_CONFLICT",
+      "The record has changed. Refresh before continuing.",
+      409,
+    );
+  }
+
+  if (
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === 11000
+  ) {
+    return failure(
+      requestId,
+      "DUPLICATE_RECORD",
+      "A matching record already exists.",
+      409,
+    );
+  }
+
+  console.error(
+    "[student-admin/tasks]",
+    requestId,
+    error instanceof Error
+      ? error.name
+      : "UnknownError",
+  );
+
+  return failure(
+    requestId,
+    "TASK_SERVICE_UNAVAILABLE",
+    "The task management service is temporarily unavailable.",
+    503,
+  );
+}
+
+function record(value: unknown): JsonRecord {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value)
+  ) {
+    fail(
+      "INVALID_OBJECT",
+      "A valid JSON object is required.",
+    );
+  }
+
+  return value as JsonRecord;
+}
+
+function allowedFields(
+  value: JsonRecord,
+  fields: readonly string[],
+) {
+  const allowed = new Set(fields);
+
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      fail(
+        "UNSUPPORTED_FIELD",
+        `Unsupported field: ${key}`,
+      );
+    }
+  }
+}
+
+function stringValue(
+  value: unknown,
+  field: string,
+  max: number,
+  min = 1,
+): string {
+  if (typeof value !== "string") {
+    fail(
+      "INVALID_STRING",
+      `${field} must be a string.`,
+    );
+  }
+
+  const result = value.normalize("NFKC").trim();
+
+  if (
+    result.length < min ||
+    result.length > max ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(
+      result,
+    )
+  ) {
+    fail(
+      "INVALID_FIELD_LENGTH",
+      `${field} contains invalid content or length.`,
+    );
+  }
+
   return result;
 }
 
-function fail(requestId: string, status: number, code: string, message: string): NextResponse {
-  return secure({ success: false, code, message, requestId }, status, requestId);
-}
-
-function normalizeRole(value: unknown): string {
-  return clean(value, 100).toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
-}
-
-function authenticate(request: NextRequest, requestId: string): AuthResult {
-  const names = [STUDENT_ADMIN_AUTH_COOKIE_NAME, ADMIN_AUTH_COOKIE_NAME, AUTH_COOKIE_NAME];
-  const tokens = [...new Set(names.map((name) => clean(request.cookies.get(name)?.value, 8192)).filter(Boolean))];
-
-  for (const token of tokens) {
-    try {
-      const payload: unknown = verifyAccessToken(token);
-      if (!isRecord(payload)) continue;
-      if (normalizeRole(payload.role) !== "admin") continue;
-      if (normalizeRole(payload.adminRole) !== "student operations admin") continue;
-      if (normalizeRole(payload.sessionType) !== "student admin") continue;
-      const userId = clean(payload.userId || payload.id || payload.sub, 150);
-      if (userId) return { ok: true, userId };
-    } catch {
-      continue;
-    }
+function integer(
+  value: unknown,
+  field: string,
+  min: number,
+  max: number,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    fail(
+      "INVALID_INTEGER",
+      `${field} must be an integer between ${min} and ${max}.`,
+    );
   }
 
-  return { ok: false, response: fail(requestId, 401, "UNAUTHORIZED", "A valid Student Operations Admin session is required.") };
+  return value;
 }
 
-function sameOrigin(request: NextRequest): boolean {
-  const origin = clean(request.headers.get("origin"), 2048);
-  if (!origin) return false;
-  try {
-    const actual = new URL(origin);
-    const expected = new URL(request.url);
-    return actual.protocol === expected.protocol && actual.host.toLowerCase() === expected.host.toLowerCase();
-  } catch {
-    return false;
+function enumValue<T extends string>(
+  value: unknown,
+  values: readonly T[],
+  field: string,
+): T {
+  if (
+    typeof value !== "string" ||
+    !values.includes(value as T)
+  ) {
+    fail(
+      "INVALID_ENUM",
+      `Invalid ${field}.`,
+    );
   }
+
+  return value as T;
 }
 
-async function readJson(request: NextRequest): Promise<JsonRecord | null> {
-  const contentLength = request.headers.get("content-length");
-  if (contentLength !== null) {
-    const parsedLength = Number(contentLength);
-    if (!Number.isSafeInteger(parsedLength) || parsedLength < 0 || parsedLength > MAX_BODY_BYTES) throw new Error("PAYLOAD_TOO_LARGE");
+function dateValue(
+  value: unknown,
+  field: string,
+): Date {
+  const date =
+    value instanceof Date
+      ? value
+      : typeof value === "string"
+        ? new Date(value)
+        : null;
+
+  if (!date || !Number.isFinite(date.getTime())) {
+    fail(
+      "INVALID_ENROLLMENT_DATE",
+      `${field} requires verification.`,
+      409,
+    );
   }
-  if (!request.body) throw new Error("BODY_REQUIRED");
+
+  return date;
+}
+
+function queryInteger(
+  params: URLSearchParams,
+  field: string,
+  fallback: number,
+  maximum: number,
+) {
+  const raw = params.get(field);
+
+  if (raw === null) {
+    return fallback;
+  }
+
+  if (!/^[1-9]\d*$/.test(raw)) {
+    fail(
+      "INVALID_QUERY",
+      `Invalid ${field}.`,
+    );
+  }
+
+  return integer(
+    Number(raw),
+    field,
+    1,
+    maximum,
+  );
+}
+
+function queryString(
+  params: URLSearchParams,
+  field: string,
+  max: number,
+) {
+  const value = params.get(field);
+
+  if (
+    value === null ||
+    value === "" ||
+    value === "all"
+  ) {
+    return undefined;
+  }
+
+  return stringValue(value, field, max);
+}
+
+function escapeRegex(value: string) {
+  return value.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&",
+  );
+}
+
+async function readBody(
+  request: NextRequest,
+): Promise<JsonRecord> {
+  const contentType =
+    request.headers.get("content-type") ?? "";
+
+  if (
+    contentType.split(";")[0].trim().toLowerCase() !==
+    "application/json"
+  ) {
+    fail(
+      "UNSUPPORTED_CONTENT_TYPE",
+      "Content-Type must be application/json.",
+      415,
+    );
+  }
+
+  const declaredLength =
+    request.headers.get("content-length");
+
+  if (
+    declaredLength &&
+    (
+      !/^\d+$/.test(declaredLength) ||
+      Number(declaredLength) > MAX_BODY_BYTES
+    )
+  ) {
+    fail(
+      "BODY_TOO_LARGE",
+      "Request body exceeds the permitted size.",
+      413,
+    );
+  }
+
+  if (!request.body) {
+    fail(
+      "BODY_REQUIRED",
+      "Request body is required.",
+    );
+  }
+
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
-  let size = 0;
-  while (true) {
-    const part = await reader.read();
-    if (part.done) break;
-    size += part.value.byteLength;
-    if (size > MAX_BODY_BYTES) {
-      await reader.cancel();
-      throw new Error("PAYLOAD_TOO_LARGE");
+
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } =
+        await reader.read();
+
+      if (done) {
+        break;
+      }
+
+      total += value.byteLength;
+
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel();
+
+        fail(
+          "BODY_TOO_LARGE",
+          "Request body exceeds the permitted size.",
+          413,
+        );
+      }
+
+      chunks.push(value);
     }
-    chunks.push(part.value);
+  } finally {
+    reader.releaseLock();
   }
-  const bytes = new Uint8Array(size);
+
+  const bytes = new Uint8Array(total);
+
   let offset = 0;
+
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  let parsed: unknown;
+
   try {
-    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch {
-    throw new Error("INVALID_JSON");
+    return record(
+      JSON.parse(
+        new TextDecoder("utf-8", {
+          fatal: true,
+        }).decode(bytes),
+      ),
+    );
+  } catch (error) {
+    if (error instanceof RouteError) {
+      throw error;
+    }
+
+    fail(
+      "INVALID_JSON",
+      "Request body contains invalid JSON.",
+    );
   }
-  return isRecord(parsed) ? parsed : null;
 }
 
-function serializeTask(record: Record<string, unknown>, assignedStudents = 0, submissions = 0, approved = 0) {
+async function authorize(
+  request: NextRequest,
+  publication = false,
+) {
+  const administrator =
+    await requireStudentAdminPermissions(
+      request,
+      publication
+        ? PUBLICATION_PERMISSIONS
+        : REQUIRED_PERMISSIONS,
+    );
+
+  if (administrator.mainAdminApproved !== true) {
+    fail(
+      "MAIN_ADMIN_APPROVAL_REQUIRED",
+      "Main Admin approval is required.",
+      403,
+    );
+  }
+
+  return administrator;
+}
+
+function buildActor(
+  administrator: Administrator,
+): StudentTaskActor {
+  const permissions =
+    administrator.effectivePermissions;
+
   return {
-    id: record._id ? String(record._id) : "",
-    title: clean(record.title, 180),
-    domain: clean(record.domain, 120),
-    topic: clean(record.topic, 120),
-    dayNumber: Number(record.dayNumber) || 0,
-    durationDays: Number(record.durationDays) || 0,
-    difficulty: record.difficulty,
-    estimatedMinutes: Number(record.estimatedMinutes) || 0,
-    points: Number(record.points) || 0,
-    status: record.status,
-    assignedStudents,
-    submissions,
-    approved,
-    problemStatement: cleanMultiline(record.problemStatement, 5000),
-    instructions: cleanMultiline(record.instructions, 8000),
-    requirements: Array.isArray(record.requirements) ? record.requirements.map((item) => clean(item, 500)).filter(Boolean) : [],
-    starterHtml: cleanMultiline(record.starterHtml, 50000),
-    starterCss: cleanMultiline(record.starterCss, 30000),
-    starterJs: cleanMultiline(record.starterJs, 30000),
-    expectedOutput: cleanMultiline(record.expectedOutput, 4000),
-    createdAt: record.createdAt instanceof Date ? record.createdAt.toISOString() : record.createdAt ?? null,
-    updatedAt: record.updatedAt instanceof Date ? record.updatedAt.toISOString() : record.updatedAt ?? null,
-    publishedAt: record.publishedAt instanceof Date ? record.publishedAt.toISOString() : record.publishedAt ?? null,
-    archivedAt: record.archivedAt instanceof Date ? record.archivedAt.toISOString() : record.archivedAt ?? null,
+    id: String(administrator.adminId),
+    role: "Student Operations Admin",
+    authenticated: true,
+    active: true,
+    mainAdminApproved:
+      administrator.mainAdminApproved === true,
+    permissions: {
+      internships:
+        permissions.internships === true,
+      manageInternshipTasks:
+        permissions.manageInternshipTasks === true,
+      settings:
+        permissions.settings === true,
+    },
   };
 }
 
-async function getTaskModel(): Promise<Model<StudentTaskRecord>> {
-  const connection: Connection = await connectStudentDB();
-  if (connection.readyState !== 1) throw new Error("Student Operations database connection is not ready.");
-  const existing = connection.models.StudentTask as Model<StudentTaskRecord> | undefined;
-  if (existing) return existing;
-  return connection.model<StudentTaskRecord>("StudentTask", taskSchema, COLLECTION_NAME);
+async function database() {
+  await connectDB();
+
+  const connection = await connectStudentDB();
+
+  if (
+    !connection ||
+    connection.readyState !== 1
+  ) {
+    fail(
+      "DATABASE_UNAVAILABLE",
+      "Student database is unavailable.",
+      503,
+    );
+  }
+
+  return connection;
 }
 
-function normalizeRequirements(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => clean(item, 500)).filter(Boolean).slice(0, MAX_REQUIREMENTS);
+function capabilities(actor: StudentTaskActor) {
+  const manage =
+    actor.mainAdminApproved &&
+    actor.permissions.internships === true &&
+    actor.permissions.manageInternshipTasks === true;
+
+  const publish =
+    manage &&
+    actor.permissions.settings === true;
+
+  return {
+    createTask: manage,
+    updateTask: manage,
+    editTask: manage,
+    publishTask: publish,
+    archiveTask: publish,
+    deleteTask: false,
+    submissionReview: manage,
+    reviewSubmissions: manage,
+    approveSubmission: manage,
+    rejectSubmission: manage,
+    requestRevision: manage,
+    planBasedTasks: true,
+    dailyTaskScheduling: true,
+    curriculumCoverage: true,
+    versionControl: true,
+    auditHistory: true,
+    fileSubmission: false,
+    privateStorageConfigured: false,
+    automaticProgressSynchronization: false,
+    automaticCertificateApproval: false,
+  };
 }
 
-function validateTask(input: JsonRecord) {
-  const title = clean(input.title, 180);
-  const domain = clean(input.domain, 120);
-  const topic = clean(input.topic, 120);
-  const dayNumber = Number(input.dayNumber);
-  const durationDays = Number(input.durationDays);
-  const difficulty = clean(input.difficulty, 20) as Difficulty;
-  const estimatedMinutes = Number(input.estimatedMinutes);
-  const points = Number(input.points);
-  const problemStatement = cleanMultiline(input.problemStatement, 5000).trim();
-  const instructions = cleanMultiline(input.instructions, 8000).trim();
-  const requirements = normalizeRequirements(input.requirements);
-  const starterHtml = cleanMultiline(input.starterHtml, 50000);
-  const starterCss = cleanMultiline(input.starterCss, 30000);
-  const starterJs = cleanMultiline(input.starterJs, 30000);
-  const expectedOutput = cleanMultiline(input.expectedOutput, 4000).trim();
+function serializeTask(
+  task: StudentTaskDocument,
+  actor: StudentTaskActor,
+) {
+  const canPublish =
+    actor.permissions.settings === true;
 
-  if (title.length < 5 || topic.length < 2 || problemStatement.length < 20 || instructions.length < 10 || requirements.length === 0) throw new Error("VALIDATION_FAILED");
-  if (!(DOMAINS as readonly string[]).includes(domain)) throw new Error("INVALID_DOMAIN");
-  if (!Number.isInteger(dayNumber) || !Number.isInteger(durationDays) || durationDays < 1 || durationDays > 365 || dayNumber < 1 || dayNumber > durationDays) throw new Error("INVALID_DAY_RANGE");
-  if (!["Easy", "Medium", "Hard"].includes(difficulty)) throw new Error("INVALID_DIFFICULTY");
-  if (!Number.isInteger(estimatedMinutes) || estimatedMinutes < 5 || estimatedMinutes > 1440) throw new Error("INVALID_ESTIMATED_MINUTES");
-  if (!Number.isInteger(points) || points < 1 || points > 1000) throw new Error("INVALID_POINTS");
-  if (starterHtml.length > 50000 || starterCss.length > 30000 || starterJs.length > 30000) throw new Error("STARTER_CODE_TOO_LARGE");
-
-  return { title, domain, topic, dayNumber, durationDays, difficulty, estimatedMinutes, points, problemStatement, instructions, requirements, starterHtml, starterCss, starterJs, expectedOutput };
+  return {
+    id: task.taskId,
+    taskId: task.taskId,
+    title: task.title,
+    description: task.description,
+    instructions: task.instructions,
+    domain: task.domain,
+    track: task.domain,
+    planCode: task.planCode,
+    durationDays: task.durationDays,
+    dayNumber: task.dayNumber,
+    day: task.dayNumber,
+    sequence: task.sequence,
+    topic: task.topic,
+    taskType: task.taskType,
+    type: task.taskType,
+    difficulty: task.difficulty,
+    learningObjectives: task.learningObjectives,
+    resources: task.resources,
+    expectedOutcome: task.expectedOutcome,
+    estimatedMinutes: task.estimatedMinutes,
+    maximumPoints: task.maximumPoints,
+    passingPoints: task.passingPoints,
+    points: task.maximumPoints,
+    evaluationRubric: task.evaluationRubric,
+    submissionType: task.submissionType,
+    submissionRequired: task.submissionRequired,
+    reviewRequired: task.reviewRequired,
+    requiredForCompletion: task.requiredForCompletion,
+    allowResubmission: task.allowResubmission,
+    maximumAttempts: task.maximumAttempts,
+    allowLateSubmission: task.allowLateSubmission,
+    submissionWindowDays: task.submissionWindowDays,
+    status: task.status,
+    publishedAt: task.publishedAt,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+    version: Number(task.get("__v")),
+    allowedActions: {
+      edit: task.status === "draft",
+      publish:
+        task.status === "draft" && canPublish,
+      archive:
+        task.status === "draft" && canPublish,
+      delete: false,
+    },
+  };
 }
 
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+async function loadActiveDomains() {
+  const rows = await Internship.find({
+    status: "active",
+    planCode: {
+      $in: [...STUDENT_TASK_PLAN_CODES],
+    },
+  })
+    .select(
+      "domain planCode price durationDays",
+    )
+    .limit(5001)
+    .maxTimeMS(QUERY_TIMEOUT)
+    .lean()
+    .exec();
 
-export async function GET(request: NextRequest): Promise<NextResponse> {
-  const requestId = crypto.randomUUID();
-  try {
-    const auth = authenticate(request, requestId);
-    if (!auth.ok) return auth.response;
+  if (rows.length > 5000) {
+    fail(
+      "CATALOG_LIMIT_EXCEEDED",
+      "Internship catalog requires verification.",
+      503,
+    );
+  }
 
-    const params = request.nextUrl.searchParams;
-    const view = clean(params.get("view"), 30) || "overview";
-    if (!["overview", "library", "submissions"].includes(view)) return fail(requestId, 400, "INVALID_VIEW", "The requested task view is invalid.");
+  const domains = new Map<
+    string,
+    {
+      domain: string;
+      planCodes: StudentTaskPlanCode[];
+    }
+  >();
 
-    const page = positiveInteger(params.get("page"), 1, MAX_PAGE);
-    const limit = positiveInteger(params.get("limit"), DEFAULT_LIMIT, MAX_LIMIT);
-    const search = clean(params.get("search"), 120);
-    const domain = clean(params.get("domain"), 120);
-    const status = clean(params.get("status"), 20);
+  for (const item of rows) {
+    const row = item as unknown as JsonRecord;
 
-    if (domain && !(DOMAINS as readonly string[]).includes(domain)) return fail(requestId, 400, "INVALID_DOMAIN", "The selected domain is invalid.");
-    if (status && !["Draft", "Published", "Archived"].includes(status)) return fail(requestId, 400, "INVALID_STATUS", "The selected task status is invalid.");
+    const plan = getStudentTaskPlan(
+      row.planCode,
+    );
 
-    const filter: Record<string, unknown> = {};
-    if (domain) filter.domain = domain;
-    if (status) filter.status = status;
-    if (search) {
-      const regex = new RegExp(escapeRegex(search), "i");
-      filter.$or = [{ title: regex }, { topic: regex }, { domain: regex }, { problemStatement: regex }];
+    if (
+      !plan ||
+      typeof row.domain !== "string" ||
+      row.price !== plan.amount ||
+      (
+        row.durationDays !== undefined &&
+        row.durationDays !== plan.durationDays
+      )
+    ) {
+      continue;
     }
 
-    const Task = await getTaskModel();
-    const StudentOperations = await getStudentOperationsModel();
-    const skip = (page - 1) * limit;
+    const domain = row.domain.trim();
 
-    const [records, total, totalTasks, publishedTasks, draftTasks, assignedStudents] = await Promise.all([
-      Task.find(view === "submissions" ? {} : filter).sort({ createdAt: -1, _id: -1 }).skip(view === "submissions" ? 0 : skip).limit(view === "submissions" ? 1 : limit).lean().exec(),
-      Task.countDocuments(view === "submissions" ? {} : filter).exec(),
-      Task.countDocuments({}).exec(),
-      Task.countDocuments({ status: "Published" }).exec(),
-      Task.countDocuments({ status: "Draft" }).exec(),
-      StudentOperations.countDocuments({ operationsApprovalStatus: "approved", dashboardLoginEnabled: true }).exec(),
+    const key =
+      normalizeStudentTaskDomain(domain);
+
+    if (!key) {
+      continue;
+    }
+
+    const existing = domains.get(key) ?? {
+      domain,
+      planCodes: [],
+    };
+
+    if (!existing.planCodes.includes(plan.code)) {
+      existing.planCodes.push(plan.code);
+    }
+
+    domains.set(key, existing);
+  }
+
+  return [...domains.values()].sort(
+    (a, b) => a.domain.localeCompare(b.domain),
+  );
+}
+
+async function assertActiveDomain(
+  domain: string,
+  planCode: StudentTaskPlanCode,
+) {
+  const domains = await loadActiveDomains();
+
+  const matching = domains.find(
+    (entry) =>
+      normalizeStudentTaskDomain(entry.domain) ===
+        normalizeStudentTaskDomain(domain) &&
+      entry.planCodes.includes(planCode),
+  );
+
+  if (!matching) {
+    fail(
+      "INACTIVE_INTERNSHIP_PLAN",
+      "The selected domain and plan must be active in the internship catalog.",
+      409,
+    );
+  }
+
+  return matching.domain;
+}
+
+function validateTaskFields(
+  input: JsonRecord,
+  creation: boolean,
+) {
+  allowedFields(
+    input,
+    creation ? CREATE_FIELDS : EDITABLE_FIELDS,
+  );
+
+  const textFields = {
+    title: 250,
+    description: 20000,
+    instructions: 30000,
+    topic: 250,
+    expectedOutcome: 10000,
+  };
+
+  for (const [key, max] of Object.entries(
+    textFields,
+  )) {
+    if (input[key] !== undefined) {
+      input[key] = stringValue(
+        input[key],
+        key,
+        max,
+      );
+    }
+  }
+
+  if (creation) {
+    for (const field of [
+      "title",
+      "description",
+      "instructions",
+      "topic",
+      "domain",
+      "planCode",
+      "dayNumber",
+    ]) {
+      if (input[field] === undefined) {
+        fail(
+          "REQUIRED_FIELD",
+          `${field} is required.`,
+        );
+      }
+    }
+  }
+
+  if (input.taskType !== undefined) {
+    enumValue(
+      input.taskType,
+      STUDENT_TASK_TYPES,
+      "taskType",
+    );
+  }
+
+  if (input.difficulty !== undefined) {
+    enumValue(
+      input.difficulty,
+      STUDENT_TASK_DIFFICULTIES,
+      "difficulty",
+    );
+  }
+
+  const booleanFields = [
+    "submissionRequired",
+    "reviewRequired",
+    "requiredForCompletion",
+    "allowResubmission",
+    "allowLateSubmission",
+  ];
+
+  for (const field of booleanFields) {
+    if (
+      input[field] !== undefined &&
+      typeof input[field] !== "boolean"
+    ) {
+      fail(
+        "INVALID_BOOLEAN",
+        `${field} must be a boolean.`,
+      );
+    }
+  }
+
+  const numberFields = [
+    ["estimatedMinutes", 1, 1440],
+    ["maximumPoints", 1, 1000],
+    ["passingPoints", 1, 1000],
+    ["maximumAttempts", 1, 10],
+    ["submissionWindowDays", 1, 180],
+  ] as const;
+
+  for (const [field, min, max] of numberFields) {
+    if (input[field] !== undefined) {
+      integer(
+        input[field],
+        field,
+        min,
+        max,
+      );
+    }
+  }
+
+  if (input.submissionType !== undefined) {
+    enumValue(
+      input.submissionType,
+      [
+        "none",
+        "text",
+        "link",
+        "repository",
+        "mixed",
+      ] as const,
+      "submissionType",
+    );
+  }
+
+  if (input.learningObjectives !== undefined) {
+    if (
+      !Array.isArray(input.learningObjectives) ||
+      input.learningObjectives.length > 30
+    ) {
+      fail(
+        "INVALID_LEARNING_OBJECTIVES",
+        "Learning objectives must be a bounded array.",
+      );
+    }
+
+    input.learningObjectives =
+      input.learningObjectives.map(
+        (value) =>
+          stringValue(
+            value,
+            "learningObjective",
+            2000,
+          ),
+      );
+  }
+
+  if (input.resources !== undefined) {
+    if (
+      !Array.isArray(input.resources) ||
+      input.resources.length > 30
+    ) {
+      fail(
+        "INVALID_RESOURCES",
+        "Resources must be a bounded array.",
+      );
+    }
+
+    input.resources = input.resources.map(
+      (value) => {
+        const resource = record(value);
+
+        allowedFields(resource, [
+          "title",
+          "type",
+          "url",
+          "description",
+          "order",
+        ]);
+
+        const url = stringValue(
+          resource.url,
+          "resource.url",
+          2048,
+        );
+
+        let parsed: URL;
+
+        try {
+          parsed = new URL(url);
+        } catch {
+          fail(
+            "INVALID_RESOURCE_URL",
+            "Resource URL is invalid.",
+          );
+        }
+
+        if (
+          parsed.protocol !== "https:" ||
+          parsed.username ||
+          parsed.password
+        ) {
+          fail(
+            "INVALID_RESOURCE_URL",
+            "Resources must use HTTPS URLs.",
+          );
+        }
+
+        return {
+          title: stringValue(
+            resource.title,
+            "resource.title",
+            250,
+          ),
+          type: enumValue(
+            resource.type,
+            [
+              "article",
+              "video",
+              "documentation",
+              "reference",
+              "pdf",
+              "repository",
+            ] as const,
+            "resource.type",
+          ),
+          url,
+          ...(resource.description !== undefined
+            ? {
+                description: stringValue(
+                  resource.description,
+                  "resource.description",
+                  2000,
+                  0,
+                ),
+              }
+            : {}),
+          ...(resource.order !== undefined
+            ? {
+                order: integer(
+                  resource.order,
+                  "resource.order",
+                  0,
+                  100,
+                ),
+              }
+            : {}),
+        };
+      },
+    );
+  }
+
+  if (input.evaluationRubric !== undefined) {
+    if (
+      !Array.isArray(input.evaluationRubric) ||
+      input.evaluationRubric.length > 20
+    ) {
+      fail(
+        "INVALID_RUBRIC",
+        "Evaluation rubric must be a bounded array.",
+      );
+    }
+
+    const criteria = new Set<string>();
+
+    input.evaluationRubric =
+      input.evaluationRubric.map((value) => {
+        const criterion = record(value);
+
+        allowedFields(criterion, [
+          "criterion",
+          "description",
+          "maximumPoints",
+        ]);
+
+        const name = stringValue(
+          criterion.criterion,
+          "criterion",
+          200,
+        );
+
+        const key = name.toLowerCase();
+
+        if (criteria.has(key)) {
+          fail(
+            "DUPLICATE_RUBRIC_CRITERION",
+            "Rubric criteria must be unique.",
+          );
+        }
+
+        criteria.add(key);
+
+        return {
+          criterion: name,
+          description: stringValue(
+            criterion.description,
+            "criterion.description",
+            2000,
+          ),
+          maximumPoints: integer(
+            criterion.maximumPoints,
+            "criterion.maximumPoints",
+            1,
+            1000,
+          ),
+        };
+      });
+  }
+
+  return input;
+}
+
+async function loadEnrollment(
+  studentId: string,
+  internId: string,
+): Promise<StudentTaskEnrollment> {
+  if (!mongoose.isValidObjectId(studentId)) {
+    fail(
+      "INVALID_STUDENT_REFERENCE",
+      "Student identity requires reconciliation.",
+      409,
+    );
+  }
+
+  const document = await Student.findById(
+    studentId,
+  )
+    .select(
+      [
+        "studentId",
+        "applicationId",
+        "email",
+        "applicationStatus",
+        "adminApprovalStatus",
+        "assessmentStatus",
+        "resultStatus",
+        "studentOpsApprovalStatus",
+        "dashboardStudentId",
+        "internId",
+        "selectedInternshipDomain",
+        "internshipDomain",
+        "internshipPlanCode",
+        "internshipDurationDays",
+        "internshipStartedAt",
+        "internshipEndsAt",
+        "internshipStatus",
+        "dashboardStatus",
+        "dashboardLoginEnabled",
+        "dashboardAccountLocked",
+        "razorpayOrderId",
+        "razorpayPaymentId",
+        "paymentReconciliationRequired",
+        "paymentRefundAmount",
+      ].join(" "),
+    )
+    .maxTimeMS(QUERY_TIMEOUT)
+    .lean()
+    .exec();
+
+  if (!document) {
+    fail(
+      "STUDENT_NOT_FOUND",
+      "Student enrollment was not found.",
+      404,
+    );
+  }
+
+  const student =
+    document as unknown as JsonRecord;
+
+  const permanentId =
+    student.dashboardStudentId ??
+    student.internId;
+
+  if (permanentId !== internId) {
+    fail(
+      "INTERN_ID_MISMATCH",
+      "Permanent Intern ID requires verification.",
+      409,
+    );
+  }
+
+  const plan = getStudentTaskPlan(
+    student.internshipPlanCode,
+  );
+
+  if (
+    !plan ||
+    student.internshipDurationDays !==
+      plan.durationDays
+  ) {
+    fail(
+      "INVALID_ENROLLMENT_PLAN",
+      "Student internship plan requires verification.",
+      409,
+    );
+  }
+
+  const startedAt = dateValue(
+    student.internshipStartedAt,
+    "internshipStartedAt",
+  );
+
+  const endsAt = dateValue(
+    student.internshipEndsAt,
+    "internshipEndsAt",
+  );
+
+  if (
+    endsAt.getTime() - startedAt.getTime() !==
+    plan.durationDays * DAY_MS
+  ) {
+    fail(
+      "INVALID_ENROLLMENT_PERIOD",
+      "Internship dates do not match the selected plan.",
+      409,
+    );
+  }
+
+  if (
+    student.applicationStatus !== "approved" ||
+    student.adminApprovalStatus !== "approved" ||
+    (
+      student.assessmentStatus !== "passed" &&
+      student.resultStatus !== "passed"
+    ) ||
+    student.studentOpsApprovalStatus !== "approved" ||
+    student.dashboardAccountLocked === true
+  ) {
+    fail(
+      "ENROLLMENT_APPROVAL_REQUIRED",
+      "Student enrollment is not authorized for task review.",
+      403,
+    );
+  }
+
+  const orderId = stringValue(
+    student.razorpayOrderId,
+    "paymentOrderId",
+    128,
+  );
+
+  const paymentId = stringValue(
+    student.razorpayPaymentId,
+    "paymentId",
+    128,
+  );
+
+  const payments = await Payment.find({
+    orderId,
+    paymentId,
+  })
+    .limit(2)
+    .maxTimeMS(QUERY_TIMEOUT)
+    .exec();
+
+  if (payments.length !== 1) {
+    fail(
+      "PAYMENT_RECONCILIATION_REQUIRED",
+      "A unique verified payment record is required.",
+      409,
+    );
+  }
+
+  const payment = payments[0];
+
+  const paymentData =
+    payment.toObject() as unknown as JsonRecord;
+
+  const owner = String(payment.studentId);
+
+  if (
+    (
+      owner !== studentId &&
+      owner !== String(student.studentId)
+    ) ||
+    String(payment.email).toLowerCase() !==
+      String(student.email).toLowerCase() ||
+    (
+      paymentData.applicationId &&
+      String(paymentData.applicationId) !==
+        String(student.applicationId)
+    ) ||
+    payment.planCode !== plan.code ||
+    payment.planDurationDays !== plan.durationDays ||
+    payment.amount !== plan.amount ||
+    payment.currency !== "INR" ||
+    payment.status !== "success" ||
+    paymentData.archivedAt ||
+    paymentData.reconciliationRequired === true ||
+    student.paymentReconciliationRequired === true ||
+    Number(paymentData.totalRefundedAmount ?? 0) !== 0 ||
+    Number(paymentData.totalRefundedAmountInPaise ?? 0) !== 0 ||
+    Number(student.paymentRefundAmount ?? 0) !== 0 ||
+    [
+      "pending",
+      "processing",
+      "failed",
+    ].includes(
+      String(paymentData.reconciliationStatus),
+    ) ||
+    !hasVerifiedPaymentEvidence(payment)
+  ) {
+    fail(
+      "PAYMENT_VERIFICATION_FAILED",
+      "Student payment requires reconciliation.",
+      409,
+    );
+  }
+
+  return {
+    studentId,
+    internId,
+    domain: stringValue(
+      student.selectedInternshipDomain ??
+        student.internshipDomain,
+      "internshipDomain",
+      160,
+    ),
+    planCode: plan.code,
+    durationDays: plan.durationDays,
+    internshipStartedAt: startedAt,
+    internshipEndsAt: endsAt,
+    internshipStatus: String(
+      student.internshipStatus ?? "",
+    ),
+    dashboardStatus: String(
+      student.dashboardStatus ?? "",
+    ),
+    dashboardLoginEnabled:
+      student.dashboardLoginEnabled === true,
+    dashboardAccountLocked: false,
+    mainAdminApproved: true,
+    assessmentPassed: true,
+    paymentVerified: true,
+    paymentReconciliationRequired: false,
+    paymentRefundAmount: 0,
+    studentOperationsApproved: true,
+  };
+}
+
+async function taskStatistics(
+  connection: StudentConnection,
+  domain?: string,
+  planCode?: StudentTaskPlanCode,
+) {
+  const model = getStudentTaskModel(connection);
+
+  const match = {
+    ...(domain
+      ? {
+          domainKey:
+            normalizeStudentTaskDomain(domain),
+        }
+      : {}),
+    ...(planCode ? { planCode } : {}),
+  };
+
+  const rows = await model
+    .aggregate<{
+      _id: string;
+      total: number;
+    }>([
+      { $match: match },
+      {
+        $group: {
+          _id: "$status",
+          total: { $sum: 1 },
+        },
+      },
+    ])
+    .option({
+      maxTimeMS: QUERY_TIMEOUT,
+    })
+    .exec();
+
+  const count = (status: string) =>
+    rows.find((row) => row._id === status)
+      ?.total ?? 0;
+
+  return {
+    totalTasks: rows.reduce(
+      (sum, row) => sum + row.total,
+      0,
+    ),
+    draftTasks: count("draft"),
+    publishedTasks: count("published"),
+    archivedTasks: count("archived"),
+  };
+}
+
+async function curriculumStatistics(
+  connection: StudentConnection,
+  domain?: string,
+) {
+  const model = getStudentTaskModel(connection);
+
+  const rows = await model
+    .aggregate<{
+      _id: {
+        domain: string;
+        planCode: StudentTaskPlanCode;
+      };
+      days: number[];
+      totalTasks: number;
+    }>([
+      {
+        $match: {
+          status: "published",
+          publishedAt: {
+            $lte: new Date(),
+          },
+          requiredForCompletion: true,
+          submissionRequired: true,
+          reviewRequired: true,
+          ...(domain
+            ? {
+                domainKey:
+                  normalizeStudentTaskDomain(domain),
+              }
+            : {}),
+        },
+      },
+      {
+        $group: {
+          _id: {
+            domain: "$domain",
+            planCode: "$planCode",
+          },
+          days: {
+            $addToSet: "$dayNumber",
+          },
+          totalTasks: {
+            $sum: 1,
+          },
+        },
+      },
+      {
+        $sort: {
+          "_id.domain": 1,
+          "_id.planCode": 1,
+        },
+      },
+      { $limit: 5001 },
+    ])
+    .option({
+      maxTimeMS: QUERY_TIMEOUT,
+    })
+    .exec();
+
+  if (rows.length > 5000) {
+    fail(
+      "CURRICULUM_LIMIT_EXCEEDED",
+      "Curriculum records require verification.",
+      503,
+    );
+  }
+
+  return rows.flatMap((row) => {
+    const plan = getStudentTaskPlan(
+      row._id.planCode,
+    );
+
+    if (!plan) {
+      return [];
+    }
+
+    const days = new Set(
+      row.days.filter(
+        (day) =>
+          Number.isInteger(day) &&
+          day >= 1 &&
+          day <= plan.durationDays,
+      ),
+    );
+
+    const missingDays = Array.from(
+      { length: plan.durationDays },
+      (_, index) => index + 1,
+    ).filter((day) => !days.has(day));
+
+    return [
+      {
+        domain: row._id.domain,
+        planCode: plan.code,
+        durationDays: plan.durationDays,
+        totalRequiredTasks: row.totalTasks,
+        publishedCurriculumDays: days.size,
+        missingCurriculumDays: missingDays,
+        curriculumComplete:
+          missingDays.length === 0,
+        coveragePercentage:
+          Math.floor(
+            (days.size / plan.durationDays) *
+              10000,
+          ) / 100,
+      },
+    ];
+  });
+}
+
+function pagination(
+  page: number,
+  limit: number,
+  total: number,
+) {
+  return {
+    page,
+    limit,
+    total,
+    totalPages: Math.ceil(total / limit),
+    hasNextPage: page * limit < total,
+    hasPreviousPage: page > 1,
+  };
+}
+
+function metadata(actor: StudentTaskActor) {
+  return {
+    permissions: actor.permissions,
+    capabilities: capabilities(actor),
+    plans: Object.values(
+      STUDENT_TASK_PLAN_CONFIG,
+    ),
+    timeZone: TIME_ZONE,
+    mainAdminApproved:
+      actor.mainAdminApproved,
+  };
+}
+
+export async function GET(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
+  try {
+    const administrator =
+      await authorize(request);
+
+    const actor = buildActor(administrator);
+
+    const params =
+      request.nextUrl.searchParams;
+
+    const supported = new Set([
+      "view",
+      "section",
+      "page",
+      "limit",
+      "search",
+      "domain",
+      "track",
+      "planCode",
+      "durationDays",
+      "dayNumber",
+      "status",
+      "difficulty",
+      "taskType",
+      "taskId",
+      "submissionId",
+      "submissionStatus",
+      "internId",
     ]);
 
-    const tasks = view === "submissions" ? [] : records.map((record) => serializeTask(record as unknown as Record<string, unknown>));
-    const enrichedTasks = await Promise.all(tasks.map(async (task) => {
-      const count = await StudentOperations.countDocuments({
-        operationsApprovalStatus: "approved",
-        dashboardLoginEnabled: true,
-        internshipTrack: task.domain,
-        internshipDurationDays: { $gte: task.durationDays },
-      }).exec();
-      return { ...task, assignedStudents: count };
-    }));
+    for (const key of params.keys()) {
+      if (
+        !supported.has(key) ||
+        params.getAll(key).length !== 1
+      ) {
+        fail(
+          "UNSUPPORTED_QUERY",
+          `Unsupported or duplicate query parameter: ${key}`,
+        );
+      }
+    }
 
-    return secure({
-      success: true,
-      data: {
-        tasks: enrichedTasks,
-        records: enrichedTasks,
-        submissions: [],
-        stats: {
-          totalTasks,
-          publishedTasks,
-          draftTasks,
-          assignedStudents,
-          pendingReviews: null,
-          approvedSubmissions: null,
-          submissionTrackingAvailable: false,
-        },
-        pagination: {
-          page,
-          limit,
-          total: view === "submissions" ? 0 : total,
-          totalPages: view === "submissions" ? 0 : Math.ceil(total / limit),
-        },
-        capabilities: {
-          taskLibrary: true,
-          taskPublishing: true,
-          taskArchiving: true,
-          submissionReview: false,
-          submissionMessage: "A task submission model and student submission API are not present in the supplied project sources. Submission records are not fabricated.",
-        },
-        viewer: { id: auth.userId, role: "Student Operations Admin" },
-        generatedAt: new Date().toISOString(),
-      },
-      requestId,
-    }, 200, requestId);
-  } catch (error) {
-    console.error("[StudentAdminTasks][GET]", { requestId, error });
-    return fail(requestId, 500, "TASKS_LOAD_FAILED", "Unable to load task management data.");
-  }
-}
+    const view = enumValue(
+      params.get("view") ??
+        params.get("section") ??
+        "overview",
+      [
+        "overview",
+        "tasks",
+        "library",
+        "submissions",
+        "curriculum",
+        "domains",
+      ] as const,
+      "view",
+    );
 
-export async function POST(request: NextRequest): Promise<NextResponse> {
-  const requestId = crypto.randomUUID();
-  try {
-    if (!sameOrigin(request)) return fail(requestId, 403, "INVALID_ORIGIN", "Cross-origin requests are not allowed.");
-    const contentType = clean(request.headers.get("content-type"), 120).toLowerCase();
-    if (!/^application\/json(?:\s*;|$)/.test(contentType)) return fail(requestId, 415, "INVALID_CONTENT_TYPE", "Content-Type must be application/json.");
-    const auth = authenticate(request, requestId);
-    if (!auth.ok) return auth.response;
-    const body = await readJson(request);
-    if (!body) return fail(requestId, 400, "INVALID_BODY", "A JSON object is required.");
-    if (Object.keys(body).some((key) => !["action", "task"].includes(key))) return fail(requestId, 400, "UNSUPPORTED_FIELDS", "The request contains unsupported fields.");
-    if (clean(body.action, 40) !== "create-task" || !isRecord(body.task)) return fail(requestId, 400, "INVALID_ACTION", "Only create-task is supported.");
+    const page = queryInteger(
+      params,
+      "page",
+      1,
+      MAX_PAGE,
+    );
 
-    const allowed = new Set(["title", "domain", "topic", "dayNumber", "durationDays", "difficulty", "estimatedMinutes", "points", "problemStatement", "instructions", "requirements", "starterHtml", "starterCss", "starterJs", "expectedOutput"]);
-    if (Object.keys(body.task).some((key) => !allowed.has(key))) return fail(requestId, 400, "UNSUPPORTED_TASK_FIELDS", "The task contains unsupported fields.");
-    const input = validateTask(body.task);
-    const Task = await getTaskModel();
-    const created = await Task.create({ ...input, status: "Draft", createdBy: auth.userId, updatedBy: auth.userId });
-    return secure({ success: true, message: "Task saved as draft successfully.", data: { task: serializeTask(created.toObject() as unknown as Record<string, unknown>) }, requestId }, 201, requestId);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    const validationMessages: Record<string, string> = {
-      VALIDATION_FAILED: "Required task fields are missing or invalid.",
-      INVALID_DOMAIN: "Select a supported internship domain.",
-      INVALID_DAY_RANGE: "Day number must be within the program duration.",
-      INVALID_DIFFICULTY: "Difficulty must be Easy, Medium or Hard.",
-      INVALID_ESTIMATED_MINUTES: "Estimated time must be between 5 and 1440 minutes.",
-      INVALID_POINTS: "Points must be between 1 and 1000.",
-      STARTER_CODE_TOO_LARGE: "Starter code exceeds the allowed size.",
-      PAYLOAD_TOO_LARGE: "The request payload is too large.",
-      BODY_REQUIRED: "A JSON request body is required.",
-      INVALID_JSON: "The request body must contain valid JSON.",
+    const limit = queryInteger(
+      params,
+      "limit",
+      20,
+      MAX_LIMIT,
+    );
+
+    const search = queryString(
+      params,
+      "search",
+      120,
+    );
+
+    const domain =
+      queryString(params, "domain", 160) ??
+      queryString(params, "track", 160);
+
+    const rawPlan = queryString(
+      params,
+      "planCode",
+      30,
+    );
+
+    let planCode = rawPlan
+      ? enumValue(
+          rawPlan,
+          STUDENT_TASK_PLAN_CODES,
+          "planCode",
+        )
+      : undefined;
+
+    const rawDuration = queryString(
+      params,
+      "durationDays",
+      3,
+    );
+
+    if (rawDuration) {
+      const matching = Object.values(
+        STUDENT_TASK_PLAN_CONFIG,
+      ).find(
+        (plan) =>
+          String(plan.durationDays) === rawDuration,
+      );
+
+      if (
+        !matching ||
+        (
+          planCode &&
+          planCode !== matching.code
+        )
+      ) {
+        fail(
+          "INVALID_PLAN_DURATION",
+          "Plan and duration must match.",
+        );
+      }
+
+      planCode = matching.code;
+    }
+
+    const connection = await database();
+
+    if (view === "domains") {
+      return success(requestId, {
+        domains: await loadActiveDomains(),
+        ...metadata(actor),
+      });
+    }
+
+    if (view === "curriculum") {
+      return success(requestId, {
+        curriculum: await curriculumStatistics(
+          connection,
+          domain,
+        ),
+        domains: await loadActiveDomains(),
+        ...metadata(actor),
+      });
+    }
+
+    const submissionId = queryString(
+      params,
+      "submissionId",
+      100,
+    );
+
+    if (submissionId) {
+      const submission =
+        await getAdminStudentSubmissionById(
+          connection,
+          actor,
+          submissionId,
+        );
+
+      const {
+        auditHistory,
+        ...safeSubmission
+      } = submission;
+
+      return success(requestId, {
+        submission: safeSubmission,
+        ...(
+          administrator.effectivePermissions
+            .viewAuditHistory === true
+            ? { auditHistory }
+            : {}
+        ),
+        ...metadata(actor),
+      });
+    }
+
+    if (view === "submissions") {
+      const rawStatus =
+        queryString(
+          params,
+          "submissionStatus",
+          40,
+        ) ??
+        queryString(
+          params,
+          "status",
+          40,
+        );
+
+      const status = rawStatus
+        ? enumValue(
+            rawStatus,
+            STUDENT_SUBMISSION_STATUSES,
+            "submissionStatus",
+          )
+        : undefined;
+
+      if (search) {
+        fail(
+          "UNSUPPORTED_SUBMISSION_SEARCH",
+          "Use the Intern ID or task ID filter for submission searches.",
+        );
+      }
+
+      const [result, statistics] =
+        await Promise.all([
+          listAdminStudentSubmissions(
+            connection,
+            actor,
+            {
+              page,
+              limit: Math.min(limit, 20),
+              domain,
+              planCode,
+              status:
+                status as
+                  | StudentSubmissionStatus
+                  | undefined,
+              taskId: queryString(
+                params,
+                "taskId",
+                100,
+              ),
+              internId: queryString(
+                params,
+                "internId",
+                128,
+              ),
+            },
+          ),
+          getStudentSubmissionStatistics(
+            connection,
+            actor,
+            {
+              domain,
+              planCode,
+            },
+          ),
+        ]);
+
+      return success(requestId, {
+        ...result,
+        records: result.submissions,
+        pagination: pagination(
+          result.page,
+          result.limit,
+          result.total,
+        ),
+        statistics,
+        submissionStatistics: statistics,
+        ...metadata(actor),
+      });
+    }
+
+    const rawStatus = queryString(
+      params,
+      "status",
+      40,
+    );
+
+    const status = rawStatus
+      ? enumValue(
+          rawStatus,
+          STUDENT_TASK_STATUSES,
+          "status",
+        )
+      : undefined;
+
+    const rawDifficulty = queryString(
+      params,
+      "difficulty",
+      30,
+    );
+
+    const difficulty = rawDifficulty
+      ? enumValue(
+          rawDifficulty,
+          STUDENT_TASK_DIFFICULTIES,
+          "difficulty",
+        )
+      : undefined;
+
+    const rawTaskType = queryString(
+      params,
+      "taskType",
+      30,
+    );
+
+    const taskType = rawTaskType
+      ? enumValue(
+          rawTaskType,
+          STUDENT_TASK_TYPES,
+          "taskType",
+        )
+      : undefined;
+
+    const dayNumber = params.has("dayNumber")
+      ? queryInteger(
+          params,
+          "dayNumber",
+          1,
+          planCode
+            ? STUDENT_TASK_PLAN_CONFIG[planCode]
+                .durationDays
+            : 180,
+        )
+      : undefined;
+
+    const taskId = queryString(
+      params,
+      "taskId",
+      100,
+    );
+
+    const filter = {
+      ...(domain
+        ? {
+            domainKey:
+              normalizeStudentTaskDomain(domain),
+          }
+        : {}),
+      ...(planCode ? { planCode } : {}),
+      ...(status ? { status } : {}),
+      ...(difficulty ? { difficulty } : {}),
+      ...(taskType ? { taskType } : {}),
+      ...(dayNumber ? { dayNumber } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(search
+        ? {
+            $or: [
+              {
+                title: {
+                  $regex: escapeRegex(search),
+                  $options: "i",
+                },
+              },
+              {
+                topic: {
+                  $regex: escapeRegex(search),
+                  $options: "i",
+                },
+              },
+              {
+                domain: {
+                  $regex: escapeRegex(search),
+                  $options: "i",
+                },
+              },
+              {
+                taskId: {
+                  $regex: escapeRegex(search),
+                  $options: "i",
+                },
+              },
+            ],
+          }
+        : {}),
     };
-    if (validationMessages[message]) return fail(requestId, message === "PAYLOAD_TOO_LARGE" ? 413 : 422, message, validationMessages[message]);
-    console.error("[StudentAdminTasks][POST]", { requestId, error });
-    return fail(requestId, 500, "TASK_CREATE_FAILED", "Unable to create the task.");
-  }
-}
 
-export async function PATCH(request: NextRequest): Promise<NextResponse> {
-  const requestId = crypto.randomUUID();
-  try {
-    if (!sameOrigin(request)) return fail(requestId, 403, "INVALID_ORIGIN", "Cross-origin requests are not allowed.");
-    const contentType = clean(request.headers.get("content-type"), 120).toLowerCase();
-    if (!/^application\/json(?:\s*;|$)/.test(contentType)) return fail(requestId, 415, "INVALID_CONTENT_TYPE", "Content-Type must be application/json.");
-    const auth = authenticate(request, requestId);
-    if (!auth.ok) return auth.response;
-    const body = await readJson(request);
-    if (!body) return fail(requestId, 400, "INVALID_BODY", "A JSON object is required.");
-    if (Object.keys(body).some((key) => !["action", "taskId"].includes(key))) return fail(requestId, 400, "UNSUPPORTED_FIELDS", "The request contains unsupported fields.");
-    const action = clean(body.action, 40);
-    const taskId = clean(body.taskId, 64);
-    if (!/^[a-f\d]{24}$/i.test(taskId)) return fail(requestId, 422, "INVALID_TASK_ID", "A valid task ID is required.");
-    if (!["publish-task", "archive-task"].includes(action)) return fail(requestId, 400, "INVALID_ACTION", "Only publish-task and archive-task are supported.");
+    const model =
+      getStudentTaskModel(connection);
 
-    const Task = await getTaskModel();
-    const current = await Task.findById(taskId).select("status title").lean().exec();
-    if (!current) return fail(requestId, 404, "TASK_NOT_FOUND", "The requested task was not found.");
-    if (action === "publish-task" && current.status !== "Draft") return fail(requestId, 409, "TASK_STATE_CONFLICT", "Only draft tasks can be published.");
-    if (action === "archive-task" && current.status !== "Published") return fail(requestId, 409, "TASK_STATE_CONFLICT", "Only published tasks can be archived.");
+    const [
+      records,
+      total,
+      statistics,
+      submissionStatistics,
+      domains,
+      curriculum,
+    ] = await Promise.all([
+      model
+        .find(filter)
+        .sort({
+          domain: 1,
+          durationDays: 1,
+          dayNumber: 1,
+          sequence: 1,
+          _id: 1,
+        })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .maxTimeMS(QUERY_TIMEOUT)
+        .exec(),
 
-    const now = new Date();
-    const update = action === "publish-task"
-      ? { status: "Published", publishedAt: now, archivedAt: null, updatedBy: auth.userId }
-      : { status: "Archived", archivedAt: now, updatedBy: auth.userId };
-    const updated = await Task.findOneAndUpdate(
-      { _id: taskId, status: current.status },
-      { $set: update },
-      { new: true, runValidators: true },
-    ).lean().exec();
-    if (!updated) return fail(requestId, 409, "TASK_STATE_CONFLICT", "The task changed while this action was being processed. Refresh and try again.");
-    return secure({ success: true, message: action === "publish-task" ? "Task published successfully." : "Task archived successfully.", data: { task: serializeTask(updated as unknown as Record<string, unknown>) }, requestId }, 200, requestId);
+      model
+        .countDocuments(filter)
+        .maxTimeMS(QUERY_TIMEOUT)
+        .exec(),
+
+      taskStatistics(
+        connection,
+        domain,
+        planCode,
+      ),
+
+      getStudentSubmissionStatistics(
+        connection,
+        actor,
+        {
+          domain,
+          planCode,
+        },
+      ),
+
+      loadActiveDomains(),
+
+      curriculumStatistics(
+        connection,
+        domain,
+      ),
+    ]);
+
+    const tasks = records.map(
+      (task) => serializeTask(task, actor),
+    );
+
+    return success(requestId, {
+      tasks,
+      records: tasks,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+      pagination: pagination(
+        page,
+        limit,
+        total,
+      ),
+      statistics: {
+        ...statistics,
+        totalSubmissions:
+          submissionStatistics.total,
+        pendingReviews:
+          submissionStatistics.pendingReview,
+        approvedSubmissions:
+          submissionStatistics.approved,
+        rejectedSubmissions:
+          submissionStatistics.rejected,
+        revisionRequired:
+          submissionStatistics.revisionRequired,
+      },
+      taskStatistics: statistics,
+      submissionStatistics,
+      domains,
+      curriculum,
+      ...metadata(actor),
+    });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    if (message === "PAYLOAD_TOO_LARGE") return fail(requestId, 413, message, "The request payload is too large.");
-    if (message === "BODY_REQUIRED") return fail(requestId, 400, message, "A JSON request body is required.");
-    if (message === "INVALID_JSON") return fail(requestId, 400, message, "The request body must contain valid JSON.");
-    console.error("[StudentAdminTasks][PATCH]", { requestId, error });
-    return fail(requestId, 500, "TASK_UPDATE_FAILED", "Unable to update the task status.");
+    return handleError(
+      error,
+      requestId,
+    );
   }
 }
 
-export async function OPTIONS(): Promise<NextResponse> {
-  const result = new NextResponse(null, { status: 204, headers: { Allow: "GET, POST, PATCH, OPTIONS" } });
-  result.headers.set("Cache-Control", "no-store");
-  result.headers.set("X-Content-Type-Options", "nosniff");
-  result.headers.set("X-Frame-Options", "DENY");
-  return result;
+async function createTask(
+  connection: StudentConnection,
+  actor: StudentTaskActor,
+  value: unknown,
+) {
+  const input = validateTaskFields(
+    record(value),
+    true,
+  );
+
+  const planCode = enumValue(
+    input.planCode,
+    STUDENT_TASK_PLAN_CODES,
+    "planCode",
+  );
+
+  const plan =
+    STUDENT_TASK_PLAN_CONFIG[planCode];
+
+  const domain = await assertActiveDomain(
+    stringValue(
+      input.domain,
+      "domain",
+      160,
+    ),
+    planCode,
+  );
+
+  const dayNumber = integer(
+    input.dayNumber,
+    "dayNumber",
+    1,
+    plan.durationDays,
+  );
+
+  const sequence =
+    input.sequence === undefined
+      ? 1
+      : integer(
+          input.sequence,
+          "sequence",
+          1,
+          20,
+        );
+
+  const task = await createStudentTask(
+    connection,
+    actor,
+    {
+      ...input,
+      domain,
+      planCode,
+      dayNumber,
+      sequence,
+    } as CreateStudentTaskInput,
+  );
+
+  return serializeTask(
+    task,
+    actor,
+  );
+}
+
+async function mutate(
+  request: NextRequest,
+  requestId: string,
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
+) {
+  await authorize(request);
+
+  assertStudentAdminRequestOrigin(
+    request,
+  );
+
+  const body = await readBody(request);
+
+  const action = enumValue(
+    body.action ??
+      (
+        method === "DELETE"
+          ? "archive-task"
+          : undefined
+      ),
+    [
+      "create-task",
+      "update-task",
+      "publish-task",
+      "archive-task",
+      "review-submission",
+    ] as const,
+    "action",
+  );
+
+  if (
+    method === "DELETE" &&
+    action !== "archive-task"
+  ) {
+    fail(
+      "METHOD_NOT_ALLOWED",
+      "DELETE only supports draft archival.",
+      405,
+    );
+  }
+
+  if (
+    action === "create-task" &&
+    method !== "POST"
+  ) {
+    fail(
+      "METHOD_NOT_ALLOWED",
+      "Task creation requires POST.",
+      405,
+    );
+  }
+
+  const publication =
+    action === "publish-task" ||
+    action === "archive-task";
+
+  const administrator = await authorize(
+    request,
+    publication,
+  );
+
+  const actor = buildActor(
+    administrator,
+  );
+
+  const connection = await database();
+
+  if (action === "create-task") {
+    allowedFields(body, [
+      "action",
+      "task",
+    ]);
+
+    const task = await createTask(
+      connection,
+      actor,
+      body.task,
+    );
+
+    return success(
+      requestId,
+      {
+        task,
+        message:
+          "Task draft created successfully.",
+        ...metadata(actor),
+      },
+      201,
+    );
+  }
+
+  if (action === "review-submission") {
+    allowedFields(body, [
+      "action",
+      "submissionId",
+      "expectedVersion",
+      "reviewAction",
+      "feedback",
+      "score",
+      "rubricScores",
+    ]);
+
+    const submissionId = stringValue(
+      body.submissionId,
+      "submissionId",
+      100,
+    );
+
+    const expectedVersion = integer(
+      body.expectedVersion,
+      "expectedVersion",
+      0,
+      Number.MAX_SAFE_INTEGER,
+    );
+
+    const reviewAction = enumValue(
+      body.reviewAction,
+      STUDENT_SUBMISSION_REVIEW_ACTIONS,
+      "reviewAction",
+    );
+
+    const input: ReviewStudentSubmissionInput = {
+      submissionId,
+      expectedVersion,
+      action: reviewAction,
+    };
+
+    if (body.feedback !== undefined) {
+      input.feedback = stringValue(
+        body.feedback,
+        "feedback",
+        10000,
+        0,
+      );
+    }
+
+    if (body.score !== undefined) {
+      input.score = integer(
+        body.score,
+        "score",
+        0,
+        1000,
+      );
+    }
+
+    if (body.rubricScores !== undefined) {
+      if (
+        !Array.isArray(body.rubricScores) ||
+        body.rubricScores.length > 20
+      ) {
+        fail(
+          "INVALID_RUBRIC_SCORES",
+          "Invalid rubric scores.",
+        );
+      }
+
+      input.rubricScores =
+        body.rubricScores.map(
+          (value) => {
+            const item = record(value);
+
+            allowedFields(item, [
+              "criterion",
+              "awardedPoints",
+              "feedback",
+            ]);
+
+            return {
+              criterion: stringValue(
+                item.criterion,
+                "criterion",
+                200,
+              ),
+              awardedPoints: integer(
+                item.awardedPoints,
+                "awardedPoints",
+                0,
+                1000,
+              ),
+              ...(item.feedback !== undefined
+                ? {
+                    feedback: stringValue(
+                      item.feedback,
+                      "feedback",
+                      2000,
+                      0,
+                    ),
+                  }
+                : {}),
+            };
+          },
+        );
+    }
+
+    const model =
+      getStudentSubmissionModel(connection);
+
+    const existing = await model
+      .findOne({ submissionId })
+      .select(
+        "studentId internId status __v",
+      )
+      .maxTimeMS(QUERY_TIMEOUT)
+      .exec();
+
+    if (!existing) {
+      fail(
+        "SUBMISSION_NOT_FOUND",
+        "Submission was not found.",
+        404,
+      );
+    }
+
+    if (
+      Number(existing.get("__v")) !==
+      expectedVersion
+    ) {
+      fail(
+        "SUBMISSION_VERSION_CONFLICT",
+        "Submission has changed. Refresh before continuing.",
+        409,
+      );
+    }
+
+    const enrollment = await loadEnrollment(
+      existing.studentId,
+      existing.internId,
+    );
+
+    const refreshedAdministrator =
+      await authorize(request);
+
+    const refreshedActor = buildActor(
+      refreshedAdministrator,
+    );
+
+    const submission =
+      await reviewStudentSubmission(
+        connection,
+        refreshedActor,
+        enrollment,
+        input,
+      );
+
+    return success(requestId, {
+      submission:
+        serializeAdminStudentSubmission(
+          submission,
+          refreshedActor,
+        ),
+      message:
+        "Submission review saved successfully.",
+      progressSynchronization: {
+        automatic: false,
+        required: true,
+      },
+      ...metadata(refreshedActor),
+    });
+  }
+
+  const taskId = stringValue(
+    body.taskId,
+    "taskId",
+    100,
+  );
+
+  const expectedVersion = integer(
+    body.expectedVersion,
+    "expectedVersion",
+    0,
+    Number.MAX_SAFE_INTEGER,
+  );
+
+  if (action === "update-task") {
+    allowedFields(body, [
+      "action",
+      "taskId",
+      "expectedVersion",
+      "task",
+    ]);
+
+    const input = validateTaskFields(
+      record(body.task),
+      false,
+    );
+
+    if (Object.keys(input).length === 0) {
+      fail(
+        "EMPTY_TASK_UPDATE",
+        "At least one editable field is required.",
+      );
+    }
+
+    const task = await updateStudentTask(
+      connection,
+      actor,
+      taskId,
+      expectedVersion,
+      input as UpdateStudentTaskInput,
+    );
+
+    return success(requestId, {
+      task: serializeTask(task, actor),
+      message:
+        "Task draft updated successfully.",
+      ...metadata(actor),
+    });
+  }
+
+  if (action === "publish-task") {
+    allowedFields(body, [
+      "action",
+      "taskId",
+      "expectedVersion",
+    ]);
+
+    const model =
+      getStudentTaskModel(connection);
+
+    const existing = await model
+      .findOne({ taskId })
+      .maxTimeMS(QUERY_TIMEOUT)
+      .exec();
+
+    if (!existing) {
+      fail(
+        "TASK_NOT_FOUND",
+        "Task was not found.",
+        404,
+      );
+    }
+
+    const planCode = enumValue(
+      existing.planCode,
+      STUDENT_TASK_PLAN_CODES,
+      "planCode",
+    );
+
+    await assertActiveDomain(
+      existing.domain,
+      planCode,
+    );
+
+    if (
+      existing.submissionType === "file"
+    ) {
+      fail(
+        "PRIVATE_STORAGE_REQUIRED",
+        "Secure file submission is not configured.",
+        409,
+      );
+    }
+
+    if (
+      existing.requiredForCompletion &&
+      (
+        !existing.submissionRequired ||
+        !existing.reviewRequired
+      )
+    ) {
+      fail(
+        "INVALID_COMPLETION_POLICY",
+        "Required tasks must have reviewed submissions.",
+        409,
+      );
+    }
+
+    const refreshedAdministrator =
+      await authorize(request, true);
+
+    const refreshedActor = buildActor(
+      refreshedAdministrator,
+    );
+
+    const task = await publishStudentTask(
+      connection,
+      refreshedActor,
+      taskId,
+      expectedVersion,
+    );
+
+    return success(requestId, {
+      task: serializeTask(
+        task,
+        refreshedActor,
+      ),
+      message:
+        "Task published successfully.",
+      ...metadata(refreshedActor),
+    });
+  }
+
+  if (action === "archive-task") {
+    allowedFields(body, [
+      "action",
+      "taskId",
+      "expectedVersion",
+      "reason",
+    ]);
+
+    const reason = stringValue(
+      body.reason,
+      "reason",
+      1000,
+      5,
+    );
+
+    const task = await archiveStudentTask(
+      connection,
+      actor,
+      taskId,
+      expectedVersion,
+      reason,
+    );
+
+    return success(requestId, {
+      task: serializeTask(task, actor),
+      message:
+        "Task draft archived successfully.",
+      ...metadata(actor),
+    });
+  }
+
+  return fail(
+    "UNSUPPORTED_ACTION",
+    "Unsupported task action.",
+  );
+}
+
+export async function POST(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
+  try {
+    return await mutate(
+      request,
+      requestId,
+      "POST",
+    );
+  } catch (error) {
+    return handleError(
+      error,
+      requestId,
+    );
+  }
+}
+
+export async function PATCH(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
+  try {
+    return await mutate(
+      request,
+      requestId,
+      "PATCH",
+    );
+  } catch (error) {
+    return handleError(
+      error,
+      requestId,
+    );
+  }
+}
+
+export async function PUT(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
+  try {
+    return await mutate(
+      request,
+      requestId,
+      "PUT",
+    );
+  } catch (error) {
+    return handleError(
+      error,
+      requestId,
+    );
+  }
+}
+
+export async function DELETE(
+  request: NextRequest,
+) {
+  const requestId = randomUUID();
+
+  try {
+    return await mutate(
+      request,
+      requestId,
+      "DELETE",
+    );
+  } catch (error) {
+    return handleError(
+      error,
+      requestId,
+    );
+  }
+}
+
+export async function OPTIONS() {
+  return new NextResponse(null, {
+    status: 204,
+    headers: {
+      ...headers(randomUUID()),
+      Allow:
+        "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+    },
+  });
 }

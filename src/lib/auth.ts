@@ -2,6 +2,13 @@ import "server-only";
 
 import connectDB from "@/lib/db";
 import AdminModel, { type AdminPermissionKey } from "@/models/Admin";
+import {
+  getStudentAdminModel,
+  canStudentAdminAccessPortal,
+  getStudentAdminEffectivePermissions,
+  hasStudentAdminMainApproval,
+  type StudentAdminPermission,
+} from "@/models/StudentAdmin";
 
 import {
   createHmac,
@@ -39,6 +46,8 @@ export interface AuthPayload {
   iat: number;
   exp: number;
   jti: string;
+  sessionVersion?: number;
+  permissionsVersion?: number;
 }
 
 export interface AuthUser {
@@ -48,6 +57,9 @@ export interface AuthUser {
   adminRole?: AdminRole;
   sessionType?: AuthSessionType;
   sessionId?: string;
+  issuedAt?: number;
+  sessionVersion?: number;
+  permissionsVersion?: number;
 }
 
 type CookieOptions = {
@@ -60,7 +72,7 @@ type CookieOptions = {
 
 const TOKEN_EXPIRES_IN_SECONDS = 60 * 60 * 24 * 7;
 const PASSWORD_KEY_LENGTH = 64;
-const SCRYPT_N = 16_384;
+const SCRYPT_N = 32_768;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_MAXMEM = 64 * 1024 * 1024;
@@ -126,6 +138,8 @@ const VALID_TOKEN_PAYLOAD_KEYS: readonly string[] = [
   "iat",
   "exp",
   "jti",
+  "sessionVersion",
+  "permissionsVersion",
 ];
 
 function getAuthSecret(): string {
@@ -279,6 +293,8 @@ export async function verifyPassword(
 
     if (algorithm !== "scrypt") return false;
 
+    if (![nString, rString, pString].every((value) => /^[1-9][0-9]{0,7}$/.test(value))) return false;
+
     const N = Number(nString);
     const r = Number(rString);
     const p = Number(pString);
@@ -307,7 +323,7 @@ export async function verifyPassword(
     const estimatedMemory = 128 * N * r + 256 * r * p;
     if (
       !Number.isSafeInteger(estimatedMemory) ||
-      estimatedMemory > SCRYPT_MAXMEM
+      estimatedMemory >= SCRYPT_MAXMEM || N * r * p > 1_048_576
     ) {
       return false;
     }
@@ -334,6 +350,8 @@ export function createAccessToken(input: {
   role: AuthRole;
   adminRole?: AdminRole;
   sessionType?: AuthSessionType;
+  sessionVersion?: number;
+  permissionsVersion?: number;
 }): string {
   if (!input || typeof input !== "object") {
     throw new Error("Authentication input is required.");
@@ -404,6 +422,19 @@ export function createAccessToken(input: {
     throw new Error("Student Operations Admin must use a dedicated session.");
   }
 
+  for (const version of [input.sessionVersion, input.permissionsVersion]) {
+    if (version !== undefined && (!Number.isSafeInteger(version) || version < 0)) {
+      throw new Error("Invalid session version.");
+    }
+  }
+
+  if ((sessionType === "student-admin" || sessionType === "student-dashboard") && input.sessionVersion === undefined) {
+    throw new Error("A session version is required.");
+  }
+  if (sessionType === "student-admin" && (input.permissionsVersion === undefined || input.permissionsVersion < 1)) {
+    throw new Error("A permissions version is required.");
+  }
+
   const now = Math.floor(Date.now() / 1000);
   const payload: AuthPayload = {
     sub: id,
@@ -415,6 +446,8 @@ export function createAccessToken(input: {
     iat: now,
     exp: now + TOKEN_EXPIRES_IN_SECONDS,
     jti: createTokenId(),
+    ...(input.sessionVersion !== undefined ? { sessionVersion: input.sessionVersion } : {}),
+    ...(input.permissionsVersion !== undefined ? { permissionsVersion: input.permissionsVersion } : {}),
   };
 
   const encodedHeader = base64UrlEncode(JSON.stringify(JWT_HEADER));
@@ -490,6 +523,10 @@ export function verifyAccessToken(token: string): AuthPayload | null {
     const iat = payload.iat;
     const exp = payload.exp;
     const jti = payload.jti;
+    const sessionVersion = payload.sessionVersion;
+    const permissionsVersion = payload.permissionsVersion;
+    if (sessionVersion !== undefined && (typeof sessionVersion !== "number" || !Number.isSafeInteger(sessionVersion) || sessionVersion < 0)) return null;
+    if (permissionsVersion !== undefined && (typeof permissionsVersion !== "number" || !Number.isSafeInteger(permissionsVersion) || permissionsVersion < 0)) return null;
 
     if (
       typeof sub !== "string" ||
@@ -534,6 +571,8 @@ export function verifyAccessToken(token: string): AuthPayload | null {
           : (null as never);
 
     if (!sessionType) return null;
+    if ((sessionType === "student-admin" || sessionType === "student-dashboard") && sessionVersion === undefined) return null;
+    if (sessionType === "student-admin" && (permissionsVersion === undefined || permissionsVersion < 1)) return null;
 
     if (
       role === "admin" &&
@@ -599,6 +638,8 @@ export function verifyAccessToken(token: string): AuthPayload | null {
       iat,
       exp,
       jti,
+      ...(sessionVersion !== undefined ? { sessionVersion } : {}),
+      ...(permissionsVersion !== undefined ? { permissionsVersion } : {}),
     };
   } catch {
     return null;
@@ -616,6 +657,9 @@ export async function verifyAuthToken(token: string): Promise<AuthUser | null> {
     ...(payload.adminRole ? { adminRole: payload.adminRole } : {}),
     sessionType: payload.sessionType,
     sessionId: payload.jti,
+    issuedAt: payload.iat,
+    ...(payload.sessionVersion !== undefined ? { sessionVersion: payload.sessionVersion } : {}),
+    ...(payload.permissionsVersion !== undefined ? { permissionsVersion: payload.permissionsVersion } : {}),
   };
 }
 
@@ -630,6 +674,9 @@ export function getAuthUserFromToken(token: string): AuthUser | null {
     ...(payload.adminRole ? { adminRole: payload.adminRole } : {}),
     sessionType: payload.sessionType,
     sessionId: payload.jti,
+    issuedAt: payload.iat,
+    ...(payload.sessionVersion !== undefined ? { sessionVersion: payload.sessionVersion } : {}),
+    ...(payload.permissionsVersion !== undefined ? { permissionsVersion: payload.permissionsVersion } : {}),
   };
 }
 
@@ -801,6 +848,68 @@ export function getAuthErrorMessage(error: unknown): string {
 }
 
 
+export interface AuthenticatedStudentOperationsAdmin extends AuthUser {
+  role: "admin";
+  adminRole: "Student Operations Admin";
+  sessionType: "student-admin";
+  adminId: string;
+  mainAdminApproved: boolean;
+  effectivePermissions: Record<StudentAdminPermission, boolean>;
+}
+
+export async function getVerifiedStudentOperationsAdminFromToken(
+  token: string,
+): Promise<AuthenticatedStudentOperationsAdmin | null> {
+  const payload = verifyAccessToken(token);
+  if (!payload || payload.role !== "admin" || payload.adminRole !== "Student Operations Admin" || payload.sessionType !== "student-admin") return null;
+  try {
+  const model = await getStudentAdminModel();
+  const records = await model.find({
+    $or: [
+      { adminId: payload.sub.toUpperCase() },
+      ...(/^[a-fA-F0-9]{24}$/.test(payload.sub) ? [{ _id: payload.sub }] : []),
+    ],
+  }).select("adminId email username role registrationStatus isActive isEmailVerified emailVerifiedAt mainAdminApprovalStatus mainAdminApprovedBy mainAdminApprovedAt permissions permissionsVersion permissionsUpdatedAt security").limit(2).lean().exec();
+  const admin = records[0];
+  if (records.length !== 1 || !admin || !canStudentAdminAccessPortal(admin)) return null;
+  const identifier = payload.identifier.toLowerCase();
+  if (![admin.adminId, admin.email, admin.username].some(value => typeof value === "string" && value.toLowerCase() === identifier)) return null;
+  const issuedAt = payload.iat * 1000;
+  if (issuedAt > Date.now()) return null;
+  if (payload.sessionVersion !== undefined && payload.sessionVersion !== (admin.security?.sessionVersion ?? 0)) return null;
+  if (payload.permissionsVersion !== undefined && payload.permissionsVersion !== (admin.permissionsVersion ?? 1)) return null;
+  for (const boundary of [admin.security?.sessionsRevokedAt, admin.security?.passwordChangedAt, admin.security?.lastPasswordResetAt, admin.permissionsUpdatedAt]) {
+    if (boundary == null) continue;
+    const timestamp = new Date(boundary).getTime();
+    if (!Number.isFinite(timestamp) || issuedAt <= timestamp) return null;
+  }
+  return {
+    id: String(admin._id),
+    adminId: admin.adminId,
+    identifier: payload.identifier,
+    role: "admin",
+    adminRole: "Student Operations Admin",
+    sessionType: "student-admin",
+    sessionId: payload.jti,
+    issuedAt: payload.iat,
+    ...(payload.sessionVersion !== undefined ? { sessionVersion: payload.sessionVersion } : {}),
+    ...(payload.permissionsVersion !== undefined ? { permissionsVersion: payload.permissionsVersion } : {}),
+    mainAdminApproved: hasStudentAdminMainApproval(admin),
+    effectivePermissions: getStudentAdminEffectivePermissions(admin),
+  };
+  } catch {
+    return null;
+  }
+}
+
+export async function hasVerifiedStudentOperationsPermission(
+  token: string,
+  permission: StudentAdminPermission,
+): Promise<boolean> {
+  const admin = await getVerifiedStudentOperationsAdminFromToken(token);
+  return admin !== null && Object.prototype.hasOwnProperty.call(admin.effectivePermissions, permission) && admin.effectivePermissions[permission] === true;
+}
+
 export interface AuthenticatedAdmin extends AuthUser {
   role: "admin";
   adminRole: AdminRole;
@@ -817,9 +926,8 @@ export async function getVerifiedAdminFromToken(
     !payload ||
     payload.role !== "admin" ||
     !payload.adminRole ||
-    (payload.sessionType !== "admin" &&
-      payload.sessionType !== "student-admin" &&
-      payload.sessionType !== "legacy")
+    payload.adminRole === "Student Operations Admin" ||
+    (payload.sessionType !== "admin" && payload.sessionType !== "legacy")
   ) {
     return null;
   }
@@ -835,6 +943,8 @@ export async function getVerifiedAdminFromToken(
     if (!admin) return null;
 
     const storedRole = admin.role as AdminRole;
+    const identifier = payload.identifier.toLowerCase();
+    if (![admin.adminId, admin.email].some(value => typeof value === "string" && value.toLowerCase() === identifier)) return null;
     if (
       admin.isActive !== true ||
       admin.isEmailVerified !== true ||
@@ -845,7 +955,7 @@ export async function getVerifiedAdminFromToken(
     }
 
     const security = admin.security as
-      | { accountLocked?: boolean; lockedUntil?: Date | string | null }
+      | { accountLocked?: boolean; lockedUntil?: Date | string | null; sessionsRevokedAt?: Date | string | null; passwordChangedAt?: Date | string | null; lastPasswordResetAt?: Date | string | null; sessionVersion?: number }
       | undefined;
 
     if (security?.accountLocked === true) {
@@ -862,18 +972,11 @@ export async function getVerifiedAdminFromToken(
       }
     }
 
-    if (
-      payload.sessionType === "student-admin" &&
-      storedRole !== "Student Operations Admin"
-    ) {
-      return null;
-    }
-
-    if (
-      storedRole === "Student Operations Admin" &&
-      payload.sessionType !== "student-admin"
-    ) {
-      return null;
+    if (payload.sessionVersion !== undefined && payload.sessionVersion !== (security?.sessionVersion ?? 0)) return null;
+    for (const boundary of [security?.sessionsRevokedAt, security?.passwordChangedAt, security?.lastPasswordResetAt]) {
+      if (boundary == null) continue;
+      const timestamp = new Date(boundary).getTime();
+      if (!Number.isFinite(timestamp) || payload.iat * 1000 <= timestamp) return null;
     }
 
     const rawPermissions = admin.permissions as
@@ -900,6 +1003,8 @@ export async function getVerifiedAdminFromToken(
       adminRole: storedRole,
       sessionType: payload.sessionType,
       sessionId: payload.jti,
+      issuedAt: payload.iat,
+      ...(payload.sessionVersion !== undefined ? { sessionVersion: payload.sessionVersion } : {}),
       permissions,
       isActive: true,
       isEmailVerified: true,

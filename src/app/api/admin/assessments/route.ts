@@ -1,4 +1,3 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 
@@ -12,6 +11,8 @@ import Assessment, {
   type IAssessmentSection,
 } from "@/models/Assessment";
 import Question from "@/models/Question";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel } from "@/models/AssessmentAttempt";
+import { INTERNSHIP_PLAN_PRICES } from "@/models/Application";
 import {
   ADMIN_AUTH_COOKIE_NAME,
   AUTH_COOKIE_NAME,
@@ -45,7 +46,7 @@ const MAX_DESCRIPTION_LENGTH = 2000;
 
 type Section = (typeof CONFIG.sections)[number];
 type AssessmentStatus = "draft" | "published" | "archived";
-type AnyRecord = Record<string, any>;
+type AnyRecord = Record<string, unknown>;
 
 type QuestionStats = {
   easy: number;
@@ -173,7 +174,7 @@ function objectId(
 
   return (
     valueString &&
-    mongoose.isValidObjectId(valueString)
+    /^[a-fA-F0-9]{24}$/.test(valueString)
   )
     ? new mongoose.Types.ObjectId(valueString)
     : null;
@@ -195,7 +196,8 @@ function verifyMutationOrigin(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
 
-  if (!origin && !referer) return true;
+  if (request.headers.get("sec-fetch-site") === "cross-site") return false;
+  if (!origin && !referer) return false;
 
   try {
     const expectedOrigin = request.nextUrl.origin;
@@ -228,6 +230,7 @@ async function getAdmin(
     if (
       !user ||
       user.role !== "admin" ||
+      user.sessionType !== "admin" ||
       !str(user.id)
     ) {
       return null;
@@ -255,20 +258,21 @@ async function getAdmin(
     if (!adminId) return null;
 
     const adminRecord = await AdminModel.findById(adminId)
-      .select("_id role isActive isEmailVerified adminRole designation security")
+      .select("_id role isActive isEmailVerified designation security permissions")
       .lean()
       .exec();
 
     if (
       !adminRecord ||
-      adminRecord.isActive === false ||
-      adminRecord.isEmailVerified === false
+      adminRecord.isActive !== true ||
+      adminRecord.isEmailVerified !== true
     ) {
       return null;
     }
 
     const persisted = adminRecord as unknown as AnyRecord;
     const security = isRecord(persisted.security) ? persisted.security : {};
+    const permissions = isRecord(persisted.permissions) ? persisted.permissions : {};
 
     if (security.accountLocked === true) return null;
 
@@ -282,25 +286,10 @@ async function getAdmin(
     const normalizeRole = (value: unknown) =>
       str(value).toLowerCase().replace(/[^a-z]/g, "");
 
-    const roles = [
-      persisted.adminRole,
-      persisted.designation,
-      persisted.role,
-    ].map(normalizeRole);
-
-    const effectiveRole = roles.includes("superadmin")
-      ? "Super Admin"
-      : roles.includes("assessmentmanager")
-        ? "Assessment Manager"
-        : roles.includes("admin")
-          ? "Admin"
-          : roles.includes("hr")
-            ? "HR"
-            : roles.includes("support")
-              ? "Support"
-              : "";
-
+    const role = normalizeRole(persisted.role);
+    const effectiveRole = ({ superadmin: "Super Admin", admin: "Admin", assessmentmanager: "Assessment Manager", hr: "HR", support: "Support" } as Record<string, string>)[role];
     if (!effectiveRole) return null;
+    if (role !== "superadmin" && permissions.assessment !== true) return null;
 
     return {
       ...user,
@@ -309,7 +298,7 @@ async function getAdmin(
       persistedRole: str(persisted.role),
     } as AuthUser;
   } catch (error) {
-    console.error("[ADMIN ASSESSMENTS AUTH]", error);
+    console.error("[ADMIN ASSESSMENTS AUTH]", error instanceof Error ? error.name : "UnknownError");
     return null;
   }
 }
@@ -338,11 +327,7 @@ function isResponse(
 
 function canManageAssessments(admin: AuthUser): boolean {
   const record = admin as unknown as AnyRecord;
-  const roles = [record.adminRole, record.designation]
-    .map((value) => str(value).toLowerCase().replace(/[^a-z]/g, ""));
-  return roles.some((role) =>
-    ["superadmin", "admin", "assessmentmanager"].includes(role),
-  );
+  return ["Super Admin", "Admin", "Assessment Manager"].includes(str(record.adminRole));
 }
 
 function requireAssessmentManager(admin: AuthUser): NextResponse | null {
@@ -358,15 +343,7 @@ function requireAssessmentManager(admin: AuthUser): NextResponse | null {
 function isSuperAdmin(admin: AuthUser): boolean {
   const record = admin as unknown as AnyRecord;
 
-  const roles = [
-    record.adminRole,
-    record.designation,
-    record.role,
-  ].map((value) =>
-    str(value).toLowerCase().replace(/[^a-z]/g, ""),
-  );
-
-  return roles.includes("superadmin");
+  return record.adminRole === "Super Admin";
 }
 
 function productionSections(): IAssessmentSection[] {
@@ -403,6 +380,18 @@ function productionConfiguration(): AnyRecord {
     marksPerQuestion: CONFIG.marksPerQuestion,
     mcqCount: CONFIG.totalQuestions,
     mcqMarksPerQuestion: CONFIG.marksPerQuestion,
+    planFlow: {
+      selectionWindowHours: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
+      requiresPassedAssessment: true,
+      requiresDeclaredResult: true,
+      requiresVerifiedPayment: true,
+      requiresStudentOperationsApproval: true,
+      plans: [
+        { code: "ONE_MONTH", durationMonths: 1, amount: INTERNSHIP_PLAN_PRICES.ONE_MONTH, currency: "INR" },
+        { code: "THREE_MONTHS", durationMonths: 3, amount: INTERNSHIP_PLAN_PRICES.THREE_MONTHS, currency: "INR" },
+        { code: "SIX_MONTHS", durationMonths: 6, amount: INTERNSHIP_PLAN_PRICES.SIX_MONTHS, currency: "INR" },
+      ],
+    },
     codingCount: 0,
     codingMarksPerQuestion: 0,
     sections: CONFIG.sections.map((section) => ({
@@ -546,7 +535,7 @@ async function questionStats(
 
     if (
       status === "published" &&
-      row._id.isActive !== false
+      row._id.isActive === true
     ) {
       addActiveCount(stats, section, count);
     }
@@ -621,7 +610,7 @@ async function statsForMany(
 
     if (
       status === "published" &&
-      row._id.isActive !== false
+      row._id.isActive === true
     ) {
       addActiveCount(target, section, count);
     }
@@ -642,10 +631,8 @@ function serializeAssessment(
   source: AnyRecord,
   stats: QuestionStats = emptyStats(),
 ): AnyRecord {
-  const {
-    adminNotes: _adminNotes,
-    ...assessment
-  } = source;
+  const assessment = { ...source };
+  delete assessment.adminNotes;
 
   const id =
     assessment._id == null
@@ -672,7 +659,7 @@ function serializeAssessment(
     isActive: assessment.isActive !== false,
     isSelectable:
       status === "published" &&
-      assessment.isSelectable === true,
+      assessment.isSelectable === true && assessment.isActive === true && stats.activeComplete,
     ...configuration,
     durationMinutes: CONFIG.totalDurationMinutes,
     duration: CONFIG.totalDurationMinutes,
@@ -899,7 +886,8 @@ function handleError(
   error: unknown,
   operation: string,
 ): NextResponse {
-  console.error(`[${operation}]`, error);
+  console.error(`[${operation}]`, error instanceof Error ? error.name : "UnknownError");
+  if (error instanceof mongoose.Error.DocumentNotFoundError || error instanceof mongoose.Error.VersionError) return failure("Assessment changed. Refresh and try again.", "ASSESSMENT_STATE_CHANGED", 409);
 
   if (
     error instanceof mongoose.Error.ValidationError ||
@@ -947,10 +935,31 @@ async function readBody(
     };
   }
 
+  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    return { valid: false, response: failure("Content-Type must be application/json.", "UNSUPPORTED_MEDIA_TYPE", 415) };
+  }
   let raw: string;
-
   try {
-    raw = await request.text();
+    const reader = request.body?.getReader();
+    if (!reader) return { valid: false, response: failure("Request body is required.", "INVALID_BODY", 400) };
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let size = 0;
+    raw = "";
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        size += chunk.value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return { valid: false, response: failure("Request body exceeds the allowed size.", "REQUEST_BODY_TOO_LARGE", 413) };
+        }
+        raw += decoder.decode(chunk.value, { stream: true });
+      }
+      raw += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
   } catch {
     return {
       valid: false,
@@ -1156,6 +1165,9 @@ export async function POST(
 
     if (!parsed.valid) return parsed.response;
 
+    if (typeof parsed.data.title !== "string" || typeof parsed.data.domain !== "string" || (parsed.data.description !== undefined && typeof parsed.data.description !== "string")) {
+      return failure("Title, domain and description must be strings.", "INVALID_BODY", 400);
+    }
     const title = str(parsed.data.title);
     const domain = str(parsed.data.domain);
     const description = str(parsed.data.description);
@@ -1287,6 +1299,9 @@ export async function PUT(
     if (!parsed.valid) return parsed.response;
 
     const body = parsed.data;
+    for (const key of ["title", "domain", "description", "action", "status"]) {
+      if (body[key] !== undefined && typeof body[key] !== "string") return failure("Invalid assessment field type.", "INVALID_BODY", 400);
+    }
 
     const id = objectId(body.id ?? body._id);
 
@@ -1308,6 +1323,8 @@ export async function PUT(
       );
     }
 
+    assessment.$where = { status: assessment.status, updatedAt: assessment.get("updatedAt") };
+
     const action = str(body.action).toLowerCase();
     const requestedStatus = str(body.status).toLowerCase();
 
@@ -1327,6 +1344,8 @@ export async function PUT(
       );
     }
 
+    const actionStatus = action === "publish" ? "published" : action === "archive" ? "archived" : action === "draft" || action === "return_to_draft" ? "draft" : "";
+    if (actionStatus && requestedStatus && actionStatus !== requestedStatus) return failure("Action and status conflict.", "INVALID_ASSESSMENT_ACTION", 400);
     if (requestedStatus && !validStatus(requestedStatus)) {
       return failure(
         "Status must be draft, published or archived.",
@@ -1488,6 +1507,10 @@ export async function PUT(
       }
 
       if (assessment.status === "published") {
+        const Attempt = await getAssessmentAttemptModel();
+        if (await Attempt.exists({ assessmentId: { $in: [String(id), str(assessment.assessmentId)] } })) {
+          return failure("Assessments with attempt history cannot be unpublished. Archive instead.", "ASSESSMENT_HAS_ATTEMPTS", 409);
+        }
         if (!isSuperAdmin(auth)) {
           return failure(
             "Only Super Admin can unpublish a live assessment.",
@@ -1606,6 +1629,8 @@ export async function PUT(
         );
       }
 
+      const Attempt = await getAssessmentAttemptModel();
+      if (await Attempt.exists({ assessmentId: { $in: [String(id), str(assessment.assessmentId)] } })) return failure("Assessment domain is locked by attempt history.", "ASSESSMENT_HAS_ATTEMPTS", 409);
       const questionCount = await Question.countDocuments({
         assessmentId: id,
       }).exec();
@@ -1660,119 +1685,9 @@ export async function DELETE(
 
   if (isResponse(auth)) return auth;
 
-  if (!isSuperAdmin(auth)) {
-    return failure(
-      "Only Super Admin can permanently delete assessments.",
-      "FORBIDDEN",
-      403,
-    );
-  }
-  if (!verifyMutationOrigin(request)) {
-    return failure("Request origin could not be verified.", "INVALID_ORIGIN", 403);
-  }
-
-  try {
-    await connectDB();
-
-    const id = objectId(
-      request.nextUrl.searchParams.get("id"),
-    );
-
-    if (!id) {
-      return failure(
-        "A valid assessment document ID is required.",
-        "INVALID_ASSESSMENT_ID",
-        400,
-      );
-    }
-
-    const assessment = await Assessment.findById(id)
-      .select("_id assessmentId status")
-      .exec();
-
-    if (!assessment) {
-      return failure(
-        "Assessment not found.",
-        "ASSESSMENT_NOT_FOUND",
-        404,
-      );
-    }
-
-    if (assessment.status !== "draft") {
-      return failure(
-        "Only draft assessments can be permanently deleted. Archive published assessments instead.",
-        "ASSESSMENT_DELETE_NOT_ALLOWED",
-        409,
-      );
-    }
-
-    const session = await mongoose.startSession();
-
-    try {
-      await session.withTransaction(async () => {
-        const current = await Assessment.findOne({
-          _id: id,
-          status: "draft",
-        })
-          .session(session)
-          .exec();
-
-        if (!current) {
-          throw new Error(
-            "ASSESSMENT_DELETE_STATE_CHANGED",
-          );
-        }
-
-        await Question.deleteMany({
-          assessmentId: id,
-        })
-          .session(session)
-          .exec();
-
-        const result = await Assessment.deleteOne({
-          _id: id,
-          status: "draft",
-        })
-          .session(session)
-          .exec();
-
-        if (result.deletedCount !== 1) {
-          throw new Error(
-            "ASSESSMENT_DELETE_STATE_CHANGED",
-          );
-        }
-      });
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === "ASSESSMENT_DELETE_STATE_CHANGED"
-      ) {
-        return failure(
-          "Assessment state changed during deletion. Refresh and try again.",
-          "ASSESSMENT_DELETE_RACE",
-          409,
-        );
-      }
-
-      throw error;
-    } finally {
-      await session.endSession();
-    }
-
-    return success({
-      message:
-        "Draft assessment and its question bank deleted successfully.",
-      data: {
-        id: String(id),
-        assessmentId: str(assessment.assessmentId),
-      },
-    });
-  } catch (error) {
-    return handleError(
-      error,
-      "DELETE /api/admin/assessments",
-    );
-  }
+  if (!isSuperAdmin(auth)) return failure("Only Super Admin can manage assessment retention.", "FORBIDDEN", 403);
+  if (!verifyMutationOrigin(request)) return failure("Request origin could not be verified.", "INVALID_ORIGIN", 403);
+  return failure("Permanent deletion is disabled to preserve assessment history. Archive the assessment instead.", "ASSESSMENT_DELETE_NOT_ALLOWED", 409);
 }
 
 export async function OPTIONS(): Promise<NextResponse> {

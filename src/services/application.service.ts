@@ -15,55 +15,6 @@ import {
   type StudentActor,
 } from "@/services/student.service";
 
-/* ============================================================
-   CYBERNET CAREERS
-   APPLICATION SERVICE
-   ============================================================
-
-   RESPONSIBILITY
-
-   Public Application
-          ↓
-   Email Verification
-          ↓
-   Application Submission
-          ↓
-   Main Admin Review
-          ↓
-      Approved / Rejected
-          ↓
-   Student Service
-          ↓
-   Main Student Credentials
-          ↓
-   Student Login
-          ↓
-   Assessment
-          ↓
-   Internship
-          ↓
-   Payment
-          ↓
-   Student Operations
-
-   IMPORTANT
-
-   - This service owns APPLICATION lifecycle only.
-   - Student lifecycle belongs to student.service.ts.
-   - Payment lifecycle belongs to payment.service.ts.
-   - Authentication belongs to auth.service.ts.
-   - Email delivery belongs to email.service.ts.
-   - Client supplied approval state is never trusted.
-   - Verification secrets are never stored in MongoDB.
-   - Verification tokens are signed server-side.
-   - Plain passwords are never handled here.
-   - Student creation is never duplicated here.
-   ============================================================ */
-
-/* ============================================================
-   CONSTANTS
-   ============================================================ */
-
 const APPLICATION_ID_PREFIX = "CN-APP";
 const APPLICATION_ID_RANDOM_LENGTH = 10;
 const APPLICATION_ID_ATTEMPTS = 40;
@@ -83,10 +34,6 @@ const DEFAULT_PAGE = 1;
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 100;
 
-/* ============================================================
-   TYPES
-   ============================================================ */
-
 export interface ApplicationActor {
   id: string;
   role?: string;
@@ -103,6 +50,7 @@ export interface CreateApplicationInput {
   graduationYear?: string;
 
   internshipTrack?: string;
+  skills?: string[];
 
   consentTerms?: boolean;
   consentPrivacy?: boolean;
@@ -158,6 +106,10 @@ export interface ApplicationSummary {
   graduationYear: string;
 
   internshipTrack: string;
+  planCode?: string;
+  selectedDuration?: string;
+  paymentStatus?: string;
+  assessmentStatus?: string;
 
   status: string;
 
@@ -186,10 +138,6 @@ export interface ApplicationStats {
   emailUnverified: number;
 }
 
-/* ============================================================
-   ERROR
-   ============================================================ */
-
 export class ApplicationServiceError extends Error {
   public readonly code: string;
   public readonly status: number;
@@ -212,15 +160,7 @@ export class ApplicationServiceError extends Error {
   }
 }
 
-/* ============================================================
-   DATABASE COMPATIBILITY
-   ============================================================ */
-
-const ApplicationDb = ApplicationModel as any;
-
-/* ============================================================
-   BASIC HELPERS
-   ============================================================ */
+const ApplicationDb = ApplicationModel;
 
 function cleanString(
   value: unknown,
@@ -380,17 +320,9 @@ function isDuplicateKeyError(
   ) === 11000;
 }
 
-/* ============================================================
-   DATABASE
-   ============================================================ */
-
 async function ensureDatabase(): Promise<void> {
   await connectDB();
 }
-
-/* ============================================================
-   APPLICATION ID
-   ============================================================ */
 
 function randomApplicationPart(): string {
   return crypto
@@ -443,10 +375,6 @@ async function generateUniqueApplicationId(): Promise<string> {
   );
 }
 
-/* ============================================================
-   VERIFICATION SECRET
-   ============================================================ */
-
 function getVerificationSecret(): string {
   const secret =
     process.env.APPLICATION_VERIFICATION_SECRET ||
@@ -464,10 +392,6 @@ function getVerificationSecret(): string {
 
   return secret;
 }
-
-/* ============================================================
-   BASE64URL
-   ============================================================ */
 
 function base64UrlEncode(
   value: string,
@@ -492,10 +416,6 @@ function base64UrlDecode(
     )
     .toString("utf8");
 }
-
-/* ============================================================
-   VERIFICATION TOKEN
-   ============================================================ */
 
 function createVerificationToken(
   applicationId: string,
@@ -645,12 +565,11 @@ function verifyVerificationToken(
     );
   }
 
-  const [
-    applicationId,
-    email,
-    issuedAtString,
-    expiresAtString,
-  ] = decoded.split(".");
+  const fields = decoded.split(".");
+  const applicationId = fields.shift();
+  const expiresAtString = fields.pop();
+  const issuedAtString = fields.pop();
+  const email = fields.join(".");
 
   const issuedAt =
     Number(issuedAtString);
@@ -661,8 +580,8 @@ function verifyVerificationToken(
   if (
     !applicationId ||
     !email ||
-    !Number.isFinite(issuedAt) ||
-    !Number.isFinite(expiresAt)
+    !Number.isSafeInteger(issuedAt) ||
+    !Number.isSafeInteger(expiresAt)
   ) {
     throw new ApplicationServiceError(
       "INVALID_VERIFICATION_TOKEN",
@@ -683,9 +602,6 @@ function verifyVerificationToken(
     );
   }
 
-  /*
-   * Prevent tokens with an impossible future issue time.
-   */
   if (issuedAt > now + 60) {
     throw new ApplicationServiceError(
       "INVALID_VERIFICATION_TOKEN",
@@ -694,9 +610,6 @@ function verifyVerificationToken(
     );
   }
 
-  /*
-   * Protect against malformed lifetime values.
-   */
   if (
     expiresAt <= issuedAt ||
     expiresAt - issuedAt >
@@ -717,10 +630,6 @@ function verifyVerificationToken(
       normalizeEmail(email),
   };
 }
-
-/* ============================================================
-   VERIFICATION URL
-   ============================================================ */
 
 function getApplicationBaseUrl(): string {
   const configured =
@@ -743,10 +652,6 @@ function createVerificationUrl(
     `?token=${encodeURIComponent(token)}`
   );
 }
-
-/* ============================================================
-   SANITIZATION
-   ============================================================ */
 
 function sanitizeApplication(
   application: Record<string, unknown>,
@@ -808,10 +713,11 @@ function sanitizeApplication(
         MAX_FIELD_LENGTH,
       ),
 
-    status:
-      normalizeStatus(
-        application.status,
-      ),
+    planCode: cleanString(application.planCode) || undefined,
+    selectedDuration: cleanString(application.selectedDuration) || undefined,
+    paymentStatus: cleanString(application.paymentStatus) || undefined,
+    assessmentStatus: cleanString(application.assessmentStatus) || undefined,
+    status: normalizeStatus(application.status),
 
     emailVerified:
       booleanValue(
@@ -845,10 +751,6 @@ function sanitizeApplication(
       ),
   };
 }
-
-/* ============================================================
-   ACTOR AUTHORIZATION
-   ============================================================ */
 
 function requireActor(
   actor: ApplicationActor | undefined,
@@ -885,22 +787,7 @@ function requireActor(
 function isMainAdminRole(
   role: string | undefined,
 ): boolean {
-  const normalized =
-    cleanString(
-      role,
-      100,
-    ).toLowerCase();
-
-  return [
-    "super admin",
-    "admin",
-    "main admin",
-    "main_admin",
-    "super_admin",
-    "superadmin",
-  ].includes(
-    normalized,
-  );
+  return ["Super Admin", "Admin", "HR"].includes(role ?? "");
 }
 
 function requireMainAdmin(
@@ -923,10 +810,6 @@ function requireMainAdmin(
 
   return safeActor;
 }
-
-/* ============================================================
-   CREATE APPLICATION
-   ============================================================ */
 
 export async function createApplication(
   input: CreateApplicationInput,
@@ -955,7 +838,7 @@ export async function createApplication(
         input?.phone,
       );
 
-    if (fullName.length < 2) {
+    if (fullName.length < 3) {
       return {
         success: false,
         message:
@@ -976,9 +859,9 @@ export async function createApplication(
     }
 
     if (
-      !input?.consentTerms ||
-      !input?.consentPrivacy ||
-      !input?.consentDeclaration
+      input?.consentTerms !== true ||
+      input?.consentPrivacy !== true ||
+      input?.consentDeclaration !== true
     ) {
       return {
         success: false,
@@ -989,81 +872,11 @@ export async function createApplication(
       };
     }
 
-    /*
-     * Prevent duplicate active applications.
-     *
-     * Historical rejected/expired applications
-     * are allowed to remain as history.
-     */
-    const existing =
-      await ApplicationDb
-        .findOne({
-          email,
-        })
-        .sort({
-          createdAt: -1,
-        })
-        .exec();
-
-    if (existing) {
-      const existingRecord =
-        asDatabaseRecord(
-          existing.toObject(),
-        );
-
-      const existingStatus =
-        normalizeStatus(
-          existingRecord.status,
-        );
-
-      if (
-        existingStatus === "approved" ||
-        existingStatus === "pending" ||
-        existingStatus === "submitted"
-      ) {
-        return {
-          success: false,
-          message:
-            "An application already exists for this email address.",
-          code:
-            "APPLICATION_ALREADY_EXISTS",
-          data: {
-            application:
-              sanitizeApplication(
-                existingRecord,
-              ),
-            verificationRequired:
-              existingRecord.emailVerified !==
-              true,
-          },
-        };
-      }
-
-      if (
-        existingStatus === "draft" &&
-        existingRecord.emailVerified !== true
-      ) {
-        return {
-          success: false,
-          message:
-            "A draft application already exists for this email address. Please verify your email or request verification again.",
-          code:
-            "APPLICATION_ALREADY_EXISTS",
-          data: {
-            application:
-              sanitizeApplication(
-                existingRecord,
-              ),
-            verificationRequired: true,
-          },
-        };
-      }
-
-      /*
-       * Rejected and expired applications can
-       * be replaced by a new application.
-       */
-    }
+    if (!/^\+[1-9]\d{6,14}$/.test(phone)) throw new ApplicationServiceError("INVALID_PHONE", "A valid international phone number is required.");
+    if (!Array.isArray(input.skills) || input.skills.length < 1 || input.skills.length > 20 || input.skills.some(skill => typeof skill !== "string" || !skill.trim() || skill.trim().length > 80)) throw new ApplicationServiceError("INVALID_SKILLS", "Select between 1 and 20 valid skills.");
+    const skills = [...new Set(input.skills.map(skill => skill.trim()))];
+    if (await ApplicationDb.exists({ email })) return { success: false, message: "An application already exists for this email address.", code: "APPLICATION_ALREADY_EXISTS" };
+    if (input.sendVerificationEmail !== false) getVerificationSecret();
 
     const applicationId =
       await generateUniqueApplicationId();
@@ -1110,14 +923,11 @@ export async function createApplication(
             MAX_FIELD_LENGTH,
           ),
 
-        status:
-          "draft",
+        skills,
+        status: "pending",
 
         emailVerified:
           false,
-
-        emailVerifiedAt:
-          null,
 
         consentTerms:
           true,
@@ -1127,12 +937,6 @@ export async function createApplication(
 
         consentDeclaration:
           true,
-
-        consentAcceptedAt:
-          now,
-
-        studentId:
-          "",
 
         createdAt:
           now,
@@ -1146,13 +950,6 @@ export async function createApplication(
     const verificationRequired =
       true;
 
-    /*
-     * Email sending is intentionally outside the
-     * database save operation.
-     *
-     * A provider failure must never silently delete
-     * a valid application.
-     */
     if (
       input?.sendVerificationEmail !== false
     ) {
@@ -1225,10 +1022,6 @@ export async function createApplication(
     );
   }
 }
-
-/* ============================================================
-   SUBMIT APPLICATION
-   ============================================================ */
 
 export async function submitApplication(
   input: SubmitApplicationInput,
@@ -1307,7 +1100,7 @@ export async function submitApplication(
       };
     }
 
-    if (status === "submitted") {
+    if (["submitted", "under_review"].includes(status)) {
       return {
         success: true,
         message:
@@ -1350,18 +1143,8 @@ export async function submitApplication(
       };
     }
 
-    const now = new Date();
-
-    application.status =
-      "submitted";
-
-    application.submittedAt =
-      now;
-
-    application.updatedAt =
-      now;
-
-    await application.save();
+    const updated = await ApplicationDb.findOneAndUpdate({ _id: application._id, status: application.status, emailVerified: true, consentTerms: true, consentPrivacy: true, consentDeclaration: true }, { $set: { status: "pending" } }, { new: true, runValidators: true }).exec();
+    if (!updated) throw new ApplicationServiceError("APPLICATION_STATE_CHANGED", "Application state changed. Please retry.", 409);
 
     return {
       success: true,
@@ -1372,7 +1155,7 @@ export async function submitApplication(
       data:
         sanitizeApplication(
           asDatabaseRecord(
-            application.toObject(),
+            updated.toObject(),
           ),
         ),
     };
@@ -1383,10 +1166,6 @@ export async function submitApplication(
     );
   }
 }
-
-/* ============================================================
-   VERIFY EMAIL
-   ============================================================ */
 
 export async function verifyApplicationEmail(
   input: VerifyApplicationEmailInput,
@@ -1437,74 +1216,11 @@ export async function verifyApplicationEmail(
       };
     }
 
-    if (
-      application.emailVerified === true
-    ) {
-      return {
-        success: true,
-        message:
-          "Email is already verified.",
-        code:
-          "EMAIL_ALREADY_VERIFIED",
-        data:
-          sanitizeApplication(
-            asDatabaseRecord(
-              application.toObject(),
-            ),
-          ),
-      };
-    }
-
-    const currentStatus =
-      normalizeStatus(
-        application.status,
-      );
-
-    if (currentStatus === "approved") {
-      return {
-        success: true,
-        message:
-          "Email is already associated with an approved application.",
-        code:
-          "EMAIL_ALREADY_VERIFIED",
-        data:
-          sanitizeApplication(
-            asDatabaseRecord(
-              application.toObject(),
-            ),
-          ),
-      };
-    }
-
-    if (currentStatus === "rejected") {
-      return {
-        success: false,
-        message:
-          "This application has already been rejected.",
-        code:
-          "APPLICATION_REJECTED",
-      };
-    }
-
-    application.emailVerified =
-      true;
-
-    application.emailVerifiedAt =
-      new Date();
-
-    /*
-     * Email verification moves an untouched draft
-     * into pending review.
-     */
-    if (currentStatus === "draft") {
-      application.status =
-        "pending";
-    }
-
-    application.updatedAt =
-      new Date();
-
-    await application.save();
+    const currentStatus = normalizeStatus(application.status);
+    if (application.emailVerified === true) return { success: true, message: "Email is already verified.", code: "EMAIL_ALREADY_VERIFIED", data: sanitizeApplication(asDatabaseRecord(application.toObject())) };
+    if (!["draft", "pending", "submitted", "under_review"].includes(currentStatus)) throw new ApplicationServiceError("INVALID_APPLICATION_STATE", "Application cannot be verified in its current state.", 409);
+    const updated = await ApplicationDb.findOneAndUpdate({ _id: application._id, email: verified.email, status: application.status, emailVerified: { $ne: true } }, { $set: { emailVerified: true, emailVerifiedAt: new Date(), ...(currentStatus === "draft" ? { status: "pending" } : {}) } }, { new: true, runValidators: true }).exec();
+    if (!updated) throw new ApplicationServiceError("APPLICATION_STATE_CHANGED", "Application state changed. Please retry.", 409);
 
     return {
       success: true,
@@ -1515,7 +1231,7 @@ export async function verifyApplicationEmail(
       data:
         sanitizeApplication(
           asDatabaseRecord(
-            application.toObject(),
+            updated.toObject(),
           ),
         ),
     };
@@ -1526,10 +1242,6 @@ export async function verifyApplicationEmail(
     );
   }
 }
-
-/* ============================================================
-   RESEND VERIFICATION EMAIL
-   ============================================================ */
 
 export async function resendVerificationEmail(
   applicationId: string,
@@ -1663,10 +1375,6 @@ export async function resendVerificationEmail(
   }
 }
 
-/* ============================================================
-   GET APPLICATION
-   ============================================================ */
-
 export async function getApplication(
   applicationId: string,
 ): Promise<
@@ -1730,10 +1438,6 @@ export async function getApplication(
 export const getApplicationById =
   getApplication;
 
-/* ============================================================
-   LIST APPLICATIONS
-   ============================================================ */
-
 export async function listApplications(
   input: ApplicationListInput = {},
 ): Promise<
@@ -1759,7 +1463,7 @@ export async function listApplications(
     const page =
       Math.max(
         DEFAULT_PAGE,
-        requestedPage,
+        Math.min(10000, requestedPage),
       );
 
     const requestedLimit =
@@ -1787,9 +1491,8 @@ export async function listApplications(
         input?.status,
       );
 
-    if (status) {
-      filter.status =
-        status;
+    if (status && status !== "all") {
+      filter.status = status.replace(/[- ]/g, "_");
     }
 
     if (
@@ -1915,10 +1618,6 @@ export async function listApplications(
   }
 }
 
-/* ============================================================
-   APPLICATION STATISTICS
-   ============================================================ */
-
 export async function getApplicationStats():
   Promise<
     ServiceResult<ApplicationStats>
@@ -1943,13 +1642,13 @@ export async function getApplicationStats():
 
       ApplicationDb
         .countDocuments({
-          status: "draft",
+          status: "draft" as never,
         })
         .exec(),
 
       ApplicationDb
         .countDocuments({
-          status: "submitted",
+          status: "submitted" as never,
         })
         .exec(),
 
@@ -1973,7 +1672,7 @@ export async function getApplicationStats():
 
       ApplicationDb
         .countDocuments({
-          status: "expired",
+          status: "expired" as never,
         })
         .exec(),
 
@@ -2023,25 +1722,6 @@ export async function getApplicationStats():
     );
   }
 }
-
-/* ============================================================
-   MAIN ADMIN APPROVAL
-   ============================================================
-
-   IMPORTANT:
-
-   This method NEVER creates student credentials itself.
-
-   student.service.ts remains authoritative for:
-
-   - Student account creation
-   - Student ID
-   - Main password
-   - Credential expiry
-   - Student approval
-   - Credential email
-
-   ============================================================ */
 
 export async function approveApplication(
   input: ApproveApplicationInput,
@@ -2131,7 +1811,7 @@ export async function approveApplication(
 
     if (
       status !== "pending" &&
-      status !== "submitted"
+      status !== "submitted" && status !== "under_review"
     ) {
       return {
         success: false,
@@ -2150,10 +1830,6 @@ export async function approveApplication(
         safeActor.role,
     };
 
-    /*
-     * Student service performs the authoritative
-     * transaction and creates the student account.
-     */
     return await approveStudentApplication({
       applicationId,
 
@@ -2169,10 +1845,6 @@ export async function approveApplication(
     );
   }
 }
-
-/* ============================================================
-   REJECT APPLICATION
-   ============================================================ */
 
 export async function rejectApplication(
   input: RejectApplicationInput,
@@ -2276,7 +1948,7 @@ export async function rejectApplication(
 
     if (
       currentStatus !== "pending" &&
-      currentStatus !== "submitted"
+      currentStatus !== "submitted" && currentStatus !== "under_review"
     ) {
       return {
         success: false,
@@ -2304,45 +1976,6 @@ export async function rejectApplication(
         reason,
       });
 
-    /*
-     * Student service remains authoritative for
-     * the rejection state transition.
-     *
-     * This application-level metadata is only audit
-     * information and never overrides student service.
-     */
-    if (result.success) {
-      try {
-        await ApplicationDb
-          .updateOne(
-            {
-              applicationId,
-            },
-            {
-              $set: {
-                rejectionReason:
-                  reason,
-
-                rejectedAt:
-                  new Date(),
-
-                rejectedBy:
-                  actor.id,
-
-                updatedAt:
-                  new Date(),
-              },
-            },
-          )
-          .exec();
-      } catch (auditError) {
-        console.error(
-          "[ApplicationService] Rejection audit update failed:",
-          auditError,
-        );
-      }
-    }
-
     return result;
   } catch (error) {
     return handleApplicationError(
@@ -2351,10 +1984,6 @@ export async function rejectApplication(
     );
   }
 }
-
-/* ============================================================
-   RESEND MAIN STUDENT CREDENTIALS
-   ============================================================ */
 
 export async function resendCredentials(
   input: ResendCredentialsInput,
@@ -2400,10 +2029,6 @@ export async function resendCredentials(
     );
   }
 }
-
-/* ============================================================
-   APPLICATION STATUS
-   ============================================================ */
 
 export async function getApplicationStatus(
   applicationId: string,
@@ -2493,10 +2118,6 @@ export async function getApplicationStatus(
   }
 }
 
-/* ============================================================
-   GENERIC ERROR HANDLER
-   ============================================================ */
-
 function handleApplicationError<
   T = unknown,
 >(
@@ -2516,6 +2137,7 @@ function handleApplicationError<
     };
   }
 
+  if (error instanceof Error && error.name === "ValidationError") return { success: false, message: "Application details failed validation.", code: "VALIDATION_ERROR" };
   if (
     isDuplicateKeyError(
       error,
@@ -2548,10 +2170,6 @@ function handleApplicationError<
       "INTERNAL_SERVER_ERROR",
   };
 }
-
-/* ============================================================
-   DEFAULT EXPORT
-   ============================================================ */
 
 const applicationService = {
   createApplication,

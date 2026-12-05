@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import connectDB from "@/lib/db";
-import Admin from "@/models/Admin";
-import Student from "@/models/Student";
+import Student, {
+  STUDENT_INTERNSHIP_PLANS,
+  getStudentInternshipPlan,
+  hasStudentVerifiedPayment,
+  canStudentSelectInternshipPlan,
+  canStudentOperationsApprove,
+  canStudentAccessDashboard,
+} from "@/models/Student";
 import {
-  verifyAuthToken,
+  getVerifiedAdminFromToken,
+  AUTH_COOKIE_NAME,
   ADMIN_AUTH_COOKIE_NAME,
-  type AuthUser,
+  type AuthenticatedAdmin,
 } from "@/lib/auth";
 
 export const runtime = "nodejs";
@@ -19,15 +26,6 @@ const MAX_SEARCH_LENGTH = 100;
 const MAX_BODY_BYTES = 16_384;
 
 type JsonRecord = Record<string, unknown>;
-
-const ADMIN_ROLES = new Set([
-  "Super Admin",
-  "Admin",
-  "HR",
-  "Assessment Manager",
-  "Support",
-  "Student Operations Admin",
-]);
 
 const PROFILE_FIELDS = new Set([
   "fullName",
@@ -124,6 +122,38 @@ const SAFE_FIELDS = [
   "internshipApplicationAllowed",
   "internshipTrack",
   "internshipPlan",
+  "internshipPlanCode",
+  "internshipDurationMonths",
+  "internshipDurationDays",
+  "internshipSelectionAt",
+  "internshipSelectionWindowStartedAt",
+  "internshipSelectionDeadlineAt",
+  "internshipSelectionExpiredAt",
+  "internshipSelectionWindowExpired",
+  "internshipStartedAt",
+  "internshipEndsAt",
+  "internshipActivatedAt",
+  "internshipCompletedAt",
+  "paymentCompletedAt",
+  "paymentVerifiedAt",
+  "paymentVerificationSource",
+  "paymentRefundedAt",
+  "studentOpsApprovalStatus",
+  "studentOpsApprovedAt",
+  "studentOpsApprovedBy",
+  "studentOpsStatus",
+  "dashboardLoginEnabled",
+  "dashboardCredentialsGenerated",
+  "dashboardCredentialsExpiresAt",
+  "dashboardStudentId",
+  "dashboardAccountLocked",
+  "dashboardLockedUntil",
+  "dashboardActivatedAt",
+  "dashboardDeactivatedAt",
+  "operationsSyncStatus",
+  "operationsLastSyncedAt",
+  "assessmentPassingScore",
+  "isActive",
   "internshipStatus",
   "paymentStatus",
   "paymentAmount",
@@ -151,7 +181,11 @@ const response = (body: JsonRecord, status = 200): NextResponse =>
       "Cache-Control": "private, no-store, no-cache, must-revalidate",
       Pragma: "no-cache",
       Expires: "0",
-      Vary: "Cookie",
+      Vary: "Cookie, Authorization",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "X-Robots-Tag": "noindex, nofollow, noarchive",
+      Allow: "GET, HEAD, PUT, PATCH, OPTIONS",
       "X-Content-Type-Options": "nosniff",
     },
   });
@@ -205,7 +239,7 @@ function assessmentFilter(status: "passed" | "failed"): JsonRecord {
   };
 }
 
-function buildFilter(search: string, status: string): JsonRecord | null {
+function buildFilter(search: string, status: string, now = new Date()): JsonRecord | null {
   const conditions: JsonRecord[] = [];
 
   if (search) {
@@ -284,6 +318,24 @@ function buildFilter(search: string, status: string): JsonRecord | null {
     case "paid":
       conditions.push({ paymentStatus: "paid" });
       break;
+    case "payment_pending":
+      conditions.push({ paymentStatus: "pending" });
+      break;
+    case "operations_pending":
+      conditions.push({ paymentStatus: "paid", studentOpsApprovalStatus: "pending", studentOpsStatus: "pending-review" });
+      break;
+    case "dashboard_active":
+      conditions.push({ dashboardStatus: "active", dashboardLoginEnabled: true, internshipStatus: "active", internshipEndsAt: { $gt: now }, dashboardCredentialsExpiresAt: { $gt: now }, dashboardAccountLocked: { $ne: true }, isActive: { $ne: false } });
+      break;
+    case "selection_expired":
+      conditions.push({ paymentStatus: { $nin: ["paid", "refunded"] }, $or: [{ internshipSelectionWindowExpired: true }, { internshipSelectionDeadlineAt: { $type: "date", $lte: now } }] });
+      break;
+    case "internship_expired":
+      conditions.push({ $or: [{ internshipStatus: "expired" }, { internshipStatus: "active", internshipEndsAt: { $type: "date", $lte: now } }] });
+      break;
+    case "completed":
+      conditions.push({ internshipStatus: "completed" });
+      break;
     default:
       return null;
   }
@@ -292,65 +344,19 @@ function buildFilter(search: string, status: string): JsonRecord | null {
   return conditions.length === 1 ? conditions[0] : { $and: conditions };
 }
 
-async function authenticateAdmin(
-  request: NextRequest,
-): Promise<{ user: AuthUser; admin: JsonRecord } | null> {
-  const token = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value;
+async function authenticateAdmin(request: NextRequest): Promise<{ user: AuthenticatedAdmin } | null> {
+  const token = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value || request.cookies.get(AUTH_COOKIE_NAME)?.value;
   if (!token) return null;
-
-  const user = await verifyAuthToken(token);
-  if (
-    !user ||
-    user.role !== "admin" ||
-    user.sessionType !== "admin" ||
-    !user.adminRole ||
-    !ADMIN_ROLES.has(user.adminRole) ||
-    !mongoose.isValidObjectId(user.id)
-  ) {
-    return null;
-  }
-
-  const adminDocument = await Admin.findById(user.id)
-    .select(
-      "_id adminId fullName email role isActive isEmailVerified permissions security.accountLocked security.lockedUntil",
-    )
-    .lean()
-    .exec();
-
-  if (!adminDocument) return null;
-
-  const admin = adminDocument as unknown as JsonRecord;
-  const security = isRecord(admin.security) ? admin.security : {};
-  const permissions = isRecord(admin.permissions) ? admin.permissions : {};
-  const lockedUntil =
-    security.lockedUntil instanceof Date
-      ? security.lockedUntil.getTime()
-      : security.lockedUntil
-        ? new Date(String(security.lockedUntil)).getTime()
-        : 0;
-
-  if (
-    admin.isActive !== true ||
-    admin.isEmailVerified !== true ||
-    security.accountLocked === true ||
-    (Number.isFinite(lockedUntil) && lockedUntil > Date.now()) ||
-    stringValue(admin.role) !== user.adminRole
-  ) {
-    return null;
-  }
-
-  if (user.adminRole !== "Super Admin" && permissions.students !== true) {
-    return null;
-  }
-
-  return { user, admin };
+  const user = await getVerifiedAdminFromToken(token);
+  if (!user || user.sessionType !== "admin" || !user.permissions.students) return null;
+  return { user };
 }
 
 function verifyMutationOrigin(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
 
-  if (!origin && !referer) return false;
+  if (request.headers.get("sec-fetch-site") === "cross-site" || (!origin && !referer)) return false;
 
   try {
     const expected = request.nextUrl.origin;
@@ -365,7 +371,11 @@ function verifyMutationOrigin(request: NextRequest): boolean {
 async function readJsonBody(
   request: NextRequest,
 ): Promise<{ body: JsonRecord } | { error: NextResponse }> {
-  const contentLength = Number(request.headers.get("content-length") || 0);
+  const rawLength = request.headers.get("content-length");
+  if (rawLength !== null && (!/^\d+$/.test(rawLength) || !Number.isSafeInteger(Number(rawLength)))) {
+    return { error: fail("Invalid content length.", "INVALID_CONTENT_LENGTH", 400) };
+  }
+  const contentLength = Number(rawLength || 0);
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
     return {
       error: fail("Request body is too large.", "BODY_TOO_LARGE", 413),
@@ -373,7 +383,7 @@ async function readJsonBody(
   }
 
   const contentType = request.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().includes("application/json")) {
+  if (contentType.split(";")[0].trim().toLowerCase() !== "application/json") {
     return {
       error: fail(
         "Content-Type must be application/json.",
@@ -384,12 +394,25 @@ async function readJsonBody(
   }
 
   try {
-    const text = await request.text();
-    if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) {
-      return {
-        error: fail("Request body is too large.", "BODY_TOO_LARGE", 413),
-      };
+    const reader = request.body?.getReader();
+    if (!reader) return { error: fail("A JSON body is required.", "INVALID_BODY", 400) };
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          void reader.cancel().catch(() => undefined);
+          return { error: fail("Request body is too large.", "BODY_TOO_LARGE", 413) };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
     }
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
     const parsed: unknown = JSON.parse(text);
     if (!isRecord(parsed)) {
       return {
@@ -436,23 +459,10 @@ function isValidationError(error: unknown): boolean {
   return isRecord(error) && error.name === "ValidationError";
 }
 
-function getIdentifierFilter(identifier: string): JsonRecord | null {
-  const alternatives: JsonRecord[] = [
-    { studentId: identifier },
-    { applicationId: identifier },
-  ];
-
-  if (mongoose.isValidObjectId(identifier)) {
-    alternatives.push({ _id: new mongoose.Types.ObjectId(identifier) });
-  }
-
-  return { $or: alternatives };
-}
-
 function isValidHttpUrl(value: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password;
   } catch {
     return false;
   }
@@ -482,7 +492,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       MAX_SEARCH_LENGTH,
     );
     const status = normalize(params.get("status"));
-    const filter = buildFilter(search, status);
+    const baseFilter = buildFilter(search, status);
+    const requestedPlan = stringValue(params.get("plan"));
+    const plan = requestedPlan && requestedPlan !== "all" ? getStudentInternshipPlan(requestedPlan) : null;
+    if (requestedPlan && requestedPlan !== "all" && !plan) return fail("Unsupported internship plan.", "INVALID_PLAN", 400);
+    const filter = baseFilter && plan ? { $and: [baseFilter, { $or: [{ internshipPlanCode: plan.code }, { internshipPlanCode: { $in: [null, ""] }, internshipPlan: { $in: [plan.legacyName, plan.name] } }] }] } : baseFilter;
 
     if (!filter) {
       return fail("Unsupported student status filter.", "INVALID_FILTER", 400);
@@ -500,34 +514,34 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       assessmentPassed,
       assessmentFailed,
     ] = await Promise.all([
-      Student.countDocuments(filter).exec(),
-      Student.countDocuments({}).exec(),
+      Student.countDocuments(filter).maxTimeMS(8000).exec(),
+      Student.countDocuments({}).maxTimeMS(8000).exec(),
       Student.countDocuments({
         loginEnabled: true,
         accountLocked: { $ne: true },
-      }).exec(),
+      }).maxTimeMS(8000).exec(),
       Student.countDocuments({
         $or: [
           { applicationStatus: "pending" },
           { adminApprovalStatus: "pending" },
         ],
-      }).exec(),
-      Student.countDocuments({ emailVerified: true }).exec(),
+      }).maxTimeMS(8000).exec(),
+      Student.countDocuments({ emailVerified: true }).maxTimeMS(8000).exec(),
       Student.countDocuments({
         $or: [
           { applicationStatus: "approved" },
           { adminApprovalStatus: "approved" },
         ],
-      }).exec(),
+      }).maxTimeMS(8000).exec(),
       Student.countDocuments({
         $or: [
           { applicationStatus: "rejected" },
           { adminApprovalStatus: "rejected" },
         ],
-      }).exec(),
-      Student.countDocuments({ paymentStatus: "paid" }).exec(),
-      Student.countDocuments(assessmentFilter("passed")).exec(),
-      Student.countDocuments(assessmentFilter("failed")).exec(),
+      }).maxTimeMS(8000).exec(),
+      Student.countDocuments({ paymentStatus: "paid" }).maxTimeMS(8000).exec(),
+      Student.countDocuments(assessmentFilter("passed")).maxTimeMS(8000).exec(),
+      Student.countDocuments(assessmentFilter("failed")).maxTimeMS(8000).exec(),
     ]);
 
     const totalPages = total > 0 ? Math.ceil(total / limit) : 0;
@@ -535,14 +549,27 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       totalPages > 0 ? Math.min(page, totalPages) : 1;
 
     const studentDocuments = await Student.find(filter)
-      .select(SAFE_PROJECTION)
+      .select(`${SAFE_PROJECTION} razorpayOrderId razorpayPaymentId`)
       .sort({ createdAt: -1, _id: -1 })
       .skip((effectivePage - 1) * limit)
       .limit(limit)
       .lean()
+      .maxTimeMS(8000)
       .exec();
 
-    const students = studentDocuments.map(serializeStudent);
+    const students = studentDocuments.map((student) => {
+      const flow = student as unknown as Parameters<typeof hasStudentVerifiedPayment>[0];
+      return {
+        ...serializeStudent(student),
+        planFlow: {
+          plan: getStudentInternshipPlan(flow.internshipPlanCode || flow.internshipPlan),
+          paymentVerified: hasStudentVerifiedPayment(flow),
+          selectionAllowed: canStudentSelectInternshipPlan(flow),
+          operationsApprovalEligible: canStudentOperationsApprove(flow),
+          dashboardAccessEligible: canStudentAccessDashboard(flow),
+        },
+      };
+    });
     const pagination = {
       page: effectivePage,
       requestedPage: page,
@@ -569,7 +596,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       students,
       records: students,
       pagination,
-      filters: { search: search || null, status: status || "all" },
+      filters: { search: search || null, status: status || "all", plan: plan?.code ?? "all" },
+      plans: Object.values(STUDENT_INTERNSHIP_PLANS),
       stats,
       totalStudents,
       activeStudents,
@@ -577,7 +605,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       pending: pendingStudents,
     });
   } catch (error) {
-    console.error("[ADMIN STUDENTS] GET failed:", error);
+    console.error("[ADMIN STUDENTS] GET failed:", error instanceof Error ? error.name : "UnknownError");
     return fail(
       "Unable to fetch student records.",
       "STUDENTS_FETCH_FAILED",
@@ -620,6 +648,9 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     const studentId = stringValue(body.studentId);
     const applicationId = stringValue(body.applicationId);
     const id = stringValue(body.id);
+    if ([studentId, applicationId, id].filter(Boolean).length !== 1 || [studentId, applicationId, id].some(value => value.length > 128)) {
+      return fail("Provide exactly one valid student identifier.", "INVALID_IDENTIFIER", 400);
+    }
     const filter: JsonRecord | null = studentId
       ? { studentId }
       : applicationId
@@ -656,8 +687,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
       if (
         value !== null &&
         typeof value !== "string" &&
-        key !== "batchDate" &&
-        key !== "dateOfBirth"
+        !(key === "cgpa" && typeof value === "number" && Number.isFinite(value))
       ) {
         return fail(
           `Field "${key}" must be a string or null.`,
@@ -674,7 +704,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
         );
       }
 
-      updates[key] = typeof value === "string" ? value.trim() : value;
+      updates[key] = typeof value === "string" ? value.trim() : key === "cgpa" && typeof value === "number" ? String(value) : value;
     }
 
     if (Object.keys(updates).length === 0) {
@@ -690,8 +720,8 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     }
 
     if (
-      typeof updates.fullName === "string" &&
-      (updates.fullName.length < 2 || updates.fullName.length > 120)
+      "fullName" in updates &&
+      (typeof updates.fullName !== "string" || updates.fullName.length < 2 || updates.fullName.length > 120)
     ) {
       return fail(
         "Full name must contain between 2 and 120 characters.",
@@ -702,9 +732,9 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
 
     if (
       typeof updates.phone === "string" &&
-      updates.phone.length > 20
+      !/^\+?[0-9][0-9 ()-]{6,19}$/.test(updates.phone)
     ) {
-      return fail("Phone number is too long.", "INVALID_PHONE", 400);
+      return fail("Invalid phone number.", "INVALID_PHONE", 400);
     }
 
     if (
@@ -741,7 +771,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
       const value = updates[field];
       if (typeof value === "string" && value) {
         const date = new Date(value);
-        if (Number.isNaN(date.getTime())) {
+        if (Number.isNaN(date.getTime()) || (field === "dateOfBirth" && date.getTime() > Date.now())) {
           return fail(
             `Invalid ${field} value.`,
             "INVALID_DATE",
@@ -755,7 +785,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     if (
       typeof updates.cgpa === "string" &&
       updates.cgpa.trim() !== "" &&
-      !Number.isFinite(Number(updates.cgpa))
+      (!Number.isFinite(Number(updates.cgpa)) || Number(updates.cgpa) < 0 || Number(updates.cgpa) > 10)
     ) {
       return fail("CGPA must be a valid number.", "INVALID_CGPA", 400);
     }
@@ -767,6 +797,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     )
       .select(SAFE_PROJECTION)
       .lean()
+      .maxTimeMS(8000)
       .exec();
 
     if (!updated) {
@@ -796,7 +827,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    console.error("[ADMIN STUDENTS] PUT failed:", error);
+    console.error("[ADMIN STUDENTS] PUT failed:", error instanceof Error ? error.name : "UnknownError");
     return fail(
       "Unable to update student profile.",
       "STUDENT_UPDATE_FAILED",
@@ -809,148 +840,14 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
   return PUT(request);
 }
 
-export async function DELETE(request: NextRequest): Promise<NextResponse> {
-  try {
-    if (!verifyMutationOrigin(request)) {
-      return fail("Request origin could not be verified.", "INVALID_ORIGIN", 403);
-    }
+export async function DELETE(): Promise<NextResponse> {
+  return fail("Permanent student deletion is disabled to preserve application, assessment, payment and internship history.", "STUDENT_DELETE_DISABLED", 405);
+}
 
-    const authenticated = await authenticateAdmin(request);
-    if (!authenticated) {
-      return fail(
-        "Your admin session is invalid or does not have Students permission.",
-        "UNAUTHORIZED",
-        401,
-      );
-    }
+export async function POST(): Promise<NextResponse> {
+  return fail("Student creation must use the application approval workflow.", "METHOD_NOT_ALLOWED", 405);
+}
 
-    if (authenticated.user.adminRole !== "Super Admin") {
-      return fail(
-        "Only Super Admin can delete a failed student record.",
-        "FORBIDDEN",
-        403,
-      );
-    }
-
-    const parsed = await readJsonBody(request);
-    if ("error" in parsed) return parsed.error;
-
-    const body = parsed.body;
-    const identifier =
-      stringValue(body.studentId) ||
-      stringValue(body.applicationId) ||
-      stringValue(body.id);
-
-    if (!identifier || identifier.length > 128) {
-      return fail(
-        "A valid studentId, applicationId or id is required.",
-        "IDENTIFIER_REQUIRED",
-        400,
-      );
-    }
-
-    if (body.onlyIfAssessmentFailed !== true) {
-      return fail(
-        "Deletion requires onlyIfAssessmentFailed: true.",
-        "FAILED_ASSESSMENT_GUARD_REQUIRED",
-        400,
-      );
-    }
-
-    await connectDB();
-
-    const filter = getIdentifierFilter(identifier);
-    if (!filter) {
-      return fail("Invalid student identifier.", "INVALID_IDENTIFIER", 400);
-    }
-
-    const student = await Student.findOne(filter).lean().exec();
-    if (!student) {
-      return fail("Student record not found.", "STUDENT_NOT_FOUND", 404);
-    }
-
-    const raw = student as unknown as JsonRecord;
-    const failedStatuses = new Set(["failed", "fail"]);
-    const assessmentStatus = normalize(raw.assessmentStatus);
-    const resultStatus = normalize(raw.resultStatus);
-
-    if (
-      !failedStatuses.has(assessmentStatus) &&
-      !failedStatuses.has(resultStatus)
-    ) {
-      return fail(
-        "Only a student with a recorded failed assessment can be deleted.",
-        "ASSESSMENT_NOT_FAILED",
-        409,
-      );
-    }
-
-    const paymentStatus = normalize(raw.paymentStatus);
-    if (
-      ["paid", "captured", "success", "completed", "refunded"].includes(
-        paymentStatus,
-      )
-    ) {
-      return fail(
-        "This student has payment history. Deletion is blocked to preserve financial records.",
-        "PAYMENT_HISTORY_PROTECTED",
-        409,
-      );
-    }
-
-    const certificateStatus = normalize(raw.certificateStatus);
-    if (
-      raw.certificateId ||
-      ["issued", "generated", "active"].includes(certificateStatus)
-    ) {
-      return fail(
-        "This student has certificate records. Deletion is blocked.",
-        "CERTIFICATE_HISTORY_PROTECTED",
-        409,
-      );
-    }
-
-    if (
-      normalize(raw.dashboardStatus) === "active" ||
-      normalize(raw.operationsSyncStatus) === "synced"
-    ) {
-      return fail(
-        "An activated or synchronized student cannot be deleted from this endpoint.",
-        "ACTIVE_WORKFLOW_PROTECTED",
-        409,
-      );
-    }
-
-    const deleteResult = await Student.deleteOne({
-      _id: raw._id,
-      assessmentStatus: raw.assessmentStatus,
-      resultStatus: raw.resultStatus,
-    }).exec();
-
-    if (deleteResult.deletedCount !== 1) {
-      return fail(
-        "Student record changed before deletion. Refresh and try again.",
-        "DELETE_CONFLICT",
-        409,
-      );
-    }
-
-    console.info("[ADMIN STUDENTS] Failed student record deleted", {
-      studentId: stringValue(raw.studentId) || identifier,
-      adminId: authenticated.user.id,
-    });
-
-    return succeed("Failed student record deleted successfully.", {
-      deleted: true,
-      studentId: stringValue(raw.studentId) || identifier,
-      applicationId: stringValue(raw.applicationId),
-    });
-  } catch (error) {
-    console.error("[ADMIN STUDENTS] DELETE failed:", error);
-    return fail(
-      "Unable to delete this student record.",
-      "STUDENT_DELETE_FAILED",
-      500,
-    );
-  }
+export async function OPTIONS(): Promise<NextResponse> {
+  return new NextResponse(null, { status: 204, headers: { Allow: "GET, HEAD, PUT, PATCH, OPTIONS", "Cache-Control": "no-store" } });
 }

@@ -1,5 +1,7 @@
 import "server-only";
 
+import { randomUUID } from "node:crypto";
+
 import { NextRequest, NextResponse } from "next/server";
 import {
   GET as approvalGET,
@@ -10,6 +12,7 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const fetchCache = "force-no-store";
 
 const ALLOWED_METHODS = "GET, HEAD, POST, PATCH, OPTIONS";
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
@@ -168,14 +171,14 @@ function hasValidMutationOrigin(
     ?.trim()
     .toLowerCase();
 
-  if (fetchSite === "cross-site") {
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
     return false;
   }
 
   const origin = request.headers.get("origin");
 
   if (!origin) {
-    return fetchSite !== "same-site";
+    return false;
   }
 
   if (origin === "null") {
@@ -202,7 +205,19 @@ function hasValidMutationOrigin(
       return false;
     }
 
-    return parsedOrigin.origin === request.nextUrl.origin;
+    const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
+    for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+      if (!value) continue;
+      try {
+        const url = new URL(value);
+        if (url.protocol === "https:" && !url.username && !url.password) allowed.add(url.origin);
+      } catch {
+        continue;
+      }
+    }
+    const target = request.nextUrl.origin;
+    if (process.env.NODE_ENV !== "production" && request.nextUrl.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) allowed.add(target);
+    return allowed.has(target) && parsedOrigin.origin === target;
   } catch {
     return false;
   }
@@ -413,6 +428,7 @@ async function delegate(
   method: SupportedMethod,
   headOnly = false,
 ): Promise<NextResponse> {
+  const requestId = randomUUID();
   try {
     if (method === "POST" || method === "PATCH") {
       const validationFailure =
@@ -436,12 +452,20 @@ async function delegate(
       throw new TypeError("Invalid delegated response.");
     }
 
-    return normalizeDelegatedResponse(
-      response,
-      headOnly,
-    );
+    if (response.status >= 500) {
+      console.error("[ADMIN_APPLICATIONS_DELEGATED_FAILURE]", {
+        requestId,
+        method,
+        status: response.status,
+        operation: "approval-route",
+      });
+    }
+    const normalized = normalizeDelegatedResponse(response, headOnly);
+    normalized.headers.set("X-Request-Id", requestId);
+    return normalized;
   } catch (error) {
     logUnexpectedError(method, error);
+    console.error("[ADMIN_APPLICATIONS_REQUEST_FAILURE]", { requestId, method });
 
     const failure = METHOD_ERRORS[method];
 
@@ -451,6 +475,7 @@ async function delegate(
       failure.code,
     );
 
+    response.headers.set("X-Request-Id", requestId);
     return headOnly
       ? normalizeDelegatedResponse(response, true)
       : response;

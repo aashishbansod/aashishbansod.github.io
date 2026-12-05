@@ -7,6 +7,7 @@ import mongoose, {
 
 import crypto from "node:crypto";
 
+import AdminModel from "@/models/Admin";
 import StudentModelSource from "@/models/Student";
 import ApplicationModelSource, { INTERNSHIP_PLAN_PRICES } from "@/models/Application";
 import { getStudentOperationsModel } from "@/models/StudentOperations";
@@ -1643,8 +1644,12 @@ export async function approveApplication(
 
     await ensureDatabase();
 
+    if (!/^[a-fA-F0-9]{24}$/.test(input.actor.id)) {
+      throw new StudentServiceError("UNAUTHORIZED", "Invalid administrator identity.", 401);
+    }
+
     session =
-      await mongoose.startSession();
+      await StudentModel.db.startSession();
 
     const temporaryPassword =
       generateSecurePassword(
@@ -1666,6 +1671,11 @@ export async function approveApplication(
 
     await session.withTransaction(
       async () => {
+        const admin = await AdminModel.findOne({ _id: input.actor.id, isActive: true, isEmailVerified: true, role: { $in: ["Super Admin", "Admin", "HR"] }, "permissions.applications": true }).select("_id role").session(session).exec();
+        if (!admin || admin.role !== input.actor.role) {
+          throw new StudentServiceError("FORBIDDEN", "Main Admin application permission is required.", 403);
+        }
+
         const application =
           await ApplicationModel.findOne({
             applicationId:
@@ -1715,6 +1725,16 @@ export async function approveApplication(
             "Student email must be verified before approval.",
             403,
           );
+        }
+
+        if (!["pending", "under_review"].includes(application.status)) {
+          throw new StudentServiceError("INVALID_APPLICATION_STATE", "Application cannot be approved in its current state.", 409);
+        }
+        if (application.consentTerms !== true || application.consentPrivacy !== true || application.consentDeclaration !== true) {
+          throw new StudentServiceError("CONSENT_REQUIRED", "Required application consent is missing.", 403);
+        }
+        if (![application.fullName, application.email, application.phone, application.collegeUniversity, application.course, application.branchStream, application.internshipTrack].every(value => cleanString(value).length > 0)) {
+          throw new StudentServiceError("INVALID_APPLICATION_PROFILE", "Required application profile fields are missing.", 400);
         }
 
         const existing =
@@ -1867,7 +1887,7 @@ export async function approveApplication(
               "approved",
 
             adminApprovedBy:
-              input.actor.id,
+              admin._id,
 
             adminApprovedAt:
               now,
@@ -1936,7 +1956,7 @@ export async function approveApplication(
               "locked",
 
             projectStatus:
-              "locked",
+              "not-started",
 
             certificateStatus:
               "not-eligible",
@@ -1970,15 +1990,14 @@ export async function approveApplication(
           session,
         });
 
-        application.status =
-          "approved";
-
-        application.studentId =
-          studentId;
-
-        await application.save({
-          session,
-        });
+        const updated = await ApplicationModel.updateOne(
+          { _id: application._id, status: { $in: ["pending", "under_review"] }, emailVerified: true, consentTerms: true, consentPrivacy: true, consentDeclaration: true },
+          { $set: { status: "approved", studentId } },
+          { session: session ?? undefined, runValidators: true },
+        ).exec();
+        if (updated.matchedCount !== 1) {
+          throw new StudentServiceError("APPLICATION_CONFLICT", "Application changed during approval. Refresh and retry.", 409);
+        }
 
         createdStudentId =
           studentId;
@@ -2120,7 +2139,7 @@ export async function approveApplication(
     );
   } finally {
     if (session) {
-      await session.endSession();
+      await session.endSession().catch(() => undefined);
     }
   }
 }
@@ -6008,6 +6027,11 @@ function handleServiceError<T = never>(
       code:
         error.code,
     };
+  }
+
+  if (error instanceof mongoose.Error.ValidationError) {
+    console.error(context, { name: error.name, fields: Object.keys(error.errors) });
+    return { success: false, code: "INVALID_STUDENT_DATA", message: "Student data failed validation. Review the application details." };
   }
 
   if (

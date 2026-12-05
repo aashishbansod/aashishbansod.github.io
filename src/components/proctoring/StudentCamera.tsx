@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 type Props = { attemptId: string; active: boolean; preparedStream?: MediaStream | null; preauthorized?: boolean; onStatusChange?: (status: "idle" | "monitoring" | "stopped" | "error") => void };
 type Session = { id: string; attemptId: string; status: string; expiresAt: string; viewerAssigned: boolean };
@@ -25,25 +25,16 @@ const SIGNAL = "/api/proctoring/signal";
 function validSession(s: Session, attemptId: string) { return s && /^[a-f0-9]{24}$/i.test(s.id) && s.attemptId === attemptId && s.status === "active" && Date.parse(s.expiresAt) > Date.now(); }
 
 export default function StudentCamera({ attemptId, active, preparedStream, preauthorized = false, onStatusChange }: Props) {
-  const [cameraState, setCameraState] = useState<{ attemptId: string; active: boolean; preauthorized: boolean; preparedStream?: MediaStream | null; enabled: boolean; consent: boolean } | null>(null);
-  const stateMatchesProps = cameraState?.attemptId === attemptId && cameraState.active === active && cameraState.preauthorized === preauthorized && cameraState.preparedStream === preparedStream;
-  const consent = stateMatchesProps ? cameraState.consent : preauthorized;
-  const enabled = stateMatchesProps ? cameraState.enabled : active && preauthorized && Boolean(preparedStream);
-  const updateCameraState = useCallback((update: { enabled?: boolean; consent?: boolean }) => {
-    setCameraState(previous => {
-      const matches = previous?.attemptId === attemptId && previous.active === active && previous.preauthorized === preauthorized && previous.preparedStream === preparedStream;
-      const base = matches ? previous : { attemptId, active, preauthorized, preparedStream, enabled: active && preauthorized && Boolean(preparedStream), consent: preauthorized };
-      return { ...base, ...update };
-    });
-  }, [attemptId, active, preauthorized, preparedStream]);
-  const [status, setStatus] = useState("Camera off");
-  const [error, setError] = useState("");
+  const [live, setLive] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
-  const stopRef = useRef<(() => void) | null>(null);
   const callback = useRef(onStatusChange);
   useEffect(() => { callback.current = onStatusChange; }, [onStatusChange]);
   useEffect(() => {
-    if (!enabled || !active || !consent) return;
+    if (!active) return;
+    if (!preauthorized || !preparedStream) {
+      callback.current?.("error");
+      return;
+    }
     const abort = new AbortController();
     let stream: MediaStream | null = null;
     let session: Session | null = null;
@@ -59,17 +50,18 @@ export default function StudentCamera({ attemptId, active, preparedStream, preau
     let pending: RTCIceCandidateInit[] = [];
     let busy = false;
     let stopped = false;
-    const closePeer = () => { if (peer) { peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.close(); } peer = null; connected = false; pending = []; };
-    const stop = (message = "Camera stopped", failed = false) => {
+    const closePeer = () => { if (peer) { peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.close(); } peer = null; connected = false; pending = []; setLive(false); };
+    const stop = (_message = "Camera stopped", failed = false) => {
+      void _message;
       if (stopped) return;
       stopped = true; abort.abort(); clearInterval(timer); closePeer();
-      stream?.getTracks().forEach(track => track.stop());
+      if (failed) stream?.getTracks().forEach(track => track.stop());
       if (video.current) video.current.srcObject = null;
       if (session) void post(SESSION, { action: "end", sessionId: session.id }).catch(() => undefined);
-      setStatus(message); updateCameraState({ enabled: false }); if (failed) setError(message);
-      callback.current?.(failed ? "error" : "stopped");
+      setLive(false);
+      if (stream || failed) callback.current?.(failed ? "error" : "stopped");
     };
-    stopRef.current = stop;
+
     const send = async (signal: object, current: string) => {
       if (!session || stopped || generation !== current) throw new Error("Negotiation closed");
       for (let i = 0; i < 3; i++) {
@@ -87,7 +79,7 @@ export default function StudentCamera({ attemptId, active, preparedStream, preau
           if (stopped) return;
           if (!validSession(result.session, attemptId)) throw new Error("Monitoring expired");
           session = result.session; heartbeatAt = Date.now(); viewer = session.viewerAssigned === true; leaseCheckedAt = Date.now();
-          if (!viewer) { closePeer(); generation = null; setStatus("Camera on · Waiting for authorized reviewer"); }
+          if (!viewer) { closePeer(); generation = null; setLive(false); }
         }
         if (!viewer) return;
         const poll = await post<Poll>(SIGNAL, { action: "poll", role: "student", sessionId: session.id }, abort.signal);
@@ -103,7 +95,7 @@ export default function StudentCamera({ attemptId, active, preparedStream, preau
           const pc = new RTCPeerConnection({ iceServers: iceConfiguration.iceServers, iceTransportPolicy: "relay", bundlePolicy: "max-bundle" }); peer = pc;
           pc.addTransceiver(stream.getVideoTracks()[0], { direction: "sendonly", streams: [stream] });
           pc.onicecandidate = event => { if (event.candidate?.type === "relay" && peer === pc) pending.push(event.candidate.toJSON()); };
-          pc.onconnectionstatechange = () => { if (peer !== pc || stopped) return; connected = pc.connectionState === "connected"; setStatus(connected ? "Live video · Authorized reviewer connected" : "Camera on · Connecting reviewer"); if (pc.connectionState === "failed" || pc.connectionState === "closed") closePeer(); };
+          pc.onconnectionstatechange = () => { if (peer !== pc || stopped) return; connected = pc.connectionState === "connected"; setLive(connected); if (pc.connectionState === "failed" || pc.connectionState === "closed") closePeer(); };
           await pc.setLocalDescription(await pc.createOffer());
           if (stopped || peer !== pc) return;
           await send({ type: "offer", sdp: pc.localDescription?.sdp }, current);
@@ -120,7 +112,7 @@ export default function StudentCamera({ attemptId, active, preparedStream, preau
         if (!connected && generation && Date.now() >= negotiationDeadline) { closePeer(); generation = null; }
       } catch (e) {
         if (stopped) return;
-        if (e instanceof ApiError && e.code === "VIEWER_UNAVAILABLE") { closePeer(); generation = null; viewer = false; setStatus("Camera on · Waiting for authorized reviewer"); }
+        if (e instanceof ApiError && e.code === "VIEWER_UNAVAILABLE") { closePeer(); generation = null; viewer = false; setLive(false); }
         else stop("Monitoring interrupted. Camera stopped for privacy.", true);
       } finally { busy = false; }
     };
@@ -128,32 +120,28 @@ export default function StudentCamera({ attemptId, active, preparedStream, preau
     const start = async () => {
       try {
         if (!/^[a-f0-9]{24}$/i.test(attemptId) || !window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) throw new Error("Camera requires a supported secure browser and active assessment.");
-        setError(""); setStatus("Requesting camera permission");
-        const media = preparedStream?.getVideoTracks().some(t => t.readyState === "live" && t.enabled) ? preparedStream : await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 }, facingMode: "user" } });
-        if (stopped) { media.getTracks().forEach(t => t.stop()); return; }
+        const media = preparedStream;
+        if (!media.getVideoTracks().some(t => t.readyState === "live" && t.enabled)) throw new Error("Prepared camera unavailable");
+        if (stopped) return;
         stream = media;
+        stream.getAudioTracks().forEach(track => track.stop());
         stream.getVideoTracks().forEach(t => t.addEventListener("ended", () => stop("Camera permission or device lost", true), { once: true }));
         if (video.current) video.current.srcObject = stream;
         const result = await post<{ session: Session }>(SESSION, { action: "start", attemptId, consent: true, consentVersion: "live-proctoring-v1" }, abort.signal);
         if (stopped) { if (result.session?.id) void post(SESSION, { action: "end", sessionId: result.session.id }).catch(() => undefined); return; }
         if (!validSession(result.session, attemptId)) throw new Error("Invalid monitoring session");
         session = result.session; heartbeatAt = Date.now() - 2500;
-        setStatus("Camera on · Waiting for authorized reviewer"); callback.current?.("monitoring");
+        setLive(false); callback.current?.("monitoring");
         timer = window.setInterval(watchdog, 1000);
       } catch { if (!stopped) stop("Camera or monitoring unavailable. Check permissions and contact support.", true); }
     };
-    const leave = () => stop();
+    const leave = () => { stream?.getTracks().forEach(track => track.stop()); stop(); };
     window.addEventListener("pagehide", leave);
     queueMicrotask(() => { if (!stopped) void start(); });
-    return () => { window.removeEventListener("pagehide", leave); stop(); stopRef.current = null; };
-  }, [enabled, active, consent, attemptId, preparedStream, updateCameraState]);
-  return <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm" aria-label="Assessment camera monitoring">
-    <h2 className="font-semibold text-slate-900">Assessment camera</h2>
-    <p className="mt-1 text-sm text-slate-600">Video only. Authorized assessment reviewers may view your live camera during this assessment. You can stop sharing at any time. No recording is performed by this component.</p>
-    <video ref={video} autoPlay muted playsInline className="mt-3 aspect-video w-full rounded-xl bg-slate-950 object-contain" />
-    <p role="status" className="mt-2 text-sm font-medium">{status}</p>
-    {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
-    <label className="mt-3 flex items-start gap-2 text-sm"><input type="checkbox" checked={consent} disabled={enabled || !active} onChange={e => updateCameraState({ consent: e.target.checked })} />I consent to live video monitoring for this assessment.</label>
-    <button type="button" disabled={!enabled && (!consent || !active)} onClick={() => enabled ? stopRef.current?.() : updateCameraState({ enabled: true })} className="mt-3 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{enabled ? "Stop camera" : "Enable camera"}</button>
+    return () => { window.removeEventListener("pagehide", leave); stop(); };
+  }, [active, preauthorized, attemptId, preparedStream]);
+  return <section className="relative overflow-hidden rounded-xl bg-slate-950" aria-label="Assessment camera monitoring">
+    <video ref={video} autoPlay muted playsInline className="aspect-video w-full object-contain" />
+    {live && <span role="status" className="absolute right-2 top-2 flex items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-xs font-bold text-red-400"><span className="h-2 w-2 rounded-full bg-red-500" />LIVE</span>}
   </section>;
 }

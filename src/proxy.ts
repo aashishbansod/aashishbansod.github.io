@@ -32,7 +32,6 @@ const COOKIE_NAMES: Readonly<Record<Portal, string>> =
   });
 const PUBLIC_PAGE_PATHS = new Set([
   "/admin/login",
-
 ]);
 const PUBLIC_REGISTRATION_API_PATHS = new Set([
   "/api/student-admin/register",
@@ -67,10 +66,8 @@ const PAYMENT_PATHS = new Set([
 const MAX_TOKEN_LENGTH = 8192;
 const MAX_REDIRECT_LENGTH = 2048;
 const MAX_UNSUBSCRIBE_TOKEN_LENGTH = 129;
-const UNSUBSCRIBE_TOKEN_PATTERN =
-  /^[a-f0-9]{64}\.[a-f0-9]{64}$/;
-const JWT_PATTERN =
-  /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const UNSUBSCRIBE_TOKEN_PATTERN = /^[a-f0-9]{64}\.[a-f0-9]{64}$/;
+const JWT_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const SECURITY_HEADERS = Object.freeze({
   "Cache-Control":
     "private, no-store, no-cache, max-age=0, must-revalidate",
@@ -663,7 +660,7 @@ function isSafeRedirectPath(
   }
   try {
     const base =
-      "https://internal.invalid";
+      "https\://internal.invalid";
     const parsed = new URL(
       value,
       base,
@@ -940,8 +937,11 @@ export function proxy(
     if (!origin || origin !== request.nextUrl.origin) return invalidOriginResponse(request, requestId);
   }
   const response = forward(request, requestId, true);
-  if (within(pathname, "/student/assessment")) {
-    response.headers.set("Permissions-Policy", "camera=(self), microphone=(), display-capture=()");
+  if (within(pathname, "/student") || within(pathname, "/api/student")) {
+    response.headers.set("Permissions-Policy", "camera=(self), microphone=(self), display-capture=()");
+  }
+  else {
+    response.headers.set("Permissions-Policy", "camera=(), microphone=(), display-capture=()");
   }
   return response;
 }

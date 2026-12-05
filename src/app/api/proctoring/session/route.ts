@@ -1,11 +1,9 @@
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
-import { AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_NAME, verifyAuthToken } from "@/lib/auth";
-import { connectDB } from "@/lib/db";
-import StudentModel, { canStudentAccessInitialPortal } from "@/models/Student";
-import { getProctoringSessionModel, PROCTORING_LIMITS, PROCTORING_MEDIA_STATUSES, PROCTORING_CONNECTION_STATUSES } from "@/models/ProctoringSession";
-import { ProctoringError, startProctoringSession, heartbeatProctoringSession, endProctoringSession } from "@/services/proctoring.service";
+import { AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_NAME } from "@/lib/auth";
+import { PROCTORING_LIMITS, PROCTORING_MEDIA_STATUSES, PROCTORING_CONNECTION_STATUSES } from "@/models/ProctoringSession";
+import { ProctoringError, checkProctoringReadiness, startProctoringSession, heartbeatProctoringSession, endProctoringSession } from "@/services/proctoring.service";
 import { getStudentProctoringIceConfiguration } from "@/lib/webrtc";
 
 export const runtime = "nodejs";
@@ -16,9 +14,11 @@ export const fetchCache = "force-no-store";
 const MAX_BODY_BYTES = 4096;
 const HEADERS = {
   "Cache-Control": "private, no-store, max-age=0",
+  "CDN-Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Robots-Tag": "noindex, nofollow",
-  Vary: "Cookie, Origin",
+  Vary: "Cookie, Origin, Sec-Fetch-Site",
 };
 
 type Payload = Record<string, unknown>;
@@ -52,8 +52,10 @@ function requireOrigin(request: NextRequest) {
 }
 
 function requireToken(request: NextRequest): string {
-  const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value ?? request.cookies.get(AUTH_COOKIE_NAME)?.value;
-  if (!token || token.length > 8192) fail("UNAUTHORIZED", 401, "Student authentication required.");
+  const primary = request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME);
+  const cookies = primary.length ? primary : request.cookies.getAll(AUTH_COOKIE_NAME);
+  const token = cookies.length === 1 ? cookies[0].value : "";
+  if (!token || token.length > 8192 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) fail("UNAUTHORIZED", 401, "Student authentication required.");
   return token;
 }
 
@@ -114,18 +116,10 @@ function requireTurnConfiguration() {
   if (!secret || Buffer.byteLength(secret, "utf8") < 32 || !urls.length || urls.length > 8 || urls.some(url => !/^turns?:[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url))) {
     fail("TURN_UNAVAILABLE", 503, "Secure monitoring configuration is unavailable. Contact support before starting.");
   }
-}
-
-async function preflight(token: string) {
-  const user = await verifyAuthToken(token);
-  if (!user || user.role !== "student" || user.sessionType !== "student" || !/^[a-f0-9]{24}$/i.test(user.id)) fail("UNAUTHORIZED", 401, "Student authentication required.");
-  await connectDB();
-  const student = await StudentModel.findById(user.id).lean().exec();
-  if (!student || student.isActive !== true || !canStudentAccessInitialPortal(student) || (student.email.toLowerCase() !== user.identifier.toLowerCase() && student.studentId?.toLowerCase() !== user.identifier.toLowerCase())) fail("FORBIDDEN", 403, "Student access unavailable.");
-  requireTurnConfiguration();
-  const Model = await getProctoringSessionModel();
-  await Model.findOne({ studentId: user.id }).select("_id").lean().exec();
-  return { configurationReady: true, databaseReady: true, connectivityVerified: false, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION };
+  for (const url of urls) {
+    const match = /^(turns?):([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(?:\?transport=(udp|tcp))?$/.exec(url);
+    if (!match || (match[3] && (Number(match[3]) < 1 || Number(match[3]) > 65535)) || (match[1] === "turns" && match[4] === "udp")) fail("TURN_UNAVAILABLE", 503, "Invalid secure relay configuration.");
+  }
 }
 
 export async function POST(request: NextRequest) {
@@ -137,7 +131,8 @@ export async function POST(request: NextRequest) {
       case "preflight": {
         exactFields(payload, ["action", "consent", "consentVersion"]);
         if (payload.consent !== true || payload.consentVersion !== PROCTORING_LIMITS.CONSENT_VERSION) fail("CONSENT_REQUIRED", 400, "Current monitoring consent is required.");
-        return reply({ success: true, data: await preflight(token) });
+        requireTurnConfiguration();
+        return reply({ success: true, data: await checkProctoringReadiness(token, { consent: true, consentVersion: PROCTORING_LIMITS.CONSENT_VERSION }) });
       }
       case "start": {
         exactFields(payload, ["action", "attemptId", "consent", "consentVersion"]);
@@ -162,6 +157,7 @@ export async function POST(request: NextRequest) {
       case "ice": {
         exactFields(payload, ["action", "sessionId"]);
         const sessionId = reference(payload.sessionId);
+        requireTurnConfiguration();
         try {
           const iceConfiguration = await getStudentProctoringIceConfiguration(token, sessionId);
           return reply({ success: true, data: { iceConfiguration } });

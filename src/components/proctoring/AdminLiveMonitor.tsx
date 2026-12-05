@@ -27,6 +27,8 @@ function Viewer({ session, onClose }: { session: Session; onClose: () => void })
   const [status, setStatus] = useState("Authorizing viewer");
   const [playing, setPlaying] = useState(false);
   const [error, setError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const releasePending = useRef<Promise<unknown>>(Promise.resolve());
   const id = session.id;
   useEffect(() => {
     const abort = new AbortController();
@@ -34,15 +36,17 @@ function Viewer({ session, onClose }: { session: Session; onClose: () => void })
     let peer: RTCPeerConnection | null = null;
     let generation = "", deadline = 0, lease = 0, expiry = Date.parse(session.expiresAt);
     let timer: number | undefined;
+    let disconnectedAt = 0;
+    let failures = 0;
     const seen = new Set<string>();
     const pending: RTCIceCandidateInit[] = [];
     const admin = <T,>(action: string) => request<T>(API, { action, sessionId: id }, abort.signal);
     const signal = <T,>(action: string, extra: object = {}) => request<T>(SIGNAL, { action, role: "admin", sessionId: id, ...extra }, abort.signal);
-    const release = () => { void request(API, { action: "release", sessionId: id }).catch(() => undefined); };
+    const release = () => { releasePending.current = request(API, { action: "release", sessionId: id }).catch(() => undefined); };
     const stop = (message: string, failed = false) => {
       if (stopped) return;
       stopped = true; abort.abort(); clearInterval(timer);
-      if (peer) { peer.ontrack = null; peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.getReceivers().forEach(r => r.track.stop()); peer.close(); }
+      if (peer) { peer.ontrack = null; peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.oniceconnectionstatechange = null; peer.getReceivers().forEach(r => r.track.stop()); peer.close(); }
       if (video.current) video.current.srcObject = null;
       if (claimed) release();
       setPlaying(false); setStatus(message); setError(failed);
@@ -63,7 +67,8 @@ function Viewer({ session, onClose }: { session: Session; onClose: () => void })
           if (!valid(result.session) || result.session.id !== id || !result.session.viewerAssigned) throw new Error("Lease unavailable");
           lease = Date.now(); expiry = Date.parse(result.session.expiresAt);
         }
-        if (Date.now() >= deadline) { if (!connected) throw new Error("Negotiation expired"); return; }
+        if (disconnectedAt && Date.now() - disconnectedAt > 8000) throw new Error("Connection lost");
+        if (Date.now() >= deadline) { if (!connected) throw new Error("Negotiation expired"); failures = 0; return; }
         const poll = await signal<Poll>("poll");
         if (stopped) return;
         if (poll.generation !== generation || !Array.isArray(poll.signals)) throw new Error("Negotiation changed");
@@ -84,11 +89,15 @@ function Viewer({ session, onClose }: { session: Session; onClose: () => void })
           seen.add(entry.id);
         }
         while (!stopped && pending.length && peer.localDescription && Date.now() < deadline) { const candidate = pending.shift(); if (candidate) await send({ type: "candidate", ...candidate }); }
-      } catch { if (!stopped) stop("Connection interrupted. Close and reopen the viewer.", true); }
+        failures = 0;
+      } catch (e) { if (!stopped && (++failures >= 3 || (e instanceof ApiError && [401, 403, 409].includes(e.status)) || Date.now() >= deadline)) stop("Connection interrupted. Retry the secure viewer.", true); }
       finally { busy = false; }
     };
     const start = async () => {
       try {
+        await releasePending.current;
+        if (stopped) return;
+        setError(false); setPlaying(false); setStatus("Authorizing viewer");
         if (!window.isSecureContext || !window.RTCPeerConnection || !valid(session)) throw new Error("Unavailable");
         const result = await admin<{ session: Session }>("claim");
         claimed = true;
@@ -99,11 +108,11 @@ function Viewer({ session, onClose }: { session: Session; onClose: () => void })
         if (stopped) return;
         if (iceConfiguration.iceTransportPolicy !== "relay" || !iceConfiguration.iceServers?.length || Date.parse(iceConfiguration.expiresAt) <= Date.now()) throw new Error("Relay unavailable");
         const pc = new RTCPeerConnection({ iceServers: iceConfiguration.iceServers, iceTransportPolicy: "relay", bundlePolicy: "max-bundle" }); peer = pc;
-        pc.ontrack = e => { if (stopped || e.track.kind !== "video") { e.track.stop(); return; } if (video.current) video.current.srcObject = new MediaStream([e.track]); e.track.onended = () => stop("Student video ended"); };
+        pc.ontrack = e => { if (stopped || e.track.kind !== "video") { e.track.stop(); return; } if (video.current) { video.current.srcObject = new MediaStream([e.track]); void video.current.play().catch(() => setStatus("Press play to view video")); } e.track.onended = () => stop("Student video ended"); };
         pc.onicecandidate = e => { if (!stopped && e.candidate?.type === "relay" && pending.length < 64) pending.push(e.candidate.toJSON()); };
-        pc.onconnectionstatechange = () => { if (stopped) return; connected = pc.connectionState === "connected"; setStatus(connected ? "Connected · Waiting for video" : "Connecting"); if (!connected) setPlaying(false); if (["failed", "closed", "disconnected"].includes(pc.connectionState)) stop("Video connection closed", true); };
+        pc.onconnectionstatechange = () => { if (stopped) return; connected = pc.connectionState === "connected"; setStatus(connected ? "Connected · Waiting for video" : "Connecting"); if (!connected) setPlaying(false); if (pc.connectionState === "disconnected") disconnectedAt ||= Date.now(); else disconnectedAt = 0; if (["failed", "closed"].includes(pc.connectionState)) stop("Video connection closed", true); };
         let negotiation: { generation: string | null; expiresAt: string | null };
-        try { negotiation = await signal("begin"); } catch (e) { if (!(e instanceof ApiError) || e.code !== "NEGOTIATION_EXISTS") throw e; negotiation = await signal<Poll>("poll"); }
+        try { negotiation = await signal("begin"); } catch (e) { if (!(e instanceof ApiError) || e.code !== "NEGOTIATION_EXISTS") throw e; throw new Error("Previous negotiation still active; retry after 30 seconds"); }
         if (stopped) return;
         if (!negotiation.generation || !/^[a-f0-9-]{36}$/.test(negotiation.generation) || !negotiation.expiresAt || !(Date.parse(negotiation.expiresAt) > Date.now())) throw new Error("Invalid negotiation");
         generation = negotiation.generation; deadline = Date.parse(negotiation.expiresAt);
@@ -116,8 +125,8 @@ function Viewer({ session, onClose }: { session: Session; onClose: () => void })
     window.addEventListener("pagehide", leave);
     void start();
     return () => { window.removeEventListener("pagehide", leave); stop("Viewer closed"); };
-  }, [id, session]);
-  return <section className="rounded-2xl bg-slate-950 p-4 text-white"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold">Authorized student viewer</h2><button type="button" onClick={onClose} className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-slate-900">Close viewer</button></div><video ref={video} autoPlay muted playsInline onPlaying={() => setPlaying(true)} onWaiting={() => setPlaying(false)} className="mt-4 aspect-video w-full rounded-xl bg-black object-contain"/><p role={error ? "alert" : "status"} className="mt-3 text-sm">{playing && !error ? "Live video playing" : status}</p><p className="mt-2 break-all text-xs text-slate-400">Student reference: {session.studentId}</p></section>;
+  }, [id, session, retry]);
+  return <section className="rounded-2xl bg-slate-950 p-4 text-white"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold">Student camera {playing && !error && <span className="ml-2 text-red-400">● LIVE</span>}</h2><button type="button" onClick={onClose} className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-slate-900">Close viewer</button></div><video ref={video} autoPlay muted playsInline controls onPlaying={() => setPlaying(true)} onWaiting={() => setPlaying(false)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} className="mt-4 aspect-video w-full rounded-xl bg-black object-contain"/><p role={error ? "alert" : "status"} className="mt-3 text-sm">{playing && !error ? "Live video playing" : status}</p>{error && <button type="button" onClick={() => setRetry(v => v + 1)} className="mt-3 rounded-lg bg-white px-4 py-2 text-sm font-semibold text-slate-900">Retry connection</button>}<p className="mt-2 break-all text-xs text-slate-400">Student reference: {session.studentId}</p></section>;
 }
 
 export default function AdminLiveMonitor() {

@@ -18,7 +18,9 @@ const HEADERS = {
   "Cache-Control": "private, no-store, max-age=0",
   "X-Content-Type-Options": "nosniff",
   "X-Robots-Tag": "noindex, nofollow",
-  Vary: "Cookie, Origin",
+  Vary: "Cookie, Origin, Sec-Fetch-Site",
+  "CDN-Cache-Control": "no-store",
+  "Vercel-CDN-Cache-Control": "no-store",
 };
 
 type Payload = Record<string, unknown>;
@@ -34,14 +36,19 @@ function reply(data: unknown, status = 200) {
 function requireOrigin(request: NextRequest) {
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
-  const configured = process.env.PROCTORING_APP_ORIGIN;
-  let expected: string;
+  const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
   try {
-    expected = configured ? new URL(configured).origin : request.nextUrl.origin;
+    for (const value of [process.env.PROCTORING_APP_ORIGIN, process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+      if (!value) continue;
+      const url = new URL(value);
+      if (url.protocol !== "https:" && !(process.env.NODE_ENV !== "production" && url.protocol === "http:")) throw new Error("Invalid origin configuration");
+      allowed.add(url.origin);
+    }
+    if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) allowed.add(request.nextUrl.origin);
   } catch {
     fail("CONFIGURATION_ERROR", 503, "Monitoring configuration unavailable.");
   }
-  if (!origin || origin !== expected || (site && site !== "same-origin")) {
+  if (!origin || !allowed.has(origin) || (site && site !== "same-origin") || (!site && origin !== request.nextUrl.origin)) {
     fail("INVALID_ORIGIN", 403, "Request origin rejected.");
   }
 }
@@ -94,9 +101,14 @@ function reference(value: unknown): string {
 type Entry = { id: string; sender: SignalRole; signal: ProctoringSignal; createdAt: Date };
 type Mailbox = { _id: string; viewerId: string; generation: string; expiresAt: Date; entries: Entry[]; updatedAt: Date };
 const MAX_ENTRIES = 64;
+const indexPromises = new WeakMap<object, Promise<string>>();
 
 async function authorize(request: NextRequest, role: SignalRole, sessionId: string) {
-  const token = request.cookies.get(role === "admin" ? ADMIN_AUTH_COOKIE_NAME : STUDENT_AUTH_COOKIE_NAME)?.value ?? request.cookies.get(AUTH_COOKIE_NAME)?.value;
+  const name = role === "admin" ? ADMIN_AUTH_COOKIE_NAME : STUDENT_AUTH_COOKIE_NAME;
+  const primary = request.cookies.getAll(name);
+  const cookies = primary.length ? primary : request.cookies.getAll(AUTH_COOKIE_NAME);
+  if (cookies.length !== 1) fail("UNAUTHORIZED", 401, "Authentication required.");
+  const token = cookies[0].value;
   if (!token || token.length > 8192) fail("UNAUTHORIZED", 401, "Authentication required.");
   const Model = await getProctoringSessionModel();
   const user = await verifyAuthToken(token);
@@ -112,7 +124,12 @@ async function authorize(request: NextRequest, role: SignalRole, sessionId: stri
   const Attempt = await getAssessmentAttemptModel();
   if (!await Attempt.exists({ _id: session.attemptId, studentId: session.studentId, status: "in-progress", currentPhase: "mcq", finalDeadline: { $gt: new Date() } })) fail("ASSESSMENT_INACTIVE", 409, "Assessment is not active.");
   const collection = Model.db.collection<Mailbox>("proctoringsignalmailboxes");
-  await collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0, name: "signal_mailbox_ttl" });
+  let index = indexPromises.get(Model.db);
+  if (!index) {
+    index = collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0, name: "signal_mailbox_ttl" });
+    indexPromises.set(Model.db, index);
+  }
+  try { await index; } catch (error) { indexPromises.delete(Model.db); throw error; }
   return { collection, viewerId: String(session.viewerAdminId), deadline: session.expiresAt.getTime() };
 }
 
@@ -122,6 +139,8 @@ export async function POST(request: NextRequest) {
     const payload = await readPayload(request);
     const role = payload.role;
     if (role !== "student" && role !== "admin") fail("INVALID_ROLE", 400, "Invalid participant role.");
+    if (payload.action !== "begin" && payload.action !== "poll" && payload.action !== "send") fail("INVALID_ACTION", 400, "Unsupported signaling action.");
+    exactFields(payload, payload.action === "send" ? ["action", "role", "sessionId", "generation", "signal"] : ["action", "role", "sessionId"]);
     const sessionId = reference(payload.sessionId);
     const { collection, viewerId, deadline } = await authorize(request, role, sessionId);
     const now = new Date();
@@ -148,21 +167,24 @@ export async function POST(request: NextRequest) {
     if (payload.action !== "send") fail("INVALID_ACTION", 400, "Unsupported signaling action.");
     exactFields(payload, ["action", "role", "sessionId", "generation", "signal"]);
     const generation = payload.generation;
-    if (typeof generation !== "string" || !/^[a-f0-9-]{36}$/.test(generation)) fail("INVALID_GENERATION", 400, "Invalid negotiation reference.");
+    if (typeof generation !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(generation)) fail("INVALID_GENERATION", 400, "Invalid negotiation reference.");
     let signal: ProctoringSignal;
     try { signal = parseProctoringSignal(payload.signal, role); } catch { fail("INVALID_SIGNAL", 400, "Invalid WebRTC signal."); }
     const entry: Entry = { id: randomUUID(), sender: role, signal, createdAt: now };
     const box = await collection.findOne({ ...filter, generation });
     if (!box) fail("NEGOTIATION_EXPIRED", 409, "Negotiation expired. Start again.");
+    const duplicate = box.entries.find(item => item.sender === role && JSON.stringify(item.signal) === JSON.stringify(signal));
+    if (duplicate) return reply({ success: true, data: { id: duplicate.id, generation } });
     if (box.entries.length >= MAX_ENTRIES) fail("SIGNAL_LIMIT", 429, "Negotiation capacity reached.");
     const offer = box.entries.some(item => item.signal.type === "offer");
     const answer = box.entries.some(item => item.signal.type === "answer");
     if ((signal.type === "offer" && offer) || (signal.type === "answer" && (!offer || answer)) || (signal.type === "candidate" && !(role === "student" ? offer : answer))) fail("SIGNAL_ORDER", 409, "Unexpected negotiation sequence.");
-    const result = await collection.updateOne({ ...filter, generation, entries: { $size: box.entries.length } }, { $push: { entries: entry }, $set: { updatedAt: now } });
+    const result = await collection.updateOne({ ...filter, expiresAt: { $gt: new Date() }, generation, entries: { $size: box.entries.length } }, { $push: { entries: entry }, $set: { updatedAt: now } });
     if (result.modifiedCount !== 1) fail("SIGNAL_CONFLICT", 409, "Negotiation changed. Poll and retry.");
     return reply({ success: true, data: { id: entry.id, generation } });
   } catch (error) {
     if (error instanceof ProctoringError) return reply({ success: false, code: error.code, message: error.message }, error.status);
+    console.error("[ProctoringSignal] Request failed", { name: error instanceof Error ? error.name : "UnknownError", code: (error as { code?: unknown })?.code });
     return reply({ success: false, code: "SIGNAL_UNAVAILABLE", message: "Signaling temporarily unavailable." }, 503);
   }
 }

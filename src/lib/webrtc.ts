@@ -1,6 +1,8 @@
 import "server-only";
 
 import { createHmac, randomUUID } from "node:crypto";
+import StudentModel, { canStudentAccessInitialPortal } from "@/models/Student";
+import { connectDB } from "@/lib/db";
 import { authorizeProctoringViewer } from "@/services/proctoring.service";
 
 export const WEBRTC_LIMITS = Object.freeze({
@@ -36,13 +38,14 @@ function bounded(value: unknown, max: number): string {
 function nullableString(value: unknown, max: number): string | null {
   if (value === null || value === undefined) return null;
   const result = bounded(value, max);
-  if (/[\r\n]/.test(result)) throw new Error("Invalid signal identifier.");
+  if (/[\x00-\x20\x7f]/.test(result)) throw new Error("Invalid signal identifier.");
   return result;
 }
 
 export function parseProctoringSignal(value: unknown, sender: SignalRole): ProctoringSignal {
   if (sender !== "student" && sender !== "admin") throw new Error("Invalid sender role.");
   const input = record(value);
+  if (Buffer.byteLength(JSON.stringify(input), "utf8") > WEBRTC_LIMITS.MAX_SIGNAL_BYTES) throw new Error("Signal payload too large.");
   if (input.type === "offer" || input.type === "answer") {
     if (input.type !== (sender === "student" ? "offer" : "answer")) throw new Error("Unexpected signal direction.");
     const sdp = bounded(input.sdp, WEBRTC_LIMITS.MAX_SDP_BYTES);
@@ -71,6 +74,10 @@ function turnSettings() {
   if (!secret || Buffer.byteLength(secret, "utf8") < 32 || !raw) throw new Error("TURN configuration unavailable.");
   const urls = [...new Set(raw.split(",").map(value => value.trim()).filter(Boolean))];
   if (!urls.length || urls.length > 8 || urls.some(url => !/^turns?:[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url))) throw new Error("Invalid TURN configuration.");
+  for (const url of urls) {
+    const match = /^(turns?):([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(?:\?transport=(udp|tcp))?$/.exec(url);
+    if (!match || (match[3] && (Number(match[3]) < 1 || Number(match[3]) > 65535)) || (match[1] === "turns" && match[4] === "udp")) throw new Error("Invalid TURN endpoint.");
+  }
   return { secret, urls };
 }
 
@@ -96,11 +103,16 @@ export async function getStudentProctoringIceConfiguration(token: string, sessio
   const { getAssessmentAttemptModel } = await import("@/models/AssessmentAttempt");
   const user = await verifyAuthToken(token);
   if (!user || user.role !== "student" || user.sessionType !== "student" || !/^[a-fA-F0-9]{24}$/.test(user.id) || !/^[a-fA-F0-9]{24}$/.test(sessionId)) throw new Error("Student authentication required.");
+  await connectDB();
+  const student = await StudentModel.findById(user.id).lean().exec();
+  if (!student || student.isActive !== true || !canStudentAccessInitialPortal(student) || (student.email?.toLowerCase() !== user.identifier.toLowerCase() && student.studentId?.toLowerCase() !== user.identifier.toLowerCase())) throw new Error("Student access unavailable.");
   const Model = await getProctoringSessionModel();
   const session = await Model.findOne({ _id: sessionId, studentId: user.id, status: "active", cameraStatus: "granted", expiresAt: { $gt: new Date() }, viewerLeaseExpiresAt: { $gt: new Date() }, viewerAdminId: { $ne: null } }).exec();
   if (!session || !isProctoringSessionLive(session)) throw new Error("Active monitoring session required.");
   const Attempt = await getAssessmentAttemptModel();
   const attempt = await Attempt.exists({ _id: session.attemptId, studentId: user.id, status: "in-progress", currentPhase: "mcq", finalDeadline: { $gt: new Date() } });
   if (!attempt) throw new Error("Active assessment required.");
-  return issueIceConfiguration(sessionId, "student", session.expiresAt.toISOString());
+  const current = await Model.findOne({ _id: sessionId, studentId: user.id, status: "active", cameraStatus: "granted", expiresAt: { $gt: new Date() }, viewerLeaseExpiresAt: { $gt: new Date() }, viewerAdminId: session.viewerAdminId }).exec();
+  if (!current || !isProctoringSessionLive(current)) throw new Error("Active monitoring session required.");
+  return issueIceConfiguration(sessionId, "student", current.expiresAt.toISOString());
 }

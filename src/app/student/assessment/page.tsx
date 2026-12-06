@@ -73,6 +73,7 @@ type InternshipFlow = {
   selectionAllowed: boolean;
   selectionDeadlineAt: string;
   nextStep: string;
+  selectionWindowExpired: boolean;
 };
 
 type AssessmentResult = {
@@ -296,7 +297,8 @@ function getErrorMessage(payload: unknown, fallback: string): string {
 async function parseResponse(response: Response): Promise<ApiResponse> {
   try {
     return (await response.json()) as ApiResponse;
-  } catch {
+  } catch (cause) {
+    if (cause instanceof Error && ["AbortError", "TimeoutError"].includes(cause.name)) throw cause;
     return {};
   }
 }
@@ -335,6 +337,7 @@ function normalizeInternshipFlow(value: unknown): InternshipFlow | null {
     selectionAllowed: raw.selectionAllowed === true,
     selectionDeadlineAt: asString(raw.selectionDeadlineAt),
     nextStep: asString(raw.nextStep),
+    selectionWindowExpired: raw.selectionWindowExpired === true,
   };
 }
 
@@ -415,6 +418,7 @@ export default function StudentAssessmentPage() {
   const answersRef = useRef<AnswerMap>({});
   const attemptRef = useRef<Attempt | null>(null);
   const submittingRef = useRef(false);
+  const nextAutoSubmitRef = useRef(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastSavedRef = useRef("");
@@ -444,7 +448,7 @@ export default function StudentAssessmentPage() {
   const unlockedSectionIndex = sectionOrder.reduce((highest, section, index) => {
     if (index === 0) return 0;
     const priorQuestions = questions.filter((question) => question.difficulty === sectionOrder[index - 1]);
-    return priorQuestions.length === 30 &&
+    return highest === index - 1 && priorQuestions.length === 30 &&
       priorQuestions.every((question) => isAnswered(answers[question.id]))
       ? index
       : highest;
@@ -518,6 +522,8 @@ export default function StudentAssessmentPage() {
   const cameraGeneration = useRef(0);
   const cameraCheckLock = useRef(false);
   const preflightController = useRef<AbortController | null>(null);
+  const [microphoneChecked, setMicrophoneChecked] = useState(false);
+  const [preflightReady, setPreflightReady] = useState(false);
   const stopMedia = useCallback(() => {
     cameraGeneration.current += 1;
     preflightController.current?.abort();
@@ -528,6 +534,8 @@ export default function StudentAssessmentPage() {
     setCameraStream(null);
     setCameraBusy(false);
     setMonitorStatus("idle");
+    setMicrophoneChecked(false);
+    setPreflightReady(false);
   }, []);
   useEffect(() => {
     if (previewRef.current) previewRef.current.srcObject = cameraStream;
@@ -547,8 +555,6 @@ export default function StudentAssessmentPage() {
     cameraRef.current = null;
   }, [screen]);
   const cameraReady = Boolean(cameraStream?.getVideoTracks().some(track => track.readyState === "live" && track.enabled));
-  const [microphoneChecked, setMicrophoneChecked] = useState(false);
-  const [preflightReady, setPreflightReady] = useState(false);
   const prepareCamera = async () => {
     if (cameraCheckLock.current || busy || startLockRef.current || !navigator.onLine) return;
     stopMedia();
@@ -641,6 +647,7 @@ export default function StudentAssessmentPage() {
           method: "POST", credentials: "include", cache: "no-store",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ attemptId: active.attemptId, event }),
+          signal: AbortSignal.timeout(10000),
           keepalive: true,
         });
         if (!response.ok) throw new Error("Activity sync failed");
@@ -703,6 +710,11 @@ export default function StudentAssessmentPage() {
     setResumeAttempt(false);
     attemptRef.current = null;
     setAttempt(null);
+    setAnswers({});
+    answersRef.current = {};
+    lastSavedRef.current = "";
+    setSaveState("saved");
+    setConfirmSubmit(false);
     setScreen("loading");
     setError("");
     setResult(null);
@@ -761,6 +773,7 @@ export default function StudentAssessmentPage() {
           !Number.isFinite(Date.parse(existingAttempt.deadline)) ||
           new Set(existingAttempt.questions.map((q) => q.id)).size !== CONFIG.questionCount ||
           existingAttempt.questions.some((q) => !q.id || !q.question || q.options.length !== 4 || new Set(q.options.map((o) => o.id)).size !== 4) ||
+          (["easy", "medium", "hard"] as const).some(difficulty => existingAttempt.questions.filter(q => q.difficulty === difficulty).length !== 30) ||
           existingAttempt.questions.length !== CONFIG.questionCount
         ) {
           throw new Error(
@@ -768,7 +781,7 @@ export default function StudentAssessmentPage() {
           );
         }
 
-        const restoredAnswers = existingAttempt.answers;
+        const restoredAnswers = Object.fromEntries(existingAttempt.questions.filter(q => q.options.some(o => o.id === existingAttempt.answers[q.id])).map(q => [q.id, existingAttempt.answers[q.id]]));
 
         setAttempt(existingAttempt);
         attemptRef.current = existingAttempt;
@@ -781,10 +794,13 @@ export default function StudentAssessmentPage() {
         setActiveSection(existingAttempt.questions[initialIndex]?.difficulty ?? "easy");
         setTimeLeft(getRemainingSeconds(existingAttempt.deadline));
         setResumeAttempt(true);
+        stopMedia();
+        setMonitorConsent(false);
         setScreen("instructions");
         return;
       }
 
+      if (!assessmentSource) throw new Error(asString(root.message, "No published assessment is available for your assigned domain."));
       setScreen("instructions");
     } catch (cause) {
       setError(
@@ -823,7 +839,7 @@ export default function StudentAssessmentPage() {
 
       const operation = async () => {
         try {
-          await eventQueueRef.current.catch(() => undefined);
+          if (attemptRef.current?.attemptId !== activeAttempt.attemptId || submittingRef.current) return;
           if (serialized === lastSavedRef.current) { setSaveState("saved"); return; }
           const saved = await requestApi("POST", {
             action: "save",
@@ -842,7 +858,7 @@ export default function StudentAssessmentPage() {
             return;
           }
           lastSavedRef.current = serialized;
-          setSaveState("saved");
+          setSaveState(JSON.stringify(answersRef.current) === serialized ? "saved" : "saving");
         } catch (cause) {
           setSaveState("unsaved");
           setError(
@@ -979,7 +995,7 @@ export default function StudentAssessmentPage() {
         );
       }
 
-      const initialAnswers = startedAttempt.answers;
+      const initialAnswers = Object.fromEntries(startedAttempt.questions.filter(q => q.options.some(o => o.id === startedAttempt.answers[q.id])).map(q => [q.id, startedAttempt.answers[q.id]]));
 
       setAttempt(startedAttempt);
       attemptRef.current = startedAttempt;
@@ -1103,7 +1119,8 @@ export default function StudentAssessmentPage() {
       const remaining = getRemainingSeconds(attempt.deadline);
       setTimeLeft(remaining);
 
-      if (remaining <= 0 && !submittingRef.current) {
+      if (remaining <= 0 && !submittingRef.current && Date.now() >= nextAutoSubmitRef.current) {
+        nextAutoSubmitRef.current = Date.now() + 10000;
         void submitAssessment(true);
       }
     };
@@ -1171,7 +1188,10 @@ export default function StudentAssessmentPage() {
   };
 
   const continueAfterResult = () => {
-    if (result?.passed && internshipFlow?.selectionAllowed && selectionSeconds > 0) router.push("/student/internships");
+    if (!result?.passed || !internshipFlow) return;
+    if (internshipFlow.selectionAllowed && getRemainingSeconds(internshipFlow.selectionDeadlineAt) > 0) router.push("/student/internships");
+    else if (internshipFlow.nextStep === "payment-required") router.push("/student/payment");
+    else if (internshipFlow.nextStep === "operations-approval") router.push("/student/internships");
   };
 
   if (screen === "loading") {
@@ -1341,9 +1361,13 @@ export default function StudentAssessmentPage() {
 
           {result.passed && internshipFlow?.selectionAllowed && selectionSeconds > 0 ? (
             <div className="mt-6 space-y-3">
+              <p className="text-sm text-slate-600">Select your assigned internship plan within the official 72-hour window. Student Operations review follows verified payment.</p>
+              <div className="grid grid-cols-3 gap-2 text-sm">{[["1 Month", "₹499"], ["3 Months", "₹999"], ["6 Months", "₹1699"]].map(([duration, price]) => <div key={duration} className="rounded-xl border border-slate-200 p-3"><p className="text-xs text-slate-500">{duration}</p><strong>{price}</strong></div>)}</div>
               <p className="text-sm text-slate-600">Selection closes in <strong className="font-mono text-slate-900">{formatTime(selectionSeconds)}</strong></p>
               <button type="button" onClick={continueAfterResult} className="w-full rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white">Continue to Internship Selection</button>
             </div>
+          ) : result.passed && ["payment-required", "operations-approval"].includes(internshipFlow?.nextStep ?? "") ? (
+            <button type="button" onClick={continueAfterResult} className="mt-6 w-full rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white">{internshipFlow?.nextStep === "payment-required" ? "Continue to Payment" : "View Internship Status"}</button>
           ) : (
             <button type="button" onClick={() => void loadAssessment()} className="mt-6 w-full rounded-xl border border-slate-200 px-5 py-3 text-sm font-bold text-slate-700">Refresh result</button>
           )}
@@ -1450,7 +1474,7 @@ export default function StudentAssessmentPage() {
               )}
             </div>
           </div>
-          {monitorStatus === "error" && <div role="alert" className="mt-2 shrink-0 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">Monitoring interrupted. Return to device checks to resume. Your timer continues. <button type="button" className="font-bold underline" onClick={() => { stopMedia(); setMonitorConsent(false); setMicrophoneChecked(false); setPreflightReady(false); setResumeAttempt(true); setScreen("instructions"); }}>Device checks</button></div>}
+          {(monitorStatus === "error" || monitorStatus === "stopped") && <div role="alert" className="mt-2 shrink-0 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">Monitoring interrupted. Return to device checks to resume. Your timer continues. <button type="button" className="font-bold underline" onClick={() => { stopMedia(); setMonitorConsent(false); setMicrophoneChecked(false); setPreflightReady(false); setResumeAttempt(true); setScreen("instructions"); }}>Device checks</button></div>}
           {error && <div role="alert" className="mt-2 shrink-0 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">{error}</div>}
         </section>
 

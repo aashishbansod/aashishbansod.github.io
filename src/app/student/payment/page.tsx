@@ -1,4 +1,4 @@
-"use client";
+ "use client";
 import Script from "next/script";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
@@ -58,7 +58,7 @@ const CREATE_ORDER_API = "/api/payment/create-order";
 const VERIFY_API = "/api/payment/verify";
 const RAZORPAY_SCRIPT = "https\://checkout.razorpay.com/v1/checkout.js";
 const INR = "INR";
-const TIMEOUT_MS = 30000;
+const TIMEOUT_MS = 60000;
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -154,6 +154,9 @@ function PaymentPageContent() {
   const [receiptEmailSent, setReceiptEmailSent] = useState(false);
   const [paymentUncertain, setPaymentUncertain] = useState(false);
   const mounted = useRef(false);
+  const profileRequest = useRef<AbortController | null>(null);
+  const confirmationReceived = useRef(false);
+  const uncertainAttempt = useRef(false);
   const checkout = useRef<RazorpayInstance | null>(null);
   const paymentStarted = useRef(false);
   const verifyStarted = useRef(false);
@@ -162,6 +165,7 @@ function PaymentPageContent() {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      profileRequest.current?.abort();
       try { checkout.current?.close?.(); } catch {}
       checkout.current = null;
       if (countdownInterval.current !== null) window.clearInterval(countdownInterval.current);
@@ -193,7 +197,9 @@ function PaymentPageContent() {
     };
   }, [checkoutExpiresAt]);
   const refreshProfile = useCallback(async () => {
+    profileRequest.current?.abort();
     const controller = new AbortController();
+    profileRequest.current = controller;
     const timer = window.setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
       const response = await fetch("/api/student/profile", { credentials: "include", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" } });
@@ -202,7 +208,8 @@ function PaymentPageContent() {
       if (!response.ok || obj(payload).success === false) throw new Error("Unable to verify your student account.");
       const data = dataOf(payload);
       const profile = obj(data.student ?? data.profile ?? data);
-      if (!mounted.current) return;
+      if (!mounted.current || profileRequest.current !== controller) return;
+      const flow = obj(profile.flow ?? data.flow);
       const status = str(profile.paymentStatus).toLowerCase();
       const storedPlan = normalizePlan(firstString(profile, ["internshipPlanCode", "internshipPlan"]));
       const amount = num(profile.paymentAmount) * 100;
@@ -211,40 +218,44 @@ function PaymentPageContent() {
       setStudentEmail(str(profile.email));
       setApplicationId(str(profile.applicationId));
       setOpsStatus(firstString(profile, ["studentOpsApprovalStatus", "operationsApprovalStatus"]).toLowerCase());
-      setDashboardActive(str(profile.dashboardStatus) === "active" && profile.dashboardLoginEnabled === true && profile.dashboardCredentialsGenerated === true);
-      if (status === "paid" && Number.isFinite(Date.parse(verified)) && storedPlan && Number.isSafeInteger(amount) && amount > 0 && str(profile.paymentCurrency).toUpperCase() === INR) {
-        setTitle(firstString(profile, ["internshipTitle", "internshipTrack"]) || "Selected internship");
+      setDashboardActive(str(profile.dashboardStatus) === "active" && profile.dashboardLoginEnabled === true && (flow.dashboardAccessAllowed === true || profile.workspaceActive === true || profile.dashboardCredentialsGenerated === true));
+      if (status === "paid" && profile.paymentVerified === true && Number.isFinite(Date.parse(verified)) && storedPlan && Number.isSafeInteger(amount) && amount === PLANS[storedPlan].amountPaise && str(profile.paymentCurrency).toUpperCase() === INR) {
+        setTitle(firstString(profile, ["internshipTitle", "internshipTrack", "selectedInternshipDomain", "internshipDomain"]) || "Selected internship");
         setDuration(PLANS[storedPlan].duration);
         setTotalAmountPaise(amount);
         setBaseAmountPaise(amount);
-        setPaymentId(str(profile.razorpayPaymentId));
+        setPaymentId(firstString(profile, ["paymentId", "razorpayPaymentId"]));
         setOrderId(str(profile.razorpayOrderId));
         setVerifiedAt(verified);
         setPaymentUncertain(false);
+        setError("");
+        setProfileReady(false);
         setState("pending");
         return;
       }
-      if (status === "paid" || status === "refunded" || str(profile.razorpayPaymentId) || str(profile.razorpayOrderId) || str(profile.paymentAttemptGroupId)) {
+      if (status === "paid" || status === "refunded" || status === "reconciliation-required" || profile.paymentReconciliationRequired === true || firstString(profile, ["paymentId", "razorpayPaymentId"]) || confirmationReceived.current || uncertainAttempt.current) {
         setPaymentUncertain(true);
         setState("failed");
         setError("An existing payment requires confirmation. Do not pay again until its status is reconciled.");
         return;
       }
-      if (!internshipId || !planCode || storedPlan !== planCode || str(profile.adminApprovalStatus) !== "approved" || str(profile.applicationStatus) !== "approved" || str(profile.assessmentStatus) !== "passed" || str(profile.resultStatus) !== "passed" || status !== "pending" || amount !== PLANS[planCode].amountPaise || str(profile.paymentCurrency).toUpperCase() !== INR) throw new Error("Your saved selection could not be verified. Return to internship selection.");
-      const deadline = Date.parse(str(profile.internshipSelectionDeadlineAt));
-      if (profile.internshipSelectionWindowExpired === true || (Number.isFinite(deadline) && deadline <= Date.now())) throw new Error("Your selection window has expired.");
-      setTitle(firstString(profile, ["internshipTitle", "internshipTrack"]) || "Selected internship");
+      if (!internshipId || !planCode || storedPlan !== planCode || str(profile.adminApprovalStatus) !== "approved" || str(profile.applicationStatus) !== "approved" || str(profile.assessmentStatus) !== "passed" || str(profile.resultStatus) !== "passed" || !["unpaid", "pending", "failed"].includes(status) || !["selected", "payment-pending"].includes(str(profile.internshipStatus)) || amount !== PLANS[planCode].amountPaise || str(profile.paymentCurrency).toUpperCase() !== INR) throw new Error("Your saved selection could not be verified. Return to internship selection.");
+      const deadline = Date.parse(firstString(profile, ["internshipSelectionDeadlineAt"]) || str(flow.selectionDeadline));
+      if (profile.internshipSelectionWindowExpired === true || flow.selectionWindowExpired === true || !Number.isFinite(deadline) || deadline <= Date.now()) throw new Error("Your selection window has expired.");
+      setTitle(firstString(profile, ["internshipTitle", "internshipTrack", "selectedInternshipDomain", "internshipDomain"]) || "Selected internship");
       setDuration(PLANS[planCode].duration);
       setBaseAmountPaise(amount);
       setTotalAmountPaise(amount);
+      setError("");
+      setPaymentUncertain(false);
       setProfileReady(true);
       setState("ready");
     } catch (cause) {
-      if (!mounted.current) return;
+      if (!mounted.current || profileRequest.current !== controller) return;
       setProfileReady(false);
       setError(cause instanceof Error ? cause.message : "Unable to verify payment status.");
       setState(current => current === "pending" ? current : "failed");
-    } finally { window.clearTimeout(timer); }
+    } finally { window.clearTimeout(timer); if (profileRequest.current === controller) profileRequest.current = null; }
   }, [internshipId, planCode, router]);
   useEffect(() => {
     const timer = window.setTimeout(() => { void refreshProfile(); }, 0);
@@ -293,7 +304,7 @@ function PaymentPageContent() {
         firstNumber(razorpayOrder, ["amount"]);
       const currencyValue =
         (firstString(data, ["currency"]) || firstString(order, ["currency"]) || INR).toUpperCase();
-      if (!orderIdValue || !keyId || !Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
+      if (!/^order_[A-Za-z0-9]+$/.test(orderIdValue) || !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(keyId) || !Number.isSafeInteger(amountPaise) || amountPaise !== PLANS[planCode].amountPaise || str(data.internshipId) !== internshipId || normalizePlan(str(data.planCode)) !== planCode || data.ledgerRecorded !== true) {
         throw new Error("The payment service returned incomplete order details. Please try again.");
       }
       if (currencyValue !== INR) throw new Error("The selected payment currency is not supported.");
@@ -303,6 +314,7 @@ function PaymentPageContent() {
       const checkoutSession = obj(data.checkoutSession);
       const checkoutExpiryValue = firstString(data, ["checkoutSessionExpiresAt", "checkoutExpiresAt"]) || firstString(checkoutSession, ["expiresAt"]);
       const checkoutExpiryTimestamp = checkoutExpiryValue ? Date.parse(checkoutExpiryValue) : Number.NaN;
+      if (!Number.isFinite(checkoutExpiryTimestamp) || checkoutExpiryTimestamp <= Date.now()) throw new Error("The checkout session has expired. Check payment status before continuing.");
       const taxes = obj(data.tax);
       const fees = obj(data.fees);
       const titleValue =
@@ -327,6 +339,7 @@ function PaymentPageContent() {
         num(data.razorpayFeeInPaise) ||
         num(fees.amountInPaise) ||
         num(fees.amount);
+      if (baseValue !== amountPaise || taxValue !== 0 || feeValue !== 0) throw new Error("The checkout amount does not match the selected plan.");
       const email =
         firstString(data, ["receiptEmail", "email", "studentEmail"]) ||
         firstString(student, ["email", "receiptEmail"]);
@@ -380,6 +393,7 @@ function PaymentPageContent() {
   ) => {
     if (verifyStarted.current) return;
     verifyStarted.current = true;
+    confirmationReceived.current = true;
     try {
       if (!responseData?.razorpay_payment_id || !responseData?.razorpay_order_id || !responseData?.razorpay_signature) {
         throw new Error("The payment provider returned an incomplete confirmation.");
@@ -414,11 +428,11 @@ function PaymentPageContent() {
         }
         const root = obj(payload);
         const data = dataOf(payload);
-        if (root.verified === false || data.verified === false) {
+        if (root.verified !== true || data.verified !== true || num(data.amountInPaise) !== createdOrder.amountPaise || str(data.currency) !== INR || str(data.internshipId) !== internshipId || normalizePlan(str(data.planCode)) !== planCode) {
           throw new Error("Payment confirmation could not be verified.");
         }
         const paymentStatus = firstString(data, ["paymentStatus", "status"]).toLowerCase();
-        if (!["paid", "success", "completed", "captured"].includes(paymentStatus)) {
+        if (paymentStatus !== "paid") {
           throw new Error("Your payment is not yet confirmed. If your bank shows a debit, do not pay again; contact support to check the transaction.");
         }
         const ops = firstString(data, ["studentOpsApprovalStatus", "operationsApprovalStatus"]).toLowerCase();
@@ -441,6 +455,8 @@ function PaymentPageContent() {
         setVerifiedAt(firstString(data, ["paymentVerifiedAt", "verifiedAt", "paymentCompletedAt"]));
         setOpsStatus(ops);
         setDashboardActive(dashboard === "active" && data.dashboardLoginEnabled === true && data.dashboardCredentialsGenerated === true);
+        setPaymentUncertain(false);
+        setProfileReady(false);
         setState("pending");
         checkout.current = null;
       } finally {
@@ -469,6 +485,7 @@ function PaymentPageContent() {
       const created = await createOrder();
       if (!mounted.current) return;
       const Razorpay = window.Razorpay;
+      if (!created.checkoutExpiresAt || created.checkoutExpiresAt <= Date.now()) throw new Error("Checkout session expired.");
       if (!Razorpay) throw new Error("Secure checkout is unavailable. Please refresh the page.");
       try {
         checkout.current?.close?.();
@@ -497,7 +514,8 @@ function PaymentPageContent() {
           ondismiss: () => {
             paymentStarted.current = false;
             if (!mounted.current) return;
-            if (verifyStarted.current) return;
+            if (verifyStarted.current || confirmationReceived.current) return;
+            uncertainAttempt.current = true;
             setPaymentUncertain(true);
             setState(current => current === "pending" ? current : "failed");
             setError("Checkout closed. Check payment status before attempting another payment.");
@@ -505,6 +523,7 @@ function PaymentPageContent() {
         },
         handler: async (razorpayResponse) => {
           if (!mounted.current) return;
+          confirmationReceived.current = true;
           setState("verifying");
           setError("");
           setNotice("Payment received. Confirming your payment...");
@@ -512,6 +531,7 @@ function PaymentPageContent() {
             await verifyPayment(created, razorpayResponse);
           } catch (verificationError) {
             if (!mounted.current) return;
+            uncertainAttempt.current = true;
             setPaymentUncertain(true);
             setError(
               abortError(verificationError)
@@ -529,9 +549,9 @@ function PaymentPageContent() {
       });
       instance.on?.("payment.failed", (failure) => {
         paymentStarted.current = false;
-        checkout.current = null;
         if (!mounted.current) return;
-        if (verifyStarted.current) return;
+        if (verifyStarted.current || confirmationReceived.current) return;
+        uncertainAttempt.current = true;
         setPaymentUncertain(true);
         const detail = failure.error?.description || failure.error?.reason;
         setError(
@@ -552,11 +572,17 @@ function PaymentPageContent() {
             ? paymentError.message
             : "Unable to start payment. Please try again."
       );
+      uncertainAttempt.current = true;
       setPaymentUncertain(true);
       setState("failed");
     }
   }, [createOrder, internshipId, planCode, razorpayLoaded, state, verifyPayment, profileReady, paymentUncertain]);
-  const retry = useCallback(() => { void refreshProfile(); }, [refreshProfile]);
+  const retry = useCallback(() => { if (paymentStarted.current || verifyStarted.current) return; try { checkout.current?.close?.(); } catch {} checkout.current = null; void refreshProfile(); }, [refreshProfile]);
+  useEffect(() => {
+    if (state !== "pending" && !(state === "failed" && paymentUncertain)) return;
+    const interval = window.setInterval(() => { if (!document.hidden && !profileRequest.current && !verifyStarted.current && !paymentStarted.current) void refreshProfile(); }, 15000);
+    return () => window.clearInterval(interval);
+  }, [state, paymentUncertain, refreshProfile]);
   const busy = state === "processing" || state === "verifying";
   const canPay = state === "ready" && profileReady && !paymentUncertain && razorpayLoaded && Boolean(internshipId && planCode);
   return (
@@ -628,7 +654,7 @@ function PaymentPageContent() {
                 {dashboardActive && opsStatus === "approved" && <button onClick={() => router.replace("/student/dashboard")} className="w-full rounded-xl bg-blue-700 px-4 py-3 font-bold text-white">Continue to dashboard</button>}
               </div>
             </section>
-          ) : !internshipId || !planCode ? (
+          ) : (!internshipId || !planCode) && !paymentUncertain && state !== "loading" ? (
             <div className="mx-auto max-w-xl rounded-3xl border border-red-200 bg-white p-8 text-center shadow-sm">
               <XCircle className="mx-auto h-12 w-12 text-red-500" />
               <h2 className="mt-4 text-xl font-black">Select an internship plan</h2>
@@ -710,7 +736,7 @@ function PaymentPageContent() {
                         <p className={`mt-1 text-[11px] leading-5 ${checkoutSecondsLeft > 0 ? "text-blue-700" : "text-amber-800"}`}>
                           {checkoutSecondsLeft > 0
                             ? "This is the website session timer. Razorpay may still process an already-open checkout; payment verification remains authoritative."
-                            : "The website session timer has ended. You can reopen checkout to obtain a fresh session using the same eligible order. Do not pay again if a previous attempt may have debited your account."}
+                            : "The website session has ended. Check payment status before continuing. Do not pay again if a previous attempt may have debited your account."}
                         </p>
                       </div>
                     ) : null}

@@ -4,6 +4,7 @@ import { connectDB } from "@/lib/db";
 import StudentModel from "@/models/Student";
 import getAssessmentAttemptModel, {
   ASSESSMENT_CONSTANTS,
+  getAssessmentPlanEligibility,
   type AssessmentPhase,
   type IAssessmentAttempt,
 } from "@/models/AssessmentAttempt";
@@ -205,10 +206,8 @@ async function findLockingAttempt(studentObjectId: mongoose.Types.ObjectId) {
 }
 function calculatePhase(attempt: AnyRecord): AssessmentPhase {
   const finalDeadline = safeDate(attempt.finalDeadline);
-  const mcqDeadline = safeDate(attempt.mcqDeadline);
   if (!finalDeadline || Date.now() >= finalDeadline.getTime()) return "completed";
-  if (mcqDeadline && Date.now() >= mcqDeadline.getTime()) return "coding";
-  return normalizeStatus(attempt.currentPhase) === "coding" ? "coding" : "mcq";
+  return "mcq";
 }
 function sanitizeQuestion(raw: unknown): SafeAssessmentQuestion | null {
   if (!raw || typeof raw !== "object") return null;
@@ -307,18 +306,25 @@ function errorResult<T = unknown>(context: string, error: unknown): ServiceResul
     code: "INTERNAL_SERVER_ERROR",
   } as ServiceResult<T>;
 }
-function planEligibility(student: AnyRecord) {
-  const deadline = safeDate(student.internshipSelectionDeadlineAt);
+function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
+  const official = attempt ? getAssessmentPlanEligibility({
+    status: attempt.status as IAssessmentAttempt["status"],
+    passed: attempt.passed === true,
+    totalScore: typeof attempt.totalScore === "number" ? attempt.totalScore : -1,
+    resultDeclaredAt: safeDate(attempt.resultDeclaredAt),
+  }) : null;
+  const deadline = official?.selectionDeadline ?? undefined;
   const remaining = getRemainingSeconds(deadline);
   const expired = student.internshipSelectionWindowExpired === true || (!!deadline && remaining === 0);
   return {
     internshipSelectionUnlocked:
       normalizeStatus(student.applicationStatus) === "approved" &&
       normalizeStatus(student.adminApprovalStatus) === "approved" &&
+      student.isActive !== false && student.journeyExpired !== true &&
       student.loginEnabled === true && student.accountLocked !== true &&
       normalizeStatus(student.resultStatus) === "passed" &&
       student.internshipApplicationAllowed === true &&
-      !!deadline && !expired && !student.internshipSelectionAt &&
+      official?.eligible === true && !!deadline && !expired && !student.internshipSelectionAt &&
       !student.internshipPlanCode,
     internshipSelectionDeadlineAt: deadline,
     internshipSelectionRemainingSeconds: remaining,
@@ -330,7 +336,7 @@ function eligibility(student: AnyRecord): { valid: boolean; code?: string; messa
   if (normalizeStatus(student.applicationStatus) !== "approved" || normalizeStatus(student.adminApprovalStatus) !== "approved") {
     return { valid: false, code: "APPLICATION_NOT_APPROVED", message: "Student application must be approved before assessment." };
   }
-  if (student.loginEnabled !== true || student.accountLocked === true || student.journeyExpired === true) {
+  if (student.isActive === false || student.loginEnabled !== true || student.accountLocked === true || student.journeyExpired === true) {
     return { valid: false, code: "LOGIN_NOT_ENABLED", message: "Student login is currently disabled." };
   }
   const status = normalizeStatus(student.assessmentStatus);
@@ -401,7 +407,7 @@ export async function startAssessment(input: AssessmentStartInput): Promise<Serv
 export async function submitAssessmentResult(input: AssessmentResultInput): Promise<ServiceResult> {
   try {
     const studentId = cleanString(input?.studentId, MAX_ID_LENGTH);
-    const score = typeof input?.score === "number" && Number.isFinite(input.score) ? input.score : -1;
+    const score = typeof input?.score === "number" && Number.isSafeInteger(input.score) ? input.score : -1;
     if (!studentId) return { success: false, message: "Student ID is required.", code: "INVALID_STUDENT_ID" };
     if (score < 0 || score > C.TOTAL_MARKS) {
       return { success: false, message: `Assessment score must be between 0 and ${C.TOTAL_MARKS}.`, code: "INVALID_ASSESSMENT_SCORE" };
@@ -498,7 +504,7 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
       }
     }
     const latestAttempt = (await Attempt.findOne({ studentId: studentObjectId })
-      .sort({ evaluatedAt: -1, updatedAt: -1, createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .lean()
       .exec()) as AnyRecord | null;
     if (latestAttempt) {
@@ -529,8 +535,8 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
             percentage,
             passed,
             failed: !passed,
-            ...planEligibility(record),
-            internshipSelectionUnlocked: passed && planEligibility(record).internshipSelectionUnlocked,
+            ...planEligibility(record, latestAttempt ?? undefined),
+            internshipSelectionUnlocked: passed && planEligibility(record, latestAttempt ?? undefined).internshipSelectionUnlocked,
           },
         };
       }
@@ -576,8 +582,8 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
         percentage: studentScore === null ? null : calculatePercentage(studentScore),
         passed: studentStatus === "passed",
         failed: studentStatus === "failed",
-        ...planEligibility(record),
-        internshipSelectionUnlocked: studentStatus === "passed" && planEligibility(record).internshipSelectionUnlocked,
+        ...planEligibility(record, latestAttempt ?? undefined),
+        internshipSelectionUnlocked: studentStatus === "passed" && planEligibility(record, latestAttempt ?? undefined).internshipSelectionUnlocked,
       },
     };
   } catch (error) {
@@ -597,14 +603,14 @@ export async function recordIntegrityEvents(input: AssessmentIntegrityInput): Pr
     if (!isActiveStatus(attempt.status)) return { success: false, message: "Assessment attempt is no longer active.", code: "ATTEMPT_NOT_ACTIVE" };
     const increments: Record<string, number> = {};
     for (const key of ["tabSwitches", "fullscreenExitCount", "copyAttempts", "pasteAttempts", "shortcutAttempts"] as const) {
-      const value = clampIncrement(input[key]);
+      const value = Math.min(clampIncrement(input[key]), Math.max(0, 1000 - numberValue(attempt[key])));
       if (value > 0) increments[key] = value;
     }
     if (!Object.keys(increments).length) return { success: true, message: "No new integrity events were recorded.", code: "NO_INTEGRITY_CHANGES", data: { attemptId, recorded: false } };
     const Attempt = await getAttemptModel();
     const now = new Date();
     const result = await Attempt.updateOne(
-      { _id: attempt._id, status: { $in: ACTIVE_STATUSES }, finalDeadline: { $gt: now } },
+      { _id: attempt._id, status: { $in: ACTIVE_STATUSES }, finalDeadline: { $gt: now }, ...Object.fromEntries(Object.entries(increments).map(([key, value]) => [key, { $lte: 1000 - value }])) },
       { $inc: increments, $set: { lastActivityAt: now } },
     ).exec();
     if (!result.modifiedCount) return { success: false, message: "Assessment attempt is no longer active.", code: "ATTEMPT_UPDATE_REJECTED" };
@@ -666,7 +672,7 @@ export async function finalizeAssessmentAttempt(input: {
   try {
     const studentId = cleanString(input?.studentId, MAX_ID_LENGTH);
     const attemptId = cleanString(input?.attemptId, MAX_ID_LENGTH);
-    const score = typeof input?.score === "number" && Number.isFinite(input.score) ? input.score : -1;
+    const score = typeof input?.score === "number" && Number.isSafeInteger(input.score) ? input.score : -1;
     if (!studentId) return { success: false, message: "Student ID is required.", code: "INVALID_STUDENT_ID" };
     if (!attemptId) return { success: false, message: "Assessment attempt ID is required.", code: "INVALID_ATTEMPT_ID" };
     if (score < 0 || score > C.TOTAL_MARKS) return { success: false, message: `Final score must be between 0 and ${C.TOTAL_MARKS}.`, code: "INVALID_FINAL_SCORE" };
@@ -691,8 +697,8 @@ export async function finalizeAssessmentAttempt(input: {
           score: numberValue(attempt.totalScore),
           percentage: numberValue(attempt.percentage),
           passed: status === "passed",
-          ...planEligibility(studentRecord),
-          internshipSelectionUnlocked: status === "passed" && planEligibility(studentRecord).internshipSelectionUnlocked,
+          ...planEligibility(studentRecord, attempt.toObject() as unknown as AnyRecord),
+          internshipSelectionUnlocked: status === "passed" && planEligibility(studentRecord, attempt.toObject() as unknown as AnyRecord).internshipSelectionUnlocked,
         },
       };
     }
@@ -703,9 +709,13 @@ export async function finalizeAssessmentAttempt(input: {
     if (typeof input.passed === "boolean" && input.passed !== passed) {
       return { success: false, message: "Provided PASS/FAIL result does not match the authoritative score.", code: "RESULT_MISMATCH" };
     }
+    const authoritativeScore = attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0);
+    if (!Number.isSafeInteger(authoritativeScore) || authoritativeScore !== score || attempt.totalScore !== score || !safeDate(attempt.submittedAt)) {
+      return { success: false, message: "Final score must match the persisted evaluated answers.", code: "ASSESSMENT_EVIDENCE_INVALID" };
+    }
     const mcqScore = input.mcqScore ?? numberValue(attempt.mcqScore);
     const codingScore = input.codingScore ?? numberValue(attempt.codingScore);
-    if (!Number.isFinite(mcqScore) || !Number.isFinite(codingScore) || mcqScore < 0 || codingScore < 0 || mcqScore > C.MCQ_TOTAL_MARKS || codingScore > C.CODING_TOTAL_MARKS) return { success: false, message: "Invalid section scores.", code: "INVALID_SECTION_SCORES" };
+    if (!Number.isSafeInteger(mcqScore) || !Number.isSafeInteger(codingScore) || mcqScore < 0 || codingScore < 0 || mcqScore > C.MCQ_TOTAL_MARKS || codingScore > C.CODING_TOTAL_MARKS) return { success: false, message: "Invalid section scores.", code: "INVALID_SECTION_SCORES" };
     const sectionScoresProvided = input.mcqScore !== undefined || input.codingScore !== undefined;
     if (sectionScoresProvided && (input.mcqScore === undefined || input.codingScore === undefined)) {
       return {
@@ -732,20 +742,7 @@ export async function finalizeAssessmentAttempt(input: {
     if (!update.modifiedCount) {
       const latest = await Attempt.findById(attempt._id).lean().exec() as AnyRecord | null;
       if (latest && (normalizeStatus(latest.status) === "passed" || normalizeStatus(latest.status) === "failed")) {
-        const studentRecord = found.student.toObject ? found.student.toObject() : found.student;
-        return {
-          success: true,
-          message: "Assessment was already finalized.",
-          code: "ASSESSMENT_ALREADY_FINALIZED",
-          data: {
-            attemptId,
-            score: numberValue(latest.totalScore),
-            percentage: numberValue(latest.percentage),
-            passed: normalizeStatus(latest.status) === "passed",
-            ...planEligibility(studentRecord),
-              internshipSelectionUnlocked: normalizeStatus(latest.status) === "passed" && planEligibility(studentRecord).internshipSelectionUnlocked,
-          },
-        };
+        return finalizeAssessmentAttempt(input);
       }
       return { success: false, message: "Assessment finalization failed because the attempt changed state.", code: "FINALIZATION_CONFLICT" };
     }
@@ -753,14 +750,14 @@ export async function finalizeAssessmentAttempt(input: {
       studentId, score, passingScore: C.PASSING_MARKS, resultStatus: passed ? "passed" : "failed",
     });
     if (!studentResult.success) {
-      console.error("[AssessmentService] Student lifecycle synchronization failed:", studentResult);
+      console.error("[AssessmentService] Student lifecycle synchronization failed.");
       return { success: false, message: "Assessment finalized, but student lifecycle synchronization requires reconciliation.", code: "ASSESSMENT_FINALIZED_SYNC_PENDING", data: { attemptId, score, percentage: calculatePercentage(score), passed, studentSync: false } };
     }
     const refreshed = await findStudent(studentId);
     return {
       success: true, message: passed ? "Assessment passed successfully." : "Assessment failed.",
       code: passed ? "ASSESSMENT_PASSED" : "ASSESSMENT_FAILED",
-      data: { attemptId, score, percentage: calculatePercentage(score), passed, mcqScore, codingScore, totalMarks: C.TOTAL_MARKS, passingMarks: C.PASSING_MARKS, ...planEligibility((refreshed ?? {}) as unknown as AnyRecord), studentSync: true },
+      data: { attemptId, score, percentage: calculatePercentage(score), passed, mcqScore, codingScore, totalMarks: C.TOTAL_MARKS, passingMarks: C.PASSING_MARKS, ...planEligibility((refreshed?.toObject() ?? {}) as unknown as AnyRecord, { status: passed ? "passed" : "failed", passed, totalScore: score, resultDeclaredAt: now }), studentSync: true },
     };
   } catch (error) {
     return errorResult("[AssessmentService] finalizeAssessmentAttempt", error);
@@ -826,7 +823,7 @@ export function calculatePercentage(score: number): number {
   return Number(((clampScore(score) / C.TOTAL_MARKS) * 100).toFixed(2));
 }
 export function isPassingScore(score: number): boolean {
-  return clampScore(score) >= C.PASSING_MARKS;
+  return Number.isSafeInteger(score) && score >= C.PASSING_MARKS && score <= C.TOTAL_MARKS;
 }
 export function getResultStatus(score: number): "passed" | "failed" {
   return isPassingScore(score) ? "passed" : "failed";

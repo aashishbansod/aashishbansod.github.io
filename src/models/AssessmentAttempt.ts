@@ -882,6 +882,15 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
     if (!validDate(document.evaluatedAt)) {
       document.invalidate("evaluatedAt", "A finalized assessment must have a valid evaluation timestamp.");
     }
+    if (!validDate(document.resultDeclaredAt)) {
+      document.invalidate("resultDeclaredAt", "A finalized assessment must have an official result declaration timestamp.");
+    }
+    if (validDate(document.submittedAt) && validDate(document.evaluatedAt) && document.evaluatedAt < document.submittedAt) {
+      document.invalidate("evaluatedAt", "Evaluation cannot precede submission.");
+    }
+    if (validDate(document.evaluatedAt) && validDate(document.resultDeclaredAt) && document.resultDeclaredAt < document.evaluatedAt) {
+      document.invalidate("resultDeclaredAt", "Result declaration cannot precede evaluation.");
+    }
   }
 });
 
@@ -896,11 +905,14 @@ export function getAssessmentPlanEligibility(
     return { eligible: false, selectionDeadline: null, expired: false };
   }
   const selectionDeadline = new Date(attempt.resultDeclaredAt.getTime() + C.PLAN_SELECTION_WINDOW_HOURS * 3600000);
+  if (!validDate(selectionDeadline)) {
+    return { eligible: false, selectionDeadline: null, expired: false };
+  }
   const expired = now.getTime() >= selectionDeadline.getTime();
   return { eligible: !expired && now >= attempt.resultDeclaredAt, selectionDeadline, expired };
 }
 
-AssessmentAttemptSchema.index({ studentId: 1, createdAt: -1 });
+AssessmentAttemptSchema.index({ studentId: 1, createdAt: -1, _id: -1 });
 AssessmentAttemptSchema.index({ status: 1, finalDeadline: 1 });
 AssessmentAttemptSchema.index({ assessmentId: 1, domain: 1, status: 1 });
 AssessmentAttemptSchema.index({ status: 1, submittedAt: 1 });

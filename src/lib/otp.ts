@@ -1,26 +1,6 @@
 import crypto from "node:crypto";
 import Otp from "@/models/Otp";
 
-// ============================================================
-// CYBERNET CAREERS
-// OTP SERVICE
-// ============================================================
-//
-// Supported purposes:
-//
-// registration
-// login
-// password-reset
-// verification
-//
-// IMPORTANT:
-// These values must remain consistent throughout the OTP flow.
-// ============================================================
-
-// ============================================================
-// CONFIGURATION
-// ============================================================
-
 const DEFAULT_OTP_LENGTH = 6;
 const DEFAULT_OTP_EXPIRE_MINUTES = 10;
 
@@ -46,10 +26,6 @@ export const OTP_EXPIRE_MINUTES =
     ? parsedExpireMinutes
     : DEFAULT_OTP_EXPIRE_MINUTES;
 
-// ============================================================
-// OTP PURPOSES
-// ============================================================
-
 export const OTP_PURPOSES = [
   "registration",
   "login",
@@ -60,21 +36,34 @@ export const OTP_PURPOSES = [
 export type OTPPurpose =
   (typeof OTP_PURPOSES)[number];
 
-// ============================================================
-// INTERNAL OTP DOCUMENT TYPE
-// ============================================================
+type OtpModelPurpose =
+  | "APPLICATION"
+  | "LOGIN"
+  | "EMAIL_VERIFICATION"
+  | "PASSWORD_RESET";
+
+function toModelPurpose(
+  purpose: OTPPurpose
+): OtpModelPurpose {
+  switch (purpose) {
+    case "registration":
+      return "APPLICATION";
+    case "login":
+      return "LOGIN";
+    case "password-reset":
+      return "PASSWORD_RESET";
+    case "verification":
+      return "EMAIL_VERIFICATION";
+  }
+}
 
 interface OTPDocumentData {
   email: string;
   otp: string;
-  purpose: OTPPurpose;
+  purpose: OtpModelPurpose;
   expiresAt: Date;
   verified: boolean;
 }
-
-// ============================================================
-// EMAIL NORMALIZATION
-// ============================================================
 
 function normalizeEmail(
   email: string
@@ -93,10 +82,6 @@ function normalizeEmail(
     .toLowerCase();
 }
 
-// ============================================================
-// PURPOSE VALIDATION
-// ============================================================
-
 function normalizePurpose(
   purpose: OTPPurpose
 ): OTPPurpose {
@@ -112,10 +97,6 @@ function normalizePurpose(
 
   return purpose;
 }
-
-// ============================================================
-// GENERATE OTP
-// ============================================================
 
 export function generateOTP(
   length: number = OTP_LENGTH
@@ -146,10 +127,6 @@ export function generateOTP(
   );
 }
 
-// ============================================================
-// HASH OTP
-// ============================================================
-
 export function hashOTP(
   otp: string
 ): string {
@@ -168,10 +145,6 @@ export function hashOTP(
     .digest("hex");
 }
 
-// ============================================================
-// SAVE OTP
-// ============================================================
-
 export async function saveOTP(
   email: string,
   purpose: OTPPurpose
@@ -184,31 +157,21 @@ export async function saveOTP(
 
   const normalizedPurpose =
     normalizePurpose(purpose);
-
-  // ----------------------------------------------------------
-  // Remove previous OTP
-  // ----------------------------------------------------------
+  const modelPurpose =
+    toModelPurpose(normalizedPurpose);
 
   await Otp.deleteMany(
     {
       email: normalizedEmail,
-      purpose: normalizedPurpose,
-    } as any
+      purpose: modelPurpose,
+    }
   );
-
-  // ----------------------------------------------------------
-  // Generate OTP
-  // ----------------------------------------------------------
 
   const otp =
     generateOTP();
 
   const hashedOTP =
     hashOTP(otp);
-
-  // ----------------------------------------------------------
-  // Expiration
-  // ----------------------------------------------------------
 
   const expiresAt =
     new Date(
@@ -218,20 +181,16 @@ export async function saveOTP(
           1000
     );
 
-  // ----------------------------------------------------------
-  // Create OTP document
-  // ----------------------------------------------------------
-
   const otpData: OTPDocumentData = {
     email: normalizedEmail,
     otp: hashedOTP,
-    purpose: normalizedPurpose,
+    purpose: modelPurpose,
     expiresAt,
     verified: false,
   };
 
   await Otp.create(
-    otpData as any
+    otpData
   );
 
   return {
@@ -239,10 +198,6 @@ export async function saveOTP(
     expiresAt,
   };
 }
-
-// ============================================================
-// VERIFY OTP
-// ============================================================
 
 export async function verifyOTP(
   email: string,
@@ -254,18 +209,17 @@ export async function verifyOTP(
 
   const normalizedPurpose =
     normalizePurpose(purpose);
+  const modelPurpose =
+    toModelPurpose(normalizedPurpose);
 
   const normalizedOTP =
     typeof otp === "string"
       ? otp.trim()
       : "";
 
-  // ----------------------------------------------------------
-  // Validate submitted OTP
-  // ----------------------------------------------------------
-
   if (
     !normalizedOTP ||
+    normalizedOTP.length !== OTP_LENGTH ||
     !/^\d+$/.test(
       normalizedOTP
     )
@@ -273,26 +227,18 @@ export async function verifyOTP(
     return false;
   }
 
-  // ----------------------------------------------------------
-  // Find active OTP
-  // ----------------------------------------------------------
-
   const record =
     await Otp.findOne(
       {
         email: normalizedEmail,
-        purpose: normalizedPurpose,
+        purpose: modelPurpose,
         verified: false,
-      } as any
-    );
+      }
+    ).sort({ _id: -1 }).select("+otp").exec();
 
   if (!record) {
     return false;
   }
-
-  // ----------------------------------------------------------
-  // Check expiration
-  // ----------------------------------------------------------
 
   if (
     !record.expiresAt ||
@@ -304,10 +250,6 @@ export async function verifyOTP(
     return false;
   }
 
-  // ----------------------------------------------------------
-  // Hash submitted OTP
-  // ----------------------------------------------------------
-
   const submittedHash =
     hashOTP(
       normalizedOTP
@@ -316,11 +258,8 @@ export async function verifyOTP(
   const storedHash =
     String(record.otp);
 
-  // ----------------------------------------------------------
-  // Timing-safe comparison
-  // ----------------------------------------------------------
-
   if (
+    !/^[a-f0-9]{64}$/.test(storedHash) ||
     storedHash.length !==
     submittedHash.length
   ) {
@@ -343,20 +282,20 @@ export async function verifyOTP(
     return false;
   }
 
-  // ----------------------------------------------------------
-  // Mark OTP as verified
-  // ----------------------------------------------------------
+  const consumed = await Otp.updateOne(
+    {
+      _id: record._id,
+      email: normalizedEmail,
+      purpose: modelPurpose,
+      otp: storedHash,
+      verified: false,
+      expiresAt: { $gt: new Date() },
+    },
+    { $set: { verified: true } }
+  ).exec();
 
-  record.verified = true;
-
-  await record.save();
-
-  return true;
+  return consumed.modifiedCount === 1;
 }
-
-// ============================================================
-// CHECK VALID OTP
-// ============================================================
 
 export async function hasValidOTP(
   email: string,
@@ -367,23 +306,21 @@ export async function hasValidOTP(
 
   const normalizedPurpose =
     normalizePurpose(purpose);
+  const modelPurpose =
+    toModelPurpose(normalizedPurpose);
 
   const otp =
     await Otp.findOne(
       {
         email: normalizedEmail,
-        purpose: normalizedPurpose,
+        purpose: modelPurpose,
         verified: false,
-      } as any
+      }
     );
 
   if (!otp) {
     return false;
   }
-
-  // ----------------------------------------------------------
-  // Delete expired OTP
-  // ----------------------------------------------------------
 
   if (
     !otp.expiresAt ||
@@ -398,10 +335,6 @@ export async function hasValidOTP(
   return true;
 }
 
-// ============================================================
-// DELETE OTP
-// ============================================================
-
 export async function deleteOTP(
   email: string,
   purpose: OTPPurpose
@@ -411,18 +344,16 @@ export async function deleteOTP(
 
   const normalizedPurpose =
     normalizePurpose(purpose);
+  const modelPurpose =
+    toModelPurpose(normalizedPurpose);
 
   await Otp.deleteMany(
     {
       email: normalizedEmail,
-      purpose: normalizedPurpose,
-    } as any
+      purpose: modelPurpose,
+    }
   );
 }
-
-// ============================================================
-// GET REMAINING TIME
-// ============================================================
 
 export async function getRemainingTime(
   email: string,
@@ -433,14 +364,16 @@ export async function getRemainingTime(
 
   const normalizedPurpose =
     normalizePurpose(purpose);
+  const modelPurpose =
+    toModelPurpose(normalizedPurpose);
 
   const otp =
     await Otp.findOne(
       {
         email: normalizedEmail,
-        purpose: normalizedPurpose,
+        purpose: modelPurpose,
         verified: false,
-      } as any
+      }
     );
 
   if (!otp) {
@@ -468,10 +401,6 @@ export async function getRemainingTime(
   );
 }
 
-// ============================================================
-// CLEANUP EXPIRED OTPs
-// ============================================================
-
 export async function cleanupExpiredOTPs(): Promise<{
   deletedCount: number;
 }> {
@@ -481,7 +410,7 @@ export async function cleanupExpiredOTPs(): Promise<{
         expiresAt: {
           $lt: new Date(),
         },
-      } as any
+      }
     );
 
   return {
@@ -489,10 +418,6 @@ export async function cleanupExpiredOTPs(): Promise<{
       result.deletedCount ?? 0,
   };
 }
-
-// ============================================================
-// CHECK OTP PURPOSE
-// ============================================================
 
 export function isValidOTPPurpose(
   value: unknown
@@ -504,14 +429,6 @@ export function isValidOTPPurpose(
     )
   );
 }
-
-// ============================================================
-// NORMALIZE EXTERNAL PURPOSE
-// ============================================================
-//
-// Allows older frontend/API values without changing the
-// internal canonical values.
-// ============================================================
 
 export function normalizeOTPPurpose(
   value: unknown
@@ -545,10 +462,6 @@ export function normalizeOTPPurpose(
       return "registration";
   }
 }
-
-// ============================================================
-// OTP CONFIGURATION
-// ============================================================
 
 export function getOTPConfiguration() {
   return {

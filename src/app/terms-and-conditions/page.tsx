@@ -93,6 +93,7 @@ function Section({
   return (
     <section
       id={id}
+      aria-labelledby={`${id}-heading`}
       className={`${last ? "" : "border-b border-slate-200"} py-8 sm:py-10`}
     >
       <div className="flex items-start gap-4">
@@ -100,7 +101,7 @@ function Section({
           {number}
         </span>
 
-        <h2 className="pt-1 text-xl font-black tracking-tight text-slate-950 sm:text-2xl">
+        <h2 id={`${id}-heading`} className="pt-1 text-xl font-black tracking-tight text-slate-950 sm:text-2xl">
           {title}
         </h2>
       </div>
@@ -137,7 +138,7 @@ function BulletList({ items }: { items: string[] }) {
 export default function TermsAndConditionsPage() {
   return (
     <main className="min-h-screen overflow-x-hidden bg-slate-50 text-slate-950">
-      {/* Header */}
+
       <header className="sticky top-0 z-50 border-b border-slate-200/80 bg-white/95 backdrop-blur">
         <div className="mx-auto flex min-h-16 w-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
           <Link
@@ -149,7 +150,7 @@ export default function TermsAndConditionsPage() {
               aria-hidden="true"
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-[11px] font-black text-white shadow-lg shadow-blue-600/20"
             >
-              CN
+              CNT
             </span>
 
             <span className="min-w-0">
@@ -173,7 +174,6 @@ export default function TermsAndConditionsPage() {
         </div>
       </header>
 
-      {/* Hero */}
       <section className="border-b border-slate-200 bg-white">
         <div className="mx-auto max-w-4xl px-4 py-12 text-center sm:px-6 sm:py-16 lg:px-8">
           <div
@@ -198,21 +198,20 @@ export default function TermsAndConditionsPage() {
           </p>
 
           <p className="mt-5 text-xs font-medium text-slate-400">
-            Last updated: September 2026
+            Last updated: December 2026
           </p>
         </div>
       </section>
 
-      {/* Main Document */}
       <section className="px-4 py-8 sm:px-6 sm:py-12 lg:px-8">
         <article className="mx-auto w-full max-w-4xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
-          {/* Introduction */}
+
           <div className="border-b border-slate-200 bg-slate-50/80 p-6 sm:p-8 lg:p-10">
             <p className="text-sm leading-7 text-slate-700 sm:text-base">
               CyberNet Careers is an internship and student platform
               by{" "}
               <strong className="font-bold text-slate-950">
-                CyberNet Technology Systems
+                CyberNet Technology Systems (CNT)
               </strong>
               .
             </p>
@@ -225,7 +224,7 @@ export default function TermsAndConditionsPage() {
           </div>
 
           <div className="px-6 sm:px-8 lg:px-10">
-            {/* 1 */}
+
             <Section
               id="acceptance"
               number="01"
@@ -243,7 +242,6 @@ export default function TermsAndConditionsPage() {
               </p>
             </Section>
 
-            {/* 2 */}
             <Section
               id="platform"
               number="02"
@@ -263,7 +261,6 @@ export default function TermsAndConditionsPage() {
               </p>
             </Section>
 
-            {/* 3 */}
             <Section
               id="eligibility"
               number="03"
@@ -271,7 +268,7 @@ export default function TermsAndConditionsPage() {
             >
               <Paragraph>
                 Applicants must satisfy the requirements communicated
-                for the applicable internship program or service.
+                for the applicable internship program or service. Applicants who cannot legally enter into an agreement independently must obtain appropriate parent or legal guardian consent before applying or paying.
               </Paragraph>
 
               <div className="mt-5">
@@ -286,7 +283,6 @@ export default function TermsAndConditionsPage() {
               </div>
             </Section>
 
-            {/* 4 */}
             <Section
               id="application"
               number="04"
@@ -299,7 +295,7 @@ export default function TermsAndConditionsPage() {
               </Paragraph>
 
               <p className="mt-3 text-sm leading-7 text-slate-600 sm:text-base">
-                Submitting an application does not automatically
+                Applicants must verify their registered email address. The Main Admin reviews applications before initial assessment login credentials are issued. Submitting an application does not automatically
                 guarantee approval, internship selection, placement
                 or employment.
               </p>
@@ -312,21 +308,17 @@ export default function TermsAndConditionsPage() {
               </div>
             </Section>
 
-            {/* 5 */}
             <Section
               id="assessment"
               number="05"
               title="Assessment & Evaluation"
             >
               <Paragraph>
-                An assessment may be required before an applicant can
-                proceed to internship selection.
+                Applicants must pass the entrance assessment before proceeding to internship selection. The assessment consists of 90 multiple-choice questions, with a 90-minute time limit and a passing score of 36 out of 90.
               </Paragraph>
 
               <p className="mt-3 text-sm leading-7 text-slate-600 sm:text-base">
-                Assessment requirements, scoring, deadlines and
-                eligibility conditions may vary according to the
-                applicable internship program.
+                The official server-recorded result determines eligibility. The entrance assessment does not require a coding round or camera or microphone monitoring. Students must complete the assessment independently and follow the instructions displayed in the portal.
               </p>
 
               <p className="mt-3 text-sm leading-7 text-slate-600 sm:text-base">
@@ -335,7 +327,6 @@ export default function TermsAndConditionsPage() {
               </p>
             </Section>
 
-            {/* 6 */}
             <Section
               id="internship"
               number="06"
@@ -348,11 +339,11 @@ export default function TermsAndConditionsPage() {
               </Paragraph>
 
               <p className="mt-3 text-sm leading-7 text-slate-600 sm:text-base">
-                Available durations may include:
+                Eligible students have 72 hours from official declaration of a passing assessment result to select an available plan in their assigned technology domain. The current plan fees in Indian rupees are:
               </p>
 
               <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                {["1 Month", "3 Months", "6 Months"].map((duration) => (
+                {["1 Month — ₹499", "3 Months — ₹999", "6 Months — ₹1,699"].map((duration) => (
                   <div
                     key={duration}
                     className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-4 text-center text-sm font-bold text-slate-800"
@@ -370,21 +361,18 @@ export default function TermsAndConditionsPage() {
               </div>
             </Section>
 
-            {/* 7 */}
             <Section
               id="payment"
               number="07"
               title="Fees & Payments"
             >
               <Paragraph>
-                Where an internship or service requires payment, the
-                applicable amount will be displayed before the payment
-                is submitted.
+                The selected plan fee and any applicable charges must be displayed before payment. The server validates the selected program, plan, amount and currency. Checkout is subject to the selection deadline and the checkout expiry displayed in the portal.
               </Paragraph>
 
               <p className="mt-3 text-sm leading-7 text-slate-600 sm:text-base">
                 CyberNet Careers currently uses Razorpay for
-                applicable online payment processing.
+                applicable online payment processing. A payment screenshot or client-side success message alone does not establish verified payment. After server-side payment verification, the student profile is forwarded to Student Operations for review. No separate Student Operations approval is required before payment. Dashboard access and internship credentials are issued only after the required post-payment approval.
               </p>
 
               <div className="mt-5">
@@ -394,12 +382,13 @@ export default function TermsAndConditionsPage() {
                     "Payment and order references may be retained for reconciliation and support.",
                     "Payment processing is handled through the applicable payment provider.",
                     "Payment-provider terms and policies may also apply to a transaction.",
+                    "If a payment is debited but remains pending, contact support with the order reference before attempting another payment.",
+                    "Never share card PINs, payment OTPs or account passwords with support.",
                   ]}
                 />
               </div>
             </Section>
 
-            {/* 8 */}
             <Section
               id="refund"
               number="08"
@@ -415,7 +404,6 @@ export default function TermsAndConditionsPage() {
                 .
               </Paragraph>
 
-              {/* Refund Steps */}
               <div className="mt-6 grid gap-4 sm:grid-cols-3">
                 <div className="rounded-2xl border border-slate-200 bg-slate-50 p-5">
                   <span className="text-[10px] font-black uppercase tracking-[0.16em] text-blue-600">
@@ -465,7 +453,6 @@ export default function TermsAndConditionsPage() {
                 </div>
               </div>
 
-              {/* Refund Information */}
               <div className="mt-6 rounded-2xl border border-amber-200 bg-amber-50 p-5 sm:p-6">
                 <h3 className="font-black text-amber-950">
                   Important refund information
@@ -478,14 +465,13 @@ export default function TermsAndConditionsPage() {
 
                 <p className="mt-3 text-sm leading-6 text-amber-900">
                   After the refund is initiated, the time required
-                  for the amount to appear in the customer's bank
+                  for the amount to appear in the customer&apos;s bank
                   account, card or other original payment method may
                   vary depending on the payment method, bank and
                   payment provider.
                 </p>
               </div>
 
-              {/* Email */}
               <div className="mt-5 rounded-2xl border border-blue-200 bg-blue-50 p-5 sm:p-6">
                 <h3 className="font-black text-slate-950">
                   How to request a refund
@@ -509,11 +495,10 @@ export default function TermsAndConditionsPage() {
                 Requests submitted after the 7-day period may not
                 qualify under this refund policy unless otherwise
                 applicable based on the circumstances and the
-                applicable service policy.
+                applicable service policy. Nothing in these terms limits mandatory consumer rights or remedies available under applicable law.
               </p>
             </Section>
 
-            {/* 9 */}
             <Section
               id="account"
               number="09"
@@ -532,12 +517,12 @@ export default function TermsAndConditionsPage() {
                     "Do not access another user's account.",
                     "Do not attempt to bypass account or platform security.",
                     "Report suspected unauthorized account access promptly.",
+                    "Initial assessment access does not constitute an activated internship dashboard.",
                   ]}
                 />
               </div>
             </Section>
 
-            {/* 10 */}
             <Section
               id="conduct"
               number="10"
@@ -562,7 +547,6 @@ export default function TermsAndConditionsPage() {
               </div>
             </Section>
 
-            {/* 11 */}
             <Section
               id="certificate"
               number="11"
@@ -588,7 +572,6 @@ export default function TermsAndConditionsPage() {
               </div>
             </Section>
 
-            {/* 12 */}
             <Section
               id="availability"
               number="12"
@@ -603,7 +586,6 @@ export default function TermsAndConditionsPage() {
               </Paragraph>
             </Section>
 
-            {/* 13 */}
             <Section
               id="changes"
               number="13"
@@ -617,11 +599,10 @@ export default function TermsAndConditionsPage() {
 
               <p className="mt-3 text-sm leading-7 text-slate-600 sm:text-base">
                 The latest version will be published on this page
-                together with an updated date.
+                together with an updated date. Material changes will not retrospectively remove accrued rights or override mandatory legal protections.
               </p>
             </Section>
 
-            {/* 14 */}
             <Section
               id="contact"
               number="14"
@@ -649,7 +630,7 @@ export default function TermsAndConditionsPage() {
                   </p>
 
                   <p className="mt-1 text-xs text-slate-500">
-                    CyberNet Technology Systems
+                    CyberNet Technology Systems (CNT)
                   </p>
                 </div>
               </div>
@@ -658,7 +639,6 @@ export default function TermsAndConditionsPage() {
         </article>
       </section>
 
-      {/* Footer */}
       <footer className="border-t border-slate-200 bg-white">
         <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 py-7 text-center sm:flex-row sm:px-6 lg:px-8 lg:text-left">
           <p className="text-xs text-slate-500">

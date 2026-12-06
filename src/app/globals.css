@@ -1,14 +1,6 @@
 @import "tailwindcss";
 
-/* ============================================================
-   CYBERNET CAREERS
-   Global Production CSS
-   Tailwind CSS v4 compatible
-============================================================ */
-
-/* ============================================================
-   DESIGN TOKENS
-============================================================ */
+@layer base {
 
 :root {
   --background: #ffffff;
@@ -36,11 +28,9 @@
   --radius-xl: 1rem;
 
   --container-padding: 1rem;
+  --content-width: 1280px;
+  --section-spacing: clamp(3rem, 7vw, 6rem);
 }
-
-/* ============================================================
-   GLOBAL BOX SIZING
-============================================================ */
 
 *,
 *::before,
@@ -48,12 +38,8 @@
   box-sizing: border-box;
 }
 
-/* ============================================================
-   DOCUMENT
-============================================================ */
-
 html {
-  min-width: 320px;
+  min-width: 0;
   scroll-behavior: smooth;
   scroll-padding-top: 5rem;
   text-size-adjust: 100%;
@@ -61,8 +47,9 @@ html {
 }
 
 body {
-  min-width: 320px;
+  min-width: 0;
   min-height: 100vh;
+  min-height: 100dvh;
 
   margin: 0;
   padding: 0;
@@ -82,12 +69,7 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  overflow-x: hidden;
 }
-
-/* ============================================================
-   SELECTION
-============================================================ */
 
 ::selection {
   background: rgba(37, 99, 235, 0.18);
@@ -99,10 +81,6 @@ body {
   color: #0f172a;
 }
 
-/* ============================================================
-   LINKS
-============================================================ */
-
 a {
   color: inherit;
   text-decoration: none;
@@ -112,10 +90,6 @@ a,
 button {
   -webkit-tap-highlight-color: transparent;
 }
-
-/* ============================================================
-   MEDIA
-============================================================ */
 
 img,
 picture,
@@ -138,10 +112,6 @@ iframe {
   max-width: 100%;
   border: 0;
 }
-
-/* ============================================================
-   FORM ELEMENTS
-============================================================ */
 
 button,
 input,
@@ -168,32 +138,18 @@ select {
   max-width: 100%;
 }
 
-/* Prevent iOS Safari from zooming into form controls. */
 @media (max-width: 767px) {
   input,
   textarea,
-  select,
-  button {
+  select {
     font-size: 16px;
   }
-}
-
-/* ============================================================
-   ACCESSIBLE FOCUS
-============================================================ */
-
-:focus {
-  outline: none;
 }
 
 :focus-visible {
   outline: 3px solid rgba(37, 99, 235, 0.35);
   outline-offset: 2px;
 }
-
-/* ============================================================
-   FORM ACCESSIBILITY
-============================================================ */
 
 input:focus-visible,
 textarea:focus-visible,
@@ -203,26 +159,14 @@ button:focus-visible {
   outline-offset: 1px;
 }
 
-/* ============================================================
-   PLACEHOLDERS
-============================================================ */
-
 ::placeholder {
-  color: #94a3b8;
+  color: var(--muted-foreground);
   opacity: 1;
 }
-
-/* ============================================================
-   TEXTAREA
-============================================================ */
 
 textarea {
   resize: vertical;
 }
-
-/* ============================================================
-   TABLES
-============================================================ */
 
 table {
   width: 100%;
@@ -235,17 +179,9 @@ td {
   vertical-align: middle;
 }
 
-/*
-  Large tables should remain usable on mobile.
-  Wrap the table with overflow-x-auto when needed.
-*/
 .overflow-x-auto {
   -webkit-overflow-scrolling: touch;
 }
-
-/* ============================================================
-   HEADINGS
-============================================================ */
 
 h1,
 h2,
@@ -257,26 +193,14 @@ h6 {
   text-wrap: balance;
 }
 
-/* ============================================================
-   PARAGRAPHS
-============================================================ */
-
 p {
   text-wrap: pretty;
 }
-
-/* ============================================================
-   LISTS
-============================================================ */
 
 ul,
 ol {
   margin-top: 0;
 }
-
-/* ============================================================
-   HR
-============================================================ */
 
 hr {
   height: 1px;
@@ -284,10 +208,6 @@ hr {
   border: 0;
   background: var(--border);
 }
-
-/* ============================================================
-   CODE
-============================================================ */
 
 code,
 kbd,
@@ -310,24 +230,15 @@ pre {
   -webkit-overflow-scrolling: touch;
 }
 
-/* ============================================================
-   MOBILE CONTAINER
-============================================================ */
-
 .container,
 .page-container {
   width: 100%;
-  max-width: 1280px;
+  max-width: var(--content-width);
   margin-left: auto;
   margin-right: auto;
   padding-left: var(--container-padding);
   padding-right: var(--container-padding);
 }
-
-/* ============================================================
-   SAFE AREA SUPPORT
-   Useful for modern phones with notches/home indicators.
-============================================================ */
 
 .safe-area-bottom {
   padding-bottom:
@@ -338,10 +249,6 @@ pre {
   padding-top:
     max(1rem, env(safe-area-inset-top));
 }
-
-/* ============================================================
-   MOBILE RESPONSIVE CONTAINER
-============================================================ */
 
 @media (min-width: 640px) {
   :root {
@@ -361,31 +268,6 @@ pre {
   }
 }
 
-/* ============================================================
-   MOBILE TYPOGRAPHY
-============================================================ */
-
-@media (max-width: 639px) {
-  h1 {
-    font-size: clamp(1.75rem, 8vw, 2.25rem);
-    line-height: 1.1;
-  }
-
-  h2 {
-    font-size: clamp(1.5rem, 6vw, 2rem);
-    line-height: 1.2;
-  }
-
-  h3 {
-    font-size: clamp(1.25rem, 5vw, 1.5rem);
-    line-height: 1.25;
-  }
-}
-
-/* ============================================================
-   MOBILE BUTTON USABILITY
-============================================================ */
-
 @media (max-width: 639px) {
   button,
   a[role="button"],
@@ -395,10 +277,6 @@ pre {
     min-height: 44px;
   }
 }
-
-/* ============================================================
-   MOBILE MODALS / DRAWERS
-============================================================ */
 
 .modal,
 [role="dialog"] {
@@ -414,10 +292,6 @@ pre {
   }
 }
 
-/* ============================================================
-   HORIZONTAL SCROLL PROTECTION
-============================================================ */
-
 pre,
 table,
 .overflow-content {
@@ -428,10 +302,6 @@ table,
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
-
-/* ============================================================
-   ACCESSIBILITY - SCREEN READER ONLY
-============================================================ */
 
 .sr-only {
   position: absolute;
@@ -456,10 +326,6 @@ table,
   white-space: normal;
 }
 
-/* ============================================================
-   SKIP LINK
-============================================================ */
-
 .skip-link {
   position: fixed;
   top: -100px;
@@ -479,10 +345,6 @@ table,
 .skip-link:focus {
   top: 1rem;
 }
-
-/* ============================================================
-   LOADING / SKELETON SUPPORT
-============================================================ */
 
 .skeleton {
   position: relative;
@@ -514,11 +376,6 @@ table,
   }
 }
 
-/* ============================================================
-   REDUCED MOTION
-   Important accessibility + mobile performance.
-============================================================ */
-
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -533,10 +390,6 @@ table,
     transition-duration: 0.01ms !important;
   }
 }
-
-/* ============================================================
-   PRINT
-============================================================ */
 
 @media print {
   body {
@@ -566,12 +419,6 @@ table,
   }
 }
 
-/* ============================================================
-   DARK MODE SAFETY
-   Only activates if the application explicitly opts into
-   dark mode. Existing light UI remains unchanged.
-============================================================ */
-
 [data-theme="dark"] {
   --background: #020617;
   --foreground: #f8fafc;
@@ -585,18 +432,10 @@ table,
   --surface-muted: #111827;
 }
 
-/* ============================================================
-   NEXT.JS IMAGE SAFETY
-============================================================ */
-
 .next-image-fill {
   position: relative;
   overflow: hidden;
 }
-
-/* ============================================================
-   MOBILE CARD SAFETY
-============================================================ */
 
 @media (max-width: 639px) {
   .mobile-card {
@@ -613,10 +452,6 @@ table,
   }
 }
 
-/* ============================================================
-   TOUCH INTERACTION
-============================================================ */
-
 button,
 a,
 select,
@@ -624,22 +459,13 @@ summary {
   touch-action: manipulation;
 }
 
-/* ============================================================
-   AUTOFILL
-============================================================ */
-
 input:-webkit-autofill,
 input:-webkit-autofill:hover,
 input:-webkit-autofill:focus,
 textarea:-webkit-autofill,
 select:-webkit-autofill {
-  -webkit-text-fill-color: var(--foreground);
-  transition: background-color 9999s ease-in-out 0s;
+  -webkit-text-fill-color: currentColor;
 }
-
-/* ============================================================
-   FINAL GLOBAL SAFETY
-============================================================ */
 
 [hidden] {
   display: none !important;
@@ -649,10 +475,47 @@ svg {
   flex-shrink: 0;
 }
 
-button {
-  border: 0;
-}
-
 fieldset {
   min-width: 0;
+}
+
+}
+
+@layer components {
+  .site-container {
+    width: 100%;
+    max-width: var(--content-width);
+    margin-inline: auto;
+    padding-inline: var(--container-padding);
+  }
+
+  .site-section {
+    padding-block: var(--section-spacing);
+  }
+
+  .site-section-heading {
+    max-width: 48rem;
+    margin-inline: auto;
+    text-align: center;
+  }
+
+  .site-button-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 44px;
+    padding: 0.75rem 1.25rem;
+    border-radius: var(--radius-lg);
+    background: var(--primary);
+    color: #ffffff;
+    font-weight: 600;
+    text-align: center;
+  }
+
+  @media (hover: hover) {
+    .site-button-primary:hover {
+      background: var(--primary-dark);
+    }
+  }
 }

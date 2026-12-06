@@ -60,7 +60,7 @@ function json(
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "same-origin",
       "X-Robots-Tag": "noindex, nofollow, noarchive",
-      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=(), display-capture=()",
     },
   });
 }
@@ -82,32 +82,23 @@ function ok(data: AnyRecord, message = "Success."): NextResponse {
 }
 
 function sameOrigin(request: NextRequest): boolean {
-  if (request.headers.get("sec-fetch-site")?.toLowerCase() === "cross-site") {
-    return false;
+  const site = request.headers.get("sec-fetch-site")?.toLowerCase();
+  if (site && site !== "same-origin") return false;
+  const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
+  if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) {
+    allowed.add(request.nextUrl.origin);
   }
-
-  const expectedOrigin = request.nextUrl.origin;
   const origin = request.headers.get("origin");
-
-  if (origin) {
-    try {
-      if (new URL(origin).origin !== expectedOrigin) return false;
-    } catch {
-      return false;
-    }
-  }
-
+  if (!origin || !allowed.has(origin)) return false;
   const referer = request.headers.get("referer");
-
-  if (!origin && referer) {
+  if (referer) {
     try {
-      if (new URL(referer).origin !== expectedOrigin) return false;
+      if (new URL(referer).origin !== origin) return false;
     } catch {
       return false;
     }
   }
-
-  return Boolean(origin || referer || request.headers.get("sec-fetch-site") === "same-origin");
+  return origin === request.nextUrl.origin || site === "same-origin" || (referer !== null && allowed.has(origin));
 }
 
 function validAttemptId(value: unknown): string {
@@ -121,7 +112,12 @@ async function authenticateStudent(
   | { valid: true; studentId: Types.ObjectId }
   | { valid: false; response: NextResponse }
 > {
-  const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value ?? request.cookies.get(AUTH_COOKIE_NAME)?.value;
+  const portalCookies = request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME);
+  const legacyCookies = request.cookies.getAll(AUTH_COOKIE_NAME);
+  if (portalCookies.length > 1 || (!portalCookies.length && legacyCookies.length > 1)) {
+    return { valid: false, response: fail("Conflicting session cookies. Please sign in again.", "INVALID_STUDENT_SESSION", 401) };
+  }
+  const token = portalCookies[0]?.value ?? legacyCookies[0]?.value;
 
   if (!token) {
     return {
@@ -372,6 +368,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         attemptId,
         studentId: auth.studentId,
         status: ACTIVE_STATUS,
+        currentPhase: "mcq",
         finalDeadline: { $gt: now },
         [field]: { $lt: MAX_COUNTER },
       },
@@ -393,7 +390,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         attemptId,
         studentId: auth.studentId,
       })
-        .select("status finalDeadline")
+        .select("status currentPhase finalDeadline")
         .lean()
         .exec() as unknown as AnyRecord | null;
 
@@ -401,7 +398,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         return fail("Assessment attempt was not found.", "ATTEMPT_NOT_FOUND", 404);
       }
 
-      if (existing.status !== ACTIVE_STATUS) {
+      if (existing.status !== ACTIVE_STATUS || existing.currentPhase !== "mcq") {
         return fail("This assessment attempt is no longer active.", "ATTEMPT_NOT_ACTIVE", 409);
       }
 

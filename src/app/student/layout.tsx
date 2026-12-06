@@ -1,5 +1,4 @@
 "use client";
-
 import {
   useCallback,
   useEffect,
@@ -9,12 +8,6 @@ import {
 } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-
-type PlanCode =
-  | "ONE_MONTH"
-  | "THREE_MONTHS"
-  | "SIX_MONTHS";
-
 type NavigationIcon =
   | "dashboard"
   | "internship"
@@ -37,7 +30,6 @@ type NavigationIcon =
   | "wifi"
   | "offline"
   | "external";
-
 type NavigationItem = {
   label: string;
   href: string;
@@ -45,12 +37,10 @@ type NavigationItem = {
   description: string;
   available: boolean;
 };
-
 type NavigationGroup = {
   label: string;
   items: readonly NavigationItem[];
 };
-
 const PLAN_CONFIG = Object.freeze({
   ONE_MONTH: {
     code: "ONE_MONTH",
@@ -80,7 +70,6 @@ const PLAN_CONFIG = Object.freeze({
     currency: "INR",
   },
 } as const);
-
 const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
   {
     label: "Workspace",
@@ -173,7 +162,6 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
     ],
   },
 ];
-
 const WORKSPACE_ROOTS = [
   "/student/dashboard",
   "/student/tasks",
@@ -184,13 +172,11 @@ const WORKSPACE_ROOTS = [
   "/student/projects",
   "/student/placement",
 ] as const;
-
 const ONBOARDING_ROOTS = [
   "/student/assessment",
   "/student/internships",
   "/student/payment",
 ] as const;
-
 const ICON_PATHS: Record<NavigationIcon, ReactNode> = {
   dashboard: (
     <>
@@ -304,7 +290,6 @@ const ICON_PATHS: Record<NavigationIcon, ReactNode> = {
     </>
   ),
 };
-
 function Icon({
   name,
   size = 20,
@@ -332,11 +317,9 @@ function Icon({
     </svg>
   );
 }
-
 function normalizePathname(pathname: string): string {
   return pathname.replace(/\/+$/, "") || "/";
 }
-
 function isWithin(
   pathname: string,
   root: string,
@@ -346,7 +329,6 @@ function isWithin(
     pathname.startsWith(`${root}/`)
   );
 }
-
 function isWorkspaceRoute(pathname: string): boolean {
   if (
     ONBOARDING_ROOTS.some((root) =>
@@ -355,31 +337,25 @@ function isWorkspaceRoute(pathname: string): boolean {
   ) {
     return false;
   }
-
   return WORKSPACE_ROOTS.some((root) =>
     isWithin(pathname, root),
   );
 }
-
 function getPageTitle(pathname: string): string {
   const items = NAVIGATION_GROUPS.flatMap(
     (group) => group.items,
   );
-
   const match = items.find((item) =>
     isWithin(pathname, item.href),
   );
-
   return match?.label ?? "Student Workspace";
 }
-
 function getPageDescription(
   pathname: string,
 ): string {
   const items = NAVIGATION_GROUPS.flatMap(
     (group) => group.items,
   );
-
   return (
     items.find((item) =>
       isWithin(pathname, item.href),
@@ -387,7 +363,6 @@ function getPageDescription(
     "Manage your internship learning journey"
   );
 }
-
 function formatIndiaTime(date: Date): string {
   return new Intl.DateTimeFormat("en-IN", {
     timeZone: "Asia/Kolkata",
@@ -400,14 +375,12 @@ function formatIndiaTime(date: Date): string {
     hour12: true,
   }).format(date);
 }
-
 function getIndiaWeekday(date: Date): string {
   return new Intl.DateTimeFormat("en-IN", {
     timeZone: "Asia/Kolkata",
     weekday: "long",
   }).format(date);
 }
-
 function getNextSaturday(date: Date): string {
   const weekdays = [
     "Sunday",
@@ -418,19 +391,15 @@ function getNextSaturday(date: Date): string {
     "Friday",
     "Saturday",
   ];
-
   const weekday = weekdays.indexOf(
     getIndiaWeekday(date),
   );
-
   const daysUntilSaturday =
     (6 - weekday + 7) % 7;
-
   const next = new Date(
     date.getTime() +
       daysUntilSaturday * 24 * 60 * 60 * 1000,
   );
-
   return new Intl.DateTimeFormat("en-IN", {
     timeZone: "Asia/Kolkata",
     weekday: "long",
@@ -438,24 +407,19 @@ function getNextSaturday(date: Date): string {
     month: "short",
   }).format(next);
 }
-
 function useWorkspaceClock() {
   const [now, setNow] = useState<Date | null>(
     null,
   );
-
   useEffect(() => {
     const update = () => {
       setNow(new Date());
     };
-
     update();
-
     const interval = window.setInterval(
       update,
       30000,
     );
-
     const handleVisibility = () => {
       if (
         document.visibilityState === "visible"
@@ -463,56 +427,44 @@ function useWorkspaceClock() {
         update();
       }
     };
-
     document.addEventListener(
       "visibilitychange",
       handleVisibility,
     );
-
     return () => {
       window.clearInterval(interval);
-
       document.removeEventListener(
         "visibilitychange",
         handleVisibility,
       );
     };
   }, []);
-
   return now;
 }
-
 function useNetworkStatus() {
   const [online, setOnline] = useState<
     boolean | null
   >(null);
-
   useEffect(() => {
     const update = () => {
       setOnline(window.navigator.onLine);
     };
-
     update();
-
     window.addEventListener("online", update);
     window.addEventListener("offline", update);
-
     return () => {
       window.removeEventListener(
         "online",
         update,
       );
-
       window.removeEventListener(
         "offline",
         update,
       );
     };
   }, []);
-
   return online;
 }
-
 function Brand({
   collapsed = false,
 }: {
@@ -528,7 +480,6 @@ function Brand({
       <span className="cn-student-brand-icon">
         <Icon name="shield" size={25} />
       </span>
-
       {!collapsed && (
         <span className="cn-student-brand-copy">
           <strong>CyberNet</strong>
@@ -538,7 +489,6 @@ function Brand({
     </Link>
   );
 }
-
 function NavigationEntry({
   item,
   pathname,
@@ -554,7 +504,6 @@ function NavigationEntry({
     pathname,
     item.href,
   );
-
   const className = [
     "cn-student-nav-item",
     active ? "cn-student-nav-active" : "",
@@ -567,25 +516,21 @@ function NavigationEntry({
   ]
     .filter(Boolean)
     .join(" ");
-
   const content = (
     <>
       <span className="cn-student-nav-icon">
         <Icon name={item.icon} size={19} />
       </span>
-
       {!collapsed && (
         <>
           <span className="cn-student-nav-label">
             {item.label}
           </span>
-
           {!item.available && (
             <span className="cn-student-coming-soon">
               <Icon name="lock" size={13} />
             </span>
           )}
-
           {active && item.available && (
             <span className="cn-student-active-dot" />
           )}
@@ -593,7 +538,6 @@ function NavigationEntry({
       )}
     </>
   );
-
   if (!item.available) {
     return (
       <div
@@ -605,7 +549,6 @@ function NavigationEntry({
       </div>
     );
   }
-
   return (
     <Link
       href={item.href}
@@ -619,7 +562,6 @@ function NavigationEntry({
     </Link>
   );
 }
-
 function PlanReference({
   collapsed,
 }: {
@@ -627,13 +569,10 @@ function PlanReference({
 }) {
   const [expanded, setExpanded] =
     useState(false);
-
   const plans = Object.values(PLAN_CONFIG);
-
   if (collapsed) {
     return null;
   }
-
   return (
     <div className="cn-student-plan-reference">
       <button
@@ -648,12 +587,10 @@ function PlanReference({
         <span className="cn-student-plan-icon">
           <Icon name="internship" size={17} />
         </span>
-
         <span>
           <strong>Internship Plans</strong>
           <small>30 / 90 / 180 days</small>
         </span>
-
         <Icon
           name="chevron"
           size={15}
@@ -664,7 +601,6 @@ function PlanReference({
           }
         />
       </button>
-
       {expanded && (
         <div
           id="cn-student-plan-reference-content"
@@ -682,12 +618,10 @@ function PlanReference({
                     ? "Month"
                     : "Months"}
                 </strong>
-
                 <small>
                   {plan.durationDays} days
                 </small>
               </div>
-
               <strong>
                 ₹
                 {plan.amount.toLocaleString(
@@ -696,7 +630,6 @@ function PlanReference({
               </strong>
             </div>
           ))}
-
           <p>
             Reference plans only. Your active
             enrollment is determined by your
@@ -707,7 +640,6 @@ function PlanReference({
     </div>
   );
 }
-
 function Sidebar({
   pathname,
   collapsed,
@@ -739,7 +671,6 @@ function Sidebar({
     >
       <div className="cn-student-sidebar-header">
         <Brand collapsed={collapsed} />
-
         <button
           type="button"
           className="cn-student-icon-button cn-student-collapse-button"
@@ -752,7 +683,6 @@ function Sidebar({
         >
           <Icon name="menu" size={18} />
         </button>
-
         <button
           type="button"
           className="cn-student-icon-button cn-student-mobile-close"
@@ -762,13 +692,11 @@ function Sidebar({
           <Icon name="close" size={20} />
         </button>
       </div>
-
       {!collapsed && (
         <div className="cn-student-workspace-card">
           <span className="cn-student-workspace-symbol">
             <Icon name="shield" size={21} />
           </span>
-
           <div>
             <strong>Internship Workspace</strong>
             <small>
@@ -777,7 +705,6 @@ function Sidebar({
           </div>
         </div>
       )}
-
       <nav className="cn-student-navigation">
         {NAVIGATION_GROUPS.map((group) => (
           <div
@@ -789,7 +716,6 @@ function Sidebar({
                 {group.label}
               </div>
             )}
-
             {group.items.map((item) => (
               <NavigationEntry
                 key={item.href}
@@ -802,10 +728,8 @@ function Sidebar({
           </div>
         ))}
       </nav>
-
       <div className="cn-student-sidebar-footer">
         <PlanReference collapsed={collapsed} />
-
         <Link
           href="/contact"
           prefetch={false}
@@ -814,7 +738,6 @@ function Sidebar({
           onClick={onClose}
         >
           <Icon name="help" size={19} />
-
           {!collapsed && (
             <>
               <span>Help & Support</span>
@@ -825,7 +748,6 @@ function Sidebar({
             </>
           )}
         </Link>
-
         {!collapsed && (
           <div className="cn-student-sidebar-copyright">
             CyberNet Technology
@@ -835,7 +757,6 @@ function Sidebar({
     </aside>
   );
 }
-
 function WorkspaceHeader({
   pathname,
   online,
@@ -850,7 +771,6 @@ function WorkspaceHeader({
   mobileOpen: boolean;
 }) {
   const title = getPageTitle(pathname);
-
   return (
     <header className="cn-student-header">
       <div className="cn-student-header-left">
@@ -864,18 +784,15 @@ function WorkspaceHeader({
         >
           <Icon name="menu" size={22} />
         </button>
-
         <div className="cn-student-header-title">
           <div className="cn-student-breadcrumb">
             <span>Student Workspace</span>
             <Icon name="chevron" size={12} />
             <span>{title}</span>
           </div>
-
           <h1>{title}</h1>
         </div>
       </div>
-
       <div className="cn-student-header-right">
         {online !== null && (
           <div
@@ -896,7 +813,6 @@ function WorkspaceHeader({
               name={online ? "wifi" : "offline"}
               size={15}
             />
-
             <span>
               {online
                 ? "Online"
@@ -904,7 +820,6 @@ function WorkspaceHeader({
             </span>
           </div>
         )}
-
         {now && (
           <div className="cn-student-header-clock">
             <Icon name="clock" size={15} />
@@ -913,7 +828,6 @@ function WorkspaceHeader({
             </span>
           </div>
         )}
-
         <Link
           href="/student/profile"
           prefetch={false}
@@ -923,7 +837,6 @@ function WorkspaceHeader({
           <span className="cn-student-avatar">
             <Icon name="profile" size={21} />
           </span>
-
           <span className="cn-student-account-copy">
             <strong>Student</strong>
             <small>Internship Portal</small>
@@ -933,7 +846,6 @@ function WorkspaceHeader({
     </header>
   );
 }
-
 function WorkspaceInformation({
   pathname,
   now,
@@ -950,12 +862,10 @@ function WorkspaceInformation({
         <span className="cn-student-information-icon">
           <Icon name="shield" size={19} />
         </span>
-
         <div>
           <strong>
             {getPageDescription(pathname)}
           </strong>
-
           <p>
             Training access depends on your
             approved internship domain, selected
@@ -963,16 +873,13 @@ function WorkspaceInformation({
           </p>
         </div>
       </div>
-
       {now && (
         <div className="cn-student-assessment-date">
           <Icon name="calendar" size={19} />
-
           <div>
             <small>
               Weekly assessment day
             </small>
-
             <strong>
               {getNextSaturday(now)}
             </strong>
@@ -982,7 +889,6 @@ function WorkspaceInformation({
     </section>
   );
 }
-
 function OfflineNotice() {
   return (
     <div
@@ -991,12 +897,10 @@ function OfflineNotice() {
       aria-live="polite"
     >
       <Icon name="offline" size={21} />
-
       <div>
         <strong>
           Your device is currently offline
         </strong>
-
         <p>
           Reconnect before submitting tasks,
           running code or starting assessments.
@@ -1006,18 +910,15 @@ function OfflineNotice() {
     </div>
   );
 }
-
 function WorkspaceFooter() {
   return (
     <footer className="cn-student-footer">
       <div>
         <strong>CyberNet Technology</strong>
-
         <span>
           Student Internship & Learning Portal
         </span>
       </div>
-
       <div className="cn-student-footer-links">
         <Link
           href="/privacy-policy"
@@ -1025,14 +926,12 @@ function WorkspaceFooter() {
         >
           Privacy Policy
         </Link>
-
         <Link
           href="/terms-and-conditions"
           prefetch={false}
         >
           Terms
         </Link>
-
         <Link href="/contact" prefetch={false}>
           Support
         </Link>
@@ -1040,7 +939,6 @@ function WorkspaceFooter() {
     </footer>
   );
 }
-
 function StudentWorkspace({
   children,
   pathname,
@@ -1050,50 +948,38 @@ function StudentWorkspace({
 }) {
   const [collapsed, setCollapsed] =
     useState(false);
-
   const [mobileOpenPath, setMobileOpenPath] =
     useState<string | null>(null);
   const mobileOpen = mobileOpenPath === pathname;
-
   const now = useWorkspaceClock();
   const online = useNetworkStatus();
-
   const closeMobile = useCallback(() => {
     setMobileOpenPath(null);
   }, []);
-
   const openMobile = useCallback(() => {
     setCollapsed(false);
     setMobileOpenPath(pathname);
   }, [pathname]);
-
   const toggleSidebar = useCallback(() => {
     setCollapsed((value) => !value);
   }, []);
-
   useEffect(() => {
     if (!mobileOpen) {
       return;
     }
-
     const previousOverflow =
       document.body.style.overflow;
-
     const previousFocus =
       document.activeElement instanceof
       HTMLElement
         ? document.activeElement
         : null;
-
     document.body.style.overflow = "hidden";
-
     const sidebar = document.getElementById(
       "cn-student-sidebar",
     );
-
     const focusableSelector =
       'a[href], button:not([disabled]), [tabindex="0"]';
-
     const getFocusable = () =>
       Array.from(
         sidebar?.querySelectorAll<HTMLElement>(
@@ -1103,12 +989,10 @@ function StudentWorkspace({
         (element) =>
           element.getClientRects().length > 0,
       );
-
     const frame =
       window.requestAnimationFrame(() => {
         getFocusable()[0]?.focus();
       });
-
     const handleKeyDown = (
       event: KeyboardEvent,
     ) => {
@@ -1116,22 +1000,17 @@ function StudentWorkspace({
         closeMobile();
         return;
       }
-
       if (event.key !== "Tab") {
         return;
       }
-
       const focusable = getFocusable();
-
       const first = focusable[0];
       const last =
         focusable[focusable.length - 1];
-
       if (!first || !last) {
         event.preventDefault();
         return;
       }
-
       if (
         event.shiftKey &&
         document.activeElement === first
@@ -1146,45 +1025,36 @@ function StudentWorkspace({
         first.focus();
       }
     };
-
     const handleResize = () => {
       if (window.innerWidth >= 1024) {
         closeMobile();
       }
     };
-
     window.addEventListener(
       "keydown",
       handleKeyDown,
     );
-
     window.addEventListener(
       "resize",
       handleResize,
     );
-
     return () => {
       window.cancelAnimationFrame(frame);
-
       document.body.style.overflow =
         previousOverflow;
-
       window.removeEventListener(
         "keydown",
         handleKeyDown,
       );
-
       window.removeEventListener(
         "resize",
         handleResize,
       );
-
       if (previousFocus?.isConnected) {
         previousFocus.focus();
       }
     };
   }, [mobileOpen, closeMobile]);
-
   return (
     <div
       className={[
@@ -1202,7 +1072,6 @@ function StudentWorkspace({
       >
         Skip to main content
       </a>
-
       {mobileOpen && (
         <button
           type="button"
@@ -1212,7 +1081,6 @@ function StudentWorkspace({
           tabIndex={-1}
         />
       )}
-
       <Sidebar
         pathname={pathname}
         collapsed={collapsed}
@@ -1220,7 +1088,6 @@ function StudentWorkspace({
         onClose={closeMobile}
         onToggle={toggleSidebar}
       />
-
       <div
         className="cn-student-main-shell"
         inert={mobileOpen}
@@ -1232,7 +1099,6 @@ function StudentWorkspace({
           onOpenMenu={openMobile}
           mobileOpen={mobileOpen}
         />
-
         <main
           id="cn-student-main-content"
           className="cn-student-main"
@@ -1241,32 +1107,70 @@ function StudentWorkspace({
           {online === false && (
             <OfflineNotice />
           )}
-
           <WorkspaceInformation
             pathname={pathname}
             now={now}
           />
-
           <div className="cn-student-page-content">
             {children}
           </div>
-
           <WorkspaceFooter />
         </main>
       </div>
-
       <style>{STUDENT_LAYOUT_STYLES}</style>
     </div>
   );
 }
-
+function WorkspaceAccess({ children, pathname }: { children: ReactNode; pathname: string }) {
+  const [access, setAccess] = useState<"loading" | "allowed" | "locked" | "error">("loading");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
+    let disposed = false;
+    async function check() {
+      try {
+        const response = await fetch("/api/student/profile", {
+          credentials: "same-origin", cache: "no-store", signal: controller.signal,
+        });
+        if (disposed) return;
+        if (response.status === 401 || response.status === 403) {
+          setAccess("locked");
+          return;
+        }
+        if (!response.ok) throw new Error("Profile unavailable");
+        const result = await response.json();
+        const auth = result?.data?.authorization;
+        const flow = result?.data?.flow;
+        if (disposed) return;
+        setAccess(result?.success === true && auth?.mainAdminApproved === true &&
+          auth?.assessmentPassed === true && auth?.paymentVerified === true &&
+          auth?.studentOperationsApproved === true && flow?.dashboardAccessAllowed === true
+          ? "allowed" : "locked");
+      } catch {
+        if (!disposed) setAccess("error");
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+    void check();
+    return () => { disposed = true; controller.abort(); window.clearTimeout(timeout); };
+  }, [revision]);
+  if (access === "allowed") return <StudentWorkspace pathname={pathname}>{children}</StudentWorkspace>;
+  return (
+    <main style={{ maxWidth: 560, margin: "12vh auto", padding: 24 }} aria-live="polite">
+      <h1>{access === "loading" ? "Checking workspace access" : access === "error" ? "Unable to verify access" : "Workspace locked"}</h1>
+      <p>{access === "loading" ? "Please wait." : access === "error" ? "Reconnect and try again." : "Workspace access requires Main Admin approval, a passed assessment, verified payment and Student Operations approval."}</p>
+      {access !== "loading" && <><button type="button" onClick={() => { setAccess("loading"); setRevision(value => value + 1); }}>Check again</button>{" · "}<Link href="/student/internships" prefetch={false}>Internship status</Link>{" · "}<Link href="/student/profile" prefetch={false}>My profile</Link></>}
+    </main>
+  );
+}
 export default function StudentLayout({
   children,
 }: {
   children: ReactNode;
 }) {
   const currentPathname = usePathname();
-
   const pathname = useMemo(
     () =>
       normalizePathname(
@@ -1274,23 +1178,19 @@ export default function StudentLayout({
       ),
     [currentPathname],
   );
-
   const workspace = useMemo(
     () => isWorkspaceRoute(pathname),
     [pathname],
   );
-
   if (!workspace) {
     return <>{children}</>;
   }
-
   return (
-    <StudentWorkspace pathname={pathname}>
+    <WorkspaceAccess key={pathname} pathname={pathname}>
       {children}
-    </StudentWorkspace>
+    </WorkspaceAccess>
   );
 }
-
 const STUDENT_LAYOUT_STYLES = `
 .cn-student-shell {
   --cn-sidebar-width: 268px;
@@ -1307,30 +1207,24 @@ const STUDENT_LAYOUT_STYLES = `
   color: var(--cn-text);
   isolation: isolate;
 }
-
 .cn-student-shell,
 .cn-student-shell * {
   box-sizing: border-box;
 }
-
 .cn-student-shell-collapsed {
   --cn-sidebar-width: 84px;
 }
-
 .cn-student-shell button {
   font: inherit;
 }
-
 .cn-student-shell a {
   text-decoration: none;
 }
-
 .cn-student-shell button:focus-visible,
 .cn-student-shell a:focus-visible {
   outline: 3px solid #93b4ff;
   outline-offset: 3px;
 }
-
 .cn-student-sidebar {
   position: fixed;
   inset: 0 auto 0 0;
@@ -1342,7 +1236,6 @@ const STUDENT_LAYOUT_STYLES = `
   border-right: 1px solid var(--cn-border);
   transition: width 180ms ease;
 }
-
 .cn-student-sidebar-header {
   min-height: var(--cn-header-height);
   display: flex;
@@ -1352,7 +1245,6 @@ const STUDENT_LAYOUT_STYLES = `
   gap: 10px;
   flex-shrink: 0;
 }
-
 .cn-student-brand {
   display: flex;
   align-items: center;
@@ -1360,7 +1252,6 @@ const STUDENT_LAYOUT_STYLES = `
   color: var(--cn-text);
   min-width: 0;
 }
-
 .cn-student-brand-icon {
   display: grid;
   place-items: center;
@@ -1376,21 +1267,18 @@ const STUDENT_LAYOUT_STYLES = `
   flex-shrink: 0;
   box-shadow: 0 6px 15px #155eef24;
 }
-
 .cn-student-brand-copy {
   display: flex;
   flex-direction: column;
   min-width: 0;
   gap: 4px;
 }
-
 .cn-student-brand-copy strong {
   font-size: 20px;
   font-weight: 800;
   letter-spacing: -0.7px;
   line-height: 1;
 }
-
 .cn-student-brand-copy small {
   font-size: 8px;
   letter-spacing: 1.5px;
@@ -1398,7 +1286,6 @@ const STUDENT_LAYOUT_STYLES = `
   color: var(--cn-primary);
   white-space: nowrap;
 }
-
 .cn-student-icon-button {
   display: inline-grid;
   place-items: center;
@@ -1411,12 +1298,10 @@ const STUDENT_LAYOUT_STYLES = `
   cursor: pointer;
   flex-shrink: 0;
 }
-
 .cn-student-icon-button:hover {
   background: #eef3fb;
   color: var(--cn-primary);
 }
-
 .cn-student-workspace-card {
   display: flex;
   align-items: center;
@@ -1428,7 +1313,6 @@ const STUDENT_LAYOUT_STYLES = `
   border-radius: 13px;
   flex-shrink: 0;
 }
-
 .cn-student-workspace-symbol {
   display: grid;
   place-items: center;
@@ -1439,20 +1323,17 @@ const STUDENT_LAYOUT_STYLES = `
   border-radius: 10px;
   flex-shrink: 0;
 }
-
 .cn-student-workspace-card strong {
   display: block;
   font-size: 11px;
   font-weight: 700;
 }
-
 .cn-student-workspace-card small {
   display: block;
   font-size: 9px;
   color: var(--cn-muted);
   margin-top: 5px;
 }
-
 .cn-student-navigation {
   flex: 1;
   min-height: 0;
@@ -1462,14 +1343,12 @@ const STUDENT_LAYOUT_STYLES = `
   scrollbar-width: thin;
   scrollbar-color: #d5deed transparent;
 }
-
 .cn-student-nav-group {
   display: flex;
   flex-direction: column;
   gap: 4px;
   margin-bottom: 22px;
 }
-
 .cn-student-nav-heading {
   padding: 10px 10px 7px;
   color: #8492a8;
@@ -1478,7 +1357,6 @@ const STUDENT_LAYOUT_STYLES = `
   letter-spacing: 1px;
   text-transform: uppercase;
 }
-
 .cn-student-nav-item {
   min-height: 43px;
   display: flex;
@@ -1495,34 +1373,29 @@ const STUDENT_LAYOUT_STYLES = `
     color 150ms ease,
     border-color 150ms ease;
 }
-
 .cn-student-nav-item:not(
   .cn-student-nav-disabled
 ):hover {
   background: #f3f6fc;
   color: var(--cn-primary);
 }
-
 .cn-student-nav-icon {
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
-
 .cn-student-nav-label {
   flex: 1;
   min-width: 0;
   line-height: 1.4;
 }
-
 .cn-student-nav-active {
   color: #155eef;
   background: #edf3ff;
   border-color: #dce8ff;
   font-weight: 750;
 }
-
 .cn-student-active-dot {
   width: 6px;
   height: 6px;
@@ -1530,23 +1403,19 @@ const STUDENT_LAYOUT_STYLES = `
   background: var(--cn-primary);
   flex-shrink: 0;
 }
-
 .cn-student-nav-disabled {
   color: #98a2b3;
   cursor: not-allowed;
 }
-
 .cn-student-coming-soon {
   display: inline-flex;
   align-items: center;
   color: #98a2b3;
 }
-
 .cn-student-nav-collapsed {
   justify-content: center;
   padding: 12px;
 }
-
 .cn-student-sidebar-collapsed
 .cn-student-sidebar-header {
   flex-direction: column;
@@ -1554,19 +1423,16 @@ const STUDENT_LAYOUT_STYLES = `
   gap: 8px;
   padding: 14px 8px;
 }
-
 .cn-student-sidebar-collapsed
 .cn-student-navigation {
   padding-inline: 12px;
 }
-
 .cn-student-sidebar-collapsed
 .cn-student-nav-group {
   padding-bottom: 12px;
   border-bottom: 1px solid var(--cn-border);
   margin-bottom: 12px;
 }
-
 .cn-student-sidebar-footer {
   padding: 12px;
   border-top: 1px solid var(--cn-border);
@@ -1575,7 +1441,6 @@ const STUDENT_LAYOUT_STYLES = `
   max-height: 45dvh;
   overflow-y: auto;
 }
-
 .cn-student-plan-reference {
   border: 1px solid #e4e9f1;
   border-radius: 11px;
@@ -1583,7 +1448,6 @@ const STUDENT_LAYOUT_STYLES = `
   margin-bottom: 12px;
   background: #f8faff;
 }
-
 .cn-student-plan-toggle {
   width: 100%;
   display: flex;
@@ -1596,11 +1460,9 @@ const STUDENT_LAYOUT_STYLES = `
   color: #344054;
   cursor: pointer;
 }
-
 .cn-student-plan-toggle > span:nth-child(2) {
   flex: 1;
 }
-
 .cn-student-plan-icon {
   display: grid;
   place-items: center;
@@ -1610,28 +1472,23 @@ const STUDENT_LAYOUT_STYLES = `
   color: #155eef;
   border-radius: 8px;
 }
-
 .cn-student-plan-toggle strong {
   display: block;
   font-size: 11px;
   font-weight: 700;
 }
-
 .cn-student-plan-toggle small {
   display: block;
   color: #667085;
   font-size: 10px;
   margin-top: 3px;
 }
-
 .cn-student-chevron-expanded {
   transform: rotate(90deg);
 }
-
 .cn-student-plan-list {
   padding: 0 10px 10px;
 }
-
 .cn-student-plan-row {
   display: flex;
   justify-content: space-between;
@@ -1640,26 +1497,22 @@ const STUDENT_LAYOUT_STYLES = `
   padding: 10px 2px;
   border-top: 1px solid #e4e9f1;
 }
-
 .cn-student-plan-row strong {
   font-size: 11px;
   color: #344054;
 }
-
 .cn-student-plan-row small {
   display: block;
   margin-top: 4px;
   font-size: 10px;
   color: #667085;
 }
-
 .cn-student-plan-list p {
   color: #667085;
   font-size: 10px;
   line-height: 1.6;
   margin: 8px 0 0;
 }
-
 .cn-student-support-link {
   display: flex;
   align-items: center;
@@ -1670,34 +1523,28 @@ const STUDENT_LAYOUT_STYLES = `
   font-size: 12px;
   font-weight: 650;
 }
-
 .cn-student-support-link:hover {
   background: #f1f5fb;
   color: #155eef;
 }
-
 .cn-student-support-link span {
   flex: 1;
 }
-
 .cn-student-sidebar-collapsed
 .cn-student-support-link {
   justify-content: center;
 }
-
 .cn-student-sidebar-copyright {
   padding: 12px 10px 3px;
   color: #98a2b3;
   font-size: 10px;
 }
-
 .cn-student-main-shell {
   min-width: 0;
   min-height: 100dvh;
   margin-left: var(--cn-sidebar-width);
   transition: margin-left 180ms ease;
 }
-
 .cn-student-header {
   position: sticky;
   top: 0;
@@ -1711,7 +1558,6 @@ const STUDENT_LAYOUT_STYLES = `
   background: #ffffff;
   border-bottom: 1px solid var(--cn-border);
 }
-
 .cn-student-header-left,
 .cn-student-header-right {
   display: flex;
@@ -1719,11 +1565,9 @@ const STUDENT_LAYOUT_STYLES = `
   gap: 16px;
   min-width: 0;
 }
-
 .cn-student-header-title {
   min-width: 0;
 }
-
 .cn-student-header-title h1 {
   margin: 5px 0 0;
   font-size: 19px;
@@ -1731,7 +1575,6 @@ const STUDENT_LAYOUT_STYLES = `
   line-height: 1.3;
   letter-spacing: -0.5px;
 }
-
 .cn-student-breadcrumb {
   display: flex;
   align-items: center;
@@ -1740,11 +1583,9 @@ const STUDENT_LAYOUT_STYLES = `
   font-size: 10px;
   font-weight: 650;
 }
-
 .cn-student-breadcrumb span:last-child {
   color: #155eef;
 }
-
 .cn-student-network-status {
   display: inline-flex;
   align-items: center;
@@ -1755,19 +1596,16 @@ const STUDENT_LAYOUT_STYLES = `
   font-weight: 650;
   white-space: nowrap;
 }
-
 .cn-student-network-online {
   background: #ecfdf3;
   color: #067647;
   border: 1px solid #abefc6;
 }
-
 .cn-student-network-offline {
   background: #fff7ed;
   color: #b45309;
   border: 1px solid #fed7aa;
 }
-
 .cn-student-header-clock {
   display: flex;
   align-items: center;
@@ -1776,7 +1614,6 @@ const STUDENT_LAYOUT_STYLES = `
   font-size: 11px;
   white-space: nowrap;
 }
-
 .cn-student-account-link {
   display: flex;
   align-items: center;
@@ -1785,7 +1622,6 @@ const STUDENT_LAYOUT_STYLES = `
   border-left: 1px solid var(--cn-border);
   color: var(--cn-text);
 }
-
 .cn-student-avatar {
   width: 39px;
   height: 39px;
@@ -1796,24 +1632,20 @@ const STUDENT_LAYOUT_STYLES = `
   border-radius: 50%;
   flex-shrink: 0;
 }
-
 .cn-student-account-copy {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-
 .cn-student-account-copy strong {
   font-size: 12px;
   font-weight: 700;
 }
-
 .cn-student-account-copy small {
   color: #667085;
   font-size: 10px;
   white-space: nowrap;
 }
-
 .cn-student-main {
   width: 100%;
   max-width: 1920px;
@@ -1822,7 +1654,6 @@ const STUDENT_LAYOUT_STYLES = `
   min-width: 0;
   outline: none;
 }
-
 .cn-student-information {
   display: flex;
   align-items: center;
@@ -1834,13 +1665,11 @@ const STUDENT_LAYOUT_STYLES = `
   padding: 15px 18px;
   margin-bottom: 24px;
 }
-
 .cn-student-information-copy {
   display: flex;
   align-items: center;
   gap: 12px;
 }
-
 .cn-student-information-icon {
   display: grid;
   place-items: center;
@@ -1851,21 +1680,18 @@ const STUDENT_LAYOUT_STYLES = `
   color: #155eef;
   flex-shrink: 0;
 }
-
 .cn-student-information-copy strong {
   display: block;
   color: #344054;
   font-size: 12px;
   font-weight: 700;
 }
-
 .cn-student-information-copy p {
   margin: 5px 0 0;
   font-size: 11px;
   color: #667085;
   line-height: 1.6;
 }
-
 .cn-student-assessment-date {
   display: flex;
   align-items: center;
@@ -1875,25 +1701,21 @@ const STUDENT_LAYOUT_STYLES = `
   color: #155eef;
   flex-shrink: 0;
 }
-
 .cn-student-assessment-date small {
   display: block;
   font-size: 10px;
   color: #667085;
 }
-
 .cn-student-assessment-date strong {
   display: block;
   margin-top: 5px;
   font-size: 12px;
   color: #344054;
 }
-
 .cn-student-page-content {
   min-width: 0;
   min-height: 60dvh;
 }
-
 .cn-student-offline-notice {
   display: flex;
   align-items: flex-start;
@@ -1905,22 +1727,18 @@ const STUDENT_LAYOUT_STYLES = `
   border-radius: 12px;
   color: #9a3412;
 }
-
 .cn-student-offline-notice svg {
   flex-shrink: 0;
 }
-
 .cn-student-offline-notice strong {
   font-size: 13px;
   font-weight: 700;
 }
-
 .cn-student-offline-notice p {
   font-size: 12px;
   line-height: 1.6;
   margin: 5px 0 0;
 }
-
 .cn-student-footer {
   display: flex;
   justify-content: space-between;
@@ -1931,42 +1749,35 @@ const STUDENT_LAYOUT_STYLES = `
   padding: 20px 0 5px;
   color: #667085;
 }
-
 .cn-student-footer strong {
   display: block;
   color: #475467;
   font-size: 11px;
   font-weight: 700;
 }
-
 .cn-student-footer span {
   display: block;
   font-size: 10px;
   margin-top: 5px;
 }
-
 .cn-student-footer-links {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 15px;
 }
-
 .cn-student-footer-links a {
   color: #667085;
   font-size: 11px;
 }
-
 .cn-student-footer-links a:hover {
   color: #155eef;
 }
-
 .cn-student-mobile-menu,
 .cn-student-mobile-close,
 .cn-student-mobile-overlay {
   display: none;
 }
-
 .cn-student-skip-link {
   position: fixed;
   top: -100px;
@@ -1979,25 +1790,20 @@ const STUDENT_LAYOUT_STYLES = `
   font-size: 13px;
   font-weight: 700;
 }
-
 .cn-student-skip-link:focus {
   top: 16px;
 }
-
 @media (max-width: 1280px) {
   .cn-student-header-clock {
     display: none;
   }
-
   .cn-student-header {
     padding-inline: 22px;
   }
-
   .cn-student-main {
     padding-inline: 22px;
   }
 }
-
 @media (max-width: 1023px) {
   .cn-student-sidebar,
   .cn-student-sidebar-collapsed {
@@ -2008,25 +1814,20 @@ const STUDENT_LAYOUT_STYLES = `
       transform 200ms ease,
       visibility 200ms ease;
   }
-
   .cn-student-sidebar-mobile-open {
     transform: translateX(0);
     visibility: visible;
   }
-
   .cn-student-main-shell {
     margin-left: 0;
   }
-
   .cn-student-mobile-menu,
   .cn-student-mobile-close {
     display: inline-grid;
   }
-
   .cn-student-collapse-button {
     display: none;
   }
-
   .cn-student-mobile-overlay {
     display: block;
     position: fixed;
@@ -2036,67 +1837,53 @@ const STUDENT_LAYOUT_STYLES = `
     background: rgba(15, 23, 42, 0.55);
     cursor: pointer;
   }
-
   .cn-student-header {
     min-height: 68px;
     padding: 12px 18px;
   }
-
   .cn-student-main {
     padding: 20px 18px;
   }
-
   .cn-student-header-left,
   .cn-student-header-right {
     gap: 10px;
   }
 }
-
 @media (max-width: 640px) {
   .cn-student-header {
     padding: 10px 12px;
     gap: 8px;
   }
-
   .cn-student-header-title h1 {
     font-size: 15px;
   }
-
   .cn-student-breadcrumb {
     font-size: 9px;
     gap: 4px;
   }
-
   .cn-student-breadcrumb span:first-child {
     display: none;
   }
-
   .cn-student-breadcrumb svg {
     display: none;
   }
-
   .cn-student-account-copy {
     display: none;
   }
-
   .cn-student-account-link {
     padding-left: 8px;
   }
-
   .cn-student-avatar {
     width: 33px;
     height: 33px;
   }
-
   .cn-student-network-status {
     padding: 6px 8px;
     font-size: 10px;
   }
-
   .cn-student-main {
     padding: 15px 12px;
   }
-
   .cn-student-information {
     flex-direction: column;
     align-items: stretch;
@@ -2104,20 +1891,17 @@ const STUDENT_LAYOUT_STYLES = `
     gap: 14px;
     margin-bottom: 18px;
   }
-
   .cn-student-assessment-date {
     padding: 12px 0 0;
     border-left: 0;
     border-top: 1px solid var(--cn-border);
   }
-
   .cn-student-footer {
     flex-direction: column;
     align-items: flex-start;
     gap: 15px;
   }
 }
-
 @media (prefers-reduced-motion: reduce) {
   .cn-student-shell *,
   .cn-student-shell *::before,

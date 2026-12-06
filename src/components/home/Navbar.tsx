@@ -1,13 +1,10 @@
+
 "use client";
 
 import Image from "next/image";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
-
-/* ============================================================
-   TYPES
-============================================================ */
 
 type NavItem = {
   label: string;
@@ -15,253 +12,174 @@ type NavItem = {
   section?: string;
 };
 
-/* ============================================================
-   SITE NAVIGATION
-============================================================ */
-
-const navItems: NavItem[] = [
-  {
-    label: "Home",
-    href: "/",
-  },
-  {
-    label: "Benefits",
-    href: "/#benefits",
-    section: "benefits",
-  },
-  {
-    label: "Internships",
-    href: "/#internships",
-    section: "internships",
-  },
-  {
-    label: "How It Works",
-    href: "/#process",
-    section: "process",
-  },
-  {
-    label: "Certificate",
-    href: "/certificate",
-  },
-  {
-    label: "Contact",
-    href: "/contact",
-  },
+const navItems: readonly NavItem[] = [
+  { label: "Home", href: "/", section: "home" },
+  { label: "Benefits", href: "/#benefits", section: "benefits" },
+  { label: "Internships", href: "/#internships", section: "internships" },
+  { label: "How It Works", href: "/#process", section: "process" },
+  { label: "Certificate", href: "/certificate" },
+  { label: "About", href: "/about" },
+  { label: "Founder", href: "/founder" },
+  { label: "Contact", href: "/contact" },
 ];
 
-/* ============================================================
-   CONSTANTS
-============================================================ */
+const NAV_HEIGHT = 76;
 
-const DEFAULT_NAV_HEIGHT = 76;
-const SCROLLED_NAV_HEIGHT = 68;
+const focusClass =
+  "outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-4";
 
-/* ============================================================
-   COMPONENT
-============================================================ */
+const applyClass =
+  `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold !text-white shadow-md shadow-blue-600/15 transition-colors hover:bg-blue-800 ${focusClass}`;
 
 export default function Navbar() {
   const pathname = usePathname();
 
+  return (
+    <Navigation
+      key={pathname}
+      pathname={pathname}
+    />
+  );
+}
+
+function Navigation({ pathname }: { pathname: string }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
-  const [activeSection, setActiveSection] =
-    useState("home");
+  const [activeSection, setActiveSection] = useState("home");
 
-  /* ==========================================================
-     SCROLL STATE
-  ========================================================== */
+  const headerRef = useRef<HTMLElement>(null);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    let ticking = false;
+    let frame = 0;
 
-    const updateScrollState = () => {
-      if (ticking) {
+    const updateNavigation = () => {
+      frame = 0;
+
+      const scrollY = window.scrollY;
+
+      setIsScrolled(scrollY > 12);
+
+      if (pathname !== "/") {
         return;
       }
 
-      ticking = true;
-
-      window.requestAnimationFrame(() => {
-        const scrollY = window.scrollY;
-
-        setIsScrolled(scrollY > 12);
-
-        if (pathname === "/" && scrollY < 120) {
-          setActiveSection("home");
-        }
-
-        ticking = false;
-      });
-    };
-
-    updateScrollState();
-
-    window.addEventListener(
-      "scroll",
-      updateScrollState,
-      {
-        passive: true,
+      if (scrollY < 100) {
+        setActiveSection("home");
+        return;
       }
-    );
 
-    return () => {
-      window.removeEventListener(
-        "scroll",
-        updateScrollState
-      );
-    };
-  }, [pathname]);
+      const headerHeight =
+        headerRef.current?.getBoundingClientRect().height ??
+        NAV_HEIGHT;
 
-  /* ==========================================================
-     ACTIVE HOMEPAGE SECTION
-  ========================================================== */
+      const offset = headerHeight + 48;
 
-  useEffect(() => {
-    if (pathname !== "/") {
-      setActiveSection(pathname);
-      return;
-    }
+      let currentSection = "home";
 
-    const sectionIds = [
-      "benefits",
-      "internships",
-      "process",
-      "placement",
-    ];
-
-    const elements = sectionIds
-      .map((id) =>
-        document.getElementById(id)
-      )
-      .filter(
-        (element): element is HTMLElement =>
-          element !== null
-      );
-
-    if (elements.length === 0) {
-      setActiveSection("home");
-      return;
-    }
-
-    const observer =
-      new IntersectionObserver(
-        (entries) => {
-          const visibleEntries =
-            entries
-              .filter(
-                (entry) =>
-                  entry.isIntersecting
-              )
-              .sort(
-                (a, b) =>
-                  b.intersectionRatio -
-                  a.intersectionRatio
-              );
-
-          if (
-            visibleEntries.length > 0
-          ) {
-            setActiveSection(
-              visibleEntries[0].target.id
-            );
-          }
-        },
-        {
-          root: null,
-          rootMargin:
-            "-20% 0px -60% 0px",
-          threshold: [
-            0.1,
-            0.25,
-            0.5,
-            0.75,
-          ],
+      for (const item of navItems) {
+        if (!item.section) {
+          continue;
         }
-      );
 
-    elements.forEach((element) => {
-      observer.observe(element);
+        const element = document.getElementById(item.section);
+
+        if (!element) {
+          continue;
+        }
+
+        if (element.getBoundingClientRect().top <= offset) {
+          currentSection = item.section;
+        }
+      }
+
+      setActiveSection(currentSection);
+    };
+
+    const scheduleUpdate = () => {
+      if (frame !== 0) {
+        return;
+      }
+
+      frame = window.requestAnimationFrame(updateNavigation);
+    };
+
+    scheduleUpdate();
+
+    window.addEventListener("scroll", scheduleUpdate, {
+      passive: true,
     });
 
-    return () => {
-      observer.disconnect();
-    };
-  }, [pathname]);
-
-  /* ==========================================================
-     CLOSE MOBILE MENU ON ROUTE CHANGE
-  ========================================================== */
-
-  useEffect(() => {
-    setMenuOpen(false);
-  }, [pathname]);
-
-  /* ==========================================================
-     BODY SCROLL LOCK
-  ========================================================== */
-
-  useEffect(() => {
-    if (!menuOpen) {
-      document.body.style.overflow = "";
-      return;
-    }
-
-    const previousOverflow =
-      document.body.style.overflow;
-
-    document.body.style.overflow = "hidden";
+    window.addEventListener("resize", scheduleUpdate);
+    window.addEventListener("hashchange", scheduleUpdate);
+    window.addEventListener("pageshow", scheduleUpdate);
 
     return () => {
-      document.body.style.overflow =
-        previousOverflow;
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", scheduleUpdate);
+      window.removeEventListener("resize", scheduleUpdate);
+      window.removeEventListener("hashchange", scheduleUpdate);
+      window.removeEventListener("pageshow", scheduleUpdate);
     };
-  }, [menuOpen]);
-
-  /* ==========================================================
-     ESCAPE KEY
-  ========================================================== */
+  }, [pathname]);
 
   useEffect(() => {
     if (!menuOpen) {
       return;
     }
 
-    const handleEscape = (
-      event: KeyboardEvent
-    ) => {
+    const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        setMenuOpen(false);
+        menuButtonRef.current?.focus();
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node &&
+        !headerRef.current?.contains(event.target)
+      ) {
         setMenuOpen(false);
       }
     };
 
-    window.addEventListener(
-      "keydown",
-      handleEscape
+    const desktopQuery = window.matchMedia("(min-width: 1280px)");
+
+    const handleDesktopChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        setMenuOpen(false);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+
+    document.addEventListener(
+      "pointerdown",
+      handlePointerDown
+    );
+
+    desktopQuery.addEventListener(
+      "change",
+      handleDesktopChange
     );
 
     return () => {
-      window.removeEventListener(
-        "keydown",
-        handleEscape
+      window.removeEventListener("keydown", handleKeyDown);
+
+      document.removeEventListener(
+        "pointerdown",
+        handlePointerDown
+      );
+
+      desktopQuery.removeEventListener(
+        "change",
+        handleDesktopChange
       );
     };
   }, [menuOpen]);
 
-  /* ==========================================================
-     ACTIVE NAV ITEM
-  ========================================================== */
-
-  const isItemActive = (
-    item: NavItem
-  ): boolean => {
-    if (item.href === "/") {
-      return (
-        pathname === "/" &&
-        activeSection === "home"
-      );
-    }
-
+  const isItemActive = (item: NavItem): boolean => {
     if (item.section) {
       return (
         pathname === "/" &&
@@ -269,367 +187,235 @@ export default function Navbar() {
       );
     }
 
-    return pathname === item.href;
+    return (
+      pathname === item.href ||
+      pathname.startsWith(`${item.href}/`)
+    );
   };
 
-  /* ==========================================================
-     NAVIGATION CLICK
-  ========================================================== */
+  const getAriaCurrent = (
+    item: NavItem
+  ): "page" | "location" | undefined => {
+    if (!isItemActive(item)) {
+      return undefined;
+    }
 
-  const handleNavigationClick = (
+    return item.section && item.section !== "home"
+      ? "location"
+      : "page";
+  };
+
+  const handleNavigation = (
     event: React.MouseEvent<HTMLAnchorElement>,
     item: NavItem
   ) => {
-    setMenuOpen(false);
-
-    if (!item.section) {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
       return;
     }
 
-    if (pathname !== "/") {
+    setMenuOpen(false);
+
+    if (pathname !== "/" || !item.section) {
+      return;
+    }
+
+    const target = document.getElementById(item.section);
+
+    if (!target && item.section !== "home") {
       return;
     }
 
     event.preventDefault();
-
-    const target =
-      document.getElementById(
-        item.section
-      );
-
-    if (!target) {
-      return;
-    }
 
     setActiveSection(item.section);
 
-    const offset =
-      (isScrolled
-        ? SCROLLED_NAV_HEIGHT
-        : DEFAULT_NAV_HEIGHT) + 12;
+    const reducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    ).matches;
 
     const targetTop =
-      target.getBoundingClientRect()
-        .top +
-      window.scrollY -
-      offset;
+      item.section === "home"
+        ? 0
+        : Math.max(
+            0,
+            (target?.getBoundingClientRect().top ?? 0) +
+              window.scrollY -
+              NAV_HEIGHT -
+              16
+          );
 
-    window.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: "smooth",
-    });
+    const destination =
+      item.section === "home"
+        ? "/"
+        : `/#${item.section}`;
 
-    window.history.replaceState(
-      null,
-      "",
-      `/#${item.section}`
-    );
-  };
+    const currentLocation =
+      window.location.pathname +
+      window.location.search +
+      window.location.hash;
 
-  /* ==========================================================
-     LOGO CLICK
-  ========================================================== */
-
-  const handleLogoClick = (
-    event: React.MouseEvent<HTMLAnchorElement>
-  ) => {
-    setMenuOpen(false);
-
-    if (pathname !== "/") {
-      return;
+    if (currentLocation !== destination) {
+      window.history.pushState(null, "", destination);
     }
 
-    event.preventDefault();
-
-    setActiveSection("home");
-
-    window.history.replaceState(
-      null,
-      "",
-      "/"
-    );
-
     window.scrollTo({
-      top: 0,
-      behavior: "smooth",
+      top: targetTop,
+      behavior: reducedMotion ? "instant" : "smooth",
     });
   };
 
-  /* ==========================================================
-     RENDER
-  ========================================================== */
+  const closeMenu = () => {
+    setMenuOpen(false);
+  };
 
   return (
-    <>
-      {/* ======================================================
-          HEADER
-      ======================================================= */}
+    <header
+      ref={headerRef}
+      className={[
+        "sticky inset-x-0 top-0 z-[80] w-full",
+        "border-b bg-white/95 backdrop-blur-xl",
+        "transition-shadow duration-200 motion-reduce:transition-none",
+        isScrolled
+          ? "border-slate-200 shadow-md shadow-slate-950/5"
+          : "border-slate-100",
+      ].join(" ")}
+    >
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-blue-500/70 to-transparent"
+      />
 
-      <header
-        className={[
-          "fixed inset-x-0 top-0 z-[100]",
-          "transition-all duration-500 ease-out",
-          isScrolled
-            ? [
-                "border-b border-slate-200/80",
-                "bg-white/95",
-                "shadow-lg shadow-slate-950/[0.06]",
-                "backdrop-blur-2xl",
-              ].join(" ")
-            : [
-                "border-b border-slate-100/80",
-                "bg-white/90",
-                "backdrop-blur-xl",
-              ].join(" "),
-        ].join(" ")}
-      >
-        {/* ====================================================
-            TOP LIGHT
-        ===================================================== */}
-
-        <div
-          className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden"
-          aria-hidden="true"
+      <div className="mx-auto grid h-[76px] w-full max-w-[1440px] grid-cols-[1fr_auto] items-center gap-4 px-4 sm:px-6 lg:px-8 xl:grid-cols-[1fr_auto_1fr] xl:gap-5">
+        <Link
+          href="/"
+          aria-label="CyberNet Careers — CyberNet Technology Systems home"
+          onClick={(event) =>
+            handleNavigation(event, navItems[0])
+          }
+          className={`group inline-flex w-fit min-w-0 items-center gap-3 rounded-xl ${focusClass}`}
         >
-          <span className="navbar-light absolute left-[-35%] top-0 h-full w-[30%] bg-gradient-to-r from-transparent via-blue-500 to-transparent" />
-        </div>
-
-        {/* ====================================================
-            BOTTOM LIGHT
-        ===================================================== */}
-
-        <div
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-gradient-to-r from-transparent via-blue-300/60 to-transparent"
-          aria-hidden="true"
-        />
-
-        {/* ====================================================
-            MAIN NAVIGATION CONTAINER
-        ===================================================== */}
-
-        <div
-          className={[
-            "mx-auto flex w-full max-w-7xl items-center",
-            "justify-between",
-            "px-4 sm:px-6 lg:px-8",
-            "transition-[height] duration-500 ease-out",
-            isScrolled
-              ? "h-[68px]"
-              : "h-[76px]",
-          ].join(" ")}
-        >
-          {/* ==================================================
-              LOGO
-          =================================================== */}
-
-          <Link
-            href="/"
-            onClick={handleLogoClick}
-            aria-label="CyberNet Careers home"
-            className="group relative flex shrink-0 items-center rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-4"
-          >
-            {/* Glow */}
-
-            <span
-              className="pointer-events-none absolute -inset-4 rounded-3xl bg-blue-500/10 opacity-0 blur-2xl transition-all duration-700 group-hover:scale-110 group-hover:opacity-100"
-              aria-hidden="true"
+          <span className="relative flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition-colors group-hover:border-blue-300 sm:size-12">
+            <Image
+              src="/logos/CompanyLogo.png"
+              alt="CyberNet Technology Systems CNT logo"
+              width={48}
+              height={48}
+              sizes="48px"
+              priority
+              className="size-full object-contain p-1.5"
             />
+          </span>
 
-            {/* Logo image container */}
-
-            <span className="relative flex h-10 w-10 items-center justify-center overflow-hidden rounded-xl bg-white shadow-md shadow-blue-900/10 ring-1 ring-slate-200 transition-all duration-500 group-hover:-translate-y-0.5 group-hover:scale-105 group-hover:ring-blue-300 group-hover:shadow-xl group-hover:shadow-blue-500/20 sm:h-11 sm:w-11">
-              <Image
-                src="/logos/CompanyLogo.png"
-                alt="CyberNet Technology Systems logo"
-                width={44}
-                height={44}
-                priority
-                sizes="44px"
-                className="h-full w-full object-contain p-1 transition-transform duration-500 group-hover:scale-110"
-              />
-
-              {/* Shine */}
-
-              <span
-                className="logo-shine pointer-events-none absolute bottom-0 left-[-75%] top-0 z-20 w-1/2 skew-x-[-20deg] bg-gradient-to-r from-transparent via-white/75 to-transparent"
-                aria-hidden="true"
-              />
+          <span className="flex min-w-0 flex-col">
+            <span className="text-base font-extrabold leading-tight tracking-tight text-slate-950 sm:text-lg">
+              CyberNet
             </span>
 
-            {/* Brand */}
-
-            <span className="ml-3 hidden sm:block">
-              <span className="block text-[15px] font-extrabold tracking-tight text-slate-950 transition-colors duration-300 group-hover:text-blue-600">
-                CyberNet
-              </span>
-
-              <span className="mt-0.5 block text-[9px] font-bold uppercase tracking-[0.28em] text-slate-500">
-                Careers
-              </span>
+            <span className="mt-1 whitespace-nowrap text-[9px] font-bold uppercase tracking-[0.24em] text-slate-500 sm:text-[10px]">
+              Careers · CNT
             </span>
-          </Link>
+          </span>
+        </Link>
 
-          {/* ==================================================
-              DESKTOP NAVIGATION
-          =================================================== */}
-
-          <nav
-            aria-label="Primary navigation"
-            className="hidden items-center justify-center gap-0.5 md:flex lg:gap-1"
-          >
+        <nav
+          aria-label="Primary navigation"
+          className="hidden items-center justify-center xl:flex"
+        >
+          <ul className="flex items-center justify-center gap-0.5">
             {navItems.map((item) => {
-              const active =
-                isItemActive(item);
+              const active = isItemActive(item);
 
               return (
-                <Link
-                  key={item.label}
-                  href={item.href}
-                  onClick={(event) =>
-                    handleNavigationClick(
-                      event,
-                      item
-                    )
-                  }
-                  aria-current={
-                    active
-                      ? "page"
-                      : undefined
-                  }
-                  className={[
-                    "nav-link group relative",
-                    "rounded-xl",
-                    "px-3 py-2.5 lg:px-3.5",
-                    "text-[13px] font-semibold",
-                    "outline-none",
-                    "transition-all duration-300",
-                    "focus-visible:ring-2",
-                    "focus-visible:ring-blue-600",
-                    "focus-visible:ring-offset-2",
-                    active
-                      ? "text-blue-600"
-                      : "text-slate-700 hover:text-blue-600",
-                  ].join(" ")}
-                >
-                  {/* Hover / active background */}
-
-                  <span
+                <li key={item.href}>
+                  <Link
+                    href={item.href}
+                    aria-current={getAriaCurrent(item)}
+                    onClick={(event) =>
+                      handleNavigation(event, item)
+                    }
                     className={[
-                      "absolute inset-0 rounded-xl",
-                      "transition-all duration-300",
+                      "group relative inline-flex min-h-11 items-center justify-center",
+                      "whitespace-nowrap rounded-xl px-3 py-2.5",
+                      "text-[13px] font-semibold",
+                      "transition-colors duration-200",
+                      focusClass,
                       active
-                        ? "scale-100 bg-blue-50 opacity-100"
-                        : "scale-95 bg-blue-50 opacity-0 group-hover:scale-100 group-hover:opacity-100",
+                        ? "bg-blue-50 !text-blue-700"
+                        : "!text-slate-700 hover:bg-slate-50 hover:!text-blue-700",
                     ].join(" ")}
-                    aria-hidden="true"
-                  />
-
-                  {/* Label */}
-
-                  <span className="relative z-10 whitespace-nowrap">
+                  >
                     {item.label}
-                  </span>
 
-                  {/* Active underline */}
-
-                  <span
-                    className={[
-                      "absolute bottom-1.5 left-1/2",
-                      "h-[2px] -translate-x-1/2",
-                      "rounded-full bg-blue-600",
-                      "transition-all duration-500",
-                      active
-                        ? "w-6 opacity-100 shadow-[0_0_8px_rgba(37,99,235,0.65)]"
-                        : "w-0 opacity-0 group-hover:w-5 group-hover:opacity-100",
-                    ].join(" ")}
-                    aria-hidden="true"
-                  />
-                </Link>
+                    <span
+                      aria-hidden="true"
+                      className={[
+                        "absolute bottom-1.5 left-1/2 h-0.5",
+                        "-translate-x-1/2 rounded-full bg-blue-600",
+                        "transition-[width,opacity] duration-200",
+                        active
+                          ? "w-5 opacity-100"
+                          : "w-0 opacity-0 group-hover:w-4 group-hover:opacity-100",
+                      ].join(" ")}
+                    />
+                  </Link>
+                </li>
               );
             })}
-          </nav>
+          </ul>
+        </nav>
 
-          {/* ==================================================
-              DESKTOP ACTIONS
-          =================================================== */}
+        <div className="hidden items-center justify-end gap-3 xl:flex">
+          <Link
+            href="/login"
+            aria-current={
+              pathname === "/login" ? "page" : undefined
+            }
+            className={[
+              "inline-flex min-h-11 items-center justify-center",
+              "rounded-xl px-4 py-3 text-sm font-bold",
+              "transition-colors",
+              focusClass,
+              pathname === "/login"
+                ? "bg-blue-50 !text-blue-700"
+                : "!text-slate-700 hover:bg-slate-50 hover:!text-blue-700",
+            ].join(" ")}
+          >
+            Login
+          </Link>
 
-          <div className="hidden items-center gap-2 md:flex">
-            {/* Login */}
+          <Link
+            href="/apply"
+            aria-label="Apply for a CyberNet Careers internship"
+            aria-current={
+              pathname === "/apply" ? "page" : undefined
+            }
+            className={applyClass}
+          >
+            Apply Now
+            <span aria-hidden="true">→</span>
+          </Link>
+        </div>
 
-            <Link
-              href="/login"
-              aria-current={
-                pathname === "/login"
-                  ? "page"
-                  : undefined
-              }
-              className={[
-                "group relative rounded-xl",
-                "px-4 py-2.5",
-                "text-sm font-bold",
-                "outline-none",
-                "transition-all duration-300",
-                "focus-visible:ring-2",
-                "focus-visible:ring-blue-600",
-                "focus-visible:ring-offset-2",
-                pathname === "/login"
-                  ? "text-blue-600"
-                  : "text-slate-700 hover:-translate-y-0.5 hover:text-blue-600",
-              ].join(" ")}
-            >
-              <span
-                className={[
-                  "absolute inset-0 rounded-xl",
-                  "transition-opacity duration-300",
-                  pathname === "/login"
-                    ? "bg-blue-50 opacity-100"
-                    : "bg-blue-50 opacity-0 group-hover:opacity-100",
-                ].join(" ")}
-                aria-hidden="true"
-              />
-
-              <span className="relative z-10">
-                Login
-              </span>
-            </Link>
-
-            {/* Apply */}
-
-            <Link
-              href="/apply"
-              prefetch
-              aria-label="Apply for a CyberNet Careers internship"
-              className="apply-button group relative overflow-hidden rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-lg shadow-blue-600/20 outline-none transition-all duration-300 hover:-translate-y-1 hover:bg-blue-500 hover:shadow-xl hover:shadow-blue-600/30 focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
-            >
-              <span
-                className="button-shine pointer-events-none absolute bottom-0 left-[-65%] top-0 w-1/2 skew-x-[-20deg] bg-gradient-to-r from-transparent via-white/35 to-transparent"
-                aria-hidden="true"
-              />
-
-              <span className="relative z-10 flex items-center gap-2">
-                Apply Now
-
-                <span
-                  className="transition-transform duration-300 group-hover:translate-x-1"
-                  aria-hidden="true"
-                >
-                  →
-                </span>
-              </span>
-            </Link>
-          </div>
-
-          {/* ==================================================
-              MOBILE MENU BUTTON
-          =================================================== */}
+        <div className="flex items-center justify-end gap-2 sm:gap-3 xl:hidden">
+          <Link
+            href="/apply"
+            onClick={closeMenu}
+            className={`hidden sm:inline-flex ${applyClass}`}
+          >
+            Apply Now
+            <span aria-hidden="true">→</span>
+          </Link>
 
           <button
+            ref={menuButtonRef}
             type="button"
-            onClick={() =>
-              setMenuOpen(
-                (current) => !current
-              )
-            }
             aria-label={
               menuOpen
                 ? "Close navigation menu"
@@ -637,361 +423,148 @@ export default function Navbar() {
             }
             aria-expanded={menuOpen}
             aria-controls="mobile-navigation"
+            onClick={() =>
+              setMenuOpen((current) => !current)
+            }
             className={[
-              "relative flex h-11 w-11",
-              "items-center justify-center",
-              "rounded-xl border",
-              "outline-none",
-              "transition-all duration-300",
-              "focus-visible:ring-2",
-              "focus-visible:ring-blue-600",
-              "focus-visible:ring-offset-2",
+              "relative flex size-11 shrink-0 items-center justify-center",
+              "rounded-xl border transition-colors",
+              focusClass,
               menuOpen
-                ? "border-blue-200 bg-blue-50"
-                : "border-slate-200 bg-white hover:border-blue-200 hover:bg-blue-50",
-              "md:hidden",
+                ? "border-blue-200 bg-blue-50 text-blue-700"
+                : "border-slate-200 bg-white text-slate-900 hover:bg-slate-50",
             ].join(" ")}
           >
-            <span
-              className="relative block h-5 w-5"
-              aria-hidden="true"
-            >
-              <span
-                className={[
-                  "absolute left-0 h-0.5 w-5 rounded-full",
-                  "transition-all duration-300",
-                  menuOpen
-                    ? "top-2.5 rotate-45 bg-blue-600"
-                    : "top-1 bg-slate-900",
-                ].join(" ")}
-              />
-
-              <span
-                className={[
-                  "absolute left-0 top-2.5 h-0.5 w-5 rounded-full",
-                  "transition-all duration-200",
-                  menuOpen
-                    ? "scale-0 opacity-0"
-                    : "bg-slate-900",
-                ].join(" ")}
-              />
-
-              <span
-                className={[
-                  "absolute left-0 h-0.5 w-5 rounded-full",
-                  "transition-all duration-300",
-                  menuOpen
-                    ? "top-2.5 -rotate-45 bg-blue-600"
-                    : "top-4 bg-slate-900",
-                ].join(" ")}
-              />
-            </span>
+            {menuOpen ? (
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <path d="M6 6L18 18M18 6L6 18" />
+              </svg>
+            ) : (
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <path d="M4 6H20M4 12H20M4 18H20" />
+              </svg>
+            )}
           </button>
         </div>
+      </div>
 
-        {/* ====================================================
-            MOBILE NAVIGATION
-        ===================================================== */}
+      <div
+        id="mobile-navigation"
+        hidden={!menuOpen}
+        className="absolute inset-x-0 top-full max-h-[calc(100dvh-76px)] overflow-y-auto overscroll-contain border-t border-slate-200 bg-white shadow-xl xl:hidden"
+      >
+        <div className="mx-auto w-full max-w-xl px-5 pb-7 pt-5 sm:px-6">
+          <div className="mb-4 border-b border-slate-100 pb-4 text-center">
+            <p className="text-sm font-bold text-slate-950">
+              Explore CyberNet Careers
+            </p>
 
-        <div
-          id="mobile-navigation"
-          aria-hidden={!menuOpen}
-          className={[
-            "overflow-hidden md:hidden",
-            "border-t",
-            "bg-white/95 backdrop-blur-2xl",
-            "transition-[max-height,opacity] duration-500 ease-out",
-            menuOpen
-              ? "max-h-[calc(100dvh-68px)] border-slate-200/70 opacity-100"
-              : "max-h-0 border-transparent opacity-0",
-          ].join(" ")}
-        >
-          <div className="max-h-[calc(100dvh-68px)] overflow-y-auto overscroll-contain px-4 pb-6 pt-4 sm:px-5">
-            <nav
-              aria-label="Mobile primary navigation"
-              className="flex flex-col gap-1"
-            >
-              {navItems.map(
-                (item, index) => {
-                  const active =
-                    isItemActive(item);
+            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+              Internship & Student Portal
+            </p>
+          </div>
 
-                  return (
+          <nav aria-label="Mobile primary navigation">
+            <ul className="grid gap-1.5">
+              {navItems.map((item) => {
+                const active = isItemActive(item);
+
+                return (
+                  <li key={item.href}>
                     <Link
-                      key={item.label}
                       href={item.href}
+                      aria-current={getAriaCurrent(item)}
                       onClick={(event) =>
-                        handleNavigationClick(
-                          event,
-                          item
-                        )
-                      }
-                      tabIndex={
-                        menuOpen ? 0 : -1
-                      }
-                      aria-current={
-                        active
-                          ? "page"
-                          : undefined
+                        handleNavigation(event, item)
                       }
                       className={[
-                        "mobile-nav-item group relative",
                         "flex min-h-12 items-center justify-between",
-                        "overflow-hidden rounded-xl",
-                        "px-4 py-3.5",
-                        "text-sm font-semibold",
-                        "outline-none",
-                        "transition-all duration-300",
-                        "focus-visible:ring-2",
-                        "focus-visible:ring-blue-600",
-                        "focus-visible:ring-inset",
+                        "rounded-xl border px-4 py-3",
+                        "text-sm font-semibold transition-colors",
+                        focusClass,
                         active
-                          ? "bg-blue-50 text-blue-600"
-                          : "text-slate-700 hover:bg-blue-50 hover:pl-5 hover:text-blue-600",
+                          ? "border-blue-100 bg-blue-50 !text-blue-700"
+                          : "border-transparent !text-slate-700 hover:border-slate-200 hover:bg-slate-50",
                       ].join(" ")}
-                      style={{
-                        animationDelay: `${index * 45}ms`,
-                      }}
                     >
-                      {/* Active marker */}
-
-                      {active && (
-                        <span
-                          className="absolute bottom-0 left-0 top-0 w-1 rounded-full bg-blue-600 shadow-[0_0_12px_rgba(37,99,235,0.65)]"
-                          aria-hidden="true"
-                        />
-                      )}
-
-                      <span className="relative z-10">
-                        {item.label}
-                      </span>
+                      <span>{item.label}</span>
 
                       <span
-                        className="relative z-10 text-slate-300 transition-all duration-300 group-hover:translate-x-1 group-hover:text-blue-500"
                         aria-hidden="true"
+                        className={
+                          active
+                            ? "text-blue-600"
+                            : "text-slate-400"
+                        }
                       >
                         →
                       </span>
                     </Link>
-                  );
-                }
-              )}
-            </nav>
+                  </li>
+                );
+              })}
+            </ul>
+          </nav>
 
-            {/* ==================================================
-                MOBILE ACTIONS
-            =================================================== */}
+          <div className="mt-5 grid grid-cols-2 gap-3 border-t border-slate-200 pt-5">
+            <Link
+              href="/login"
+              onClick={closeMenu}
+              aria-current={
+                pathname === "/login" ? "page" : undefined
+              }
+              className={[
+                "inline-flex min-h-12 items-center justify-center",
+                "rounded-xl border border-slate-300 bg-white",
+                "px-4 py-3 text-center text-sm font-bold",
+                "!text-slate-900 transition-colors",
+                "hover:border-blue-300 hover:bg-blue-50",
+                focusClass,
+              ].join(" ")}
+            >
+              Student Login
+            </Link>
 
-            <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4">
-              <Link
-                href="/login"
-                onClick={() =>
-                  setMenuOpen(false)
-                }
-                tabIndex={
-                  menuOpen ? 0 : -1
-                }
-                aria-current={
-                  pathname === "/login"
-                    ? "page"
-                    : undefined
-                }
-                className={[
-                  "rounded-xl border px-4 py-3.5",
-                  "text-center text-sm font-bold",
-                  "outline-none",
-                  "transition-all duration-300",
-                  "focus-visible:ring-2",
-                  "focus-visible:ring-blue-600",
-                  "focus-visible:ring-offset-2",
-                  pathname === "/login"
-                    ? "border-blue-200 bg-blue-50 text-blue-600"
-                    : "border-slate-200 bg-white text-slate-700 hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600",
-                ].join(" ")}
-              >
-                Login
-              </Link>
+            <Link
+              href="/apply"
+              onClick={closeMenu}
+              aria-label="Apply for a CyberNet Careers internship"
+              className={applyClass}
+            >
+              Apply Now
+              <span aria-hidden="true">→</span>
+            </Link>
+          </div>
 
-              <Link
-                href="/apply"
-                prefetch
-                onClick={() =>
-                  setMenuOpen(false)
-                }
-                tabIndex={
-                  menuOpen ? 0 : -1
-                }
-                aria-label="Apply for a CyberNet Careers internship"
-                className="group relative overflow-hidden rounded-xl bg-blue-600 px-4 py-3.5 text-center text-sm font-bold text-white shadow-lg shadow-blue-600/20 outline-none transition-all duration-300 hover:bg-blue-500 focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
-              >
-                <span
-                  className="button-shine pointer-events-none absolute bottom-0 left-[-65%] top-0 w-1/2 skew-x-[-20deg] bg-gradient-to-r from-transparent via-white/30 to-transparent"
-                  aria-hidden="true"
-                />
+          <div className="mt-6 text-center">
+            <p className="text-xs font-semibold text-slate-500">
+              CyberNet Technology Systems
+            </p>
 
-                <span className="relative z-10">
-                  Apply Now →
-                </span>
-              </Link>
-            </div>
-
-            {/* ==================================================
-                MOBILE BRANDING
-            =================================================== */}
-
-            <div className="mt-6 flex items-center justify-center gap-2 text-[10px] font-bold uppercase tracking-[0.22em] text-slate-400">
-              <span
-                className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500"
-                aria-hidden="true"
-              />
-
-              <span>
-                CyberNet Careers
-              </span>
-
-              <span
-                className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500"
-                aria-hidden="true"
-              />
-            </div>
+            <p className="mt-1 text-[10px] font-medium uppercase tracking-widest text-slate-400">
+              Careers · Technology · Innovation
+            </p>
           </div>
         </div>
-      </header>
-
-      {/* ======================================================
-          HEADER SPACE
-      ======================================================= */}
-
-      <div
-        className="transition-[height] duration-500 ease-out"
-        style={{
-          height: isScrolled
-            ? SCROLLED_NAV_HEIGHT
-            : DEFAULT_NAV_HEIGHT,
-        }}
-        aria-hidden="true"
-      />
-
-      {/* ======================================================
-          ANIMATIONS
-      ======================================================= */}
-
-      <style jsx>{`
-        .navbar-light {
-          animation: navbarLight 4.5s linear infinite;
-        }
-
-        .logo-shine {
-          animation: logoShine 5.5s ease-in-out infinite;
-        }
-
-        .button-shine {
-          animation: buttonShine 4.5s ease-in-out infinite;
-        }
-
-        .apply-button {
-          animation: applyFloat 4s ease-in-out infinite;
-        }
-
-        .mobile-nav-item {
-          animation: mobileItem 420ms ease-out both;
-        }
-
-        @keyframes navbarLight {
-          0% {
-            transform: translateX(0);
-            opacity: 0;
-          }
-
-          12% {
-            opacity: 1;
-          }
-
-          72% {
-            opacity: 1;
-          }
-
-          100% {
-            transform: translateX(450%);
-            opacity: 0;
-          }
-        }
-
-        @keyframes logoShine {
-          0%,
-          55% {
-            left: -75%;
-          }
-
-          76%,
-          100% {
-            left: 145%;
-          }
-        }
-
-        @keyframes buttonShine {
-          0%,
-          55% {
-            left: -65%;
-          }
-
-          76%,
-          100% {
-            left: 145%;
-          }
-        }
-
-        @keyframes applyFloat {
-          0%,
-          100% {
-            transform: translateY(0);
-          }
-
-          50% {
-            transform: translateY(-1px);
-          }
-        }
-
-        @keyframes mobileItem {
-          from {
-            opacity: 0;
-            transform: translateX(-14px);
-          }
-
-          to {
-            opacity: 1;
-            transform: translateX(0);
-          }
-        }
-
-        @media (max-width: 767px) {
-          .apply-button {
-            animation: none;
-          }
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-          .navbar-light,
-          .logo-shine,
-          .button-shine,
-          .apply-button,
-          .mobile-nav-item {
-            animation: none !important;
-          }
-
-          html {
-            scroll-behavior: auto !important;
-          }
-
-          *,
-          *::before,
-          *::after {
-            transition-duration: 0.01ms !important;
-            animation-duration: 0.01ms !important;
-            animation-iteration-count: 1 !important;
-          }
-        }
-      `}</style>
-    </>
+      </div>
+    </header>
   );
 }

@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 
-import Student from "@/models/Student";
-import Admin from "@/models/Admin";
+import Student, { type StudentDocument } from "@/models/Student";
+import Admin, { type AdminDocument } from "@/models/Admin";
 
 import {
   createAccessToken,
@@ -10,32 +10,8 @@ import {
   verifyPassword,
 } from "@/lib/auth";
 
-// ============================================================
-// CYBERNET CAREERS
-// AUTHENTICATION SERVICE
-// ============================================================
-//
-// ONE LOGIN SYSTEM
-//
-// Student:
-//   Student ID / Email + Password
-//
-// Admin:
-//   Admin ID / Email + Password
-//
-// Security:
-//   - scrypt password hashing
-//   - admin password explicitly selected
-//   - no password returned to client
-//   - signed JWT access token
-//   - admin failed-login lock
-//   - account status verification
-//   - student journey expiry
-// ============================================================
-
-// ============================================================
-// TYPES
-// ============================================================
+type StudentRecord = StudentDocument & { _id: mongoose.Types.ObjectId; name?: string; profilePhoto?: string };
+type AdminRecord = AdminDocument & { _id: mongoose.Types.ObjectId };
 
 export type AuthRole = "student" | "admin";
 
@@ -98,10 +74,6 @@ export type LoginResult =
   | LoginSuccess
   | LoginFailure;
 
-// ============================================================
-// CONFIGURATION
-// ============================================================
-
 const SESSION_DURATION_SECONDS =
   60 * 60 * 24 * 7;
 
@@ -113,10 +85,6 @@ const ADMIN_LOCK_DURATION_MS =
 const MAX_IDENTIFIER_LENGTH = 254;
 
 const MAX_PASSWORD_LENGTH = 200;
-
-// ============================================================
-// DATABASE
-// ============================================================
 
 function getMongoUri(): string {
   const uri =
@@ -147,10 +115,6 @@ async function connectDatabase(): Promise<void> {
     serverSelectionTimeoutMS: 10000,
   });
 }
-
-// ============================================================
-// INPUT HELPERS
-// ============================================================
 
 function normalizeIdentifier(
   identifier: string
@@ -186,10 +150,6 @@ function isValidPassword(
   );
 }
 
-// ============================================================
-// PASSWORD HELPERS
-// ============================================================
-
 export async function createPasswordHash(
   password: string
 ): Promise<string> {
@@ -224,8 +184,6 @@ export async function checkPassword(
   );
 }
 
-// Backward-compatible helper.
-// Existing setup-admin code can continue using it.
 export async function hashUserPassword(
   password: string
 ): Promise<string> {
@@ -244,13 +202,9 @@ export async function createStudentPasswordHash(
   return createPasswordHash(password);
 }
 
-// ============================================================
-// STUDENT FINDER
-// ============================================================
-
 async function findStudent(
   identifier: string
-): Promise<any | null> {
+): Promise<StudentRecord | null> {
   const value =
     normalizeIdentifier(identifier);
 
@@ -275,13 +229,9 @@ async function findStudent(
     .exec();
 }
 
-// ============================================================
-// ADMIN FINDER
-// ============================================================
-
 async function findAdmin(
   identifier: string
-): Promise<any | null> {
+): Promise<AdminRecord | null> {
   const value =
     normalizeIdentifier(identifier);
 
@@ -306,12 +256,8 @@ async function findAdmin(
     .exec();
 }
 
-// ============================================================
-// ADMIN LOCK
-// ============================================================
-
 function isAdminLocked(
-  admin: any
+  admin: AdminRecord
 ): boolean {
   const security =
     admin?.security;
@@ -325,7 +271,6 @@ function isAdminLocked(
   const lockedUntil =
     security?.lockedUntil;
 
-  // Permanent lock
   if (!lockedUntil) {
     return true;
   }
@@ -359,7 +304,7 @@ function getRetryAfter(
     ).getTime() -
     Date.now();
 
-  if (remaining <= 0) {
+  if (!Number.isFinite(remaining) || remaining <= 0) {
     return 0;
   }
 
@@ -368,12 +313,8 @@ function getRetryAfter(
   );
 }
 
-// ============================================================
-// STUDENT EXPIRY
-// ============================================================
-
 function isStudentExpired(
-  student: any
+  student: StudentRecord
 ): boolean {
   if (
     student?.journeyExpired === true
@@ -416,12 +357,8 @@ function isStudentExpired(
   return false;
 }
 
-// ============================================================
-// STUDENT SANITIZER
-// ============================================================
-
 function sanitizeStudent(
-  student: any
+  student: StudentRecord
 ): AuthUser {
   return {
     id: String(student._id),
@@ -483,12 +420,8 @@ function sanitizeStudent(
   };
 }
 
-// ============================================================
-// ADMIN SANITIZER
-// ============================================================
-
 function sanitizeAdmin(
-  admin: any
+  admin: AdminRecord
 ): AuthUser {
   const permissions =
     admin?.permissions || {};
@@ -557,12 +490,8 @@ function sanitizeAdmin(
   };
 }
 
-// ============================================================
-// STUDENT LOGIN
-// ============================================================
-
 async function loginStudent(
-  student: any,
+  student: StudentRecord,
   password: string
 ): Promise<LoginResult> {
   if (!student) {
@@ -698,12 +627,8 @@ async function loginStudent(
   };
 }
 
-// ============================================================
-// ADMIN LOGIN
-// ============================================================
-
 async function loginAdmin(
-  admin: any,
+  admin: AdminRecord,
   password: string
 ): Promise<LoginResult> {
   if (!admin) {
@@ -841,7 +766,6 @@ async function loginAdmin(
     };
   }
 
-  // Successful login
   try {
     await Admin.updateOne(
       {
@@ -898,10 +822,6 @@ async function loginAdmin(
   };
 }
 
-// ============================================================
-// MAIN LOGIN
-// ============================================================
-
 export async function login(
   input: LoginInput
 ): Promise<LoginResult> {
@@ -957,25 +877,17 @@ export async function login(
 
     await connectDatabase();
 
-    // --------------------------------------------------------
-    // ADMIN FIRST
-    // --------------------------------------------------------
-
     const admin =
       await findAdmin(
         identifier
       );
 
     if (admin) {
-      return loginAdmin(
+      return await loginAdmin(
         admin,
         password
       );
     }
-
-    // --------------------------------------------------------
-    // STUDENT
-    // --------------------------------------------------------
 
     const student =
       await findStudent(
@@ -983,7 +895,7 @@ export async function login(
       );
 
     if (student) {
-      return loginStudent(
+      return await loginStudent(
         student,
         password
       );
@@ -1012,10 +924,6 @@ export async function login(
   }
 }
 
-// ============================================================
-// AUTHENTICATED USER
-// ============================================================
-
 export async function getAuthenticatedUser(
   token: string
 ): Promise<AuthUser | null> {
@@ -1035,10 +943,6 @@ export async function getAuthenticatedUser(
     }
 
     await connectDatabase();
-
-    // --------------------------------------------------------
-    // STUDENT
-    // --------------------------------------------------------
 
     if (
       payload.role === "student"
@@ -1076,10 +980,6 @@ export async function getAuthenticatedUser(
         student
       );
     }
-
-    // --------------------------------------------------------
-    // ADMIN
-    // --------------------------------------------------------
 
     if (
       payload.role === "admin"
@@ -1123,19 +1023,11 @@ export async function getAuthenticatedUser(
   }
 }
 
-// ============================================================
-// TOKEN
-// ============================================================
-
 export function verifyAuthToken(
   token: string
 ) {
   return verifyAccessToken(token);
 }
-
-// ============================================================
-// ROLE HELPERS
-// ============================================================
 
 export function isAdminUser(
   user: AuthUser | null
@@ -1175,10 +1067,6 @@ export function hasAdminRole(
   );
 }
 
-// ============================================================
-// PERMISSIONS
-// ============================================================
-
 export function hasPermission(
   user: AuthUser | null,
   permission: string
@@ -1204,10 +1092,6 @@ export function hasPermission(
   );
 }
 
-// ============================================================
-// LOGOUT
-// ============================================================
-
 export async function logout(): Promise<{
   success: true;
   message: string;
@@ -1218,10 +1102,6 @@ export async function logout(): Promise<{
       "Logout successful.",
   };
 }
-
-// ============================================================
-// CONFIG
-// ============================================================
 
 export const AUTH_CONFIG = {
   sessionDurationSeconds:

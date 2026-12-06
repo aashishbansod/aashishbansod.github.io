@@ -7,7 +7,7 @@ import mongoose from "mongoose";
 import connectDB from "@/lib/db";
 import StudentModel from "@/models/Student";
 import ApplicationModel from "@/models/Application";
-import Payment, { PAYMENT_PLAN_CONFIG, hasVerifiedPaymentEvidence, type IPayment } from "@/models/Payment";
+import Payment, { PAYMENT_PLAN_CONFIG, PAYMENT_FLOW_LIMITS, hasVerifiedPaymentEvidence, type IPayment } from "@/models/Payment";
 import { getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 
 import { getStudentOperationsModel } from "@/models/StudentOperations";
@@ -22,8 +22,8 @@ const RAZORPAY_API = "https://api.razorpay.com/v1";
 const MAX_BODY_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 12_000;
 const MAX_PAYMENT_ATTEMPTS = 100;
-const SELECTION_WINDOW_MS = 72 * 60 * 60 * 1000;
-const CHECKOUT_WINDOW_MS = 10 * 60 * 1000;
+const SELECTION_WINDOW_MS = PAYMENT_FLOW_LIMITS.SELECTION_WINDOW_MS;
+const CHECKOUT_WINDOW_MS = PAYMENT_FLOW_LIMITS.CHECKOUT_DURATION_MS;
 const CURRENCY = "INR";
 
 const PAYMENT_PLANS = Object.freeze({
@@ -758,6 +758,7 @@ function getGatewayCredentials(): {
       .RAZORPAY_KEY_ID ||
     process.env
       .RAZORPAY_KEY ||
+    process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ||
     ""
   ).trim();
 
@@ -859,6 +860,7 @@ async function loadLedger(
     await Payment.findOne({
       orderId,
     })
+      .maxTimeMS(8000)
       .lean()
       .exec();
 
@@ -920,6 +922,7 @@ async function loadStudent(
       $or: identities,
     })
       .limit(2)
+      .maxTimeMS(8000)
       .lean()
       .exec();
 
@@ -1333,13 +1336,16 @@ function getConfigurationConflict(
   if (normalizePlanCode(notes.internshipPlanCode || notes.internshipPlan || notes.planCode) !== planCode) {
     return "ORDER_PLAN_METADATA_MISMATCH";
   }
-  if (notes.internshipId && String(notes.internshipId) !== String(ledger.internshipId ?? "")) {
+  const ledgerInternshipId = String(ledger.internshipId ?? "");
+  const studentInternshipId = String(student.internshipId ?? "");
+  if (!/^[a-f0-9]{24}$/.test(studentInternshipId) || ledgerInternshipId !== studentInternshipId || notes.internshipId !== studentInternshipId) {
     return "ORDER_INTERNSHIP_METADATA_MISMATCH";
   }
   if (!text(ledger.attemptGroupId, 120) || (notes.attemptGroupId && notes.attemptGroupId !== ledger.attemptGroupId)) {
     return "ORDER_ATTEMPT_GROUP_MISMATCH";
   }
   if (!notesApplicationId || notesApplicationId !== context.applicationId ||
+      !text(student.email) || text(ledger.studentId, 100) !== actualStudentId ||
       text(ledger.email).toLowerCase() !== text(student.email).toLowerCase()) {
     return "LEDGER_OWNERSHIP_MISMATCH";
   }
@@ -1748,6 +1754,7 @@ async function persistAttempt(
       ],
     })
       .select("_id")
+      .maxTimeMS(8000)
       .lean()
       .exec();
 
@@ -1902,6 +1909,7 @@ async function persistAttempt(
         paymentId,
     })
       .select("_id")
+      .maxTimeMS(8000)
       .lean()
       .exec();
 
@@ -1965,6 +1973,7 @@ async function suspendOperationsAccess(
       .select(
         "_id dashboardLoginEnabled dashboardStatus paymentStatus paymentReconciliationRequired",
       )
+      .maxTimeMS(8000)
       .lean()
       .exec();
 
@@ -2171,6 +2180,7 @@ async function commitVerifiedLedger(
         orderId,
         studentId,
         applicationId,
+        internshipId: text(context.student.internshipId, 24),
         planCode:
           context.planCode,
         amount:
@@ -2337,11 +2347,16 @@ async function handleCapturedPayment(
 
   const storedAttempts = Array.isArray(context.ledger.paymentAttempts) ? context.ledger.paymentAttempts : [];
   const previousCapture = storedAttempts.map(asObject).find(item => item?.paymentId === context.paymentId && item.status === "captured");
-  if (previousCapture) context.attempt.capturedAt = validDate(previousCapture.capturedAt) || context.attempt.capturedAt;
+  if (previousCapture) {
+    const storedCapture = validDate(previousCapture.capturedAt);
+    if (storedCapture && (!context.attempt.capturedAt || storedCapture < context.attempt.capturedAt)) context.attempt.capturedAt = storedCapture;
+  }
   if (!context.attempt.capturedAt && validPaymentId(context.ledger.paymentId) === context.paymentId) context.attempt.capturedAt = validDate(context.ledger.gatewayPaymentCapturedAt);
   if (!context.attempt.capturedAt) throw new WebhookError("CAPTURE_TIMESTAMP_UNAVAILABLE", 503);
   await persistAttempt(context);
   await refreshContext(context);
+  const refreshedConflict = getConfigurationConflict(context);
+  if (refreshedConflict) return reconciliationResponse(context, refreshedConflict);
 
   const existingPaymentId =
     validPaymentId(
@@ -2443,6 +2458,7 @@ async function handleCapturedPayment(
     const selectedDomain = normalizeDomain(context.student.internshipTrack || context.student.selectedInternship);
     if (!officialAttempt || !officialEligibility?.eligible || !officialEligibility.selectionDeadline || !storedDeadline ||
         officialAttempt.totalScore !== numeric(context.student.assessmentScore) ||
+        validDate(context.student.resultDeclaredAt)?.getTime() !== validDate(officialAttempt.resultDeclaredAt)?.getTime() ||
         storedDeadline.getTime() !== officialEligibility.selectionDeadline.getTime() ||
         !domain || normalizeDomain(officialAttempt.domain) !== domain || selectedDomain !== domain ||
         !context.attempt.capturedAt || context.attempt.capturedAt.getTime() >= storedDeadline.getTime()) {
@@ -2495,7 +2511,7 @@ async function handleCapturedPayment(
         context,
       )
     ) {
-      const latestConflict =
+      const latestConflict = getConfigurationConflict(context) ||
         getEligibilityConflict(
           context,
         );
@@ -2543,6 +2559,7 @@ async function handleCapturedPayment(
   );
 
   if (
+    getConfigurationConflict(context) ||
     !isSameStudentPayment(
       context,
     ) ||
@@ -2570,6 +2587,18 @@ async function handleCapturedPayment(
     );
   }
 
+  if (statusOf(context.student.operationsSyncStatus) !== "synced") {
+    const syncResult = await recordVerifiedPayment({
+      studentId: context.studentObjectId,
+      razorpayOrderId: context.orderId,
+      razorpayPaymentId: context.paymentId,
+      amount: context.plan.amount,
+      currency: CURRENCY,
+    });
+    await refreshContext(context);
+    ensure(syncResult.success && statusOf(context.student.operationsSyncStatus) === "synced" && isSameStudentPayment(context) && hasVerifiedLedger(context), "OPERATIONS_SYNC_RETRY_REQUIRED", 503);
+  }
+
   await syncApplicationPayment(
     context,
     "paid",
@@ -2587,6 +2616,7 @@ async function handleCapturedPayment(
         context.orderId,
       paymentId:
         context.paymentId,
+      internshipId: text(context.student.internshipId, 24),
       planCode:
         context.planCode,
       amount:

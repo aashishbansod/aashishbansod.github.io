@@ -19,7 +19,6 @@ import getAssessmentAttemptModel, {
   type AttemptQuestion,
   type MCQAnswer,
 } from "@/models/AssessmentAttempt";
-import { checkProctoringReadiness, ProctoringError } from "@/services/proctoring.service";
 import { finalizeAssessmentAttempt } from "@/services/assessment.service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -200,7 +199,6 @@ function serializeAttempt(attempt: AnyRecord): AnyRecord {
     : [];
   return {
     attemptId: text(attempt.attemptId, 100),
-    monitoringAttemptId: text(attempt._id, 100),
     status: text(attempt.status, 40),
     questions,
     answers,
@@ -983,7 +981,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const body = parsed.body;
     const action = text(body.action, 20).toLowerCase();
     const allowedBodyKeys = action === "start"
-      ? new Set(["action", "consent", "consentVersion"])
+      ? new Set(["action"])
       : action === "save"
         ? new Set(["action", "attemptId", "answers"])
         : action === "submit"
@@ -991,7 +989,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           : new Set(["action"]);
     if (Object.keys(body).some((key) => !allowedBodyKeys.has(key))) {
       return failure(
-        "The request contains unsupported fields. Webcam recordings, audio, video and media uploads are not accepted or stored.",
+        "The request contains unsupported assessment fields.",
         "UNSUPPORTED_ASSESSMENT_PAYLOAD",
         400,
       );
@@ -1070,11 +1068,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         );
       }
       try {
-        const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value;
-        if (!token) return failure("Student login is required.", "UNAUTHORIZED", 401);
-        if (body.consent !== true || typeof body.consentVersion !== "string") return failure("Monitoring consent is required before starting.", "CONSENT_REQUIRED", 400);
-        const readiness = await checkProctoringReadiness(token, { consent: true, consentVersion: body.consentVersion });
-        if (!readiness.configurationReady || !readiness.databaseReady) return failure("Monitoring is unavailable.", "MONITORING_UNAVAILABLE", 503);
         const created = await createAttempt(student, assessment, request);
         return success(
           {
@@ -1206,7 +1199,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       "Answers saved successfully.",
     );
   } catch (error) {
-    if (error instanceof ProctoringError) return failure(error.message, error.code, error.status);
     console.error("[STUDENT ASSESSMENT POST]", {
       name: error instanceof Error ? error.name : "UnknownError",
       code: isRecord(error) ? text(error.code, 40) : "",

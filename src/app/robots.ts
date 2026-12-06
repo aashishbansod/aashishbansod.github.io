@@ -1,52 +1,30 @@
 import type { MetadataRoute } from "next";
+import { SEO_CONFIG } from "@/config/seo";
+import { canonicalUrl } from "@/lib/seo";
 
-/**
- * ============================================================
- * CyberNet Careers
- * Production robots configuration
- *
- * Official careers domain:
- * https://www.cncareers.me/
- *
- * Related official LinkedIn profile:
- * https://www.linkedin.com/in/cybernet-solutions/
- * ============================================================
- */
-
-const SITE_URL = "https://www.cncareers.me";
+const RESTRICTED_PREFIXES = [
+  ...SEO_CONFIG.privateRoutePrefixes,
+  "/login",
+  "/payment",
+] as const;
 
 export default function robots(): MetadataRoute.Robots {
+  const disallow = Array.from(
+    new Set(
+      RESTRICTED_PREFIXES.flatMap((prefix) => [
+        `${prefix}$`,
+        `${prefix}?`,
+        `${prefix}/`,
+      ]),
+    ),
+  );
+
   return {
     rules: {
       userAgent: "*",
-
-      /**
-       * Public website content can be crawled.
-       */
       allow: "/",
-
-      /**
-       * Private, application-internal and API areas
-       * should not be crawled by search engines.
-       */
-      disallow: [
-        "/api/",
-        "/admin/",
-        "/login/",
-        "/student/",
-        "/payment/",
-      ],
+      disallow,
     },
-
-    /**
-     * Help search engines discover the canonical
-     * XML sitemap for the CyberNet Careers website.
-     */
-    sitemap: `${SITE_URL}/sitemap.xml`,
-
-    /**
-     * Canonical host for the website.
-     */
-    host: SITE_URL,
+    sitemap: canonicalUrl("/sitemap.xml"),
   };
 }

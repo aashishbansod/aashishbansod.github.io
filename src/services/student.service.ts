@@ -1,6 +1,6 @@
 import "server-only";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
-import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel } from "@/models/AssessmentAttempt";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 import mongoose, {
   type ClientSession,
 } from "mongoose";
@@ -2563,6 +2563,8 @@ export async function submitAssessmentResult(
         "in-progress",
         "submitted",
         "evaluated",
+        "passed",
+        "failed",
       )
     ) {
       return {
@@ -2578,74 +2580,54 @@ export async function submitAssessmentResult(
     const Attempt = await getAssessmentAttemptModel();
     const attempt = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).lean().exec();
     const declaredAt = dateOrNull(attempt?.resultDeclaredAt);
-    if (!Number.isSafeInteger(score) || score > ASSESSMENT_CONSTANTS.TOTAL_MARKS || (input.passingScore != null && input.passingScore !== passingScore) || !attempt || !declaredAt || declaredAt.getTime() > Date.now() || attempt.totalScore !== score || attempt.status !== (score >= passingScore ? "passed" : "failed")) {
+    const passed = score >= passingScore;
+    const status = passed ? "passed" : "failed";
+    const normalizeDomain = (value: unknown) => cleanString(value).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+    const domain = normalizeDomain(student.internshipTrack);
+    if (!Number.isSafeInteger(score) || score < 0 || score > ASSESSMENT_CONSTANTS.TOTAL_MARKS || (input.passingScore != null && input.passingScore !== passingScore) || !attempt || !declaredAt || declaredAt.getTime() > Date.now() || !dateOrNull(attempt.submittedAt) || attempt.totalScore !== score || attempt.status !== status || attempt.passed !== passed || !domain || domain !== normalizeDomain(attempt.domain) || attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) !== score) {
       return { success: false, message: "Official finalized assessment evidence is required.", code: "ASSESSMENT_EVIDENCE_INVALID" };
     }
-
-    const passed = score >= passingScore;
-
-    student.assessmentScore =
-      score;
-
-    student.assessmentPassingScore =
-      passingScore;
-
-    student.assessmentStatus =
-      passed
-        ? "passed"
-        : "failed";
-
-    student.resultStatus =
-      passed
-        ? "passed"
-        : "failed";
-
-    student.assessmentSubmittedAt =
-      new Date();
-
-    student.assessmentEvaluatedAt =
-      new Date();
-
-    student.resultDeclaredAt =
-      declaredAt;
-
-    student.resultVisibleAt =
-      declaredAt;
-
-    student.internshipApplicationAllowed =
-      passed;
-
-    if (passed) {
-
-      if (!dateOrNull(student.internshipSelectionDeadlineAt)) {
-        const now = declaredAt;
-        student.internshipSelectionWindowStartedAt = now;
-        student.internshipSelectionDeadlineAt = createHoursExpiryDate(
-          INTERNSHIP_SELECTION_WINDOW_HOURS,
-          now,
-        );
-        student.internshipSelectionWindowExpired = false;
-        student.internshipSelectionExpiredAt = null;
-        student.journeyExpired = false;
-        student.journeyExpiresAt = null;
-      }
-      student.internshipStatus =
-        "available";
-    } else {
-      student.internshipApplicationAllowed =
-        false;
-
-      student.internshipStatus =
-        "locked";
+    const official = getAssessmentPlanEligibility(attempt);
+    const deadline = official.selectionDeadline;
+    const previousDeadline = dateOrNull(student.internshipSelectionDeadlineAt);
+    if (student.isActive === false || student.accountLocked === true || student.loginEnabled !== true || student.journeyExpired === true || student.internshipSelectionWindowExpired === true || !isStatus(student.paymentStatus, "unpaid") || student.internshipSelectionAt || student.internshipPlanCode || student.razorpayOrderId || student.razorpayPaymentId || (passed && (!deadline || (previousDeadline && previousDeadline < deadline)))) {
+      return { success: false, message: "Student lifecycle requires reconciliation.", code: "ASSESSMENT_RECORD_CONFLICT" };
     }
-
-    await student.save();
+    const updated = await StudentModel.findOneAndUpdate({
+      _id: student._id,
+      updatedAt: student.updatedAt,
+      applicationStatus: "approved",
+      adminApprovalStatus: "approved",
+      paymentStatus: "unpaid",
+      internshipSelectionAt: null,
+      internshipPlanCode: { $in: [null, ""] },
+      razorpayOrderId: { $in: [null, ""] },
+      razorpayPaymentId: { $in: [null, ""] },
+      accountLocked: { $ne: true },
+      isActive: { $ne: false },
+      loginEnabled: true,
+      journeyExpired: { $ne: true },
+      internshipSelectionWindowExpired: { $ne: true },
+    }, { $set: {
+      assessmentScore: score,
+      assessmentPassingScore: passingScore,
+      assessmentStatus: status,
+      resultStatus: status,
+      assessmentSubmittedAt: attempt.submittedAt,
+      assessmentEvaluatedAt: dateOrNull(attempt.evaluatedAt) || declaredAt,
+      resultDeclaredAt: declaredAt,
+      resultVisibleAt: declaredAt,
+      internshipApplicationAllowed: passed && official.eligible,
+      internshipStatus: passed && official.eligible ? "available" : "locked",
+      ...(passed && deadline ? { internshipSelectionWindowStartedAt: declaredAt, internshipSelectionDeadlineAt: deadline, internshipSelectionWindowExpired: official.expired, internshipSelectionExpiredAt: official.expired ? deadline : null } : {}),
+    } }, { returnDocument: "after", runValidators: true }).exec();
+    if (!updated) return { success: false, message: "Student lifecycle changed. Retry safely.", code: "ASSESSMENT_RECORD_CONFLICT" };
 
     return {
       success: true,
       message:
         passed
-          ? "Assessment passed. Internship selection is now available."
+          ? (official.eligible ? "Assessment passed. Internship selection is now available." : "Assessment passed. The selection window has expired.")
           : "Assessment result recorded. Student did not meet the passing score.",
       code:
         passed
@@ -2653,23 +2635,23 @@ export async function submitAssessmentResult(
           : "ASSESSMENT_FAILED",
       data: {
         studentId:
-          student.studentId,
+          updated.studentId,
 
         score,
 
         passingScore,
 
         assessmentStatus:
-          student.assessmentStatus,
+          updated.assessmentStatus,
 
         resultStatus:
-          student.resultStatus,
+          updated.resultStatus,
 
         internshipApplicationAllowed:
-          student.internshipApplicationAllowed,
+          updated.internshipApplicationAllowed,
 
         internshipStatus:
-          student.internshipStatus,
+          updated.internshipStatus,
       },
     };
   } catch (error) {

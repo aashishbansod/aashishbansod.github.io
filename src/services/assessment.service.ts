@@ -306,6 +306,51 @@ function errorResult<T = unknown>(context: string, error: unknown): ServiceResul
     code: "INTERNAL_SERVER_ERROR",
   } as ServiceResult<T>;
 }
+function normalizeDomain(value: unknown): string {
+  return cleanString(value, 180).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+}
+
+async function synchronizeOfficialResult(studentId: string, attemptId: string): Promise<AnyRecord> {
+  const found = await findStudentAndAttempt(studentId, attemptId);
+  if (!found) throw new AssessmentServiceError("ATTEMPT_NOT_FOUND", "Assessment evidence was not found.", 404);
+  const { student, attempt } = found;
+  const record = student.toObject() as unknown as AnyRecord;
+  const status = normalizeStatus(attempt.status);
+  const score = attempt.totalScore;
+  const declared = safeDate(attempt.resultDeclaredAt);
+  const passed = status === "passed";
+  const Attempt = await getAttemptModel();
+  const latest = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("_id").lean().exec();
+  if (!latest || String(latest._id) !== String(attempt._id) || !["passed", "failed"].includes(status) || !Number.isSafeInteger(score) || score < 0 || score > C.TOTAL_MARKS || passed !== isPassingScore(score) || attempt.passed !== passed || !declared || declared.getTime() > Date.now() || !safeDate(attempt.submittedAt) || attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) !== score) {
+    throw new AssessmentServiceError("ASSESSMENT_EVIDENCE_INVALID", "Official assessment evidence requires reconciliation.", 409);
+  }
+  const domain = normalizeDomain(record.assessmentDomain || record.selectedInternshipDomain || record.internshipDomain || record.selectedDomain || record.internshipTrack);
+  if (!domain || domain !== normalizeDomain(attempt.domain) || normalizeStatus(record.applicationStatus) !== "approved" || normalizeStatus(record.adminApprovalStatus) !== "approved") {
+    throw new AssessmentServiceError("ASSESSMENT_RECORD_CONFLICT", "Assessment domain or application approval does not match the official record.", 409);
+  }
+  const official = getAssessmentPlanEligibility(attempt);
+  const deadline = official.selectionDeadline;
+  const currentDeadline = safeDate(record.internshipSelectionDeadlineAt);
+  const matches = normalizeStatus(record.assessmentStatus) === status && normalizeStatus(record.resultStatus) === status && record.assessmentScore === score && safeDate(record.resultDeclaredAt)?.getTime() === declared.getTime() && (!passed || (!!deadline && currentDeadline?.getTime() === deadline.getTime() && safeDate(record.internshipSelectionWindowStartedAt)?.getTime() === declared.getTime()));
+  if (matches) return record;
+  if (record.internshipSelectionAt || record.internshipPlanCode || record.razorpayOrderId || record.razorpayPaymentId || normalizeStatus(record.paymentStatus) !== "unpaid" || record.journeyExpired === true || record.internshipSelectionWindowExpired === true || record.isActive === false || record.accountLocked === true || record.loginEnabled !== true || (passed && currentDeadline && deadline && currentDeadline < deadline)) {
+    throw new AssessmentServiceError("ASSESSMENT_RECORD_CONFLICT", "Assessment lifecycle requires reconciliation.", 409);
+  }
+  if (!["passed", "failed"].includes(normalizeStatus(record.assessmentStatus))) {
+    const sync = await submitStudentAssessmentResult({ studentId, score, passingScore: C.PASSING_MARKS, resultStatus: passed ? "passed" : "failed" });
+    if (!sync.success) throw new AssessmentServiceError("ASSESSMENT_FINALIZED_SYNC_PENDING", "Student lifecycle synchronization is pending.", 409);
+  }
+  const refreshed = await findStudent(studentId);
+  if (!refreshed) throw new AssessmentServiceError("STUDENT_NOT_FOUND", "Student account was not found.", 404);
+  const snapshot = refreshed.toObject() as unknown as AnyRecord;
+  const filter = { _id: student._id, updatedAt: snapshot.updatedAt, applicationStatus: "approved", adminApprovalStatus: "approved", paymentStatus: "unpaid", internshipSelectionAt: null, internshipPlanCode: { $in: [null, ""] }, razorpayOrderId: { $in: [null, ""] }, razorpayPaymentId: { $in: [null, ""] }, journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true } };
+  const fields: AnyRecord = { assessmentScore: score, assessmentPassingScore: C.PASSING_MARKS, assessmentStatus: status, resultStatus: status, resultDeclaredAt: declared, resultVisibleAt: declared, assessmentSubmittedAt: attempt.submittedAt, assessmentEvaluatedAt: safeDate(attempt.evaluatedAt) ?? declared, internshipApplicationAllowed: passed && official.eligible };
+  if (passed && deadline) Object.assign(fields, { internshipSelectionWindowStartedAt: declared, internshipSelectionDeadlineAt: deadline, internshipSelectionWindowExpired: official.expired, internshipStatus: official.eligible ? "available" : snapshot.internshipStatus });
+  const updated = await StudentModel.findOneAndUpdate(filter as unknown as Parameters<typeof StudentModel.findOneAndUpdate>[0], { $set: fields }, { returnDocument: "after", runValidators: true }).exec();
+  if (!updated) throw new AssessmentServiceError("ASSESSMENT_FINALIZED_SYNC_PENDING", "Student lifecycle changed during synchronization. Retry safely.", 409);
+  return updated.toObject() as unknown as AnyRecord;
+}
+
 function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
   const official = attempt ? getAssessmentPlanEligibility({
     status: attempt.status as IAssessmentAttempt["status"],
@@ -464,7 +509,7 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
     if (!student) {
       return { success: false, message: "Student account was not found.", code: "STUDENT_NOT_FOUND" };
     }
-    const record = student.toObject ? student.toObject() : student;
+    let record = student.toObject ? student.toObject() : student;
     const studentObjectId = student._id as mongoose.Types.ObjectId;
     const studentStatus = normalizeStatus(record.assessmentStatus) || "not-started";
     const rawStudentScore = Number(record.assessmentScore);
@@ -510,6 +555,7 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
     if (latestAttempt) {
       const attemptStatus = normalizeStatus(latestAttempt.status);
       if (attemptStatus === "passed" || attemptStatus === "failed") {
+        record = await synchronizeOfficialResult(id, cleanString(latestAttempt.attemptId, MAX_ID_LENGTH)) as typeof record;
         const score = clampScore(latestAttempt.totalScore);
         const percentage = clampPercentage(
           latestAttempt.percentage ?? calculatePercentage(score),
@@ -580,7 +626,7 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
         passingPercentage: C.PASSING_PERCENTAGE,
         score: studentScore,
         percentage: studentScore === null ? null : calculatePercentage(studentScore),
-        passed: studentStatus === "passed",
+        passed: false,
         failed: studentStatus === "failed",
         ...planEligibility(record, latestAttempt ?? undefined),
         internshipSelectionUnlocked: studentStatus === "passed" && planEligibility(record, latestAttempt ?? undefined).internshipSelectionUnlocked,
@@ -681,13 +727,8 @@ export async function finalizeAssessmentAttempt(input: {
     const { attempt } = found;
     const status = normalizeStatus(attempt.status);
     if (status === "passed" || status === "failed") {
-      let studentRecord = found.student.toObject ? found.student.toObject() : found.student;
-      if (normalizeStatus(studentRecord.resultStatus) !== status) {
-        const sync = await submitStudentAssessmentResult({ studentId, score: numberValue(attempt.totalScore), passingScore: C.PASSING_MARKS, resultStatus: status as "passed" | "failed" });
-        if (!sync.success) return { success: false, message: "Student lifecycle synchronization is pending.", code: "ASSESSMENT_FINALIZED_SYNC_PENDING" };
-        const refreshed = await findStudent(studentId);
-        studentRecord = refreshed?.toObject ? refreshed.toObject() : refreshed ?? studentRecord;
-      }
+      if (attempt.totalScore !== score) return { success: false, message: "Final score conflicts with the official result.", code: "RESULT_MISMATCH" };
+      const studentRecord = await synchronizeOfficialResult(studentId, attemptId);
       return {
         success: true,
         message: "Assessment was already finalized.",
@@ -730,7 +771,7 @@ export async function finalizeAssessmentAttempt(input: {
     const Attempt = await getAttemptModel();
     const now = new Date();
     const update = await Attempt.updateOne(
-      { _id: attempt._id, status: { $in: EVALUATION_STATUSES } },
+      { _id: attempt._id, status: { $in: EVALUATION_STATUSES }, totalScore: score, updatedAt: attempt.updatedAt },
       {
         $set: {
           mcqScore, codingScore, totalScore: score, percentage: calculatePercentage(score),
@@ -746,18 +787,11 @@ export async function finalizeAssessmentAttempt(input: {
       }
       return { success: false, message: "Assessment finalization failed because the attempt changed state.", code: "FINALIZATION_CONFLICT" };
     }
-    const studentResult = await submitStudentAssessmentResult({
-      studentId, score, passingScore: C.PASSING_MARKS, resultStatus: passed ? "passed" : "failed",
-    });
-    if (!studentResult.success) {
-      console.error("[AssessmentService] Student lifecycle synchronization failed.");
-      return { success: false, message: "Assessment finalized, but student lifecycle synchronization requires reconciliation.", code: "ASSESSMENT_FINALIZED_SYNC_PENDING", data: { attemptId, score, percentage: calculatePercentage(score), passed, studentSync: false } };
-    }
-    const refreshed = await findStudent(studentId);
+    const refreshed = await synchronizeOfficialResult(studentId, attemptId);
     return {
       success: true, message: passed ? "Assessment passed successfully." : "Assessment failed.",
       code: passed ? "ASSESSMENT_PASSED" : "ASSESSMENT_FAILED",
-      data: { attemptId, score, percentage: calculatePercentage(score), passed, mcqScore, codingScore, totalMarks: C.TOTAL_MARKS, passingMarks: C.PASSING_MARKS, ...planEligibility((refreshed?.toObject() ?? {}) as unknown as AnyRecord, { status: passed ? "passed" : "failed", passed, totalScore: score, resultDeclaredAt: now }), studentSync: true },
+      data: { attemptId, score, percentage: calculatePercentage(score), passed, mcqScore, codingScore, totalMarks: C.TOTAL_MARKS, passingMarks: C.PASSING_MARKS, ...planEligibility(refreshed, { status: passed ? "passed" : "failed", passed, totalScore: score, resultDeclaredAt: now }), studentSync: true },
     };
   } catch (error) {
     return errorResult("[AssessmentService] finalizeAssessmentAttempt", error);

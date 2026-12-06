@@ -11,15 +11,7 @@ type Result = {
   score: number | null;
   percentage: number | null;
   declaredAt: string;
-  deadline: string;
-  remaining: number;
-  receivedAt: number;
-  selectionAllowed: boolean;
-  checkoutAllowed: boolean;
-  expired: boolean;
-  paymentVerified: boolean;
-  dashboardAllowed: boolean;
-  nextStep: string;
+
 };
 
 function record(value: unknown): RecordValue {
@@ -42,29 +34,14 @@ function normalize(payload: unknown): Result {
   const root = record(payload);
   const data = record(root.data);
   const assessment = record(data.assessment);
-  const flow = record(data.planFlow);
-  const eligibility = record(data.eligibility);
   const status = text(data.status ?? assessment.result ?? assessment.status ?? data.result).toLowerCase();
   if (root.success !== true || !status || typeof data.available !== "boolean") throw new Error("The result service returned an invalid response.");
   const final = data.available === true;
   const score = final ? number(assessment.totalScore ?? assessment.score ?? data.score) : null;
   const percentage = final ? number(assessment.percentage ?? data.percentage) : null;
   const passed = final && status === "passed" && assessment.passed === true;
-  if (final && (!text(data.attemptId) || (status !== "passed" && status !== "failed") || score === null || !Number.isInteger(score) || score < 0 || score > 90 || number(assessment.totalMarks) !== 90 || number(assessment.passingMarks) !== 36 || passed !== (score >= 36) || assessment.passed !== passed || percentage === null || percentage < 0 || percentage > 100 || Math.abs(percentage - score / 90 * 100) > 0.1 || !Number.isFinite(timestamp(assessment.resultDeclaredAt)))) throw new Error("Your result requires administrative review.");
-  const deadline = text(flow.selectionDeadlineAt);
-  const serverTime = timestamp(data.serverTime);
-  const end = timestamp(deadline);
-  const supplied = number(flow.remainingSeconds);
-  const remaining = Number.isFinite(serverTime) && Number.isFinite(end) && supplied !== null ? Math.max(0, Math.min(259200, supplied, Math.ceil((end - serverTime) / 1000))) : 0;
-  const synchronized = passed && data.studentSyncPending === false;
-  const expired = flow.selectionWindowExpired === true || eligibility.selectionWindowExpired === true;
-  const open = synchronized && !expired && remaining > 0;
-  const paymentVerified = synchronized && flow.paymentVerified === true;
-  return { status, final, passed, score, percentage, declaredAt: text(assessment.resultDeclaredAt), deadline, remaining, receivedAt: performance.now(), selectionAllowed: open && flow.selectionAllowed === true && eligibility.internshipSelectionUnlocked === true, checkoutAllowed: open && flow.checkoutAllowed === true, expired, paymentVerified, dashboardAllowed: paymentVerified && flow.operationsApprovalStatus === "approved" && flow.dashboardAccessAllowed === true, nextStep: text(flow.nextStep) };
-}
-
-function formatTime(seconds: number): string {
-  return [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60].map(value => String(value).padStart(2, "0")).join(":");
+  if (final && (!text(data.attemptId) || (status !== "passed" && status !== "failed") || score === null || !Number.isInteger(score) || score < 0 || score > 90 || number(assessment.totalMarks) !== 90 || number(assessment.passingMarks) !== 36 || passed !== (score >= 36) || assessment.passed !== passed || percentage === null || percentage < 0 || percentage > 100 || Math.abs(percentage - score / 90 * 100) > 0.1 || !Number.isFinite(timestamp(assessment.resultDeclaredAt)) || timestamp(assessment.resultDeclaredAt) > Date.now() + 60000)) throw new Error("Your result requires administrative review.");
+  return { status, final, passed, score, percentage, declaredAt: text(assessment.resultDeclaredAt) };
 }
 
 function formatDate(value: string): string {
@@ -80,7 +57,6 @@ export default function AssessmentResultPage() {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [unauthorized, setUnauthorized] = useState(false);
-  const [remaining, setRemaining] = useState(0);
   const active = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     if (active.current) return;
@@ -93,7 +69,10 @@ export default function AssessmentResultPage() {
     try {
       const url = new URL("/api/assessment/result", window.location.origin);
       const attemptId = new URLSearchParams(window.location.search).get("attemptId")?.trim();
-      if (attemptId) url.searchParams.set("attemptId", attemptId);
+      if (attemptId) {
+        if (!/^[A-Za-z0-9_-]{16,100}$/.test(attemptId)) throw new Error("Invalid assessment attempt ID.");
+        url.searchParams.set("attemptId", attemptId);
+      }
       const response = await fetch(url, { credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal, headers: { Accept: "application/json" } });
       if (active.current !== controller) return;
       if (!response.ok) {
@@ -103,12 +82,10 @@ export default function AssessmentResultPage() {
       const next = normalize(await response.json());
       if (active.current !== controller) return;
       setResult(next);
-      setRemaining(Math.floor(next.remaining));
-    } catch {
+    } catch (cause) {
       if (active.current !== controller) return;
       setResult(null);
-      setRemaining(0);
-      setError(controller.signal.aborted ? "The request timed out. Please try again." : "Unable to verify your result. Please refresh or contact support.");
+      setError(controller.signal.aborted ? "The request timed out. Please try again." : cause instanceof Error && cause.name === "Error" ? cause.message : "Unable to verify your result. Please refresh or contact support.");
     } finally {
       window.clearTimeout(timeout);
       if (active.current === controller) {
@@ -129,22 +106,14 @@ export default function AssessmentResultPage() {
   }, [load]);
 
   useEffect(() => {
-    if (!result) return;
-    const tick = () => setRemaining(Math.max(0, Math.floor(result.remaining - (performance.now() - result.receivedAt) / 1000)));
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
-  }, [result]);
-
-  useEffect(() => {
-    if (!result) return;
+    if (!result || result.final || !pollingStatuses.has(result.status)) return;
     const refresh = () => { if (document.visibilityState === "visible") void load(); };
-    const timer = window.setInterval(refresh, pollingStatuses.has(result.status) ? 15000 : 60000);
+    const timer = window.setInterval(refresh, 15000);
     document.addEventListener("visibilitychange", refresh);
     return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
   }, [result, load]);
 
-  const canContinue = !busy && !error && !!result?.passed && remaining > 0 && (result.selectionAllowed || result.checkoutAllowed);
+
   const pending = !!result && pollingStatuses.has(result.status);
   const heading = result?.final ? result.passed ? "Assessment passed" : "Assessment not passed" : pending ? "Result pending" : "Result unavailable";
   const description = result?.final ? result.passed ? "You have met the assessment passing criteria." : "You have not met the required passing score." : pending ? "Your final result is not available yet." : "No final assessment result is available for this attempt.";
@@ -176,15 +145,10 @@ export default function AssessmentResultPage() {
                 </div>
                 <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-500"><span>Passing marks: 36 / 90</span><span>Declared: {formatDate(result.declaredAt)}</span></div>
               </>}
-              {result.passed && <div className="rounded-2xl border border-slate-200 p-5">
-                <h2 className="font-semibold">Internship eligibility</h2>
-                {result.paymentVerified ? <p className="mt-2 text-sm text-slate-600">{result.dashboardAllowed ? "Your student dashboard is available." : result.nextStep === "administrative-review" ? "Your application requires administrative review." : "Payment verified. Awaiting final activation."}</p> : result.expired || ((result.selectionAllowed || result.checkoutAllowed) && remaining === 0) ? <p className="mt-2 text-sm text-amber-800">Your selection window has expired. Contact support for assistance.</p> : result.selectionAllowed || result.checkoutAllowed ? <><p className="mt-2 text-sm text-slate-600">{result.checkoutAllowed ? "Complete your internship enrollment before the deadline." : "Select your internship within the available window."}</p><p className="mt-4 text-3xl font-bold tabular-nums text-blue-700" aria-label="Remaining selection time">{formatTime(remaining)}</p><p className="mt-1 text-xs text-slate-500">Deadline: {formatDate(result.deadline)}</p></> : <p className="mt-2 text-sm text-slate-600">Internship access is awaiting server confirmation. Contact support if this persists.</p>}
-              </div>}
               {pending && <p className="text-sm text-slate-600" role="status">This page automatically checks for your final result.</p>}
               <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
                 <button type="button" className={secondary} disabled={busy} onClick={() => void load()}>{busy ? "Checking…" : "Refresh result"}</button>
-                {canContinue && <Link href="/student/internships" prefetch={false} className={primary}>{result.checkoutAllowed ? "Continue enrollment" : "Continue to internship selection"}</Link>}
-                {!busy && result.dashboardAllowed && <Link href="/student/dashboard" prefetch={false} className={primary}>Open student dashboard</Link>}
+                {!busy && result.final && result.passed && <Link href="/student/internships" prefetch={false} className={primary}>Continue to internships</Link>}
                 {!busy && ["in-progress", "coding-in-progress", "not-started"].includes(result.status) && <Link href="/student/assessment" className={primary}>Return to assessment</Link>}
               </div>
             </div>

@@ -4,10 +4,6 @@ import mongoose, {
   Schema,
 } from "mongoose";
 
-/* ============================================================
-   PLAN TYPES
-============================================================ */
-
 export const INTERNSHIP_PLAN_CODES = [
   "ONE_MONTH",
   "THREE_MONTHS",
@@ -16,10 +12,6 @@ export const INTERNSHIP_PLAN_CODES = [
 
 export type InternshipPlanCode =
   (typeof INTERNSHIP_PLAN_CODES)[number];
-
-/* ============================================================
-   OFFICIAL PLAN PRICES
-============================================================ */
 
 export const INTERNSHIP_PLAN_PRICES: Record<
   InternshipPlanCode,
@@ -30,10 +22,6 @@ export const INTERNSHIP_PLAN_PRICES: Record<
   SIX_MONTHS: 1699,
 };
 
-/* ============================================================
-   OFFICIAL PLAN DURATION
-============================================================ */
-
 export const INTERNSHIP_PLAN_DURATION_MONTHS: Record<
   InternshipPlanCode,
   1 | 3 | 6
@@ -43,24 +31,12 @@ export const INTERNSHIP_PLAN_DURATION_MONTHS: Record<
   SIX_MONTHS: 6,
 };
 
-/* ============================================================
-   PLAN HELPERS
-============================================================ */
-
-/**
- * Returns official internship price.
- *
- * NEVER trust price supplied by frontend.
- */
 export function getInternshipPlanPrice(
   planCode: InternshipPlanCode,
 ): number {
   return INTERNSHIP_PLAN_PRICES[planCode];
 }
 
-/**
- * Returns official duration in months.
- */
 export function getInternshipPlanDurationMonths(
   planCode: InternshipPlanCode,
 ): 1 | 3 | 6 {
@@ -69,13 +45,6 @@ export function getInternshipPlanDurationMonths(
   ];
 }
 
-/**
- * Returns official duration label.
- *
- * ONE_MONTH   -> 1 Month
- * THREE_MONTHS -> 3 Months
- * SIX_MONTHS   -> 6 Months
- */
 export function getInternshipPlanDuration(
   planCode: InternshipPlanCode,
 ): string {
@@ -89,13 +58,6 @@ export function getInternshipPlanDuration(
   }`;
 }
 
-/**
- * Returns official price in paise.
- *
- * ₹499  -> 49900
- * ₹999  -> 99900
- * ₹1699 -> 169900
- */
 export function getInternshipPlanPriceInPaise(
   planCode: InternshipPlanCode,
 ): number {
@@ -104,44 +66,21 @@ export function getInternshipPlanPriceInPaise(
   );
 }
 
-/* ============================================================
-   PENDING APPLICATION
-============================================================ */
-
 export type PendingApplication = {
-  /* ----------------------------------------------------------
-     PERSONAL INFORMATION
-  ---------------------------------------------------------- */
 
   fullName: string;
   email: string;
   phone: string;
-
-  /* ----------------------------------------------------------
-     EDUCATION
-  ---------------------------------------------------------- */
 
   collegeUniversity: string;
   course: string;
   branchStream: string;
   graduationYear: string;
 
-  /* ----------------------------------------------------------
-     INTERNSHIP
-  ---------------------------------------------------------- */
-
   internshipTrack: string;
   skills: string[];
 
-  /* ----------------------------------------------------------
-     SELECTED INTERNSHIP
-  ---------------------------------------------------------- */
-
   internshipId?: mongoose.Types.ObjectId;
-
-  /* ----------------------------------------------------------
-     PLAN
-  ---------------------------------------------------------- */
 
   planCode?: InternshipPlanCode;
 
@@ -149,103 +88,43 @@ export type PendingApplication = {
 
   durationMonths?: 1 | 3 | 6;
 
-  /**
-   * Official price in INR.
-   */
   price?: number;
 
-  /**
-   * Official price in paise.
-   */
   priceInPaise?: number;
-
-  /* ----------------------------------------------------------
-     CONSENTS
-  ---------------------------------------------------------- */
 
   consentTerms: boolean;
   consentPrivacy: boolean;
   consentDeclaration: boolean;
 };
 
-/* ============================================================
-   EMAIL VERIFICATION DOCUMENT
-============================================================ */
-
 export interface IEmailVerification
   extends Document {
-  /* ----------------------------------------------------------
-     EMAIL
-  ---------------------------------------------------------- */
 
   email: string;
 
-  /* ----------------------------------------------------------
-     OTP
-  ---------------------------------------------------------- */
-
-  /**
-   * SHA-256 hashed OTP.
-   *
-   * Plain OTP must NEVER be stored.
-   */
   otpHash: string;
-
-  /* ----------------------------------------------------------
-     ATTEMPTS
-  ---------------------------------------------------------- */
 
   attempts: number;
 
-  /**
-   * Maximum allowed failed attempts.
-   */
   maxAttempts: number;
 
-  /* ----------------------------------------------------------
-     EXPIRATION
-  ---------------------------------------------------------- */
-
   expiresAt: Date;
-
-  /* ----------------------------------------------------------
-     SEND / RESEND
-  ---------------------------------------------------------- */
 
   lastSentAt: Date;
 
   resendCount: number;
 
-  /* ----------------------------------------------------------
-     PENDING APPLICATION
-  ---------------------------------------------------------- */
-
   pendingApplication: PendingApplication;
 
-  /* ----------------------------------------------------------
-     VERIFICATION
-  ---------------------------------------------------------- */
-
   verifiedAt?: Date;
-
-  /* ----------------------------------------------------------
-     TIMESTAMPS
-  ---------------------------------------------------------- */
 
   createdAt: Date;
   updatedAt: Date;
 }
 
-/* ============================================================
-   PENDING APPLICATION SCHEMA
-============================================================ */
-
 const pendingApplicationSchema =
   new Schema<PendingApplication>(
     {
-      /* ======================================================
-         FULL NAME
-      ====================================================== */
 
       fullName: {
         type: String,
@@ -254,32 +133,22 @@ const pendingApplicationSchema =
         maxlength: 120,
       },
 
-      /* ======================================================
-         EMAIL
-      ====================================================== */
-
       email: {
         type: String,
         required: true,
         trim: true,
         lowercase: true,
         maxlength: 254,
+        match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
       },
-
-      /* ======================================================
-         PHONE
-      ====================================================== */
 
       phone: {
         type: String,
         required: true,
         trim: true,
-        maxlength: 20,
+        maxlength: 16,
+        match: /^\+[1-9]\d{6,14}$/,
       },
-
-      /* ======================================================
-         COLLEGE / UNIVERSITY
-      ====================================================== */
 
       collegeUniversity: {
         type: String,
@@ -288,10 +157,6 @@ const pendingApplicationSchema =
         maxlength: 200,
       },
 
-      /* ======================================================
-         COURSE
-      ====================================================== */
-
       course: {
         type: String,
         required: true,
@@ -299,20 +164,12 @@ const pendingApplicationSchema =
         maxlength: 120,
       },
 
-      /* ======================================================
-         BRANCH / STREAM
-      ====================================================== */
-
       branchStream: {
         type: String,
         required: true,
         trim: true,
         maxlength: 120,
       },
-
-      /* ======================================================
-         GRADUATION YEAR
-      ====================================================== */
 
       graduationYear: {
         type: String,
@@ -335,20 +192,12 @@ const pendingApplicationSchema =
         },
       },
 
-      /* ======================================================
-         INTERNSHIP TRACK
-      ====================================================== */
-
       internshipTrack: {
         type: String,
         required: true,
         trim: true,
         maxlength: 120,
       },
-
-      /* ======================================================
-         SKILLS
-      ====================================================== */
 
       skills: {
         type: [String],
@@ -363,7 +212,7 @@ const pendingApplicationSchema =
 
             if (
               value.length < 1 ||
-              value.length > 30
+              value.length > 20
             ) {
               return false;
             }
@@ -372,123 +221,44 @@ const pendingApplicationSchema =
               (skill) =>
                 typeof skill === "string" &&
                 skill.trim().length >= 1 &&
-                skill.trim().length <= 100,
+                skill.trim().length <= 50,
             );
           },
 
           message:
-            "Select at least one skill and maximum 30 skills are allowed.",
+            "Select at least one skill and maximum 20 skills are allowed.",
         },
       },
-
-      /* ======================================================
-         INTERNSHIP ID
-      ====================================================== */
 
       internshipId: {
         type: Schema.Types.ObjectId,
-        ref: "Internship",
-        required: false,
+        validate: { validator: (value: unknown) => value == null, message: "Plan selection is not permitted during registration." },
       },
-
-      /* ======================================================
-         PLAN CODE
-      ====================================================== */
 
       planCode: {
         type: String,
-
-        enum: {
-          values: INTERNSHIP_PLAN_CODES,
-
-          message:
-            "Invalid internship plan.",
-        },
-
-        required: false,
-
-        trim: true,
+        validate: { validator: (value: unknown) => value == null, message: "Plan selection is not permitted during registration." },
       },
-
-      /* ======================================================
-         DURATION
-      ====================================================== */
 
       duration: {
         type: String,
-        trim: true,
-        maxlength: 30,
-        required: false,
+        validate: { validator: (value: unknown) => value == null, message: "Plan selection is not permitted during registration." },
       },
-
-      /* ======================================================
-         DURATION MONTHS
-      ====================================================== */
 
       durationMonths: {
         type: Number,
-
-        enum: {
-          values: [1, 3, 6],
-
-          message:
-            "Duration must be 1, 3, or 6 months.",
-        },
-
-        required: false,
+        validate: { validator: (value: unknown) => value == null, message: "Plan selection is not permitted during registration." },
       },
-
-      /* ======================================================
-         PRICE
-      ====================================================== */
 
       price: {
         type: Number,
-
-        min: 0,
-
-        required: false,
-
-        validate: {
-          validator(value: number): boolean {
-            return (
-              Number.isFinite(value) &&
-              value >= 0
-            );
-          },
-
-          message:
-            "Price must be a valid non-negative number.",
-        },
+        validate: { validator: (value: unknown) => value == null, message: "Plan selection is not permitted during registration." },
       },
-
-      /* ======================================================
-         PRICE IN PAISE
-      ====================================================== */
 
       priceInPaise: {
         type: Number,
-
-        min: 0,
-
-        required: false,
-
-        validate: {
-          validator(value: number): boolean {
-            return (
-              Number.isSafeInteger(value) &&
-              value >= 0
-            );
-          },
-
-          message:
-            "Price in paise must be a valid non-negative integer.",
-        },
+        validate: { validator: (value: unknown) => value == null, message: "Plan selection is not permitted during registration." },
       },
-
-      /* ======================================================
-         TERMS
-      ====================================================== */
 
       consentTerms: {
         type: Boolean,
@@ -504,10 +274,6 @@ const pendingApplicationSchema =
         },
       },
 
-      /* ======================================================
-         PRIVACY
-      ====================================================== */
-
       consentPrivacy: {
         type: Boolean,
         required: true,
@@ -521,10 +287,6 @@ const pendingApplicationSchema =
             "Privacy Policy consent is required.",
         },
       },
-
-      /* ======================================================
-         DECLARATION
-      ====================================================== */
 
       consentDeclaration: {
         type: Boolean,
@@ -542,303 +304,25 @@ const pendingApplicationSchema =
     },
 
     {
-      /**
-       * Embedded object.
-       * No separate MongoDB _id required.
-       */
+
       _id: false,
 
-      /**
-       * Reject unknown fields.
-       */
-      strict: true,
+      strict: "throw",
     },
   );
 
-/* ============================================================
-   PENDING APPLICATION PLAN NORMALIZATION
-============================================================ */
-
-/**
- * Mongoose 9 compatible middleware.
- *
- * IMPORTANT:
- * No next() callback is used.
- *
- * The middleware returns a Promise because it is async.
- */
-pendingApplicationSchema.pre(
-  "validate",
-  async function () {
-    const application =
-      this as PendingApplication;
-
-    /* --------------------------------------------------------
-       NORMALIZE STRINGS
-    -------------------------------------------------------- */
-
-    if (
-      typeof application.fullName ===
-      "string"
-    ) {
-      application.fullName =
-        application.fullName
-          .trim()
-          .replace(/\s+/g, " ");
-    }
-
-    if (
-      typeof application.email ===
-      "string"
-    ) {
-      application.email =
-        application.email
-          .trim()
-          .toLowerCase();
-    }
-
-    if (
-      typeof application.phone ===
-      "string"
-    ) {
-      application.phone =
-        application.phone.trim();
-    }
-
-    if (
-      typeof application.collegeUniversity ===
-      "string"
-    ) {
-      application.collegeUniversity =
-        application.collegeUniversity
-          .trim()
-          .replace(/\s+/g, " ");
-    }
-
-    if (
-      typeof application.course ===
-      "string"
-    ) {
-      application.course =
-        application.course
-          .trim()
-          .replace(/\s+/g, " ");
-    }
-
-    if (
-      typeof application.branchStream ===
-      "string"
-    ) {
-      application.branchStream =
-        application.branchStream
-          .trim()
-          .replace(/\s+/g, " ");
-    }
-
-    if (
-      typeof application.internshipTrack ===
-      "string"
-    ) {
-      application.internshipTrack =
-        application.internshipTrack
-          .trim()
-          .replace(/\s+/g, " ");
-    }
-
-    if (
-      typeof application.duration ===
-      "string"
-    ) {
-      application.duration =
-        application.duration
-          .trim()
-          .replace(/\s+/g, " ");
-    }
-
-    /* --------------------------------------------------------
-       NORMALIZE SKILLS
-    -------------------------------------------------------- */
-
-    if (
-      Array.isArray(application.skills)
-    ) {
-      application.skills =
-        Array.from(
-          new Set(
-            application.skills
-              .filter(
-                (
-                  skill,
-                ): skill is string =>
-                  typeof skill === "string",
-              )
-              .map((skill) =>
-                skill
-                  .trim()
-                  .replace(/\s+/g, " "),
-              )
-              .filter(Boolean),
-          ),
-        );
-    }
-
-    /* --------------------------------------------------------
-       SERVER-SIDE PLAN PRICING
-    -------------------------------------------------------- */
-
-    if (application.planCode) {
-      const planCode =
-        application.planCode;
-
-      /*
-       * NEVER trust frontend price.
-       *
-       * planCode is the source of truth.
-       */
-
-      application.duration =
-        getInternshipPlanDuration(
-          planCode,
-        );
-
-      application.durationMonths =
-        getInternshipPlanDurationMonths(
-          planCode,
-        );
-
-      application.price =
-        getInternshipPlanPrice(
-          planCode,
-        );
-
-      application.priceInPaise =
-        getInternshipPlanPriceInPaise(
-          planCode,
-        );
-    }
-  },
-);
-
-/* ============================================================
-   PENDING APPLICATION PLAN CONSISTENCY
-============================================================ */
-
-/**
- * Strictly validates all generated plan values.
- *
- * Example:
- *
- * ONE_MONTH
- * -> duration = 1 Month
- * -> durationMonths = 1
- * -> price = 499
- * -> priceInPaise = 49900
- */
-pendingApplicationSchema.pre(
-  "validate",
-  async function () {
-    const application =
-      this as PendingApplication;
-
-    /* --------------------------------------------------------
-       No plan = legacy-compatible application
-    -------------------------------------------------------- */
-
-    if (!application.planCode) {
-      return;
-    }
-
-    const planCode =
-      application.planCode;
-
-    /* --------------------------------------------------------
-       OFFICIAL VALUES
-    -------------------------------------------------------- */
-
-    const expectedDuration =
-      getInternshipPlanDuration(
-        planCode,
-      );
-
-    const expectedMonths =
-      getInternshipPlanDurationMonths(
-        planCode,
-      );
-
-    const expectedPrice =
-      getInternshipPlanPrice(
-        planCode,
-      );
-
-    const expectedPriceInPaise =
-      getInternshipPlanPriceInPaise(
-        planCode,
-      );
-
-    /* --------------------------------------------------------
-       DURATION VALIDATION
-    -------------------------------------------------------- */
-
-    if (
-      application.duration !==
-      expectedDuration
-    ) {
-      throw new Error(
-        `Invalid duration for ${planCode}. Expected ${expectedDuration}.`,
-      );
-    }
-
-    /* --------------------------------------------------------
-       MONTH VALIDATION
-    -------------------------------------------------------- */
-
-    if (
-      application.durationMonths !==
-      expectedMonths
-    ) {
-      throw new Error(
-        `Invalid durationMonths for ${planCode}. Expected ${expectedMonths}.`,
-      );
-    }
-
-    /* --------------------------------------------------------
-       PRICE VALIDATION
-    -------------------------------------------------------- */
-
-    if (
-      application.price !==
-      expectedPrice
-    ) {
-      throw new Error(
-        `Invalid price for ${planCode}. Official price is ₹${expectedPrice}.`,
-      );
-    }
-
-    /* --------------------------------------------------------
-       PAISE VALIDATION
-    -------------------------------------------------------- */
-
-    if (
-      application.priceInPaise !==
-      expectedPriceInPaise
-    ) {
-      throw new Error(
-        `Invalid priceInPaise for ${planCode}. Expected ${expectedPriceInPaise}.`,
-      );
-    }
-  },
-);
-
-/* ============================================================
-   EMAIL VERIFICATION SCHEMA
-============================================================ */
+pendingApplicationSchema.pre("validate", function () {
+  const application = this as PendingApplication;
+  if ([application.internshipId, application.planCode, application.duration,
+    application.durationMonths, application.price, application.priceInPaise]
+    .some(value => value !== undefined && value !== null)) {
+    throw new Error("Internship plan selection is not permitted during registration.");
+  }
+});
 
 const emailVerificationSchema =
   new Schema<IEmailVerification>(
     {
-      /* ======================================================
-         EMAIL
-      ====================================================== */
 
       email: {
         type: String,
@@ -852,30 +336,17 @@ const emailVerificationSchema =
         lowercase: true,
 
         maxlength: 254,
+        match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
       },
-
-      /* ======================================================
-         OTP HASH
-      ====================================================== */
 
       otpHash: {
         type: String,
 
         required: true,
 
-        /**
-         * OTP hash is hidden by default.
-         *
-         * Verification route must explicitly use:
-         *
-         * .select("+otpHash")
-         */
         select: false,
+        match: /^[a-f0-9]{64}$/,
       },
-
-      /* ======================================================
-         ATTEMPTS
-      ====================================================== */
 
       attempts: {
         type: Number,
@@ -886,12 +357,9 @@ const emailVerificationSchema =
 
         min: 0,
 
-        max: 10,
+        max: 5,
+        validate: Number.isInteger,
       },
-
-      /* ======================================================
-         MAX ATTEMPTS
-      ====================================================== */
 
       maxAttempts: {
         type: Number,
@@ -902,34 +370,23 @@ const emailVerificationSchema =
 
         min: 1,
 
-        max: 10,
+        max: 5,
+        validate: Number.isInteger,
       },
-
-      /* ======================================================
-         OTP EXPIRATION
-      ====================================================== */
 
       expiresAt: {
         type: Date,
 
         required: true,
 
-        index: true,
-      },
 
-      /* ======================================================
-         LAST SENT
-      ====================================================== */
+      },
 
       lastSentAt: {
         type: Date,
 
         required: true,
       },
-
-      /* ======================================================
-         RESEND COUNT
-      ====================================================== */
 
       resendCount: {
         type: Number,
@@ -940,22 +397,15 @@ const emailVerificationSchema =
 
         min: 0,
 
-        max: 20,
+        max: 5,
+        validate: Number.isInteger,
       },
-
-      /* ======================================================
-         PENDING APPLICATION
-      ====================================================== */
 
       pendingApplication: {
         type: pendingApplicationSchema,
 
         required: true,
       },
-
-      /* ======================================================
-         VERIFIED AT
-      ====================================================== */
 
       verifiedAt: {
         type: Date,
@@ -966,51 +416,27 @@ const emailVerificationSchema =
 
     {
       timestamps: true,
+      toJSON: { transform: (_doc, ret) => { Reflect.deleteProperty(ret, "otpHash"); return ret; } },
+      toObject: { transform: (_doc, ret) => { Reflect.deleteProperty(ret, "otpHash"); return ret; } },
 
-      strict: true,
+      strict: "throw",
     },
   );
 
-/* ============================================================
-   EMAIL VERIFICATION NORMALIZATION
-============================================================ */
+emailVerificationSchema.pre("validate", function () {
+  if (this.pendingApplication?.email !== this.email) {
+    this.invalidate("pendingApplication.email", "Email identity mismatch.");
+  }
+  if (this.attempts > this.maxAttempts) {
+    this.invalidate("attempts", "Attempt limit exceeded.");
+  }
+  const sent = this.lastSentAt?.getTime();
+  const expiry = this.expiresAt?.getTime();
+  if (!Number.isFinite(sent) || !Number.isFinite(expiry) || expiry <= sent || expiry - sent > 3600000) {
+    this.invalidate("expiresAt", "Invalid OTP expiry interval.");
+  }
+});
 
-/**
- * Mongoose 9 compatible async middleware.
- *
- * No next() callback.
- */
-emailVerificationSchema.pre(
-  "validate",
-  async function () {
-    if (
-      typeof this.email ===
-      "string"
-    ) {
-      this.email =
-        this.email
-          .trim()
-          .toLowerCase();
-    }
-  },
-);
-
-/* ============================================================
-   TTL INDEX
-============================================================ */
-
-/**
- * Automatically deletes expired OTP sessions.
- *
- * IMPORTANT:
- * TTL deletion is asynchronous.
- *
- * The verification API must STILL check:
- *
- * expiresAt <= new Date()
- *
- * before accepting an OTP.
- */
 emailVerificationSchema.index(
   {
     expiresAt: 1,
@@ -1023,13 +449,6 @@ emailVerificationSchema.index(
   },
 );
 
-/* ============================================================
-   EMAIL + EXPIRY INDEX
-============================================================ */
-
-/**
- * Useful for verification lookups.
- */
 emailVerificationSchema.index(
   {
     email: 1,
@@ -1041,16 +460,6 @@ emailVerificationSchema.index(
   },
 );
 
-/* ============================================================
-   PENDING INTERNSHIP INDEX
-============================================================ */
-
-/**
- * Helps locate pending applications belonging
- * to a particular internship.
- *
- * sparse because internshipId is optional.
- */
 emailVerificationSchema.index(
   {
     "pendingApplication.internshipId": 1,
@@ -1064,26 +473,11 @@ emailVerificationSchema.index(
   },
 );
 
-/* ============================================================
-   MODEL
-============================================================ */
-
-/**
- * Next.js development / Fast Refresh safe model.
- *
- * Prevents:
- *
- * OverwriteModelError
- */
 const EmailVerification: Model<IEmailVerification> =
   mongoose.models.EmailVerification ||
   mongoose.model<IEmailVerification>(
     "EmailVerification",
     emailVerificationSchema,
   );
-
-/* ============================================================
-   EXPORT
-============================================================ */
 
 export default EmailVerification;

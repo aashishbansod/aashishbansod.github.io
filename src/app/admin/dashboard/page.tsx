@@ -3,7 +3,6 @@
 import dynamic from "next/dynamic";
 import {
   Activity,
-  Video,
   ArrowDownRight,
   ArrowRight,
   BarChart3,
@@ -50,7 +49,6 @@ const PaymentsModule = dynamic(() => import("../payments/page"), { ssr: false })
 const CertificatesModule = dynamic(() => import("../certificates/page"), { ssr: false });
 const QuestionsModule = dynamic(() => import("../questions/page"), { ssr: false });
 const AnalyticsModule = dynamic(() => import("../analytics/page"), { ssr: false });
-const ProctoringModule = dynamic(() => import("@/components/proctoring/AdminLiveMonitor"), { ssr: false, loading: () => <p role="status" className="p-6 text-sm text-slate-600">Loading live monitoring…</p> });
 const SettingsModule = dynamic(() => import("../settings/page"), { ssr: false });
 
 const DASHBOARD_API = "/api/admin/dashboard";
@@ -67,8 +65,7 @@ type ModuleKey =
   | "certificates"
   | "questions"
   | "analytics"
-  | "settings"
-  | "proctoring";
+  | "settings";
 
 type Admin = {
   fullName?: string;
@@ -154,7 +151,6 @@ const NAV: NavItem[] = [
   { key: "students", label: "Students", icon: Users },
   { key: "internships", label: "Internships", icon: BriefcaseBusiness },
   { key: "assessments", label: "Assessments", icon: ClipboardCheck },
-  { key: "proctoring", label: "Live Proctoring", icon: Video },
   { key: "payments", label: "Payments", icon: CreditCard },
   { key: "certificates", label: "Certificates", icon: Award },
   { key: "questions", label: "Questions", icon: GraduationCap },
@@ -163,7 +159,6 @@ const NAV: NavItem[] = [
 ];
 
 const MODULES: Record<Exclude<ModuleKey, "dashboard">, ComponentType> = {
-  proctoring: ProctoringModule,
   applications: ApplicationsModule,
   students: StudentsModule,
   internships: InternshipsModule,
@@ -209,7 +204,7 @@ const EMPTY_DB: DatabaseUsage = {
 };
 
 function safeNumber(value: unknown): number {
-  const number = typeof value === "number" ? value : Number(value);
+  const number = typeof value === "number" ? value : 0;
   return Number.isFinite(number) && number >= 0 ? number : 0;
 }
 
@@ -377,16 +372,13 @@ export default function AdminDashboardPage() {
   const requestSequence = useRef(0);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const canOpenProctoring = authorized && (admin.role === "Super Admin" || admin.role === "Assessment Manager");
-  const visibleNav = useMemo(() => NAV.filter(item => item.key !== "proctoring" || canOpenProctoring), [canOpenProctoring]);
 
   const openModule = useCallback((module: ModuleKey) => {
-    if (module === "proctoring" && !canOpenProctoring) return;
     setActiveModule(module);
     setSidebarOpen(false);
     setSearch("");
     window.scrollTo({ top: 0, behavior: "instant" });
-  }, [canOpenProctoring]);
+  }, []);
 
   const loadDashboard = useCallback(async (initial = false) => {
     if (abortRef.current && !abortRef.current.signal.aborted) return;
@@ -413,6 +405,7 @@ export default function AdminDashboardPage() {
       if (sequence !== requestSequence.current || controller.signal.aborted) return;
       if (response.status === 401 || response.status === 403) {
         setAuthorized(false);
+        setAdmin({});
         setPlanFlow(null);
         setStats(EMPTY_STATS);
         setDatabase(EMPTY_DB);
@@ -434,7 +427,7 @@ export default function AdminDashboardPage() {
       const flow = parsePlanFlow(data.planFlow);
       for (const key of Object.keys(EMPTY_STATS) as (keyof Stats)[]) {
         const value = data.stats[key];
-        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("Invalid dashboard statistics.");
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || (key !== "revenue" && !Number.isSafeInteger(value))) throw new Error("Invalid dashboard statistics.");
       }
       setAdmin(data.admin);
       setPlanFlow(flow);
@@ -549,12 +542,12 @@ export default function AdminDashboardPage() {
   const searchResults = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return [];
-    return visibleNav.filter((item) => item.label.toLowerCase().includes(query));
-  }, [search, visibleNav]);
+    return NAV.filter((item) => item.label.toLowerCase().includes(query));
+  }, [search]);
 
   const adminName = admin.fullName?.trim() || "CyberNet Admin";
   const adminRole = admin.role || admin.designation || "Administrator";
-  const ActiveModule = activeModule === "dashboard" || (activeModule === "proctoring" && (!canOpenProctoring || loggingOut)) ? null : MODULES[activeModule];
+  const ActiveModule = activeModule === "dashboard" || loggingOut ? null : MODULES[activeModule];
   const activeRate = stats.students > 0
     ? Math.min(100, Math.round((stats.activeStudents / stats.students) * 100))
     : 0;
@@ -562,9 +555,9 @@ export default function AdminDashboardPage() {
     stats.pendingApplications +
     stats.assessmentPending +
     stats.paymentApprovalPending +
-    stats.expiringWithin3Days > 0;
+    stats.expiringWithin3Days + (planFlow?.operationsPending ?? 0) + (planFlow?.paidWithoutVerifiedPlan ?? 0) > 0;
 
-  if (!authorized) return <main className="grid min-h-screen place-items-center bg-slate-100 p-6"><section className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm"><ShieldCheck className="mx-auto h-10 w-10 text-blue-700" /><h1 className="mt-4 text-xl font-bold">Main Admin workspace</h1><p role="status" className="mt-3 text-sm text-slate-600">{loading ? "Verifying session and loading dashboard…" : error || "Session unavailable."}</p>{!loading && <button type="button" onClick={() => void loadDashboard(true)} className="mt-5 rounded-xl bg-blue-700 px-5 py-3 text-white">Retry</button>}</section></main>;
+  if (!authorized || loggingOut) return <main className="grid min-h-screen place-items-center bg-slate-100 p-6"><section className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm"><ShieldCheck className="mx-auto h-10 w-10 text-blue-700" /><h1 className="mt-4 text-xl font-bold">Main Admin workspace</h1><p role="status" className="mt-3 text-sm text-slate-600">{loggingOut ? "Signing out…" : loading ? "Verifying session and loading dashboard…" : error || "Session unavailable."}</p>{!loading && !loggingOut && <button type="button" onClick={() => void loadDashboard(true)} className="mt-5 rounded-xl bg-blue-700 px-5 py-3 text-white">Retry</button>}</section></main>;
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#f1f5f9] text-slate-900 selection:bg-blue-100 selection:text-blue-900">
@@ -619,7 +612,7 @@ export default function AdminDashboardPage() {
             </p>
           )}
           <nav className="space-y-1.5" aria-label="Admin sections">
-            {visibleNav.map((item) => {
+            {NAV.map((item) => {
               const Icon = item.icon;
               const active = activeModule === item.key;
               return (
@@ -773,9 +766,7 @@ export default function AdminDashboardPage() {
         </header>
 
         <div className="mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {activeModule === "proctoring" && !ActiveModule ? (
-            <section role="status" className="rounded-2xl border border-slate-200 bg-white p-6">{loggingOut ? "Closing monitoring workspace…" : "Monitoring access restricted."}<button type="button" onClick={() => openModule("dashboard")} className="ml-4 font-semibold text-blue-700">Back to dashboard</button></section>
-          ) : activeModule !== "dashboard" && ActiveModule ? (
+          {activeModule !== "dashboard" && ActiveModule ? (
             <section>
               <div className="mb-5 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                 <div>
@@ -897,7 +888,6 @@ export default function AdminDashboardPage() {
                 </div>
               )}
 
-              {canOpenProctoring && <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 sm:p-6"><div className="flex items-start gap-4"><span className="rounded-xl bg-blue-50 p-3 text-blue-700"><Video className="h-6 w-6" aria-hidden="true" /></span><div><h2 className="text-lg font-bold text-slate-950">Live assessment proctoring</h2><p className="mt-1 text-sm text-slate-600">Open authorized, consent-based assessment video monitoring. Access is checked by the server.</p><p className="mt-2 text-xs text-slate-500">Monitoring does not independently determine assessment results or internship eligibility.</p></div></div><button type="button" onClick={() => openModule("proctoring")} className="inline-flex items-center gap-2 rounded-xl bg-blue-700 px-4 py-3 text-sm font-bold text-white hover:bg-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-700">Open live monitor <ArrowRight className="h-4 w-4" /></button></section>}
               {planFlow && <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
                 <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-widest text-blue-700">Enrollment lifecycle</p><h2 className="mt-1 text-2xl font-bold">Internship plan operations</h2><p className="mt-2 text-sm text-slate-500">90 MCQs · 90 minutes · 36/90 to pass · 72-hour selection window</p></div><span className="rounded-lg bg-slate-100 px-3 py-2 text-xs font-semibold">{error ? "Last successful snapshot" : "Server snapshot"}</span></div>
                 <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -923,7 +913,7 @@ export default function AdminDashboardPage() {
                   <div className="mt-5 grid gap-3 sm:grid-cols-2">
                     <QueueItem label="Pending applications" value={stats.pendingApplications} description="Applications awaiting review" icon={FileCheck2} onClick={() => openModule("applications")} tone="blue" />
                     <QueueItem label="Pending assessments" value={stats.assessmentPending} description="Assessment reviews pending" icon={ClipboardCheck} onClick={() => openModule("assessments")} tone="violet" />
-                    <QueueItem label="Payment approvals" value={stats.paymentApprovalPending} description="Payment workflow needs review" icon={CreditCard} onClick={() => openModule("payments")} tone="amber" />
+                    <QueueItem label="Payment review" value={stats.paymentApprovalPending} description="Payment evidence requiring review" icon={CreditCard} onClick={() => openModule("payments")} tone="amber" />
                     <QueueItem label="Expiring in 3 days" value={stats.expiringWithin3Days} description="Student plans nearing expiry" icon={CalendarClock} onClick={() => openModule("students")} tone="rose" />
                   </div>
                 </section>

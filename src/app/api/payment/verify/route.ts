@@ -4,9 +4,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 
 import connectDB from "@/lib/db";
-import Student from "@/models/Student";
+import Student, { canStudentAccessDashboard, hasStudentVerifiedPayment } from "@/models/Student";
 import Payment, { PAYMENT_PLAN_CONFIG, hasVerifiedPaymentEvidence, type IPayment } from "@/models/Payment";
-import Internship from "@/models/Internship";
 
 import {
   AUTH_COOKIE_NAME,
@@ -215,6 +214,7 @@ function fail(
       verified: false,
       code,
       message,
+      reconciliationRequired: /RECONCILIATION|REVIEW_REQUIRED|CONFIRMATION_PENDING|MISMATCH/.test(code),
     },
     status,
   );
@@ -270,7 +270,7 @@ function trustedOrigin(request: NextRequest): boolean {
   }
   const local = new URL(request.url);
   if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(local.hostname)) trusted.add(local.origin);
-  if (!trusted.has(origin) || (!site && origin !== local.origin && !trusted.has(local.origin))) {
+  if (!trusted.has(origin) || (!site && origin !== local.origin)) {
     return false;
   }
   return true;
@@ -559,12 +559,8 @@ async function parseRequest(
   };
 }
 
-function domain(value: unknown): string {
-  return text(value, 200).normalize("NFKC").toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]+/g, "");
-}
-
 async function loadStudent(userId: string): Promise<UnknownRecord> {
-  const student = asRecord(await Student.findById(userId).lean().exec());
+  const student = asRecord(await Student.findById(userId).maxTimeMS(8000).lean().exec());
   ensure(student, "STUDENT_NOT_FOUND", "Student account was not found.", 404);
   return student;
 }
@@ -575,7 +571,7 @@ function assertAccount(student: UnknownRecord): void {
 }
 
 async function loadLedger(orderId: string): Promise<UnknownRecord> {
-  const ledger = asRecord(await Payment.findOne({ orderId }).lean().exec());
+  const ledger = asRecord(await Payment.findOne({ orderId }).maxTimeMS(8000).lean().exec());
   ensure(ledger, "PAYMENT_ORDER_NOT_FOUND", "Payment order requires reconciliation. Do not pay again.", 409);
   return ledger;
 }
@@ -587,16 +583,9 @@ function assertBinding(student: UnknownRecord, ledger: UnknownRecord, input: Ver
   ensure(normalizePlan(student.internshipPlanCode) === input.planCode && normalizePlan(ledger.planCode) === input.planCode && ledger.amount === plan.amount && ledger.planDurationDays === plan.durationDays && ledger.currency === "INR" && student.paymentAmount === plan.amount && student.paymentCurrency === "INR", "PLAN_MISMATCH", "Payment plan requires reconciliation. Do not pay again.", 409);
   ensure(!ledger.archivedAt && statusOf(ledger.status) !== "refunded" && statusOf(student.paymentStatus) !== "refunded", "PAYMENT_REVIEW_REQUIRED", "Payment requires administrative review.", 409);
   ensure(!text(ledger.paymentId) || text(ledger.paymentId) === input.razorpayPaymentId, "PAYMENT_ID_MISMATCH", "Payment requires administrative reconciliation. Do not pay again.", 409);
-  const ledgerId = String(ledger.internshipId ?? "");
-  const selectedId = String(student.internshipId ?? "");
-  ensure((!ledgerId || ledgerId === input.internshipId) && (!selectedId || selectedId === input.internshipId), "INTERNSHIP_MISMATCH", "Internship reference does not match the payment.", 409);
-}
-
-async function assertCatalog(student: UnknownRecord, ledger: UnknownRecord, input: VerificationInput): Promise<void> {
-  if (text(ledger.internshipId) || student.internshipId) return;
-  const program = asRecord(await Internship.findById(input.internshipId).lean().exec());
-  const plan = PAYMENT_PLAN_CONFIG[input.planCode];
-  ensure(program && domain(student.internshipTrack) && domain(student.internshipTrack) === domain(program.domain || program.assessmentDomain) && domain(ledger.internship) === domain(student.internshipTrack) && normalizePlan(program.planCode) === input.planCode && program.price === plan.amount && program.priceInPaise === plan.amountInPaise && program.currency === "INR", "INTERNSHIP_MISMATCH", "Internship reference requires administrative review.", 409);
+  const ledgerId = objectId(ledger.internshipId);
+  const selectedId = objectId(student.internshipId);
+  ensure(ledgerId === input.internshipId && selectedId === input.internshipId, "INTERNSHIP_MISMATCH", "Internship reference does not match the payment.", 409);
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -606,23 +595,25 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const auth = await authenticate(request);
     const input = await parseRequest(request);
     await connectDB();
-    const [student, ledger] = await Promise.all([loadStudent(auth.userId), loadLedger(input.razorpayOrderId)]);
+    const student = await loadStudent(auth.userId);
+    ensure(text(student.razorpayOrderId) === input.razorpayOrderId, "ORDER_MISMATCH", "Payment order does not belong to this account.", 403);
+    const ledger = await loadLedger(input.razorpayOrderId);
     assertAccount(student);
     assertBinding(student, ledger, input);
-    await assertCatalog(student, ledger, input);
-    const result = await verifyPayment({ studentId: text(student.studentId), razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, razorpaySignature: input.razorpaySignature });
+    const result = await verifyPayment({ internshipId: input.internshipId, studentId: text(student.studentId), razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, razorpaySignature: input.razorpaySignature });
     if (!result.success) {
       const processing = ["PAYMENT_NOT_CAPTURED", "RAZORPAY_ORDER_SETTLEMENT_PENDING"].includes(result.code);
       const status = processing ? 202 : Number.isInteger(result.status) && result.status >= 400 && result.status <= 599 ? result.status : 503;
-      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired: !processing && /RECONCILIATION|COMMIT_CONFIRMATION|REFUND/.test(result.code), retryable: processing || status >= 500 }, status);
+      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired: !processing && /RECONCILIATION|COMMIT_CONFIRMATION|REFUND/.test(result.code), retryable: processing || (status >= 500 && !/RECONCILIATION|COMMIT_CONFIRMATION|REFUND/.test(result.code)) }, status);
     }
     const [current, confirmed] = await Promise.all([loadStudent(auth.userId), loadLedger(input.razorpayOrderId)]);
     assertBinding(current, confirmed, input);
-    ensure(hasVerifiedPaymentEvidence(confirmed as unknown as IPayment) && statusOf(current.paymentStatus) === "paid" && current.razorpayPaymentId === input.razorpayPaymentId && confirmed.paymentId === input.razorpayPaymentId && validDate(current.paymentVerifiedAt), "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
+    ensure(result.data.internshipId === input.internshipId && result.data.studentId === text(current.studentId) && result.data.razorpayOrderId === input.razorpayOrderId && result.data.razorpayPaymentId === input.razorpayPaymentId && result.data.amount === PAYMENT_PLAN_CONFIG[input.planCode].amount && result.data.currency === "INR" && result.data.reconciliationRequired === false, "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
+    ensure(hasVerifiedPaymentEvidence(confirmed as unknown as IPayment) && hasStudentVerifiedPayment(current as Parameters<typeof hasStudentVerifiedPayment>[0]) && statusOf(current.paymentStatus) === "paid" && current.razorpayPaymentId === input.razorpayPaymentId && confirmed.paymentId === input.razorpayPaymentId && validDate(current.paymentVerifiedAt), "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
     const approval = statusOf(current.studentOpsApprovalStatus) || "pending";
-    const dashboardActive = approval === "approved" && current.dashboardStatus === "active" && current.dashboardLoginEnabled === true && current.dashboardCredentialsGenerated === true;
+    const dashboardActive = canStudentAccessDashboard(current as Parameters<typeof canStudentAccessDashboard>[0]);
     const plan = PAYMENT_PLAN_CONFIG[input.planCode];
-    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: result.message, data: { ...result.data, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: input.internshipId, planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, dashboardStatus: dashboardActive ? "active" : "locked", dashboardLoginEnabled: dashboardActive, dashboardCredentialsGenerated: dashboardActive, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, nextStep: dashboardActive ? "DASHBOARD" : "OPERATIONS_REVIEW" } });
+    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: result.message, data: { ...result.data, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: objectId(current.internshipId), planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, dashboardStatus: dashboardActive ? "active" : "locked", dashboardLoginEnabled: dashboardActive, dashboardCredentialsGenerated: dashboardActive, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, nextStep: dashboardActive ? "DASHBOARD" : "OPERATIONS_REVIEW" } });
   } catch (error) {
     return handleError(error, requestId);
   }

@@ -1,99 +1,34 @@
 import { NextResponse } from "next/server";
 import crypto from "node:crypto";
-
 import connectDB from "@/lib/mongodb";
 import Application from "@/models/Application";
 import EmailVerification from "@/models/EmailVerification";
 import Internship from "@/models/Internship";
-
-/* ============================================================================
-   CYBERNET CAREERS
-   POST /api/apply/verify
-
-   PURPOSE
-   ----------------------------------------------------------------------------
-   Verifies the applicant's email OTP and creates the final Application.
-
-   IMPORTANT BUSINESS FLOW
-   ----------------------------------------------------------------------------
-   1. Student submits application.
-   2. /api/apply creates temporary OTP verification session.
-   3. Student verifies OTP here.
-   4. Final Application is created with status = pending.
-   5. Admin reviews / approves application.
-   6. Admin creates Student ID + password.
-   7. Student logs in.
-   8. Student completes selected-domain assessment.
-   9. Only after passing assessment can student select:
-        - 1 Month
-        - 3 Months
-        - 6 Months
-   10. Payment happens after plan selection.
-
-   THIS ROUTE DOES NOT:
-   ----------------------------------------------------------------------------
-   - select an internship plan
-   - select duration
-   - calculate price
-   - create payment
-   - create student account
-   - approve application
-
-   OTP verification only creates the application.
-
-   SECURITY
-   ----------------------------------------------------------------------------
-   - OTP is never stored in plain text.
-   - otpHash is explicitly selected because the model uses select:false.
-   - OTP expires.
-   - Failed attempts are limited.
-   - OTP is single-use.
-   - Final application data comes only from the server-side OTP session.
-   - Duplicate email applications are blocked by database uniqueness.
-   - Internship availability is rechecked before final application creation.
-============================================================================ */
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
-/* ============================================================================
-   CONFIGURATION
-============================================================================ */
-
 const OTP_LENGTH = 6;
-const DEFAULT_OTP_EXPIRE_MINUTES = 10;
 const MAX_OTP_ATTEMPTS = 5;
 const MAX_APPLICATION_ID_ATTEMPTS = 10;
-
-/* ============================================================================
-   TYPES
-============================================================================ */
-
 type PendingApplication = {
   fullName: string;
   email: string;
   phone: string;
-
   collegeUniversity: string;
   course: string;
   branchStream: string;
   graduationYear: string;
-
   internshipTrack: string;
   skills: string[];
-
   consentTerms: boolean;
   consentPrivacy: boolean;
   consentDeclaration: boolean;
 };
-
 type VerifyBody = {
   email?: unknown;
   otp?: unknown;
   action?: unknown;
 };
-
 type RouteErrorCode =
   | "INVALID_JSON"
   | "EMAIL_REQUIRED"
@@ -111,43 +46,20 @@ type RouteErrorCode =
   | "APPLICATION_CREATE_FAILED"
   | "VERIFICATION_FAILED"
   | "METHOD_NOT_ALLOWED";
-
 class RouteError extends Error {
   public readonly code: RouteErrorCode;
   public readonly status: number;
-
   constructor(
     message: string,
     code: RouteErrorCode,
     status: number,
   ) {
     super(message);
-
     this.name = "RouteError";
     this.code = code;
     this.status = status;
   }
 }
-
-/* ============================================================================
-   CONFIG
-============================================================================ */
-
-const OTP_EXPIRE_MINUTES = Math.max(
-  1,
-  Math.min(
-    60,
-    Number(
-      process.env.OTP_EXPIRE_MINUTES ??
-        DEFAULT_OTP_EXPIRE_MINUTES,
-    ),
-  ),
-);
-
-/* ============================================================================
-   RESPONSE HELPERS
-============================================================================ */
-
 function jsonResponse(
   body: Record<string, unknown>,
   status = 200,
@@ -166,7 +78,6 @@ function jsonResponse(
     },
   });
 }
-
 function errorResponse(
   message: string,
   code: RouteErrorCode,
@@ -184,38 +95,23 @@ function errorResponse(
     status,
   );
 }
-
-/* ============================================================================
-   NORMALIZATION
-============================================================================ */
-
 function cleanString(value: unknown): string {
   return typeof value === "string"
     ? value.trim()
     : "";
 }
-
 function normalizeEmail(value: unknown): string {
   return cleanString(value).toLowerCase();
 }
-
 function normalizeOtp(value: unknown): string {
-  if (typeof value !== "string") {
-    return "";
-  }
-
-  return value
-    .replace(/\D/g, "")
-    .slice(0, OTP_LENGTH);
+  return typeof value === "string" ? value.trim() : "";
 }
-
 function normalizeSkills(
   value: unknown,
 ): string[] {
   if (!Array.isArray(value)) {
     return [];
   }
-
   return Array.from(
     new Set(
       value
@@ -231,7 +127,6 @@ function normalizeSkills(
     ),
   );
 }
-
 function isValidEmail(
   email: string,
 ): boolean {
@@ -243,19 +138,16 @@ function isValidEmail(
     )
   );
 }
-
 function isValidGraduationYear(
   value: string,
 ): boolean {
   const year = Number(value);
-
   return (
     Number.isInteger(year) &&
     year >= 2020 &&
     year <= 2050
   );
 }
-
 function isValidPhone(
   value: string,
 ): boolean {
@@ -263,16 +155,6 @@ function isValidPhone(
     value.replace(/\s+/g, ""),
   );
 }
-
-/* ============================================================================
-   OTP SECURITY
-============================================================================ */
-
-/**
- * Hash OTP using SHA-256.
- *
- * Plain OTP is never stored in MongoDB.
- */
 function hashOtp(
   otp: string,
 ): string {
@@ -281,50 +163,35 @@ function hashOtp(
     .update(otp, "utf8")
     .digest("hex");
 }
-
-/**
- * Timing-safe hash comparison.
- */
 function timingSafeCompare(
   first: string,
   second: string,
 ): boolean {
   const firstBuffer =
     Buffer.from(first, "utf8");
-
   const secondBuffer =
     Buffer.from(second, "utf8");
-
   if (
     firstBuffer.length !==
     secondBuffer.length
   ) {
     return false;
   }
-
   return crypto.timingSafeEqual(
     firstBuffer,
     secondBuffer,
   );
 }
-
-/* ============================================================================
-   APPLICATION ID
-============================================================================ */
-
 function generateApplicationId(): string {
   const year =
     new Date().getFullYear();
-
   const randomNumber =
     crypto.randomInt(
       100000,
       1000000,
     );
-
   return `CN-${year}-${randomNumber}`;
 }
-
 function isDuplicateKeyError(
   error: unknown,
 ): boolean {
@@ -334,11 +201,9 @@ function isDuplicateKeyError(
   ) {
     return false;
   }
-
   if (!("code" in error)) {
     return false;
   }
-
   return (
     Number(
       (
@@ -349,7 +214,6 @@ function isDuplicateKeyError(
     ) === 11000
   );
 }
-
 async function generateUniqueApplicationId(): Promise<string> {
   for (
     let attempt = 0;
@@ -359,36 +223,19 @@ async function generateUniqueApplicationId(): Promise<string> {
   ) {
     const candidate =
       generateApplicationId();
-
     const exists =
       await Application.exists({
         applicationId:
           candidate,
       });
-
     if (!exists) {
       return candidate;
     }
   }
-
   throw new Error(
     "Unable to generate a unique application ID.",
   );
 }
-
-/* ============================================================================
-   INTERNSHIP AVAILABILITY
-============================================================================ */
-
-/**
- * The application itself does not select a plan.
- *
- * We only verify that the student's selected domain still has
- * at least one active/public/selectable internship record.
- *
- * This prevents applications being completed against a domain that
- * was removed or disabled while the applicant was entering the OTP.
- */
 async function validateInternshipDomain(
   internshipTrack: string,
 ): Promise<{
@@ -399,7 +246,6 @@ async function validateInternshipDomain(
     cleanString(
       internshipTrack,
     );
-
   if (!track) {
     throw new RouteError(
       "Selected internship domain is missing.",
@@ -407,13 +253,7 @@ async function validateInternshipDomain(
       400,
     );
   }
-
-  const escapedTrack =
-    track.replace(
-      /[.*+?^${}()|[\]\\]/g,
-      "\\$&",
-    );
-
+  const escapedTrack = track.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const internship =
     await Internship.findOne({
       $or: [
@@ -430,10 +270,12 @@ async function validateInternshipDomain(
           },
         },
       ],
-
       status: "active",
       isPublic: true,
       isSelectable: true,
+      applicationRequired: true,
+      assessmentRequired: true,
+      $and: [{ $or: [{ endDate: { $exists: false } }, { endDate: null }, { endDate: { $gte: new Date() } }] }],
     })
       .select({
         title: 1,
@@ -447,7 +289,6 @@ async function validateInternshipDomain(
       })
       .lean()
       .exec();
-
   if (!internship) {
     throw new RouteError(
       "The selected internship domain is no longer available. Please submit the application again.",
@@ -455,7 +296,6 @@ async function validateInternshipDomain(
       409,
     );
   }
-
   const title =
     cleanString(
       (internship as Record<string, unknown>)
@@ -466,7 +306,6 @@ async function validateInternshipDomain(
         .name,
     ) ||
     track;
-
   const domain =
     cleanString(
       (internship as Record<string, unknown>)
@@ -477,17 +316,11 @@ async function validateInternshipDomain(
         .assessmentDomain,
     ) ||
     track;
-
   return {
     title,
     domain,
   };
 }
-
-/* ============================================================================
-   PENDING APPLICATION VALIDATION
-============================================================================ */
-
 function normalizePendingApplication(
   value: unknown,
 ): PendingApplication {
@@ -501,68 +334,50 @@ function normalizePendingApplication(
       400,
     );
   }
-
   const pending =
     value as Record<string, unknown>;
-
   const fullName =
     cleanString(
       pending.fullName,
     );
-
   const email =
     normalizeEmail(
       pending.email,
     );
-
   const phone =
     cleanString(
       pending.phone,
     ).replace(/\s+/g, "");
-
   const collegeUniversity =
     cleanString(
       pending.collegeUniversity,
     );
-
   const course =
     cleanString(
       pending.course,
     );
-
   const branchStream =
     cleanString(
       pending.branchStream,
     );
-
   const graduationYear =
     cleanString(
       pending.graduationYear,
     );
-
   const internshipTrack =
     cleanString(
       pending.internshipTrack,
     );
-
   const skills =
     normalizeSkills(
       pending.skills,
     );
-
   const consentTerms =
     pending.consentTerms === true;
-
   const consentPrivacy =
     pending.consentPrivacy === true;
-
   const consentDeclaration =
     pending.consentDeclaration === true;
-
-  /* --------------------------------------------------------------------------
-     Required field validation
-  -------------------------------------------------------------------------- */
-
   if (
     fullName.length < 3 ||
     fullName.length > 120
@@ -573,7 +388,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (!isValidEmail(email)) {
     throw new RouteError(
       "The application email is invalid. Please submit the application again.",
@@ -581,7 +395,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (!isValidPhone(phone)) {
     throw new RouteError(
       "The application phone number is invalid. Please submit the application again.",
@@ -589,7 +402,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (
     collegeUniversity.length < 2 ||
     collegeUniversity.length > 200
@@ -600,7 +412,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (
     course.length < 2 ||
     course.length > 120
@@ -611,7 +422,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (
     branchStream.length < 2 ||
     branchStream.length > 120
@@ -622,7 +432,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (
     !isValidGraduationYear(
       graduationYear,
@@ -634,7 +443,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (
     internshipTrack.length < 2 ||
     internshipTrack.length > 120
@@ -645,7 +453,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   if (
     skills.length < 1 ||
     skills.length > 20
@@ -656,11 +463,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
-  /* --------------------------------------------------------------------------
-     Consent validation
-  -------------------------------------------------------------------------- */
-
   if (
     !consentTerms ||
     !consentPrivacy ||
@@ -672,7 +474,6 @@ function normalizePendingApplication(
       400,
     );
   }
-
   return {
     fullName,
     email,
@@ -688,43 +489,55 @@ function normalizePendingApplication(
     consentDeclaration,
   };
 }
-
-/* ============================================================================
-   POST
-============================================================================ */
-
+async function readBody(request: Request): Promise<unknown> {
+  const reader = request.body?.getReader();
+  if (!reader) throw new Error("Missing body");
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let size = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 4096) {
+        await reader.cancel();
+        throw new RangeError("Body too large");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(text + decoder.decode()) as unknown;
+  } finally {
+    reader.releaseLock();
+  }
+}
 export async function POST(
   request: Request,
 ): Promise<NextResponse> {
   try {
-    /* ------------------------------------------------------------------------
-       Parse request body
-    ------------------------------------------------------------------------ */
-
+    if (request.headers.get("sec-fetch-site") === "cross-site") return errorResponse("Invalid request origin.", "VERIFICATION_FAILED", 403);
+    if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return errorResponse("Content-Type must be application/json.", "INVALID_JSON", 415);
     let body: VerifyBody;
-
     try {
       body =
-        (await request.json()) as VerifyBody;
-    } catch {
+        (await readBody(request)) as VerifyBody;
+    } catch (error) {
+      if (error instanceof RangeError) return errorResponse("Request body too large.", "INVALID_JSON", 413);
       return errorResponse(
         "Invalid JSON request.",
         "INVALID_JSON",
         400,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Only verification is supported here.
-    ------------------------------------------------------------------------ */
-
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return errorResponse("Invalid JSON request.", "INVALID_JSON", 400);
+    }
     const action =
       typeof body.action === "string"
         ? body.action
             .trim()
             .toLowerCase()
         : "verify";
-
     if (
       action !== "verify"
     ) {
@@ -734,16 +547,10 @@ export async function POST(
         400,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Email
-    ------------------------------------------------------------------------ */
-
     const email =
       normalizeEmail(
         body.email,
       );
-
     if (!email) {
       return errorResponse(
         "Email is required.",
@@ -751,7 +558,6 @@ export async function POST(
         400,
       );
     }
-
     if (
       !isValidEmail(email)
     ) {
@@ -761,16 +567,10 @@ export async function POST(
         400,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       OTP
-    ------------------------------------------------------------------------ */
-
     const otp =
       normalizeOtp(
         body.otp,
       );
-
     if (!otp) {
       return errorResponse(
         "OTP is required.",
@@ -778,9 +578,8 @@ export async function POST(
         400,
       );
     }
-
     if (
-      otp.length !== OTP_LENGTH
+      otp.length !== OTP_LENGTH || !/^\d{6}$/.test(otp)
     ) {
       return errorResponse(
         "Please enter the 6-digit OTP sent to your email.",
@@ -788,30 +587,16 @@ export async function POST(
         400,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Database
-    ------------------------------------------------------------------------ */
-
     try {
       await connectDB();
-    } catch (error) {
-      console.error(
-        "[APPLY/VERIFY] Database connection error:",
-        error,
-      );
-
+    } catch {
+      console.error("[APPLY/VERIFY] Database connection error:");
       return errorResponse(
         "Unable to connect to the database. Please try again.",
         "VERIFICATION_FAILED",
         503,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Prevent verification for an already submitted application.
-    ------------------------------------------------------------------------ */
-
     const existingApplication =
       await Application.findOne({
         email,
@@ -823,7 +608,6 @@ export async function POST(
         })
         .lean()
         .exec();
-
     if (
       existingApplication
     ) {
@@ -836,7 +620,6 @@ export async function POST(
             cleanString(
               existingApplication.applicationId,
             ),
-
           status:
             cleanString(
               existingApplication.status,
@@ -844,20 +627,12 @@ export async function POST(
         },
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Load OTP verification session.
-
-       otpHash is select:false in the model, so it MUST be explicitly selected.
-    ------------------------------------------------------------------------ */
-
     const verification =
       await EmailVerification.findOne({
         email,
       })
         .select("+otpHash")
         .exec();
-
     if (!verification) {
       return errorResponse(
         "OTP session not found or already expired. Please submit the application again.",
@@ -865,78 +640,44 @@ export async function POST(
         404,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       OTP hash
-    ------------------------------------------------------------------------ */
-
     const storedOtpHash =
       cleanString(
         verification.otpHash,
       );
-
-    if (!storedOtpHash) {
-      console.error(
-        "[APPLY/VERIFY] OTP hash missing.",
-        {
-          email,
-        },
-      );
-
-      await EmailVerification.deleteOne({
-        _id: verification._id,
-      }).exec();
-
+    if (!/^[a-f0-9]{64}$/.test(storedOtpHash) || verification.verifiedAt) {
+      console.error("[APPLY/VERIFY] OTP hash missing.");
       return errorResponse(
         "The OTP session is invalid. Please request a new OTP.",
         "OTP_HASH_MISSING",
         400,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Expiration
-    ------------------------------------------------------------------------ */
-
     const now =
       new Date();
-
     const expiresAt =
       verification.expiresAt;
-
     if (
-      !expiresAt ||
+      !(expiresAt instanceof Date) || !Number.isFinite(expiresAt.getTime()) ||
       expiresAt.getTime() <=
         now.getTime()
     ) {
-      await EmailVerification.deleteOne({
-        _id: verification._id,
-      }).exec();
-
       return errorResponse(
         "This OTP has expired. Please request a new OTP.",
         "OTP_EXPIRED",
         410,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Attempt protection
-    ------------------------------------------------------------------------ */
-
     const attempts = Math.max(
       0,
       Number(
         verification.attempts ?? 0,
       ),
     );
-
     const configuredMaxAttempts =
       Number(
         verification.maxAttempts ??
           MAX_OTP_ATTEMPTS,
       );
-
     const maxAttempts =
       Math.min(
         MAX_OTP_ATTEMPTS,
@@ -949,141 +690,52 @@ export async function POST(
             : MAX_OTP_ATTEMPTS,
         ),
       );
-
     if (
       attempts >= maxAttempts
     ) {
-      await EmailVerification.deleteOne({
-        _id: verification._id,
-      }).exec();
-
       return errorResponse(
         "Too many incorrect OTP attempts. Please request a new OTP.",
         "OTP_ATTEMPTS_EXCEEDED",
         429,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Compare submitted OTP
-    ------------------------------------------------------------------------ */
-
     const submittedOtpHash =
       hashOtp(otp);
-
     const otpMatches =
       timingSafeCompare(
         submittedOtpHash,
         storedOtpHash,
       );
-
     if (!otpMatches) {
-      const nextAttempts =
-        attempts + 1;
-
-      /* ----------------------------------------------------------------------
-         Last attempt consumed
-      ---------------------------------------------------------------------- */
-
-      if (
-        nextAttempts >=
-        maxAttempts
-      ) {
-        await EmailVerification.deleteOne({
-          _id: verification._id,
-        }).exec();
-
-        return errorResponse(
-          "Invalid OTP. Maximum attempts reached. Please request a new OTP.",
-          "OTP_ATTEMPTS_EXCEEDED",
-          429,
-        );
-      }
-
-      await EmailVerification.updateOne(
-        {
-          _id:
-            verification._id,
-
-          attempts: {
-            $lt: maxAttempts,
-          },
-        },
-        {
-          $set: {
-            attempts:
-              nextAttempts,
-          },
-        },
+      const updated = await EmailVerification.findOneAndUpdate(
+        { _id: verification._id, otpHash: storedOtpHash, verifiedAt: null, lastSentAt: verification.lastSentAt, expiresAt: { $gt: new Date() }, attempts: { $lt: maxAttempts } },
+        { $inc: { attempts: 1 } },
+        { new: true },
       ).exec();
-
-      return errorResponse(
-        `Invalid OTP. ${
-          maxAttempts -
-          nextAttempts
-        } attempt(s) remaining.`,
-        "INVALID_OTP",
-        400,
-      );
+      if (!updated || updated.attempts >= maxAttempts) {
+        return errorResponse("OTP expired, changed or maximum attempts reached. Please request a new OTP.", "OTP_ATTEMPTS_EXCEEDED", 429);
+      }
+      return errorResponse(`Invalid OTP. ${maxAttempts - updated.attempts} attempt(s) remaining.`, "INVALID_OTP", 400);
     }
-
-    /* ------------------------------------------------------------------------
-       Normalize pending application data
-    ------------------------------------------------------------------------ */
-
     const pending =
       normalizePendingApplication(
         verification.pendingApplication,
       );
-
-    /* ------------------------------------------------------------------------
-       Verify email consistency
-    ------------------------------------------------------------------------ */
-
     if (
       pending.email !==
       email
     ) {
-      console.error(
-        "[APPLY/VERIFY] Verification email mismatch.",
-        {
-          email,
-          pendingEmail:
-            pending.email,
-        },
-      );
-
-      await EmailVerification.deleteOne({
-        _id: verification._id,
-      }).exec();
-
+      console.error("[APPLY/VERIFY] Verification email mismatch.");
       return errorResponse(
         "The verification session does not match this email address.",
         "INVALID_APPLICATION_SESSION",
         400,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Re-check internship domain availability.
-
-       IMPORTANT:
-       No plan or price is selected here.
-    ------------------------------------------------------------------------ */
-
     const internship =
       await validateInternshipDomain(
         pending.internshipTrack,
       );
-
-    /* ------------------------------------------------------------------------
-       Final duplicate protection.
-
-       The first duplicate check happened before OTP lookup.
-       This second check protects against an application being created
-       between the first check and this point.
-    ------------------------------------------------------------------------ */
-
     const duplicateBeforeCreate =
       await Application.findOne({
         email,
@@ -1095,14 +747,9 @@ export async function POST(
         })
         .lean()
         .exec();
-
     if (
       duplicateBeforeCreate
     ) {
-      await EmailVerification.deleteOne({
-        _id: verification._id,
-      }).exec();
-
       return errorResponse(
         "An application with this email address already exists.",
         "APPLICATION_ALREADY_EXISTS",
@@ -1112,7 +759,6 @@ export async function POST(
             cleanString(
               duplicateBeforeCreate.applicationId,
             ),
-
           status:
             cleanString(
               duplicateBeforeCreate.status,
@@ -1120,153 +766,68 @@ export async function POST(
         },
       );
     }
-
-    /* ------------------------------------------------------------------------
-       Generate unique application ID
-    ------------------------------------------------------------------------ */
-
     const applicationId =
       await generateUniqueApplicationId();
-
-    /* ------------------------------------------------------------------------
-       Create FINAL Application.
-
-       IMPORTANT:
-       There is intentionally NO:
-         - internshipId
-         - planCode
-         - duration
-         - price
-         - priceInPaise
-
-       Those belong to the post-assessment internship selection/payment stage.
-    ------------------------------------------------------------------------ */
-
+    const claim = await EmailVerification.deleteOne({
+      _id: verification._id,
+      email,
+      otpHash: storedOtpHash,
+      verifiedAt: null,
+      lastSentAt: verification.lastSentAt,
+      "pendingApplication.email": email,
+      expiresAt: { $gt: new Date() },
+      attempts: { $lt: maxAttempts },
+    }).exec();
+    if (claim.deletedCount !== 1) {
+      return errorResponse("OTP session changed or expired. Please request a new OTP.", "OTP_EXPIRED", 409);
+    }
     let application;
-
     try {
       application =
         await Application.create({
           applicationId,
-
-          /* --------------------------------------------------------------
-             Personal
-          -------------------------------------------------------------- */
-
           fullName:
             pending.fullName,
-
           email:
             pending.email,
-
           phone:
             pending.phone,
-
-          /* --------------------------------------------------------------
-             Education
-          -------------------------------------------------------------- */
-
           collegeUniversity:
             pending.collegeUniversity,
-
           course:
             pending.course,
-
           branchStream:
             pending.branchStream,
-
           graduationYear:
             pending.graduationYear,
-
-          /* --------------------------------------------------------------
-             Internship Domain
-          -------------------------------------------------------------- */
-
           internshipTrack:
-            pending.internshipTrack,
-
+            internship.domain,
           skills:
             pending.skills,
-
-          /* --------------------------------------------------------------
-             Consents
-          -------------------------------------------------------------- */
-
           consentTerms:
             true,
-
           consentPrivacy:
             true,
-
           consentDeclaration:
             true,
-
-          /* --------------------------------------------------------------
-             Email verification
-          -------------------------------------------------------------- */
-
           emailVerified:
             true,
-
           emailVerifiedAt:
             now,
-
-          /* --------------------------------------------------------------
-             Application status
-
-             New verified application:
-             pending
-
-             Admin approval happens later.
-          -------------------------------------------------------------- */
-
           status:
             "pending",
-
-          /* --------------------------------------------------------------
-             Assessment
-
-             Assessment is NOT completed at application stage.
-          -------------------------------------------------------------- */
-
           assessmentStatus:
             "not_started",
-
-          /* --------------------------------------------------------------
-             Internship eligibility
-
-             Student becomes eligible only after required assessment flow.
-          -------------------------------------------------------------- */
-
           internshipEligible:
             false,
-
-          /* --------------------------------------------------------------
-             Plan
-
-             Intentionally not selected here.
-          -------------------------------------------------------------- */
-
           selectedDuration:
             undefined,
-
-          /* --------------------------------------------------------------
-             Payment
-
-             No payment exists at application stage.
-          -------------------------------------------------------------- */
-
           paymentStatus:
             "not_required",
-
           paymentId:
             undefined,
         });
     } catch (error) {
-      /* ----------------------------------------------------------------------
-         MongoDB duplicate protection
-      ---------------------------------------------------------------------- */
-
       if (
         isDuplicateKeyError(
           error,
@@ -1282,7 +843,6 @@ export async function POST(
             })
             .lean()
             .exec();
-
         return errorResponse(
           "An application with this email address already exists.",
           "APPLICATION_ALREADY_EXISTS",
@@ -1292,7 +852,6 @@ export async function POST(
               cleanString(
                 duplicate?.applicationId,
               ),
-
             status:
               cleanString(
                 duplicate?.status,
@@ -1300,113 +859,57 @@ export async function POST(
           },
         );
       }
-
-      console.error(
-        "[APPLY/VERIFY] Application creation failed:",
-        error,
-      );
-
+      console.error("[APPLY/VERIFY] Application creation failed:");
       return errorResponse(
         "Unable to create your application right now. Please try again.",
         "APPLICATION_CREATE_FAILED",
         500,
       );
     }
-
-    /* ------------------------------------------------------------------------
-       OTP is single-use.
-
-       Delete only AFTER the final application has been created successfully.
-    ------------------------------------------------------------------------ */
-
-    try {
-      await EmailVerification.deleteOne({
-        _id: verification._id,
-      }).exec();
-    } catch (cleanupError) {
-      /*
-       * The application already exists.
-       *
-       * Do not tell the student the application failed merely because
-       * temporary OTP cleanup failed.
-       *
-       * TTL index will eventually remove the verification document.
-       */
-      console.error(
-        "[APPLY/VERIFY] OTP cleanup failed:",
-        cleanupError,
-      );
-    }
-
-    /* ------------------------------------------------------------------------
-       SUCCESS
-    ------------------------------------------------------------------------ */
-
     return jsonResponse(
       {
         success: true,
-
         verified: true,
-
         applicationCreated:
           true,
-
         message:
-          "Email verified successfully. Your application has been submitted and is pending admin review.",
-
+          "Email verified successfully. Your application has been submitted and is pending Main Admin review.",
         applicationId:
           application.applicationId,
-
         email:
           application.email,
-
         status:
           application.status,
-
         internship: {
           title:
             internship.title,
-
           domain:
             internship.domain,
         },
-
         nextStep:
-          "Your application will be reviewed by the admin team. If approved, your Student ID and login password will be sent to your email.",
-
+          "Your application will be reviewed by the Main Admin. If approved, your Student ID and login password will be sent to your email.",
         workflow: {
           emailVerified:
             true,
-
           applicationStatus:
             "pending",
-
           assessmentStatus:
             "not_started",
-
           internshipEligible:
             false,
-
           planSelected:
             false,
-
           paymentRequired:
             false,
-
           studentAccountCreated:
             false,
         },
-
         submittedAt:
           application.createdAt,
       },
       201,
     );
   } catch (error) {
-    /* =========================================================================
-       EXPECTED ROUTE ERROR
-    ========================================================================= */
-
     if (
       error instanceof RouteError
     ) {
@@ -1416,16 +919,7 @@ export async function POST(
         error.status,
       );
     }
-
-    /* =========================================================================
-       UNKNOWN ERROR
-    ========================================================================= */
-
-    console.error(
-      "[POST /api/apply/verify] Unexpected error:",
-      error,
-    );
-
+    console.error("[POST /api/apply/verify] Unexpected error:");
     return errorResponse(
       "Unable to verify OTP and complete your application. Please try again.",
       "VERIFICATION_FAILED",
@@ -1433,11 +927,6 @@ export async function POST(
     );
   }
 }
-
-/* ============================================================================
-   GET
-============================================================================ */
-
 export async function GET(): Promise<NextResponse> {
   return errorResponse(
     "Use POST /api/apply/verify to verify the email OTP.",
@@ -1449,11 +938,6 @@ export async function GET(): Promise<NextResponse> {
     },
   );
 }
-
-/* ============================================================================
-   PUT
-============================================================================ */
-
 export async function PUT(): Promise<NextResponse> {
   return errorResponse(
     "PUT is not supported for OTP verification.",
@@ -1465,11 +949,6 @@ export async function PUT(): Promise<NextResponse> {
     },
   );
 }
-
-/* ============================================================================
-   PATCH
-============================================================================ */
-
 export async function PATCH(): Promise<NextResponse> {
   return errorResponse(
     "PATCH is not supported for OTP verification.",
@@ -1481,11 +960,6 @@ export async function PATCH(): Promise<NextResponse> {
     },
   );
 }
-
-/* ============================================================================
-   DELETE
-============================================================================ */
-
 export async function DELETE(): Promise<NextResponse> {
   return errorResponse(
     "DELETE is not supported for OTP verification.",
@@ -1497,11 +971,6 @@ export async function DELETE(): Promise<NextResponse> {
     },
   );
 }
-
-/* ============================================================================
-   OPTIONS
-============================================================================ */
-
 export async function OPTIONS(): Promise<NextResponse> {
   return jsonResponse(
     {

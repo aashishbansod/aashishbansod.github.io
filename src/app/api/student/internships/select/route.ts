@@ -17,6 +17,7 @@ import {
 
 import {
   getInternshipPlan,
+  getInternshipEligibility,
   normalizeInternshipPlanCode,
   getInternshipSelectionWindow,
   getInternshipCheckoutWindow,
@@ -121,6 +122,7 @@ const STUDENT_PROJECTION = [
   "accountLocked",
   "lockedUntil",
   "journeyExpired",
+  "internshipId",
   "internshipPlan",
   "internshipPlanCode",
   "internshipTrack",
@@ -1058,6 +1060,7 @@ async function findMainStudent(
     ],
   })
     .select(STUDENT_PROJECTION)
+    .maxTimeMS(8000)
     .limit(2)
     .lean()
     .exec();
@@ -1171,116 +1174,34 @@ function assertMainAdminApproval(
   }
 }
 
-async function assertAssessmentPassed(
-  student: StudentRecord,
-): Promise<void> {
-  if (
-    normalizeStatus(
-      student.assessmentStatus,
-    ) !== "passed" ||
-    normalizeStatus(
-      student.resultStatus,
-    ) !== "passed"
-  ) {
-    throw new InternshipSelectionApiError(
-      "ASSESSMENT_NOT_PASSED",
-      "Pass the main assessment before selecting an internship.",
-      403,
-    );
+async function assertAssessmentPassed(student: StudentRecord): Promise<void> {
+  const eligibility = await getInternshipEligibility(student.studentId);
+  if (!eligibility.success || !eligibility.data) {
+    const code = eligibility.code || "ASSESSMENT_VERIFICATION_UNAVAILABLE";
+    throw new InternshipSelectionApiError(code, eligibility.message || "Assessment verification is temporarily unavailable.", getServiceFailureStatus(code));
   }
-
-  const score =
-    finiteNumber(student.assessmentScore);
-
-  if (
-    score === null ||
-    !Number.isInteger(score) ||
-    score < ASSESSMENT_CONSTANTS.PASSING_MARKS ||
-    score > ASSESSMENT_CONSTANTS.TOTAL_MARKS
-  ) {
-    throw new InternshipSelectionApiError(
-      "INVALID_ASSESSMENT_SCORE",
-      "Your assessment result requires administrative review.",
-      409,
-    );
+  if (eligibility.data.assessmentPassed !== true) {
+    throw new InternshipSelectionApiError("ASSESSMENT_RECORD_CONFLICT", "A verified passing assessment matching your assigned domain is required.", 409);
   }
-
-  if (
-    student.assessmentPassingScore !== undefined &&
-    student.assessmentPassingScore !== null
-  ) {
-    const passingScore =
-      finiteNumber(
-        student.assessmentPassingScore,
-      );
-
-    if (
-      passingScore === null ||
-      passingScore !== ASSESSMENT_CONSTANTS.PASSING_MARKS ||
-      score < passingScore
-    ) {
-      throw new InternshipSelectionApiError(
-        "ASSESSMENT_PASSING_SCORE_NOT_MET",
-        "The required assessment passing score has not been achieved.",
-        403,
-      );
-    }
-  }
+  const refreshed = await findMainStudent(String(student._id));
+  assertStudentAccountAvailable(refreshed);
+  assertMainAdminApproval(refreshed);
+  const score = finiteNumber(refreshed.assessmentScore);
   const Attempt = await getAssessmentAttemptModel();
-  const attempt = await Attempt.findOne({ studentId: String(student._id) })
+  const attempt = await Attempt.findOne({ studentId: String(refreshed._id) })
     .sort({ createdAt: -1, _id: -1 })
     .select("status passed totalScore resultDeclaredAt domain")
     .maxTimeMS(8000).exec();
-  const now = new Date();
-  const eligibility = attempt ? getAssessmentPlanEligibility(attempt, now) : null;
-  const officialDeclaredAt = safeDate(attempt?.resultDeclaredAt);
-  const officialDeadline = eligibility?.selectionDeadline;
-  const declaredAt = safeDate(student.resultDeclaredAt);
-  const deadline = safeDate(student.internshipSelectionDeadlineAt);
-  const startedAt = safeDate(student.internshipSelectionWindowStartedAt);
-  if (!attempt || !officialDeadline || !officialDeclaredAt || officialDeclaredAt > now ||
-      attempt.totalScore !== score || !normalizeDomain(attempt.domain) ||
-      normalizeDomain(attempt.domain) !== normalizeDomain(getAssignedStudentDomain(student))) {
-    throw new InternshipSelectionApiError("ASSESSMENT_RECORD_CONFLICT", "The official assessment evidence does not match your profile. Contact support.", 409);
-  }
-  if (declaredAt?.getTime() === officialDeclaredAt.getTime() &&
-      deadline?.getTime() === officialDeadline.getTime() &&
-      (!startedAt || startedAt.getTime() === officialDeclaredAt.getTime())) return;
-  if (!eligibility?.eligible || student.journeyExpired === true || student.internshipSelectionWindowExpired === true ||
-      (deadline && deadline < officialDeadline) ||
-      (declaredAt && Math.abs(declaredAt.getTime() - officialDeclaredAt.getTime()) > 1000) ||
-      (startedAt && Math.abs(startedAt.getTime() - officialDeclaredAt.getTime()) > 1000) ||
-      (student.resultDeclaredAt != null && !declaredAt) ||
-      (student.internshipSelectionDeadlineAt != null && !deadline) ||
-      (student.internshipSelectionWindowStartedAt != null && !startedAt) ||
-      cleanString(student.razorpayOrderId, 200)) {
-    throw new InternshipSelectionApiError("ASSESSMENT_RECORD_CONFLICT", "The assessment selection window cannot be synchronized safely. Contact support.", 409);
-  }
-  assertStudentLifecycleAvailable(student);
-  assertNoCapturedPayment(student);
-  await assertPaymentLedgerAvailable(student);
-  const updatedAt = safeDate(student.updatedAt);
-  if (!updatedAt) throw new InternshipSelectionApiError("STUDENT_VERSION_UNAVAILABLE", "Refresh your profile and try again.", 409);
-  const canonical = {
-    resultDeclaredAt: officialDeclaredAt,
-    internshipSelectionWindowStartedAt: officialDeclaredAt,
-    internshipSelectionDeadlineAt: officialDeadline,
-  };
-  const updated = await StudentModel.updateOne({
-    _id: student._id, updatedAt, assessmentStatus: "passed", resultStatus: "passed",
-    assessmentScore: score, internshipApplicationAllowed: true,
-    accountLocked: { $ne: true }, loginEnabled: true, isActive: { $ne: false },
-    journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true },
-    paymentStatus: { $nin: ["paid", "refunded"] },
-    paymentReconciliationRequired: { $ne: true },
-    paymentVerifiedAt: null, paymentCompletedAt: null,
-    razorpayOrderId: { $in: [null, ""] }, razorpayPaymentId: { $in: [null, ""] },
-  }, { $set: canonical }, { runValidators: true }).exec();
-  if (updated.matchedCount !== 1) throw new InternshipSelectionApiError("ASSESSMENT_SYNC_CONFLICT", "Your profile changed. Refresh and try again.", 409);
-  const refreshed = await findMainStudent(String(student._id));
-  if (safeDate(refreshed.resultDeclaredAt)?.getTime() !== officialDeclaredAt.getTime() ||
-      safeDate(refreshed.internshipSelectionDeadlineAt)?.getTime() !== officialDeadline.getTime()) {
-    throw new InternshipSelectionApiError("ASSESSMENT_SYNC_CONFLICT", "Your profile changed. Refresh and try again.", 409);
+  const official = attempt ? getAssessmentPlanEligibility(attempt, new Date()) : null;
+  const declared = safeDate(attempt?.resultDeclaredAt);
+  if (!attempt || !official?.selectionDeadline || !declared ||
+      score === null || !Number.isInteger(score) || score < ASSESSMENT_CONSTANTS.PASSING_MARKS ||
+      score > ASSESSMENT_CONSTANTS.TOTAL_MARKS || attempt.totalScore !== score ||
+      normalizeStatus(refreshed.assessmentStatus) !== "passed" || normalizeStatus(refreshed.resultStatus) !== "passed" ||
+      !normalizeDomain(attempt.domain) || normalizeDomain(attempt.domain) !== normalizeDomain(getAssignedStudentDomain(refreshed)) ||
+      safeDate(refreshed.resultDeclaredAt)?.getTime() !== declared.getTime() ||
+      safeDate(refreshed.internshipSelectionDeadlineAt)?.getTime() !== official.selectionDeadline.getTime()) {
+    throw new InternshipSelectionApiError("ASSESSMENT_RECORD_CONFLICT", "The official assessment evidence could not be verified against your profile.", 409);
   }
   Object.assign(student, refreshed);
 }
@@ -1494,7 +1415,8 @@ function getAssignedStudentDomain(
     cleanString(
       student.selectedDomain,
       MAX_TRACK_LENGTH,
-    )
+    ) ||
+    cleanString(student.internshipTrack, MAX_TRACK_LENGTH)
   );
 }
 
@@ -1506,6 +1428,7 @@ async function findInternship(
       internshipId,
     )
       .select(INTERNSHIP_PROJECTION)
+      .maxTimeMS(8000)
       .lean()
       .exec();
 
@@ -1964,9 +1887,13 @@ function buildSelectionResponse(
       student.paymentStatus,
     ) === "pending";
 
+  const storedInternshipId = String(student.internshipId ?? "");
+  if (!isObjectId(storedInternshipId) || storedInternshipId !== internshipId) {
+    throw new InternshipSelectionApiError("INTERNSHIP_SELECTION_STATE_CONFLICT", "The saved internship program could not be verified.", 409);
+  }
   return {
     studentId: student.studentId,
-    internshipId,
+    internshipId: storedInternshipId,
     internshipTrack: track,
     internshipPlan: plan.name,
     internshipPlanCode: plan.planCode,
@@ -2228,10 +2155,7 @@ export async function POST(
       student,
     );
 
-    assertSelectionWindow(
-      student,
-      now,
-    );
+    assertSelectionWindow(student, new Date());
 
     assertNoCapturedPayment(
       student,
@@ -2290,6 +2214,7 @@ export async function POST(
         : input.startPreference;
 
     const sameSelection =
+      String(student.internshipId ?? "") === input.internshipId &&
       existingPlanCode ===
         plan.planCode &&
       Boolean(existingTrack) &&
@@ -2414,6 +2339,7 @@ export async function POST(
         );
 
       if (
+        String(latestStudent.internshipId ?? "") !== input.internshipId ||
         latestStudent.razorpayOrderId !==
           existingOrderId ||
         getExistingPlanCode(latestStudent) !==
@@ -2550,6 +2476,7 @@ export async function POST(
     assertSelectionWindow(refreshedStudent, new Date());
     const result =
       await selectInternship({
+        internshipId: input.internshipId,
         studentId:
           refreshedStudent.studentId,
         plan:
@@ -2621,6 +2548,7 @@ export async function POST(
       );
 
     if (
+      String(selectedStudent.internshipId ?? "") !== input.internshipId ||
       selectedPlanCode !== plan.planCode ||
       normalizeDomain(
         selectedStudent.internshipTrack,

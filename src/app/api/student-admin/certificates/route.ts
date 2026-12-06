@@ -7,27 +7,26 @@ import {
   STUDENT_ADMIN_AUTH_COOKIE_NAME,
   verifyAccessToken,
 } from "@/lib/auth";
-import { getStudentOperationsModel } from "@/models/StudentOperations";
+import StudentModel, { hasStudentMainAdminApproval, hasStudentPassedAssessment, hasStudentVerifiedPayment } from "@/models/Student";
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import AdminModel from "@/models/Admin";
+import { requireAuthorizedStudentAdmin } from "@/models/StudentAdmin";
+import connectDB from "@/lib/db";
+import { getStudentOperationsModel, canStudentOperationsGenerateCertificate } from "@/models/StudentOperations";
 import getCertificateModel from "@/models/Certificate";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
 const MAX_BODY_BYTES = 12 * 1024;
 const MAX_SEARCH_LENGTH = 120;
 const MAX_LIMIT = 100;
 const MAX_PAGE = 100000;
 const MAX_REASON_LENGTH = 1000;
-
 type StudentCertificateStatus =
   | "not-eligible"
   | "eligible"
   | "generated"
   | "revoked";
-
-type CertificateStatus = "issued" | "pending" | "revoked" | "expired";
-
 type CertificateStats = {
   total: number;
   issued: number;
@@ -37,7 +36,6 @@ type CertificateStats = {
   emailSent: number;
   emailFailed: number;
 };
-
 const EMPTY_STATS: CertificateStats = {
   total: 0,
   issued: 0,
@@ -47,13 +45,11 @@ const EMPTY_STATS: CertificateStats = {
   emailSent: 0,
   emailFailed: 0,
 };
-
 type Actor = {
   id: string;
   role: string;
   name: string;
 };
-
 type TokenClaims = {
   sub?: unknown;
   userId?: unknown;
@@ -62,7 +58,6 @@ type TokenClaims = {
   sessionType?: unknown;
   identifier?: unknown;
 };
-
 type StudentRecord = {
   _id: mongoose.Types.ObjectId;
   mainStudentId: string;
@@ -81,6 +76,11 @@ type StudentRecord = {
   dashboardStatus?: string;
   paymentStatus?: string;
   projectStatus?: string;
+  learningProgressPercentage?: number;
+  taskCompletionPercentage?: number;
+  totalTasksAssigned?: number;
+  totalTasksSubmitted?: number;
+  totalTasksApproved?: number;
   certificateStatus?: StudentCertificateStatus;
   certificateId?: string;
   certificateGeneratedAt?: Date | null;
@@ -88,41 +88,9 @@ type StudentRecord = {
   createdAt?: Date;
   updatedAt?: Date;
 };
-
-type CertificateDocument = {
-  _id: mongoose.Types.ObjectId;
-  certificateId: string;
-  mainStudentId: string;
-  operationsStudentId?: string;
-  applicationId?: string;
-  studentId: string;
-  dashboardStudentId?: string;
-  studentName: string;
-  email: string;
-  internship: string;
-  course?: string;
-  internshipPlan?: string;
-  internshipDurationDays?: number;
-  issueDate?: Date | null;
-  expiryDate?: Date | null;
-  status: CertificateStatus;
-  verificationUrl?: string;
-  pdfUrl?: string;
-  issuedById?: string;
-  issuedByName?: string;
-  issuedByRole?: string;
-  revokedAt?: Date | null;
-  revokedById?: string;
-  revokedByName?: string;
-  revocationReason?: string;
-  createdAt?: Date;
-  updatedAt?: Date;
-};
-
 class RouteError extends Error {
   status: number;
   code: string;
-
   constructor(message: string, status: number, code: string) {
     super(message);
     this.name = "RouteError";
@@ -130,7 +98,6 @@ class RouteError extends Error {
     this.code = code;
   }
 }
-
 function json(data: unknown, status = 200) {
   return NextResponse.json(data, {
     status,
@@ -146,16 +113,13 @@ function json(data: unknown, status = 200) {
     },
   });
 }
-
 function clean(value: unknown, maxLength = 200): string {
   if (typeof value !== "string") return "";
-
   return value
     .replace(/[\u0000-\u001f\u007f]/g, "")
     .trim()
     .slice(0, maxLength);
 }
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return (
     typeof value === "object" &&
@@ -163,81 +127,68 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     !Array.isArray(value)
   );
 }
-
 function isValidObjectId(value: string): boolean {
   return mongoose.Types.ObjectId.isValid(value);
 }
-
 function getCookieToken(request: NextRequest, name: string): string {
   return request.cookies.get(name)?.value?.trim() || "";
 }
-
 async function authenticate(request: NextRequest): Promise<Actor> {
   const tokens = [
     getCookieToken(request, STUDENT_ADMIN_AUTH_COOKIE_NAME),
     getCookieToken(request, ADMIN_AUTH_COOKIE_NAME),
   ].filter(Boolean);
-
   const authorization = request.headers.get("authorization") || "";
-
   const bearerToken = authorization.toLowerCase().startsWith("bearer ")
     ? authorization.slice(7).trim()
     : "";
-
   if (bearerToken) {
     tokens.push(bearerToken);
   }
-
   let actor: Actor | null = null;
-
   for (const token of [...new Set(tokens)]) {
     try {
       const payload = await verifyAccessToken(token);
-
       if (!payload || !isPlainObject(payload)) {
         continue;
       }
-
       const claims = payload as TokenClaims;
-
       const userId = clean(
         claims.sub ?? claims.userId,
         150,
       );
-
       const role = clean(claims.role, 30).toLowerCase();
       const adminRole = clean(claims.adminRole, 100);
       const sessionType = clean(claims.sessionType, 80);
       const identifier = clean(claims.identifier, 254);
-
       if (role !== "admin" || !userId) {
         continue;
       }
-
       const isStudentOperationsAdmin =
         adminRole === "Student Operations Admin" &&
         sessionType === "student-admin";
-
       const isSuperAdmin =
         adminRole === "Super Admin" &&
         sessionType === "admin";
-
       if (!isStudentOperationsAdmin && !isSuperAdmin) {
         continue;
       }
-
+      await connectDB();
+      if (isSuperAdmin) {
+        if (!isValidObjectId(userId) || !await AdminModel.exists({ _id: userId, role: "Super Admin", isActive: true })) continue;
+      } else {
+        await requireAuthorizedStudentAdmin(userId, request.method === "GET" || request.method === "HEAD" ? "certificates" : "reviewCertificates");
+      }
       actor = {
         id: userId,
         role: adminRole,
         name: identifier || userId,
       };
-
       break;
     } catch {
       continue;
     }
   }
-
   if (!actor) {
     throw new RouteError(
       "A valid Student Admin or Super Admin session is required.",
@@ -245,35 +196,27 @@ async function authenticate(request: NextRequest): Promise<Actor> {
       "AUTH_REQUIRED",
     );
   }
-
   return actor;
 }
-
 function trustedOrigin(request: NextRequest): boolean {
   const fetchSite = request.headers.get("sec-fetch-site")?.toLowerCase();
-
   if (fetchSite === "cross-site") {
     return false;
   }
-
   const origin = request.headers.get("origin")?.trim();
-
   if (!origin) {
     return true;
   }
-
   try {
     return new URL(origin).origin === new URL(request.url).origin;
   } catch {
     return false;
   }
 }
-
 async function readJson(
   request: NextRequest,
 ): Promise<Record<string, unknown>> {
   const contentType = request.headers.get("content-type") || "";
-
   if (!contentType.toLowerCase().includes("application/json")) {
     throw new RouteError(
       "Content-Type must be application/json.",
@@ -281,11 +224,9 @@ async function readJson(
       "INVALID_CONTENT_TYPE",
     );
   }
-
   const contentLength = Number(
     request.headers.get("content-length") || 0,
   );
-
   if (
     Number.isFinite(contentLength) &&
     contentLength > MAX_BODY_BYTES
@@ -296,9 +237,7 @@ async function readJson(
       "PAYLOAD_TOO_LARGE",
     );
   }
-
   const raw = await request.text();
-
   if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) {
     throw new RouteError(
       "Request body is too large.",
@@ -306,9 +245,7 @@ async function readJson(
       "PAYLOAD_TOO_LARGE",
     );
   }
-
   let parsed: unknown;
-
   try {
     parsed = JSON.parse(raw);
   } catch {
@@ -318,7 +255,6 @@ async function readJson(
       "INVALID_JSON",
     );
   }
-
   if (!isPlainObject(parsed)) {
     throw new RouteError(
       "A JSON object is required.",
@@ -326,15 +262,12 @@ async function readJson(
       "INVALID_BODY",
     );
   }
-
   return parsed;
 }
-
 function normalizeStudentStatus(
   value: unknown,
 ): StudentCertificateStatus {
   const status = clean(value, 40).toLowerCase();
-
   if (
     status === "eligible" ||
     status === "generated" ||
@@ -343,10 +276,8 @@ function normalizeStudentStatus(
   ) {
     return status;
   }
-
   return "not-eligible";
 }
-
 function normalizeCertificateStatus(
   studentStatus: unknown,
   certificateStatus?: unknown,
@@ -355,7 +286,6 @@ function normalizeCertificateStatus(
     certificateStatus,
     30,
   ).toLowerCase();
-
   if (
     certificateValue === "issued" ||
     certificateValue === "revoked" ||
@@ -364,46 +294,42 @@ function normalizeCertificateStatus(
   ) {
     return certificateValue;
   }
-
   const studentValue = normalizeStudentStatus(studentStatus);
-
   if (studentValue === "generated") return "issued";
   if (studentValue === "revoked") return "revoked";
-
   return "pending";
 }
-
 function newCertificateId(): string {
   return `CN-${new Date().getFullYear()}-${randomBytes(8)
     .toString("hex")
     .toUpperCase()}`;
 }
-
 function newVerificationToken(): string {
   return randomBytes(32).toString("hex");
 }
-
 function iso(value: unknown): string | null {
   if (!value) return null;
-
   const date = value instanceof Date
     ? value
     : new Date(String(value));
-
   return Number.isNaN(date.getTime())
     ? null
     : date.toISOString();
 }
-
 function isEligible(record: StudentRecord): boolean {
   const endDate = record.internshipEndsAt
     ? new Date(record.internshipEndsAt)
     : null;
-
   return (
     record.operationsApprovalStatus === "approved" &&
     record.operationsStatus === "completed" &&
-    record.projectStatus === "approved" &&
+    ["approved", "completed"].includes(record.projectStatus ?? "") &&
+    record.learningProgressPercentage === 100 &&
+    record.taskCompletionPercentage === 100 &&
+    Number.isSafeInteger(record.totalTasksAssigned) &&
+    Number(record.totalTasksAssigned) > 0 &&
+    record.totalTasksAssigned === record.totalTasksSubmitted &&
+    record.totalTasksAssigned === record.totalTasksApproved &&
     record.paymentStatus === "paid" &&
     Boolean(
       endDate &&
@@ -413,13 +339,11 @@ function isEligible(record: StudentRecord): boolean {
     normalizeStudentStatus(record.certificateStatus) === "eligible"
   );
 }
-
 function buildVerificationUrl(token: string): string {
   const configuredBase =
     process.env.CERTIFICATE_VERIFICATION_BASE_URL?.trim() ||
     process.env.NEXT_PUBLIC_APP_URL?.trim() ||
     process.env.APP_URL?.trim();
-
   if (!configuredBase) {
     throw new RouteError(
       "Certificate verification URL is not configured.",
@@ -427,21 +351,16 @@ function buildVerificationUrl(token: string): string {
       "CERTIFICATE_VERIFICATION_CONFIG_MISSING",
     );
   }
-
   try {
     const base = new URL(configuredBase);
-
     if (
       base.protocol !== "https:" &&
       base.hostname !== "localhost"
     ) {
       throw new Error("HTTPS is required.");
     }
-
     const url = new URL("/verify-certificate", base);
-
     url.searchParams.set("token", token);
-
     return url.toString();
   } catch {
     throw new RouteError(
@@ -451,11 +370,9 @@ function buildVerificationUrl(token: string): string {
     );
   }
 }
-
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
 function appendAuditNote(
   existingNotes: unknown,
   event: Record<string, string>,
@@ -465,17 +382,14 @@ function appendAuditNote(
   const combined = existing
     ? `${existing}\n${line}`
     : line;
-
   return combined.slice(-3000);
 }
-
 function identityFilter(recordId: string) {
   if (isValidObjectId(recordId)) {
     return {
       _id: new mongoose.Types.ObjectId(recordId),
     };
   }
-
   return {
     $or: [
       { mainStudentId: recordId },
@@ -485,7 +399,6 @@ function identityFilter(recordId: string) {
     ],
   };
 }
-
 const STUDENT_SELECT = [
   "_id",
   "mainStudentId",
@@ -504,6 +417,11 @@ const STUDENT_SELECT = [
   "dashboardStatus",
   "paymentStatus",
   "projectStatus",
+  "learningProgressPercentage",
+  "taskCompletionPercentage",
+  "totalTasksAssigned",
+  "totalTasksSubmitted",
+  "totalTasksApproved",
   "certificateStatus",
   "certificateId",
   "certificateGeneratedAt",
@@ -511,7 +429,6 @@ const STUDENT_SELECT = [
   "createdAt",
   "updatedAt",
 ].join(" ");
-
 function serializeCertificate(
   record: StudentRecord,
   certificate?: Record<string, unknown> | null,
@@ -520,7 +437,6 @@ function serializeCertificate(
     record.certificateStatus,
     certificate?.status,
   );
-
   return {
     id: String(record._id),
     mainStudentId: clean(record.mainStudentId, 100),
@@ -578,7 +494,6 @@ function serializeCertificate(
     emailSentAt: null,
   };
 }
-
 function getErrorResponse(error: unknown, operation: string) {
   if (error instanceof RouteError) {
     return json(
@@ -590,7 +505,6 @@ function getErrorResponse(error: unknown, operation: string) {
       error.status,
     );
   }
-
   const value = error as
     | {
         name?: unknown;
@@ -598,13 +512,11 @@ function getErrorResponse(error: unknown, operation: string) {
         codeName?: unknown;
       }
     | null;
-
   const code =
     typeof value?.code === "string" ||
     typeof value?.code === "number"
       ? String(value.code)
       : undefined;
-
   console.error(
     `[STUDENT ADMIN CERTIFICATES ${operation}]`,
     {
@@ -618,7 +530,6 @@ function getErrorResponse(error: unknown, operation: string) {
         : {}),
     },
   );
-
   if (code === "11000") {
     return json(
       {
@@ -630,7 +541,6 @@ function getErrorResponse(error: unknown, operation: string) {
       409,
     );
   }
-
   return json(
     {
       success: false,
@@ -640,16 +550,13 @@ function getErrorResponse(error: unknown, operation: string) {
     500,
   );
 }
-
 async function getModels() {
   const [Operations, Certificate] = await Promise.all([
     getStudentOperationsModel(),
     getCertificateModel(),
   ]);
-
   return { Operations, Certificate };
 }
-
 async function revokeCertificate(
   recordId: string,
   reason: string,
@@ -662,7 +569,6 @@ async function revokeCertificate(
       "RECORD_ID_REQUIRED",
     );
   }
-
   if (reason.length < 10) {
     throw new RouteError(
       "A revocation reason of at least 10 characters is required.",
@@ -670,16 +576,13 @@ async function revokeCertificate(
       "REVOCATION_REASON_REQUIRED",
     );
   }
-
   const { Operations, Certificate } = await getModels();
-
   const existingStudent = await Operations.findOne(
     identityFilter(recordId),
   )
     .select(STUDENT_SELECT)
     .lean()
     .exec();
-
   if (!existingStudent) {
     throw new RouteError(
       "Student record was not found.",
@@ -687,9 +590,7 @@ async function revokeCertificate(
       "STUDENT_NOT_FOUND",
     );
   }
-
   const student = existingStudent as unknown as StudentRecord;
-
   const existingCertificate = await Certificate.findOne({
     mainStudentId: student.mainStudentId,
   })
@@ -698,7 +599,6 @@ async function revokeCertificate(
     )
     .lean()
     .exec();
-
   if (
     normalizeStudentStatus(student.certificateStatus) !== "generated" ||
     !clean(student.certificateId) ||
@@ -713,9 +613,7 @@ async function revokeCertificate(
       "CERTIFICATE_NOT_ISSUED",
     );
   }
-
   const revokedAt = new Date();
-
   const certificateUpdate = await Certificate.updateOne(
     {
       _id: existingCertificate._id,
@@ -751,7 +649,6 @@ async function revokeCertificate(
       runValidators: true,
     },
   ).exec();
-
   if (certificateUpdate.modifiedCount !== 1) {
     throw new RouteError(
       "Certificate status changed during this request. Refresh and retry.",
@@ -759,7 +656,6 @@ async function revokeCertificate(
       "CERTIFICATE_UPDATE_CONFLICT",
     );
   }
-
   const updatedStudent = await Operations.findOneAndUpdate(
     {
       _id: student._id,
@@ -770,6 +666,9 @@ async function revokeCertificate(
     {
       $set: {
         certificateStatus: "revoked",
+        certificateRevokedAt: revokedAt,
+        certificateRevokedBy: actor.id,
+        certificateRevocationReason: reason,
         notes: appendAuditNote(student.notes, {
           event: "CERTIFICATE_REVOKED",
           certificateId: clean(student.certificateId, 100),
@@ -788,39 +687,13 @@ async function revokeCertificate(
     .select(STUDENT_SELECT)
     .lean()
     .exec();
-
   if (!updatedStudent) {
-    await Certificate.updateOne(
-      {
-        _id: existingCertificate._id,
-        status: "revoked",
-        revokedAt,
-      },
-      {
-        $set: {
-          status: "issued",
-          revokedAt: null,
-          revokedById: "",
-          revokedByName: "",
-          revocationReason: "",
-        },
-        $pull: {
-          auditTrail: {
-            action: "revoked",
-            actorId: actor.id,
-            occurredAt: revokedAt,
-          },
-        },
-      },
-    ).exec();
-
     throw new RouteError(
-      "Student certificate record changed during revocation. No final status was changed.",
+      "Certificate revoked; Student Operations mirror requires reconciliation.",
       409,
       "CERTIFICATE_REVOKE_CONFLICT",
     );
   }
-
   const certificate = await Certificate.findById(
     existingCertificate._id,
   )
@@ -829,42 +702,33 @@ async function revokeCertificate(
     )
     .lean()
     .exec();
-
   return serializeCertificate(
     updatedStudent as unknown as StudentRecord,
     certificate as unknown as Record<string, unknown> | null,
   );
 }
-
 export async function GET(request: NextRequest) {
   try {
     await authenticate(request);
-
     const { searchParams } = new URL(request.url);
-
     const search = clean(
       searchParams.get("search"),
       MAX_SEARCH_LENGTH,
     );
-
     const statusParam = clean(
       searchParams.get("status"),
       30,
     ).toLowerCase();
-
     const pageRaw = Number(searchParams.get("page") || 1);
     const limitRaw = Number(searchParams.get("limit") || 20);
-
     const page =
       Number.isSafeInteger(pageRaw) && pageRaw > 0
         ? Math.min(pageRaw, MAX_PAGE)
         : 1;
-
     const limit =
       Number.isSafeInteger(limitRaw) && limitRaw > 0
         ? Math.min(limitRaw, MAX_LIMIT)
         : 20;
-
     const allowedStatuses = new Set([
       "",
       "all",
@@ -873,7 +737,6 @@ export async function GET(request: NextRequest) {
       "revoked",
       "expired",
     ]);
-
     if (!allowedStatuses.has(statusParam)) {
       throw new RouteError(
         "Invalid certificate status filter.",
@@ -881,9 +744,7 @@ export async function GET(request: NextRequest) {
         "INVALID_STATUS",
       );
     }
-
     const { Operations, Certificate } = await getModels();
-
     const conditions: Record<string, unknown>[] = [
       {
         certificateStatus: {
@@ -891,7 +752,6 @@ export async function GET(request: NextRequest) {
         },
       },
     ];
-
     if (statusParam === "issued") {
       conditions.push({
         certificateStatus: "generated",
@@ -911,7 +771,6 @@ export async function GET(request: NextRequest) {
           status: "expired",
         },
       ).exec();
-
       if (expiredMainStudentIds.length === 0) {
         return json({
           success: true,
@@ -929,17 +788,14 @@ export async function GET(request: NextRequest) {
           },
         });
       }
-
       conditions.push({
         mainStudentId: {
           $in: expiredMainStudentIds,
         },
       });
     }
-
     if (search) {
       const regex = new RegExp(escapeRegex(search), "i");
-
       conditions.push({
         $or: [
           { certificateId: regex },
@@ -951,13 +807,10 @@ export async function GET(request: NextRequest) {
         ],
       });
     }
-
     const filter = {
       $and: conditions,
     };
-
     const skip = (page - 1) * limit;
-
     const [
       documents,
       total,
@@ -977,32 +830,24 @@ export async function GET(request: NextRequest) {
         .limit(limit)
         .lean()
         .exec(),
-
       Operations.countDocuments(filter).exec(),
-
       Operations.countDocuments({
         certificateStatus: "eligible",
       }).exec(),
-
       Operations.countDocuments({
         certificateStatus: "generated",
       }).exec(),
-
       Operations.countDocuments({
         certificateStatus: "revoked",
       }).exec(),
-
       Certificate.countDocuments({
         status: "expired",
       }).exec(),
     ]);
-
     const studentRecords = documents as unknown as StudentRecord[];
-
     const mainStudentIds = studentRecords
       .map((item) => clean(item.mainStudentId, 100))
       .filter(Boolean);
-
     const certificateDocuments = mainStudentIds.length
       ? await Certificate.find({
           mainStudentId: {
@@ -1015,19 +860,16 @@ export async function GET(request: NextRequest) {
           .lean()
           .exec()
       : [];
-
     const certificateMap = new Map<
       string,
       Record<string, unknown>
     >();
-
     for (const certificate of certificateDocuments) {
       certificateMap.set(
         clean(certificate.mainStudentId, 100),
         certificate as unknown as Record<string, unknown>,
       );
     }
-
     const certificates = studentRecords.map((record) =>
       serializeCertificate(
         record,
@@ -1036,9 +878,7 @@ export async function GET(request: NextRequest) {
         ) || null,
       ),
     );
-
     const totalPages = Math.ceil(total / limit);
-
     const stats: CertificateStats = {
       total: eligibleCount + generatedCount + revokedCount,
       issued: generatedCount,
@@ -1048,7 +888,6 @@ export async function GET(request: NextRequest) {
       emailSent: 0,
       emailFailed: 0,
     };
-
     return json({
       success: true,
       message: "Certificate records loaded successfully.",
@@ -1074,14 +913,11 @@ export async function GET(request: NextRequest) {
     return getErrorResponse(error, "list");
   }
 }
-
 export async function POST(request: NextRequest) {
   let createdCertificateId = "";
   let createdMainStudentId = "";
-
   try {
     const actor = await authenticate(request);
-
     if (!trustedOrigin(request)) {
       throw new RouteError(
         "Cross-origin requests are not allowed.",
@@ -1089,11 +925,8 @@ export async function POST(request: NextRequest) {
         "INVALID_ORIGIN",
       );
     }
-
     const body = await readJson(request);
-
     const action = clean(body.action, 40).toLowerCase();
-
     if (action === "revoke") {
       const recordId = clean(
         body.recordId ??
@@ -1102,25 +935,21 @@ export async function POST(request: NextRequest) {
           body.studentId,
         120,
       );
-
       const reason = clean(
         body.reason,
         MAX_REASON_LENGTH,
       );
-
       const data = await revokeCertificate(
         recordId,
         reason,
         actor,
       );
-
       return json({
         success: true,
         message: "Certificate revoked successfully.",
         data,
       });
     }
-
     if (action === "send-email") {
       throw new RouteError(
         "Certificate email delivery is not enabled yet. The email service must support verified PDF attachments and delivery history before sending.",
@@ -1128,7 +957,6 @@ export async function POST(request: NextRequest) {
         "CERTIFICATE_EMAIL_NOT_CONFIGURED",
       );
     }
-
     if (action && action !== "issue") {
       throw new RouteError(
         "Unsupported certificate action.",
@@ -1136,7 +964,6 @@ export async function POST(request: NextRequest) {
         "INVALID_CERTIFICATE_ACTION",
       );
     }
-
     const recordId = clean(
       body.recordId ??
         body.id ??
@@ -1144,7 +971,6 @@ export async function POST(request: NextRequest) {
         body.studentId,
       120,
     );
-
     if (!recordId) {
       throw new RouteError(
         "Student Operations record ID is required.",
@@ -1152,16 +978,13 @@ export async function POST(request: NextRequest) {
         "RECORD_ID_REQUIRED",
       );
     }
-
     const { Operations, Certificate } = await getModels();
-
     const student = await Operations.findOne(
       identityFilter(recordId),
     )
       .select(STUDENT_SELECT)
       .lean()
       .exec();
-
     if (!student) {
       throw new RouteError(
         "Student record was not found.",
@@ -1169,9 +992,7 @@ export async function POST(request: NextRequest) {
         "STUDENT_NOT_FOUND",
       );
     }
-
     const record = student as unknown as StudentRecord;
-
     const existingCertificate = await Certificate.findOne({
       mainStudentId: record.mainStudentId,
     })
@@ -1180,7 +1001,6 @@ export async function POST(request: NextRequest) {
       )
       .lean()
       .exec();
-
     if (
       normalizeStudentStatus(record.certificateStatus) ===
         "generated" &&
@@ -1196,7 +1016,6 @@ export async function POST(request: NextRequest) {
         ),
       });
     }
-
     if (
       normalizeStudentStatus(record.certificateStatus) === "revoked" ||
       existingCertificate?.status === "revoked"
@@ -1207,7 +1026,6 @@ export async function POST(request: NextRequest) {
         "CERTIFICATE_REVOKED",
       );
     }
-
     if (existingCertificate) {
       throw new RouteError(
         "A certificate record already exists for this student. Reconcile its status before issuing again.",
@@ -1215,7 +1033,16 @@ export async function POST(request: NextRequest) {
         "CERTIFICATE_RECORD_EXISTS",
       );
     }
-
+    const authoritativeOperations = await Operations.findById(record._id).lean().exec();
+    await connectDB();
+    const main = isValidObjectId(record.mainStudentId) ? await StudentModel.findById(record.mainStudentId).exec() : null;
+    if (!authoritativeOperations || !canStudentOperationsGenerateCertificate(authoritativeOperations) || !main || !hasStudentMainAdminApproval(main) || !hasStudentPassedAssessment(main) || !hasStudentVerifiedPayment(main) || main.applicationId !== record.applicationId || main.email.toLowerCase() !== record.email.toLowerCase() || main.internshipTrack !== record.internshipTrack || main.internshipStatus !== "completed" || main.learningProgressPercentage !== 100 || main.taskCompletionPercentage !== 100 || main.projectStatus !== "completed") {
+      throw new RouteError("Authoritative completion and approval evidence is required.", 409, "CERTIFICATE_EVIDENCE_INVALID");
+    }
+    const ledger = await Payment.findOne({ orderId: main.razorpayOrderId, paymentId: main.razorpayPaymentId, applicationId: main.applicationId, internshipId: main.internshipId }).exec();
+    if (!ledger || !hasVerifiedPaymentEvidence(ledger) || ![main.studentId, String(main._id)].includes(ledger.studentId) || ledger.email.toLowerCase() !== main.email.toLowerCase()) {
+      throw new RouteError("Verified payment evidence is required.", 409, "CERTIFICATE_PAYMENT_INVALID");
+    }
     if (!isEligible(record)) {
       throw new RouteError(
         "Student is not eligible. Internship must be completed, project approved, payment paid and certificate status eligible.",
@@ -1223,7 +1050,6 @@ export async function POST(request: NextRequest) {
         "CERTIFICATE_NOT_ELIGIBLE",
       );
     }
-
     if (
       !clean(record.mainStudentId, 100) ||
       !clean(record.fullName, 150) ||
@@ -1236,9 +1062,7 @@ export async function POST(request: NextRequest) {
         "CERTIFICATE_PROFILE_INCOMPLETE",
       );
     }
-
     const email = clean(record.email, 254).toLowerCase();
-
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       throw new RouteError(
         "Student email address is invalid.",
@@ -1246,16 +1070,13 @@ export async function POST(request: NextRequest) {
         "INVALID_STUDENT_EMAIL",
       );
     }
-
     let created: Record<string, unknown> | null = null;
     let lastError: unknown = null;
-
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const certificateId = newCertificateId();
       const token = newVerificationToken();
       const issueDate = new Date();
       const verifyUrl = buildVerificationUrl(token);
-
       const duration = Math.max(
         0,
         Math.min(
@@ -1263,7 +1084,6 @@ export async function POST(request: NextRequest) {
           Number(record.internshipDurationDays || 0),
         ),
       );
-
       try {
         const certificate = await Certificate.create({
           certificateId,
@@ -1306,25 +1126,20 @@ export async function POST(request: NextRequest) {
             },
           ],
         });
-
         created = certificate.toObject() as Record<string, unknown>;
         createdCertificateId = certificateId;
         createdMainStudentId = record.mainStudentId;
-
         break;
       } catch (error) {
         lastError = error;
-
         const value = error as {
           code?: unknown;
         } | null;
-
         if (String(value?.code ?? "") !== "11000") {
           throw error;
         }
       }
     }
-
     if (!created) {
       throw (
         lastError ||
@@ -1335,9 +1150,7 @@ export async function POST(request: NextRequest) {
         )
       );
     }
-
     const generatedAt = new Date();
-
     const updated = await Operations.findOneAndUpdate(
       {
         _id: record._id,
@@ -1351,7 +1164,13 @@ export async function POST(request: NextRequest) {
         operationsApprovalStatus: "approved",
         operationsStatus: "completed",
         paymentStatus: "paid",
-        projectStatus: "approved",
+        projectStatus: { $in: ["approved", "completed"] },
+      learningProgressPercentage: 100,
+      taskCompletionPercentage: 100,
+      totalTasksAssigned: record.totalTasksAssigned,
+      totalTasksSubmitted: record.totalTasksSubmitted,
+      totalTasksApproved: record.totalTasksApproved,
+      updatedAt: record.updatedAt,
         internshipEndsAt: {
           $lte: generatedAt,
         },
@@ -1361,6 +1180,7 @@ export async function POST(request: NextRequest) {
           certificateStatus: "generated",
           certificateId: createdCertificateId,
           certificateGeneratedAt: generatedAt,
+        certificateGeneratedBy: actor.id,
           notes: appendAuditNote(record.notes, {
             event: "CERTIFICATE_ISSUED",
             certificateId: createdCertificateId,
@@ -1378,23 +1198,21 @@ export async function POST(request: NextRequest) {
       .select(STUDENT_SELECT)
       .lean()
       .exec();
-
     if (!updated) {
       await Certificate.deleteOne({
         mainStudentId: createdMainStudentId,
         certificateId: createdCertificateId,
       }).exec();
-
       createdCertificateId = "";
       createdMainStudentId = "";
-
       throw new RouteError(
         "Student eligibility or certificate status changed during issuance. Refresh and retry.",
         409,
         "CERTIFICATE_ISSUE_CONFLICT",
       );
     }
-
+    createdCertificateId = "";
+    createdMainStudentId = "";
     return json(
       {
         success: true,
@@ -1411,7 +1229,6 @@ export async function POST(request: NextRequest) {
     if (createdCertificateId && createdMainStudentId) {
       try {
         const Certificate = await getCertificateModel();
-
         await Certificate.deleteOne({
           mainStudentId: createdMainStudentId,
           certificateId: createdCertificateId,
@@ -1428,15 +1245,12 @@ export async function POST(request: NextRequest) {
         );
       }
     }
-
     return getErrorResponse(error, "issue");
   }
 }
-
 export async function PATCH(request: NextRequest) {
   try {
     const actor = await authenticate(request);
-
     if (!trustedOrigin(request)) {
       throw new RouteError(
         "Cross-origin requests are not allowed.",
@@ -1444,9 +1258,7 @@ export async function PATCH(request: NextRequest) {
         "INVALID_ORIGIN",
       );
     }
-
     const body = await readJson(request);
-
     const recordId = clean(
       body.recordId ??
         body.id ??
@@ -1454,18 +1266,15 @@ export async function PATCH(request: NextRequest) {
         body.studentId,
       120,
     );
-
     const reason = clean(
       body.reason,
       MAX_REASON_LENGTH,
     );
-
     const data = await revokeCertificate(
       recordId,
       reason,
       actor,
     );
-
     return json({
       success: true,
       message: "Certificate revoked successfully.",
@@ -1475,7 +1284,6 @@ export async function PATCH(request: NextRequest) {
     return getErrorResponse(error, "revoke");
   }
 }
-
 export async function DELETE() {
   return json(
     {
@@ -1487,7 +1295,6 @@ export async function DELETE() {
     405,
   );
 }
-
 export async function OPTIONS() {
   return new NextResponse(null, {
     status: 204,
@@ -1498,12 +1305,10 @@ export async function OPTIONS() {
     },
   });
 }
-
 export async function HEAD(request: NextRequest) {
   try {
     await authenticate(request);
     await getModels();
-
     return new NextResponse(null, {
       status: 204,
       headers: {
@@ -1520,11 +1325,9 @@ export async function HEAD(request: NextRequest) {
         },
       });
     }
-
     console.error("[STUDENT ADMIN CERTIFICATES HEAD]", {
       name: error instanceof Error ? error.name : "Error",
     });
-
     return new NextResponse(null, {
       status: 500,
       headers: {

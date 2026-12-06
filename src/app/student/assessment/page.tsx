@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import StudentCamera from "@/components/proctoring/StudentCamera";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
@@ -61,7 +60,6 @@ type AssessmentInfo = {
 
 type Attempt = {
   attemptId: string;
-  monitoringAttemptId: string;
   status: string;
   questions: Question[];
   answers: AnswerMap;
@@ -273,7 +271,6 @@ function normalizeAttempt(value: unknown): Attempt | null {
 
   return {
     attemptId: asString(raw.attemptId ?? raw.id),
-    monitoringAttemptId: asString(raw.monitoringAttemptId),
     status: asString(raw.status, "in-progress").toLowerCase(),
     questions,
     answers: normalizeAnswers(raw.answers ?? raw.mcqAnswers),
@@ -413,7 +410,7 @@ export default function StudentAssessmentPage() {
   const [confirmSubmit, setConfirmSubmit] = useState(false);
   const [activeSection, setActiveSection] = useState<Difficulty>("easy");
   const [fullscreenActive, setFullscreenActive] = useState(false);
-  const [proctorWarning, setProctorWarning] = useState("");
+  const [fullscreenWarning, setFullscreenWarning] = useState("");
 
   const answersRef = useRef<AnswerMap>({});
   const attemptRef = useRef<Attempt | null>(null);
@@ -513,117 +510,6 @@ export default function StudentAssessmentPage() {
 
 
 
-  const [monitorStatus, setMonitorStatus] = useState<"idle" | "monitoring" | "stopped" | "error">("idle");
-  const [monitorConsent, setMonitorConsent] = useState(false);
-  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
-  const [cameraBusy, setCameraBusy] = useState(false);
-  const cameraRef = useRef<MediaStream | null>(null);
-  const previewRef = useRef<HTMLVideoElement>(null);
-  const cameraGeneration = useRef(0);
-  const cameraCheckLock = useRef(false);
-  const preflightController = useRef<AbortController | null>(null);
-  const [microphoneChecked, setMicrophoneChecked] = useState(false);
-  const [preflightReady, setPreflightReady] = useState(false);
-  const stopMedia = useCallback(() => {
-    cameraGeneration.current += 1;
-    preflightController.current?.abort();
-    preflightController.current = null;
-    cameraCheckLock.current = false;
-    cameraRef.current?.getTracks().forEach(track => track.stop());
-    cameraRef.current = null;
-    setCameraStream(null);
-    setCameraBusy(false);
-    setMonitorStatus("idle");
-    setMicrophoneChecked(false);
-    setPreflightReady(false);
-  }, []);
-  useEffect(() => {
-    if (previewRef.current) previewRef.current.srcObject = cameraStream;
-  }, [cameraStream, screen]);
-  useEffect(() => {
-    const release = () => { cameraGeneration.current += 1; preflightController.current?.abort(); preflightController.current = null; cameraCheckLock.current = false; cameraRef.current?.getTracks().forEach(track => track.stop()); cameraRef.current = null; };
-    window.addEventListener("pagehide", release);
-    return () => { window.removeEventListener("pagehide", release); release(); };
-  }, []);
-  useEffect(() => {
-    if (screen !== "result" && screen !== "error") return;
-    cameraGeneration.current += 1;
-    preflightController.current?.abort();
-    preflightController.current = null;
-    cameraCheckLock.current = false;
-    cameraRef.current?.getTracks().forEach(track => track.stop());
-    cameraRef.current = null;
-  }, [screen]);
-  const cameraReady = Boolean(cameraStream?.getVideoTracks().some(track => track.readyState === "live" && track.enabled));
-  const prepareCamera = async () => {
-    if (cameraCheckLock.current || busy || startLockRef.current || !navigator.onLine) return;
-    stopMedia();
-    cameraCheckLock.current = true;
-    setMicrophoneChecked(false);
-    setPreflightReady(false);
-    const generation = ++cameraGeneration.current;
-    const controller = new AbortController();
-    preflightController.current = controller;
-    setCameraBusy(true);
-    setError("");
-    try {
-      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection || !document.fullscreenEnabled) throw new Error("Use a supported secure browser with camera and full-screen access.");
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } } });
-      if (generation !== cameraGeneration.current) { stream.getTracks().forEach(track => track.stop()); return; }
-      cameraRef.current = stream;
-      const microphoneAvailable = stream.getAudioTracks().some(track => track.readyState === "live" && track.enabled);
-      stream.getAudioTracks().forEach(track => track.stop());
-      if (!microphoneAvailable) throw new Error("Microphone access is required.");
-      const hasVideo = () => stream.getVideoTracks().some(track => track.readyState === "live" && track.enabled);
-      if (!hasVideo()) throw new Error("No active camera was detected.");
-      for (const track of stream.getVideoTracks()) track.addEventListener("ended", () => {
-        if (cameraRef.current !== stream) return;
-        stopMedia();
-        setMicrophoneChecked(false);
-        setPreflightReady(false);
-        setMonitorStatus("error");
-        setError("Camera disconnected. Restore camera access to continue.");
-      }, { once: true });
-      setCameraStream(stream);
-      setMicrophoneChecked(true);
-      for (let index = 0; index < 2; index += 1) {
-        if (controller.signal.aborted || generation !== cameraGeneration.current) return;
-        const timeout = AbortSignal.timeout(30000);
-        try {
-          const response = await fetch("/api/proctoring/session", {
-            method: "POST", credentials: "same-origin", cache: "no-store",
-            signal: AbortSignal.any([controller.signal, timeout]),
-            headers: { "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({ action: "preflight", consent: true, consentVersion: "live-proctoring-v1" }),
-          });
-          const readiness = await parseResponse(response);
-          if (controller.signal.aborted || generation !== cameraGeneration.current) return;
-          if (index === 0 && [502, 503, 504].includes(response.status)) continue;
-          if (!response.ok || readiness.success !== true || readiness.data?.configurationReady !== true || readiness.data?.databaseReady !== true) throw new Error(getErrorMessage(readiness, "Monitoring service unavailable. Please retry device checks."));
-          if (!hasVideo()) throw new Error("Camera access was lost during monitoring checks.");
-          setPreflightReady(true);
-          return;
-        } catch (cause) {
-          if (controller.signal.aborted || generation !== cameraGeneration.current) return;
-          if (index === 0 && (timeout.aborted || cause instanceof TypeError)) continue;
-          if (timeout.aborted) throw new Error("Monitoring service took too long to respond. Please retry device checks.");
-          throw cause;
-        }
-      }
-    } catch (cause) {
-      if (generation !== cameraGeneration.current) return;
-      stopMedia();
-      setMicrophoneChecked(false);
-      setPreflightReady(false);
-      setError(cause instanceof Error ? cause.message : "Camera access unavailable.");
-    } finally {
-      if (generation === cameraGeneration.current) {
-        preflightController.current = null;
-        cameraCheckLock.current = false;
-        setCameraBusy(false);
-      }
-    }
-  };
   useEffect(() => {
     const update = () => setOnline(navigator.onLine);
     update();
@@ -658,7 +544,7 @@ export default function StudentAssessmentPage() {
 
   useEffect(() => {
     const fullscreen = () => {
-      const active = Boolean(document.fullscreenElement);
+      const active = Boolean(document.fullscreenElement) || !document.fullscreenEnabled || !document.documentElement.requestFullscreen;
       setFullscreenActive(active);
       if (screen === "assessment" && !active) reportEvent("fullscreen-exit");
     };
@@ -705,9 +591,8 @@ export default function StudentAssessmentPage() {
 
 
   const loadAssessment = useCallback(async () => {
-    stopMedia();
-    setMonitorConsent(false);
     setResumeAttempt(false);
+    nextAutoSubmitRef.current = 0;
     attemptRef.current = null;
     setAttempt(null);
     setAnswers({});
@@ -769,7 +654,7 @@ export default function StudentAssessmentPage() {
         }
 
         if (
-          !existingAttempt.attemptId || !/^[a-f0-9]{24}$/i.test(existingAttempt.monitoringAttemptId) ||
+          !existingAttempt.attemptId ||
           !Number.isFinite(Date.parse(existingAttempt.deadline)) ||
           new Set(existingAttempt.questions.map((q) => q.id)).size !== CONFIG.questionCount ||
           existingAttempt.questions.some((q) => !q.id || !q.question || q.options.length !== 4 || new Set(q.options.map((o) => o.id)).size !== 4) ||
@@ -794,8 +679,6 @@ export default function StudentAssessmentPage() {
         setActiveSection(existingAttempt.questions[initialIndex]?.difficulty ?? "easy");
         setTimeLeft(getRemainingSeconds(existingAttempt.deadline));
         setResumeAttempt(true);
-        stopMedia();
-        setMonitorConsent(false);
         setScreen("instructions");
         return;
       }
@@ -810,7 +693,7 @@ export default function StudentAssessmentPage() {
       );
       setScreen("error");
     }
-  }, [requestApi, stopMedia]);
+  }, [requestApi]);
 
   useEffect(() => {
     let cancelled = false;
@@ -881,7 +764,7 @@ export default function StudentAssessmentPage() {
   );
 
   useEffect(() => {
-    if (screen !== "assessment" || !attempt) return;
+    if (screen !== "assessment" || !attempt || !online) return;
 
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -896,14 +779,12 @@ export default function StudentAssessmentPage() {
         clearTimeout(saveTimerRef.current);
       }
     };
-  }, [answers, attempt, screen, saveAnswers]);
+  }, [answers, attempt, screen, saveAnswers, online]);
 
   const startAssessment = async () => {
-    if (busy || cameraCheckLock.current || submittingRef.current || startLockRef.current || !online) return;
-    if (!monitorConsent || !microphoneChecked || !preflightReady || !cameraReady || !cameraRef.current?.getVideoTracks().some(track => track.readyState === "live" && track.enabled)) return;
-    setMonitorStatus("idle");
+    if (busy || submittingRef.current || startLockRef.current || !online) return;
     startLockRef.current = true;
-    if (document.documentElement.requestFullscreen) {
+    if (document.fullscreenEnabled && document.documentElement.requestFullscreen && !document.fullscreenElement) {
       try {
         await document.documentElement.requestFullscreen();
       } catch {
@@ -911,11 +792,6 @@ export default function StudentAssessmentPage() {
         startLockRef.current = false;
         return;
       }
-    }
-    if (!cameraRef.current?.getVideoTracks().some(track => track.readyState === "live" && track.enabled)) {
-      startLockRef.current = false;
-      setError("Camera access was lost before starting.");
-      return;
     }
     if (resumeAttempt && attemptRef.current) {
       startLockRef.current = false;
@@ -931,8 +807,6 @@ export default function StudentAssessmentPage() {
     try {
       const payload = await requestApi("POST", {
         action: "start",
-        consent: true,
-        consentVersion: "live-proctoring-v1",
       });
 
       const root = asRecord(payload);
@@ -951,7 +825,7 @@ export default function StudentAssessmentPage() {
         throw new Error("The server did not return a valid assessment attempt.");
       }
 
-      if (!startedAttempt.attemptId || !/^[a-f0-9]{24}$/i.test(startedAttempt.monitoringAttemptId)) {
+      if (!startedAttempt.attemptId) {
         throw new Error("The assessment attempt ID is missing.");
       }
 
@@ -1021,7 +895,7 @@ export default function StudentAssessmentPage() {
   };
 
   const selectAnswer = (questionId: string, optionId: string) => {
-    if (submittingRef.current || !attemptRef.current?.attemptId || monitorStatus !== "monitoring" || !fullscreenActive || !online || getRemainingSeconds(attemptRef.current.deadline) <= 0) return;
+    if (submittingRef.current || !attemptRef.current?.attemptId || !fullscreenActive || !online || getRemainingSeconds(attemptRef.current.deadline) <= 0) return;
     if (!attemptRef.current.questions.some((q) => q.id === questionId && q.options.some((o) => o.id === optionId))) return;
 
     const next = {
@@ -1054,7 +928,6 @@ export default function StudentAssessmentPage() {
       submittingRef.current = true;
       setBusy(true);
       setConfirmSubmit(false);
-      setMonitorStatus("idle");
       setScreen("submitting");
       setError("");
 
@@ -1094,7 +967,6 @@ export default function StudentAssessmentPage() {
         );
         setInternshipFlow(extractInternshipFlow(resultSource, data, root));
 
-        stopMedia();
         setScreen("result");
       } catch (cause) {
         submittingRef.current = false;
@@ -1109,7 +981,7 @@ export default function StudentAssessmentPage() {
         setBusy(false);
       }
     },
-    [requestApi, stopMedia],
+    [requestApi],
   );
 
   useEffect(() => {
@@ -1190,7 +1062,7 @@ export default function StudentAssessmentPage() {
   const continueAfterResult = () => {
     if (!result?.passed || !internshipFlow) return;
     if (internshipFlow.selectionAllowed && getRemainingSeconds(internshipFlow.selectionDeadlineAt) > 0) router.push("/student/internships");
-    else if (internshipFlow.nextStep === "payment-required") router.push("/student/payment");
+    else if (internshipFlow.nextStep === "payment-required") router.push("/student/internships");
     else if (internshipFlow.nextStep === "operations-approval") router.push("/student/internships");
   };
 
@@ -1243,14 +1115,10 @@ export default function StudentAssessmentPage() {
               {[["Questions", "90 MCQs"], ["Duration", "90 min"], ["Passing marks", "36/90"]].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-lg font-bold text-slate-900">{value}</p></div>)}
             </div>
             <p className="mt-5 text-sm leading-6 text-slate-600">30 questions per section. Answer all questions before submitting. Answers are saved automatically; the timer continues during interruptions.</p>
-            <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-5">
-              <h2 className="font-bold text-slate-900">Live assessment monitoring</h2>
-              <p className="mt-2 text-sm leading-6 text-slate-600">Authorized assessment reviewers may view your live video during the assessment. Camera and microphone permissions are required before starting. Microphone access is checked and immediately released; audio is not transmitted or recorded. You can stop sharing at any time; answering will be unavailable until monitoring resumes. The official timer continues running. Camera access ends when you submit or leave this page.</p>
-              <label className="mt-4 flex items-start gap-3 text-sm font-medium"><input type="checkbox" checked={monitorConsent} disabled={busy} onChange={event => { setMonitorConsent(event.target.checked); if (!event.target.checked) { stopMedia(); setMicrophoneChecked(false); setPreflightReady(false); } else void prepareCamera(); }} />I understand the monitoring requirements and wish to proceed.</label>
-              <video ref={previewRef} autoPlay muted playsInline className="mt-4 aspect-video w-full max-w-sm rounded-xl bg-slate-950 object-contain" />
-              <p role="status" className="mt-3 text-sm font-medium">{cameraBusy ? (cameraReady ? "Devices ready. Checking monitoring service…" : "Checking device permissions…") : cameraReady && preflightReady ? "Camera and microphone checks complete" : "Camera and microphone permissions required before starting"}</p>
-              <button type="button" disabled={!monitorConsent || busy || (cameraBusy && !cameraReady)} onClick={() => { if (cameraReady) { stopMedia(); setMicrophoneChecked(false); setPreflightReady(false); } else void prepareCamera(); }} className="mt-3 rounded-xl bg-slate-900 px-4 py-3 text-sm font-bold text-white disabled:opacity-50">{cameraReady ? "Stop camera" : "Check camera and microphone"}</button>
-              <p className="mt-3 text-xs text-slate-600">{resumeAttempt ? "Your existing assessment deadline continues running." : "Your assessment timer will not start during camera permission checks."} Live reviewer connectivity is established after the attempt is created.</p>
+            <div className="mt-6 rounded-2xl border border-blue-100 bg-blue-50 p-5">
+              <h2 className="flex items-center gap-2 font-bold text-slate-900"><ShieldCheck className="h-5 w-5 text-blue-700" /> Assessment guidelines</h2>
+              <p className="mt-2 text-sm leading-6 text-slate-700">Complete the assessment independently. Stay in full-screen mode on supported browsers. Tab changes, full-screen exits and restricted clipboard activity may be logged for assessment integrity. Keep your internet connection active.</p>
+              <p className="mt-3 text-sm font-medium text-blue-900">{resumeAttempt ? `Your existing deadline remains unchanged. Time remaining: ${formatTime(timeLeft)}.` : "Your official timer starts when the server creates your attempt."}</p>
             </div>
 
             {error && (
@@ -1261,7 +1129,7 @@ export default function StudentAssessmentPage() {
 
             <button
               type="button"
-              disabled={busy || cameraBusy || !monitorConsent || !microphoneChecked || !preflightReady || !cameraReady || !online}
+              disabled={busy || !online}
               onClick={() => void startAssessment()}
               className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-700 to-indigo-700 px-5 py-4 text-sm font-bold text-white shadow-lg shadow-blue-700/20 transition hover:-translate-y-0.5 hover:from-blue-800 hover:to-indigo-800 hover:shadow-xl disabled:cursor-not-allowed disabled:opacity-60"
             >
@@ -1377,7 +1245,7 @@ export default function StudentAssessmentPage() {
   }
 
   if (screen !== "assessment" || !attempt || !currentQuestion) {
-    return null;
+    return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><button type="button" onClick={() => void loadAssessment()} className="rounded-xl bg-blue-700 px-5 py-3 font-semibold text-white">Reload assessment</button></main>;
   }
 
   return (
@@ -1446,7 +1314,7 @@ export default function StudentAssessmentPage() {
               {currentQuestion.options.map((option, optionIndex) => {
                 const selected = answers[currentQuestion.id] === option.id;
                 return (
-                  <button key={`${currentQuestion.id}-${option.id}`} type="button" onClick={() => selectAnswer(currentQuestion.id, option.id)} disabled={busy || monitorStatus !== "monitoring" || !online || !fullscreenActive} aria-pressed={selected} className={`flex w-full items-start gap-3 rounded-xl border p-4 text-left transition sm:p-5 ${selected ? "border-blue-600 bg-blue-50 ring-2 ring-blue-100" : "border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50"}`}>
+                  <button key={`${currentQuestion.id}-${option.id}`} type="button" onClick={() => selectAnswer(currentQuestion.id, option.id)} disabled={busy || !online || !fullscreenActive || timeLeft <= 0} aria-pressed={selected} className={`flex w-full items-start gap-3 rounded-xl border p-4 text-left transition sm:p-5 ${selected ? "border-blue-600 bg-blue-50 ring-2 ring-blue-100" : "border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50"}`}>
                     <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full border text-sm font-extrabold ${selected ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-slate-600"}`}>{String.fromCharCode(65 + optionIndex)}</span>
                     <span className="pt-1 text-sm leading-7 text-slate-800 sm:text-base">{option.text}</span>
                   </button>
@@ -1474,7 +1342,6 @@ export default function StudentAssessmentPage() {
               )}
             </div>
           </div>
-          {(monitorStatus === "error" || monitorStatus === "stopped") && <div role="alert" className="mt-2 shrink-0 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">Monitoring interrupted. Return to device checks to resume. Your timer continues. <button type="button" className="font-bold underline" onClick={() => { stopMedia(); setMonitorConsent(false); setMicrophoneChecked(false); setPreflightReady(false); setResumeAttempt(true); setScreen("instructions"); }}>Device checks</button></div>}
           {error && <div role="alert" className="mt-2 shrink-0 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">{error}</div>}
         </section>
 
@@ -1511,14 +1378,10 @@ export default function StudentAssessmentPage() {
             <span className="text-slate-500">Answer sync</span>
             <strong className={saveState === "saved" ? "text-emerald-700" : saveState === "saving" ? "text-blue-700" : "text-red-600"}>{saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving..." : "Not saved"}</strong>
           </div>
-          <div className="mt-3">
-            <StudentCamera key={attempt.attemptId} attemptId={attempt.monitoringAttemptId} active={timeLeft > 0} preparedStream={cameraStream} preauthorized={monitorConsent} onStatusChange={setMonitorStatus} />
-
-          </div>
           {integrityError && <p role="alert" className="mt-2 text-xs text-amber-700">Activity sync interrupted.</p>}
           {!online && <p role="alert" className="mt-2 text-xs text-red-700">Offline. Reconnect to save answers.</p>}
           {saveState === "unsaved" && <button type="button" onClick={() => void retrySave()} className="mt-2 text-xs font-bold text-blue-700">Retry saving</button>}
-          {proctorWarning && <div role="alert" className="mt-3 flex gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] leading-4 text-amber-800"><AlertTriangle className="h-4 w-4 shrink-0" />{proctorWarning}</div>}
+          {fullscreenWarning && <div role="alert" className="mt-3 flex gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] leading-4 text-amber-800"><AlertTriangle className="h-4 w-4 shrink-0" />{fullscreenWarning}</div>}
           <button type="button" disabled={answeredCount !== CONFIG.questionCount || busy} onClick={() => setConfirmSubmit(true)} className="mt-3 w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-extrabold text-slate-700 hover:bg-slate-50">Finish Assessment</button>
         </aside>
       </div>
@@ -1529,13 +1392,13 @@ export default function StudentAssessmentPage() {
             <Monitor className="mx-auto h-9 w-9 text-blue-600" />
             <h2 className="mt-3 text-lg font-bold">Full-screen mode required</h2>
             <p className="mt-2 text-sm">Your assessment timer continues running.</p>
-            <button type="button" onClick={() => void document.documentElement.requestFullscreen?.().catch(() => setProctorWarning("Full screen unavailable. Please retry."))} className="mt-5 rounded-xl bg-blue-600 px-4 py-3 text-white">Return to full screen</button>
-            {proctorWarning && <p role="alert">{proctorWarning}</p>}
+            <button type="button" onClick={() => void document.documentElement.requestFullscreen?.().catch(() => setFullscreenWarning("Full screen unavailable. Please retry."))} className="mt-5 rounded-xl bg-blue-600 px-4 py-3 text-white">Return to full screen</button>
+            {fullscreenWarning && <p role="alert">{fullscreenWarning}</p>}
           </section>
         </div>
       )}
 
-      {confirmSubmit && fullscreenActive && monitorStatus === "monitoring" && (
+      {confirmSubmit && fullscreenActive && (
         <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/60 p-4 backdrop-blur-sm">
           <section role="dialog" aria-modal="true" aria-labelledby="submit-title" className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
             <h2 id="submit-title" className="text-xl font-extrabold text-slate-900">Submit assessment?</h2>

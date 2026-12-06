@@ -682,14 +682,14 @@ export const AssessmentAttemptSchema = new Schema<IAssessmentAttempt>(
       },
     },
     lastActivityAt: Date,
-    submittedAt: Date,
+    submittedAt: { type: Date, validate: { validator: validDate } },
     submittedBy: {
       type: String,
       enum: ["student", "system"],
     },
-    evaluationStartedAt: Date,
-    evaluatedAt: Date,
-    resultDeclaredAt: Date,
+    evaluationStartedAt: { type: Date, validate: { validator: validDate } },
+    evaluatedAt: { type: Date, validate: { validator: validDate } },
+    resultDeclaredAt: { type: Date, validate: { validator: validDate } },
     evaluationError: {
       type: String,
       maxlength: 5000,
@@ -760,6 +760,15 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
       document.invalidate("answerKey", "The answer key must match the complete question snapshot.");
     }
   }
+  if (document.resultSynchronizedAt && (
+    !["passed", "failed"].includes(document.status) ||
+    !validDate(document.resultDeclaredAt) ||
+    !validDate(document.resultSynchronizedAt) ||
+    document.resultSynchronizedAt.getTime() < document.resultDeclaredAt.getTime()
+  )) {
+    document.invalidate("resultSynchronizedAt", "Only an officially declared result may be synchronized.");
+  }
+
   if (document.passed && document.status !== "passed") {
     document.invalidate("passed", "Only a passed assessment may grant eligibility.");
   }
@@ -875,6 +884,19 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
       document.invalidate("status", "The final status must match the 36-mark passing threshold.");
     }
 
+    if (validDate(document.startedAt) && validDate(document.submittedAt) && document.submittedAt.getTime() < document.startedAt.getTime()) {
+      document.invalidate("submittedAt", "Submission cannot precede the assessment start.");
+    }
+    if (validDate(document.resultDeclaredAt) && document.resultDeclaredAt.getTime() > Date.now()) {
+      document.invalidate("resultDeclaredAt", "An official result cannot be declared in the future.");
+    }
+    if (document.answerKey) {
+      const key = document.answerKey instanceof Map ? document.answerKey : new Map(Object.entries(document.answerKey));
+      if (answers.some((answer) => answer.marksAwarded !== (key.get(answer.questionId) === answer.answer ? 1 : 0))) {
+        document.invalidate("mcqAnswers", "Final marks must match the official answer key.");
+      }
+    }
+
     if (!validDate(document.submittedAt)) {
       document.invalidate("submittedAt", "A finalized assessment must have a valid submission timestamp.");
     }
@@ -901,7 +923,7 @@ export function getAssessmentPlanEligibility(
   const passed = attempt.status === "passed" && attempt.passed === true &&
     safeInteger(attempt.totalScore) && attempt.totalScore >= C.PASSING_MARKS &&
     attempt.totalScore <= C.TOTAL_MARKS;
-  if (!passed || !validDate(attempt.resultDeclaredAt) || !validDate(now)) {
+  if (!passed || !validDate(attempt.resultDeclaredAt) || !validDate(now) || attempt.resultDeclaredAt.getTime() > now.getTime()) {
     return { eligible: false, selectionDeadline: null, expired: false };
   }
   const selectionDeadline = new Date(attempt.resultDeclaredAt.getTime() + C.PLAN_SELECTION_WINDOW_HOURS * 3600000);
@@ -909,7 +931,7 @@ export function getAssessmentPlanEligibility(
     return { eligible: false, selectionDeadline: null, expired: false };
   }
   const expired = now.getTime() >= selectionDeadline.getTime();
-  return { eligible: !expired && now >= attempt.resultDeclaredAt, selectionDeadline, expired };
+  return { eligible: !expired, selectionDeadline, expired };
 }
 
 AssessmentAttemptSchema.index({ studentId: 1, createdAt: -1, _id: -1 });

@@ -1,556 +1,311 @@
-"use client";
 
-import { useEffect, useRef, useState } from "react";
+type ProcessIcon =
+  | "application"
+  | "approval"
+  | "assessment"
+  | "selection"
+  | "payment"
+  | "review"
+  | "dashboard";
 
-type ProcessStep = {
-  step: string;
+type ProcessStep = Readonly<{
+  id: ProcessIcon;
   title: string;
   description: string;
-};
+}>;
 
-const steps: ProcessStep[] = [
+const steps = [
   {
-    step: "01",
-    title: "Apply",
+    id: "application",
+    title: "Apply and Verify Email",
     description:
-      "Complete the CyberNet Careers internship application form with your academic and personal details.",
+      "Submit your internship application with accurate personal and academic details, then verify your registered email address.",
   },
   {
-    step: "02",
-    title: "Get Login",
+    id: "approval",
+    title: "Main Admin Approval",
     description:
-      "After application processing, your Student ID and password are sent to your registered email address.",
+      "The Main Admin reviews your application. Once approved, your initial student login credentials are sent to your registered email address.",
   },
   {
-    step: "03",
-    title: "Assessment",
+    id: "assessment",
+    title: "Complete the Assessment",
     description:
-      "Log in to your student account and complete the required assessment within the specified time period.",
+      "Sign in and complete the 90-question multiple-choice assessment within 90 minutes. Score at least 36 out of 90 marks to qualify.",
   },
   {
-    step: "04",
-    title: "Select Internship",
+    id: "selection",
+    title: "Select Your Internship Plan",
     description:
-      "After passing the assessment, eligible students can access available internship tracks and choose a 1, 3 or 6 month plan.",
+      "After your official passing result is declared, select an available internship plan in your assigned technology domain within 72 hours.",
   },
   {
-    step: "05",
-    title: "Payment",
+    id: "payment",
+    title: "Complete Secure Payment",
     description:
-      "Complete payment for the selected internship plan through the available Razorpay payment flow.",
+      "Complete your selected plan payment through Razorpay. Successful server-side payment verification automatically moves your profile to Student Operations review.",
   },
   {
-    step: "06",
-    title: "Dashboard",
+    id: "review",
+    title: "Student Operations Review",
     description:
-      "After the required approval process, your student dashboard becomes active so you can continue your internship journey.",
+      "Student Operations reviews your profile after successful payment verification. No separate Student Operations approval is required before payment.",
   },
-];
+  {
+    id: "dashboard",
+    title: "Activate Your Student Dashboard",
+    description:
+      "After Student Operations approval and credential issuance, access your student dashboard to begin structured learning, practical projects and internship activities.",
+  },
+] as const satisfies readonly ProcessStep[];
+
+function ProcessSymbol({ icon }: { icon: ProcessIcon }) {
+  return (
+    <svg
+      width="28"
+      height="28"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      {icon === "application" && (
+        <>
+          <rect x="3" y="5" width="18" height="14" rx="2" />
+          <path d="m3 7 9 6 9-6" />
+          <path d="m16 16 2 2 4-4" />
+        </>
+      )}
+
+      {icon === "approval" && (
+        <>
+          <path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z" />
+          <path d="m8.5 12 2.5 2.5 4.5-5" />
+        </>
+      )}
+
+      {icon === "assessment" && (
+        <>
+          <rect x="5" y="4" width="14" height="18" rx="2" />
+          <rect x="9" y="2" width="6" height="4" rx="1" />
+          <path d="m8 11 2 2 4-4" />
+          <path d="M8 17h8" />
+        </>
+      )}
+
+      {icon === "selection" && (
+        <>
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <path d="m14 17 2.5 2.5L22 14" />
+        </>
+      )}
+
+      {icon === "payment" && (
+        <>
+          <rect x="2" y="5" width="20" height="14" rx="3" />
+          <path d="M2 10h20" />
+          <path d="M6 15h4" />
+          <path d="m15 15 2 2 3-3" />
+        </>
+      )}
+
+      {icon === "review" && (
+        <>
+          <circle cx="9" cy="7" r="4" />
+          <path d="M2 21v-3a6 6 0 0 1 6-6h2a6 6 0 0 1 4 1.5" />
+          <circle cx="18" cy="17" r="5" />
+          <path d="m16 17 1.5 1.5L20 16" />
+        </>
+      )}
+
+      {icon === "dashboard" && (
+        <>
+          <rect x="2" y="3" width="20" height="18" rx="3" />
+          <path d="M2 8h20" />
+          <path d="M8 8v13" />
+          <path d="m12 15 2.5 2.5L19 12" />
+        </>
+      )}
+    </svg>
+  );
+}
 
 export default function HowItWorks() {
-  const sectionRef = useRef<HTMLElement | null>(null);
-
-  const [visible, setVisible] = useState(false);
-
-  /* ============================================================
-     REVEAL SECTION ON SCROLL
-  ============================================================ */
-
-  useEffect(() => {
-    const element = sectionRef.current;
-
-    if (!element) {
-      return;
-    }
-
-    const reducedMotion = window
-      .matchMedia("(prefers-reduced-motion: reduce)")
-      .matches;
-
-    if (reducedMotion) {
-      setVisible(true);
-      return;
-    }
-
-    if (!("IntersectionObserver" in window)) {
-      setVisible(true);
-      return;
-    }
-
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) {
-          setVisible(true);
-          observer.disconnect();
-        }
-      },
-      {
-        threshold: 0.08,
-        rootMargin: "0px 0px -60px 0px",
-      }
-    );
-
-    observer.observe(element);
-
-    return () => {
-      observer.disconnect();
-    };
-  }, []);
-
   return (
     <section
-      ref={sectionRef}
       id="process"
       aria-labelledby="process-heading"
-      className="relative isolate overflow-hidden bg-white py-20 sm:py-24 md:py-28 lg:py-32"
+      className="relative isolate w-full scroll-mt-24 overflow-hidden bg-white px-5 py-16 sm:px-6 sm:py-20 lg:px-8 lg:py-24"
     >
-      {/* ========================================================
-          DECORATIVE BACKGROUND
-      ========================================================= */}
-
       <div
-        className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
         aria-hidden="true"
+        className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
       >
-        {/* Left glow */}
+        <div className="absolute left-1/2 top-0 h-[380px] w-[720px] -translate-x-1/2 rounded-full bg-blue-500/[0.035] blur-[110px]" />
 
-        <div className="absolute -left-48 top-10 h-[320px] w-[320px] rounded-full bg-blue-500/[0.05] blur-[95px] sm:h-[460px] sm:w-[460px] sm:blur-[125px]" />
+        <div className="absolute -left-48 top-1/3 size-96 rounded-full bg-blue-400/[0.035] blur-[110px]" />
 
-        {/* Right glow */}
-
-        <div className="absolute -right-48 bottom-10 h-[340px] w-[340px] rounded-full bg-cyan-400/[0.05] blur-[100px] sm:h-[480px] sm:w-[480px] sm:blur-[130px]" />
-
-        {/* Center glow */}
-
-        <div className="absolute left-1/2 top-1/2 h-[300px] w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-blue-500/[0.018] blur-[100px] sm:h-[420px] sm:w-[700px]" />
-
-        {/* Subtle grid */}
-
-        <div
-          className="absolute inset-0 opacity-25"
-          style={{
-            backgroundImage:
-              "linear-gradient(rgba(37,99,235,0.025) 1px, transparent 1px), linear-gradient(90deg, rgba(37,99,235,0.025) 1px, transparent 1px)",
-            backgroundSize: "44px 44px",
-            maskImage:
-              "radial-gradient(ellipse 80% 75% at 50% 50%, black, transparent 90%)",
-            WebkitMaskImage:
-              "radial-gradient(ellipse 80% 75% at 50% 50%, black, transparent 90%)",
-          }}
-        />
+        <div className="absolute -right-48 bottom-0 size-96 rounded-full bg-cyan-400/[0.035] blur-[110px]" />
       </div>
 
-      {/* ========================================================
-          FLOATING PARTICLES
-      ========================================================= */}
-
-      <span
-        className="process-particle process-particle-one pointer-events-none absolute left-[8%] top-[24%] -z-10 h-1.5 w-1.5 rounded-full bg-blue-500"
-        aria-hidden="true"
-      />
-
-      <span
-        className="process-particle process-particle-two pointer-events-none absolute right-[9%] top-[35%] -z-10 h-1.5 w-1.5 rounded-full bg-cyan-400"
-        aria-hidden="true"
-      />
-
-      <span
-        className="process-particle process-particle-three pointer-events-none absolute bottom-[18%] left-[22%] -z-10 h-1 w-1 rounded-full bg-blue-400"
-        aria-hidden="true"
-      />
-
-      {/* ========================================================
-          MAIN CENTERED CONTAINER
-      ========================================================= */}
-
-      <div className="mx-auto flex w-full max-w-7xl justify-center px-4 sm:px-6 lg:px-8">
-        <div className="w-full">
-          {/* ======================================================
-              SECTION HEADER
-          ======================================================= */}
-
-          <header
-            className={[
-              "mx-auto w-full max-w-3xl text-center",
-              "transition-all duration-1000 ease-out",
-              visible
-                ? "translate-y-0 opacity-100"
-                : "translate-y-8 opacity-0",
-            ].join(" ")}
-          >
-            {/* Label */}
-
-            <div className="inline-flex items-center gap-2 rounded-full border border-blue-200 bg-blue-50/90 px-3.5 py-2 shadow-sm shadow-blue-500/[0.06] backdrop-blur sm:px-4">
-              <span
-                className="relative flex h-2 w-2 shrink-0"
-                aria-hidden="true"
-              >
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-500 opacity-40" />
-
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-blue-600" />
-              </span>
-
-              <span className="text-[10px] font-extrabold uppercase tracking-[0.22em] text-blue-600 sm:text-[11px] sm:tracking-[0.28em]">
-                How It Works
-              </span>
-            </div>
-
-            {/* H2 */}
-
-            <h2
-              id="process-heading"
-              className="mx-auto mt-5 max-w-3xl text-[clamp(1.9rem,6vw,3.25rem)] font-black leading-[1.08] tracking-[-0.045em] text-slate-950"
-            >
-              Your internship journey,{" "}
-              <span className="relative inline-block whitespace-nowrap text-blue-600">
-                step by step
-                <span
-                  className="absolute -bottom-1 left-0 h-[3px] w-full rounded-full bg-blue-500/20 sm:-bottom-1.5"
-                  aria-hidden="true"
-                />
-              </span>
-              .
-            </h2>
-
-            {/* Supporting SEO content */}
-
-            <p className="mx-auto mt-5 max-w-2xl px-2 text-sm leading-6 text-slate-600 sm:px-0 sm:text-base sm:leading-7 lg:text-lg lg:leading-8">
-              Follow the CyberNet Careers internship process from
-              application and assessment to internship selection,
-              payment and student dashboard activation.
-            </p>
-          </header>
-
-          {/* ======================================================
-              PROCESS TIMELINE
-          ======================================================= */}
-
-          <div className="relative mx-auto mt-11 w-full max-w-6xl sm:mt-14 lg:mt-16">
-            {/* ====================================================
-                DESKTOP TIMELINE BASE
-            ===================================================== */}
-
-            <div
-              className="pointer-events-none absolute left-[8.33%] right-[8.33%] top-[58px] hidden h-px bg-gradient-to-r from-blue-100 via-blue-300 to-cyan-200 lg:block"
+      <div className="mx-auto flex w-full max-w-7xl flex-col items-center">
+        <header className="mx-auto flex w-full max-w-3xl flex-col items-center text-center">
+          <div className="inline-flex max-w-full items-center justify-center gap-2.5 rounded-full border border-blue-200 bg-blue-50 px-4 py-2">
+            <span
               aria-hidden="true"
+              className="size-2 shrink-0 rounded-full bg-blue-600"
             />
 
-            {/* Animated desktop progress */}
-
-            <div
-              className={[
-                "pointer-events-none absolute left-[8.33%] top-[57px] hidden h-[2px] bg-gradient-to-r from-blue-500 via-blue-600 to-cyan-400 shadow-[0_0_14px_rgba(37,99,235,0.35)] transition-all duration-[1800ms] ease-out lg:block",
-                visible ? "w-[83.34%]" : "w-0",
-              ].join(" ")}
-              aria-hidden="true"
-            />
-
-            {/* ====================================================
-                MOBILE VERTICAL GUIDE
-            ===================================================== */}
-
-            <div
-              className={[
-                "pointer-events-none absolute bottom-8 left-[27px] top-8 w-px bg-gradient-to-b from-blue-200 via-blue-300 to-cyan-200 transition-opacity duration-1000 md:left-[31px] lg:hidden",
-                visible ? "opacity-100" : "opacity-0",
-              ].join(" ")}
-              aria-hidden="true"
-            />
-
-            {/* ====================================================
-                PROCESS STEPS
-            ===================================================== */}
-
-            <ol
-              className="grid grid-cols-1 gap-4 md:grid-cols-2 md:gap-5 lg:grid-cols-3 lg:gap-6"
-              aria-label="CyberNet Careers internship process"
-            >
-              {steps.map((item, index) => (
-                <li
-                  key={item.step}
-                  className={[
-                    "relative list-none",
-                    "transition-all duration-700 ease-out",
-                    visible
-                      ? "translate-y-0 opacity-100"
-                      : "translate-y-10 opacity-0",
-                  ].join(" ")}
-                  style={{
-                    transitionDelay: visible
-                      ? `${150 + index * 100}ms`
-                      : "0ms",
-                  }}
-                >
-                  {/* Mobile connector */}
-
-                  {index < steps.length - 1 && (
-                    <span
-                      className="pointer-events-none absolute bottom-[-16px] left-[27px] top-[64px] w-px bg-gradient-to-b from-blue-200 to-transparent md:hidden"
-                      aria-hidden="true"
-                    />
-                  )}
-
-                  {/* =================================================
-                      STEP CARD
-                  ================================================== */}
-
-                  <article className="process-card group relative flex min-h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-5 shadow-lg shadow-slate-900/[0.035] transition-all duration-500 hover:-translate-y-1 hover:border-blue-300 hover:shadow-2xl hover:shadow-blue-500/[0.11] focus-within:border-blue-300 focus-within:shadow-xl sm:rounded-3xl sm:p-7 lg:p-8">
-                    {/* Card glow */}
-
-                    <div
-                      className="pointer-events-none absolute -right-16 -top-16 h-40 w-40 rounded-full bg-blue-500/[0.045] blur-3xl transition-all duration-700 group-hover:scale-150 group-hover:bg-blue-500/[0.12]"
-                      aria-hidden="true"
-                    />
-
-                    <div
-                      className="pointer-events-none absolute -bottom-20 -left-20 h-40 w-40 rounded-full bg-cyan-400/[0.025] blur-3xl transition-all duration-700 group-hover:scale-125 group-hover:bg-cyan-400/[0.075]"
-                      aria-hidden="true"
-                    />
-
-                    {/* Shine */}
-
-                    <span
-                      className="process-shine pointer-events-none absolute inset-y-0 left-[-120%] z-20 w-[32%] skew-x-[-18deg] bg-gradient-to-r from-transparent via-white/80 to-transparent opacity-0"
-                      aria-hidden="true"
-                    />
-
-                    {/* =================================================
-                        CARD TOP
-                    ================================================== */}
-
-                    <div className="relative flex items-center justify-between gap-4">
-                      <div className="relative shrink-0">
-                        <span
-                          className="absolute -inset-2 rounded-2xl bg-blue-500/10 opacity-0 blur-xl transition-opacity duration-500 group-hover:opacity-100"
-                          aria-hidden="true"
-                        />
-
-                        <span
-                          className="relative flex h-11 w-11 items-center justify-center rounded-xl border border-blue-100 bg-blue-50 text-xs font-black text-blue-600 shadow-sm transition-all duration-500 group-hover:scale-110 group-hover:border-blue-500 group-hover:bg-blue-600 group-hover:text-white group-hover:shadow-xl group-hover:shadow-blue-500/30 sm:h-12 sm:w-12 sm:rounded-2xl sm:text-sm"
-                          aria-label={`Step ${item.step}`}
-                        >
-                          {item.step}
-                        </span>
-                      </div>
-
-                      {/* Arrow */}
-
-                      <span
-                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-100 bg-slate-50 text-slate-400 transition-all duration-500 group-hover:translate-x-1 group-hover:border-blue-100 group-hover:bg-blue-50 group-hover:text-blue-600 sm:h-10 sm:w-10"
-                        aria-hidden="true"
-                      >
-                        →
-                      </span>
-                    </div>
-
-                    {/* =================================================
-                        TITLE
-                    ================================================== */}
-
-                    <h3 className="relative mt-6 text-lg font-black tracking-tight text-slate-950 transition-colors duration-300 group-hover:text-blue-600 sm:mt-7 sm:text-xl">
-                      {item.title}
-                    </h3>
-
-                    {/* =================================================
-                        DESCRIPTION
-                    ================================================== */}
-
-                    <p className="relative mt-3 flex-1 text-sm leading-6 text-slate-600 sm:leading-7">
-                      {item.description}
-                    </p>
-
-                    {/* =================================================
-                        STEP FOOTER
-                    ================================================== */}
-
-                    <div className="relative mt-6 flex items-center gap-3 sm:mt-7">
-                      <span
-                        className="h-px flex-1 bg-slate-100 transition-colors duration-500 group-hover:bg-blue-100"
-                        aria-hidden="true"
-                      />
-
-                      <span className="shrink-0 text-[9px] font-extrabold uppercase tracking-[0.18em] text-slate-400 transition-colors duration-300 group-hover:text-blue-500 sm:text-[10px] sm:tracking-[0.2em]">
-                        Step {item.step}
-                      </span>
-                    </div>
-
-                    {/* Bottom glow line */}
-
-                    <span
-                      className="pointer-events-none absolute bottom-0 left-1/2 h-[2px] w-0 -translate-x-1/2 bg-gradient-to-r from-transparent via-blue-500 to-transparent shadow-[0_0_14px_rgba(37,99,235,0.5)] transition-all duration-700 group-hover:w-3/4"
-                      aria-hidden="true"
-                    />
-
-                    {/* Border glow */}
-
-                    <span
-                      className="pointer-events-none absolute inset-0 rounded-2xl border border-transparent transition-colors duration-500 group-hover:border-blue-400/30 sm:rounded-3xl"
-                      aria-hidden="true"
-                    />
-                  </article>
-                </li>
-              ))}
-            </ol>
+            <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-blue-700 sm:text-xs">
+              How It Works
+            </span>
           </div>
 
-          {/* ======================================================
-              PROCESS SUMMARY
-          ======================================================= */}
+          <h2
+            id="process-heading"
+            className="mx-auto mt-6 max-w-3xl text-balance text-[clamp(2rem,5vw,3.5rem)] font-black leading-[1.12] tracking-[-0.045em] text-slate-950"
+          >
+            Your internship journey,{" "}
+            <span className="text-blue-600">
+              step by step
+            </span>
+          </h2>
+
+          <p className="mx-auto mt-5 max-w-2xl text-pretty text-sm leading-relaxed text-slate-600 sm:text-base sm:leading-7 lg:text-lg">
+            Follow a structured seven-step process from
+            application and assessment to secure payment,
+            Student Operations approval and dashboard
+            activation with CyberNet Careers.
+          </p>
 
           <div
-            className={[
-              "mx-auto mt-10 w-full max-w-4xl text-center transition-all duration-1000 sm:mt-14",
-              visible
-                ? "translate-y-0 opacity-100"
-                : "translate-y-5 opacity-0",
-            ].join(" ")}
-            style={{
-              transitionDelay: "950ms",
-            }}
-          >
-            <div className="rounded-2xl border border-blue-100 bg-blue-50/60 px-4 py-4 shadow-sm shadow-blue-500/[0.03] sm:rounded-3xl sm:px-6 sm:py-5">
-              <p className="text-xs font-semibold leading-6 text-slate-600 sm:text-sm">
-                <span className="font-extrabold text-blue-600">
-                  Apply
-                </span>{" "}
-                →{" "}
-                <span className="font-extrabold text-blue-600">
-                  Get Login
-                </span>{" "}
-                →{" "}
-                <span className="font-extrabold text-blue-600">
-                  Assessment
-                </span>{" "}
-                →{" "}
-                <span className="font-extrabold text-blue-600">
-                  Select Internship
-                </span>{" "}
-                →{" "}
-                <span className="font-extrabold text-blue-600">
-                  Payment
-                </span>{" "}
-                →{" "}
-                <span className="font-extrabold text-blue-600">
-                  Dashboard
-                </span>
-              </p>
-            </div>
+            aria-hidden="true"
+            className="mt-7 h-1 w-14 rounded-full bg-blue-600"
+          />
+        </header>
+
+        <ol
+          aria-label="CyberNet Careers internship admission process"
+          className="mx-auto mt-10 grid w-full max-w-6xl grid-cols-1 gap-5 sm:mt-12 sm:grid-cols-4 sm:gap-6 lg:mt-14 lg:grid-cols-6"
+        >
+          {steps.map((step, index) => {
+            const isFinalStep =
+              index === steps.length - 1;
+
+            return (
+              <li
+                key={step.id}
+                className={[
+                  "flex min-w-0 sm:col-span-2",
+                  isFinalStep
+                    ? "sm:col-start-2 lg:col-start-3"
+                    : "",
+                ].join(" ")}
+              >
+                <article
+                  aria-labelledby={`process-step-${step.id}`}
+                  className={[
+                    "group relative flex h-full w-full flex-col items-center",
+                    "overflow-hidden rounded-2xl border px-6 pb-8 pt-7",
+                    "text-center shadow-sm sm:px-7",
+                    "transition-[border-color,box-shadow] duration-300",
+                    "motion-safe:transition-all motion-safe:hover:-translate-y-1",
+                    "motion-reduce:transition-none",
+                    isFinalStep
+                      ? "border-blue-200 bg-blue-50/50 hover:border-blue-300 hover:shadow-xl hover:shadow-blue-600/[0.08]"
+                      : "border-slate-200 bg-white hover:border-blue-200 hover:shadow-xl hover:shadow-blue-600/[0.07]",
+                  ].join(" ")}
+                >
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-1/2 top-0 h-32 w-48 -translate-x-1/2 rounded-full bg-blue-500/[0.035] blur-3xl"
+                  />
+
+                  <span className="relative inline-flex items-center justify-center rounded-full border border-blue-100 bg-white px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.16em] text-blue-700">
+                    Step {String(index + 1).padStart(2, "0")}
+                  </span>
+
+                  <div
+                    className={[
+                      "relative mt-5 flex size-[68px] shrink-0 items-center justify-center rounded-2xl border",
+                      "transition-colors duration-300 motion-reduce:transition-none",
+                      isFinalStep
+                        ? "border-blue-700 bg-blue-700 text-white shadow-lg shadow-blue-600/15 group-hover:bg-blue-800"
+                        : "border-blue-100 bg-blue-50 text-blue-700 group-hover:border-blue-600 group-hover:bg-blue-600 group-hover:text-white",
+                    ].join(" ")}
+                  >
+                    <ProcessSymbol icon={step.id} />
+                  </div>
+
+                  <h3
+                    id={`process-step-${step.id}`}
+                    className="relative mt-6 flex min-h-[56px] items-center justify-center text-balance text-lg font-extrabold leading-snug tracking-tight text-slate-950 sm:text-xl"
+                  >
+                    {step.title}
+                  </h3>
+
+                  <p className="relative mx-auto mt-3 max-w-sm flex-1 text-sm leading-7 text-slate-600">
+                    {step.description}
+                  </p>
+
+                  <div
+                    aria-hidden="true"
+                    className={[
+                      "mt-7 h-1 w-10 rounded-full",
+                      "transition-colors duration-300 motion-reduce:transition-none",
+                      isFinalStep
+                        ? "bg-blue-600"
+                        : "bg-blue-100 group-hover:bg-blue-600",
+                    ].join(" ")}
+                  />
+                </article>
+              </li>
+            );
+          })}
+        </ol>
+
+        <div className="mx-auto mt-10 flex w-full max-w-3xl flex-col items-center text-center sm:mt-12">
+          <div className="flex size-10 items-center justify-center rounded-full border border-blue-100 bg-blue-50 text-blue-700">
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z" />
+              <path d="m8.5 12 2.5 2.5 4.5-5" />
+            </svg>
           </div>
 
-          {/* ======================================================
-              ACCESSIBILITY / INFORMATION NOTE
-          ======================================================= */}
+          <p className="mt-4 max-w-2xl text-sm font-semibold leading-7 text-slate-600">
+            Structured admission. Verified payment. Authorized
+            dashboard access.
+          </p>
 
-          <p className="mx-auto mt-6 max-w-3xl text-center text-[11px] leading-5 text-slate-400 sm:text-xs">
-            Internship access and dashboard activation are subject
-            to the applicable application, assessment and approval
-            requirements.
+          <p className="mt-2 max-w-2xl text-xs leading-6 text-slate-500 sm:text-sm">
+            Eligibility, assessment results, selection deadlines,
+            payment verification and dashboard permissions are
+            validated by the student portal. Payment alone does
+            not activate dashboard access.
           </p>
         </div>
       </div>
 
-      {/* ========================================================
-          ANIMATIONS
-      ========================================================= */}
-
-      <style>{`
-        .process-card {
-          will-change: transform, opacity;
-        }
-
-        .process-shine {
-          animation: processShine 1.1s ease-out forwards;
-          animation-play-state: paused;
-        }
-
-        .process-card:hover .process-shine {
-          animation-play-state: running;
-        }
-
-        .process-particle {
-          box-shadow: 0 0 18px rgba(37, 99, 235, 0.35);
-        }
-
-        .process-particle-one {
-          animation: processFloatOne 5s ease-in-out infinite;
-        }
-
-        .process-particle-two {
-          animation: processFloatTwo 6s ease-in-out infinite;
-        }
-
-        .process-particle-three {
-          animation: processFloatThree 4.5s ease-in-out infinite;
-        }
-
-        @keyframes processShine {
-          0% {
-            left: -120%;
-          }
-
-          100% {
-            left: 160%;
-          }
-        }
-
-        @keyframes processFloatOne {
-          0%,
-          100% {
-            transform: translate3d(0, 0, 0);
-            opacity: 0.25;
-          }
-
-          50% {
-            transform: translate3d(20px, -18px, 0);
-            opacity: 1;
-          }
-        }
-
-        @keyframes processFloatTwo {
-          0%,
-          100% {
-            transform: translate3d(0, 0, 0);
-            opacity: 0.25;
-          }
-
-          50% {
-            transform: translate3d(-20px, 20px, 0);
-            opacity: 1;
-          }
-        }
-
-        @keyframes processFloatThree {
-          0%,
-          100% {
-            transform: translate3d(0, 0, 0);
-            opacity: 0.2;
-          }
-
-          50% {
-            transform: translate3d(18px, -15px, 0);
-            opacity: 0.9;
-          }
-        }
-
-        @media (max-width: 639px) {
-          .process-card:hover {
-            transform: translateY(-3px);
-          }
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-          .process-card,
-          .process-shine,
-          .process-particle,
-          .process-particle-one,
-          .process-particle-two,
-          .process-particle-three,
-          .process-card * {
-            animation: none !important;
-            transition: none !important;
-          }
-        }
-      `}</style>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 bottom-0 mx-auto h-px w-full max-w-6xl bg-gradient-to-r from-transparent via-slate-200 to-transparent"
+      />
     </section>
   );
 }

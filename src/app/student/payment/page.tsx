@@ -1,4 +1,4 @@
- "use client";
+"use client";
 import Script from "next/script";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
@@ -56,7 +56,7 @@ const PLANS: Record<PlanCode, Plan> = {
 };
 const CREATE_ORDER_API = "/api/payment/create-order";
 const VERIFY_API = "/api/payment/verify";
-const RAZORPAY_SCRIPT = "https\://checkout.razorpay.com/v1/checkout.js";
+const RAZORPAY_SCRIPT = "https://checkout.razorpay.com/v1/checkout.js";
 const INR = "INR";
 const TIMEOUT_MS = 60000;
 function isObject(value: unknown): value is JsonObject {
@@ -124,7 +124,8 @@ function abortError(error: unknown): boolean {
 function PaymentPageContent() {
   const router = useRouter();
   const search = useSearchParams();
-  const internshipId = str(search.get("internshipId"));
+  const rawInternshipId = str(search.get("internshipId"));
+  const internshipId = /^[a-f0-9]{24}$/i.test(rawInternshipId) ? rawInternshipId.toLowerCase() : "";
   const planCode = normalizePlan(search.get("planCode"));
   const selectedPlan = planCode ? PLANS[planCode] : null;
   const [profileReady, setProfileReady] = useState(false);
@@ -197,20 +198,23 @@ function PaymentPageContent() {
     };
   }, [checkoutExpiresAt]);
   const refreshProfile = useCallback(async () => {
-    profileRequest.current?.abort();
+    if (paymentStarted.current || verifyStarted.current || profileRequest.current) return;
     const controller = new AbortController();
     profileRequest.current = controller;
     const timer = window.setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
-      const response = await fetch("/api/student/profile", { credentials: "include", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" } });
+      const response = await fetch("/api/student/profile", { credentials: "same-origin", redirect: "error", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" } });
       const payload: unknown = await response.json().catch(() => null);
       if (response.status === 401) { router.replace("/login"); return; }
-      if (!response.ok || obj(payload).success === false) throw new Error("Unable to verify your student account.");
+      if (!response.ok || obj(payload).success !== true) throw new Error("Unable to verify your student account.");
       const data = dataOf(payload);
       const profile = obj(data.student ?? data.profile ?? data);
       if (!mounted.current || profileRequest.current !== controller) return;
       const flow = obj(profile.flow ?? data.flow);
       const status = str(profile.paymentStatus).toLowerCase();
+      const authorization = obj(profile.authorization ?? data.authorization);
+      const storedInternshipId = str(profile.internshipId).toLowerCase();
+      setOrderId(str(profile.razorpayOrderId));
       const storedPlan = normalizePlan(firstString(profile, ["internshipPlanCode", "internshipPlan"]));
       const amount = num(profile.paymentAmount) * 100;
       const verified = str(profile.paymentVerifiedAt);
@@ -218,7 +222,7 @@ function PaymentPageContent() {
       setStudentEmail(str(profile.email));
       setApplicationId(str(profile.applicationId));
       setOpsStatus(firstString(profile, ["studentOpsApprovalStatus", "operationsApprovalStatus"]).toLowerCase());
-      setDashboardActive(str(profile.dashboardStatus) === "active" && profile.dashboardLoginEnabled === true && (flow.dashboardAccessAllowed === true || profile.workspaceActive === true || profile.dashboardCredentialsGenerated === true));
+      setDashboardActive(str(profile.dashboardStatus) === "active" && profile.dashboardLoginEnabled === true && flow.dashboardAccessAllowed === true && authorization.studentOperationsApproved === true && profile.paymentVerified === true);
       if (status === "paid" && profile.paymentVerified === true && Number.isFinite(Date.parse(verified)) && storedPlan && Number.isSafeInteger(amount) && amount === PLANS[storedPlan].amountPaise && str(profile.paymentCurrency).toUpperCase() === INR) {
         setTitle(firstString(profile, ["internshipTitle", "internshipTrack", "selectedInternshipDomain", "internshipDomain"]) || "Selected internship");
         setDuration(PLANS[storedPlan].duration);
@@ -228,6 +232,7 @@ function PaymentPageContent() {
         setOrderId(str(profile.razorpayOrderId));
         setVerifiedAt(verified);
         setPaymentUncertain(false);
+        setReceiptEmailSent(profile.receiptEmailSent === true || profile.paymentReceiptEmailSent === true);
         setError("");
         setProfileReady(false);
         setState("pending");
@@ -239,9 +244,9 @@ function PaymentPageContent() {
         setError("An existing payment requires confirmation. Do not pay again until its status is reconciled.");
         return;
       }
-      if (!internshipId || !planCode || storedPlan !== planCode || str(profile.adminApprovalStatus) !== "approved" || str(profile.applicationStatus) !== "approved" || str(profile.assessmentStatus) !== "passed" || str(profile.resultStatus) !== "passed" || !["unpaid", "pending", "failed"].includes(status) || !["selected", "payment-pending"].includes(str(profile.internshipStatus)) || amount !== PLANS[planCode].amountPaise || str(profile.paymentCurrency).toUpperCase() !== INR) throw new Error("Your saved selection could not be verified. Return to internship selection.");
+      if (!internshipId || !planCode || storedInternshipId !== internshipId || authorization.mainAdminApproved !== true || authorization.assessmentPassed !== true || flow.checkoutAllowed !== true || storedPlan !== planCode || str(profile.adminApprovalStatus) !== "approved" || str(profile.applicationStatus) !== "approved" || str(profile.assessmentStatus) !== "passed" || str(profile.resultStatus) !== "passed" || !["unpaid", "pending", "failed"].includes(status) || !["selected", "payment-pending"].includes(str(profile.internshipStatus)) || amount !== PLANS[planCode].amountPaise || str(profile.paymentCurrency).toUpperCase() !== INR) throw new Error("Your saved selection could not be verified. Return to internship selection.");
       const deadline = Date.parse(firstString(profile, ["internshipSelectionDeadlineAt"]) || str(flow.selectionDeadline));
-      if (profile.internshipSelectionWindowExpired === true || flow.selectionWindowExpired === true || !Number.isFinite(deadline) || deadline <= Date.now()) throw new Error("Your selection window has expired.");
+      if (profile.internshipSelectionWindowExpired === true || flow.selectionWindowExpired === true || !Number.isFinite(deadline) || typeof flow.remainingSeconds !== "number" || !Number.isFinite(flow.remainingSeconds) || flow.remainingSeconds <= 0 || flow.remainingSeconds > 259200) throw new Error("Your selection window has expired.");
       setTitle(firstString(profile, ["internshipTitle", "internshipTrack", "selectedInternshipDomain", "internshipDomain"]) || "Selected internship");
       setDuration(PLANS[planCode].duration);
       setBaseAmountPaise(amount);
@@ -254,7 +259,8 @@ function PaymentPageContent() {
       if (!mounted.current || profileRequest.current !== controller) return;
       setProfileReady(false);
       setError(cause instanceof Error ? cause.message : "Unable to verify payment status.");
-      setState(current => current === "pending" ? current : "failed");
+      setDashboardActive(false);
+      setState("failed");
     } finally { window.clearTimeout(timer); if (profileRequest.current === controller) profileRequest.current = null; }
   }, [internshipId, planCode, router]);
   useEffect(() => {
@@ -272,7 +278,7 @@ function PaymentPageContent() {
     try {
       const response = await fetch(CREATE_ORDER_API, {
         method: "POST",
-        credentials: "include",
+        credentials: "same-origin", redirect: "error",
         cache: "no-store",
         signal: controller.signal,
         headers: {
@@ -303,8 +309,8 @@ function PaymentPageContent() {
         firstNumber(order, ["amount"]) ||
         firstNumber(razorpayOrder, ["amount"]);
       const currencyValue =
-        (firstString(data, ["currency"]) || firstString(order, ["currency"]) || INR).toUpperCase();
-      if (!/^order_[A-Za-z0-9]+$/.test(orderIdValue) || !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(keyId) || !Number.isSafeInteger(amountPaise) || amountPaise !== PLANS[planCode].amountPaise || str(data.internshipId) !== internshipId || normalizePlan(str(data.planCode)) !== planCode || data.ledgerRecorded !== true) {
+        (firstString(data, ["currency"]) || firstString(order, ["currency"])).toUpperCase();
+      if (!/^order_[A-Za-z0-9]+$/.test(orderIdValue) || !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(keyId) || !Number.isSafeInteger(amountPaise) || amountPaise !== PLANS[planCode].amountPaise || str(data.internshipId).toLowerCase() !== internshipId || normalizePlan(str(data.planCode)) !== planCode || str(data.razorpayOrderId) !== orderIdValue || data.ledgerRecorded !== true || data.paymentVerified !== false || data.reconciliationRequired === true) {
         throw new Error("The payment service returned incomplete order details. Please try again.");
       }
       if (currencyValue !== INR) throw new Error("The selected payment currency is not supported.");
@@ -395,7 +401,7 @@ function PaymentPageContent() {
     verifyStarted.current = true;
     confirmationReceived.current = true;
     try {
-      if (!responseData?.razorpay_payment_id || !responseData?.razorpay_order_id || !responseData?.razorpay_signature) {
+      if (!/^pay_[A-Za-z0-9]+$/.test(responseData?.razorpay_payment_id || "") || !/^order_[A-Za-z0-9]+$/.test(responseData?.razorpay_order_id || "") || !/^[a-f0-9]{64}$/i.test(responseData?.razorpay_signature || "")) {
         throw new Error("The payment provider returned an incomplete confirmation.");
       }
       if (responseData.razorpay_order_id !== createdOrder.orderId) {
@@ -406,7 +412,7 @@ function PaymentPageContent() {
       try {
         const response = await fetch(VERIFY_API, {
           method: "POST",
-          credentials: "include",
+          credentials: "same-origin", redirect: "error",
           cache: "no-store",
           signal: controller.signal,
           headers: {
@@ -428,7 +434,7 @@ function PaymentPageContent() {
         }
         const root = obj(payload);
         const data = dataOf(payload);
-        if (root.verified !== true || data.verified !== true || num(data.amountInPaise) !== createdOrder.amountPaise || str(data.currency) !== INR || str(data.internshipId) !== internshipId || normalizePlan(str(data.planCode)) !== planCode) {
+        if (root.verified !== true || root.reconciliationRequired !== false || data.verified !== true || str(data.razorpayOrderId) !== createdOrder.orderId || str(data.razorpayPaymentId) !== responseData.razorpay_payment_id || num(data.amountInPaise) !== createdOrder.amountPaise || str(data.currency) !== INR || str(data.internshipId).toLowerCase() !== internshipId || normalizePlan(str(data.planCode)) !== planCode) {
           throw new Error("Payment confirmation could not be verified.");
         }
         const paymentStatus = firstString(data, ["paymentStatus", "status"]).toLowerCase();
@@ -454,7 +460,7 @@ function PaymentPageContent() {
         setPaymentId(responseData.razorpay_payment_id);
         setVerifiedAt(firstString(data, ["paymentVerifiedAt", "verifiedAt", "paymentCompletedAt"]));
         setOpsStatus(ops);
-        setDashboardActive(dashboard === "active" && data.dashboardLoginEnabled === true && data.dashboardCredentialsGenerated === true);
+        setDashboardActive(dashboard === "active" && ops === "approved" && data.dashboardLoginEnabled === true && data.dashboardCredentialsGenerated === true);
         setPaymentUncertain(false);
         setProfileReady(false);
         setState("pending");
@@ -467,7 +473,7 @@ function PaymentPageContent() {
     }
   }, [internshipId, planCode]);
   const startPayment = useCallback(async () => {
-    if (paymentStarted.current || state !== "ready" || !profileReady || paymentUncertain) return;
+    if (profileRequest.current || paymentStarted.current || state !== "ready" || !profileReady || paymentUncertain) return;
     if (!internshipId || !planCode) {
       setState("failed");
       setError("Internship details are missing. Please select a plan again.");
@@ -698,7 +704,7 @@ function PaymentPageContent() {
                   <div className="mt-5 grid gap-3 sm:grid-cols-3">
                     <ProcessStep number="1" title="Pay securely" text="Complete the payment in Razorpay Checkout." />
                     <ProcessStep number="2" title="Payment confirmation" text="Your payment is checked before the status is updated." />
-                    <ProcessStep number="3" title="Confirmation" text="Check your verified payment status." />
+                    <ProcessStep number="3" title="Operations review" text="Student Operations reviews your verified enrollment before dashboard activation." />
                   </div>
                 </section>
               </div>
@@ -753,6 +759,7 @@ function PaymentPageContent() {
                       </button>
                     ) : null}
                     {busy ? <StatusPanel title={state === "processing" ? "Preparing payment" : "Confirming payment"} text={state === "processing" ? "Please wait while your payment is prepared." : "Please wait while your payment is confirmed."} /> : null}
+                    {error && state === "ready" ? <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
                     {notice ? <p role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm leading-6 text-blue-800">{notice}</p> : null}
                     {state === "failed" ? (
                       <div className={`rounded-2xl border p-4 ${paymentUncertain ? "border-amber-200 bg-amber-50" : "border-red-200 bg-red-50"}`}>
@@ -765,7 +772,7 @@ function PaymentPageContent() {
                         </div>
                         <div className={`mt-4 grid gap-3 ${paymentUncertain ? "grid-cols-1" : "grid-cols-2"}`}>
                           {<button type="button" onClick={retry} className="rounded-xl bg-blue-600 px-3 py-3 text-sm font-bold text-white hover:bg-blue-700">Check payment status</button>}
-                          <button type="button" disabled={paymentUncertain} onClick={goBack} className="rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50">{paymentUncertain ? "Return to internships" : "Back"}</button>
+                          <button type="button" disabled={paymentUncertain} onClick={goBack} className="rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50">{paymentUncertain ? "Selection locked" : "Back"}</button>
                         </div>
                       </div>
                     ) : null}

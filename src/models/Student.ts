@@ -401,11 +401,16 @@ const StudentSchema = new Schema(
       index: true,
     },
 
-    assessmentScore: nullableScore,
+    assessmentScore: {
+      ...nullableScore,
+      max: 90,
+      validate: { validator: (value: number | null) => value === null || Number.isSafeInteger(value), message: "Assessment score must be a whole number out of 90." },
+    },
 
     assessmentPassingScore: {
-      ...percentageField,
-      default: 40,
+      type: Number,
+      default: 36,
+      enum: [36],
     },
 
     assessmentAttemptCount: integerField(),
@@ -425,6 +430,18 @@ const StudentSchema = new Schema(
 
     internshipApplicationAllowed: indexedBoolean,
     internshipTrack: textField(150),
+
+    internshipId: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: "",
+      maxlength: 24,
+      validate: {
+        validator: (value: string) => value === "" || /^[a-f0-9]{24}$/.test(value),
+        message: "Invalid internship reference.",
+      },
+    },
 
     skills: {
       type: [String],
@@ -1066,14 +1083,11 @@ export function hasStudentPassedAssessment(
     student.assessmentStatus === "passed" &&
     student.resultStatus === "passed" &&
     typeof student.assessmentScore === "number" &&
-    Number.isFinite(student.assessmentScore) &&
-    student.assessmentScore <= 100 &&
-    student.assessmentScore >= 0 &&
-    Number.isFinite(student.assessmentPassingScore ?? 40) &&
-    (student.assessmentPassingScore ?? 40) >= 0 &&
-    (student.assessmentPassingScore ?? 40) <= 100 &&
-    student.assessmentScore >=
-      (student.assessmentPassingScore ?? 40)
+    Number.isSafeInteger(student.assessmentScore) &&
+    student.assessmentScore >= 36 &&
+    student.assessmentScore <= 90 &&
+    validDate(student.resultDeclaredAt) &&
+    student.resultDeclaredAt.getTime() <= Date.now()
   );
 }
 
@@ -1088,8 +1102,10 @@ export function hasStudentVerifiedPayment(
   return Boolean(
     plan &&
       student.paymentStatus === "paid" &&
+      !student.paymentRefundedAt &&
       student.paymentCurrency === "INR" &&
       student.paymentAmount === plan.amount &&
+      (!student.internshipPlan || normalizeStudentInternshipPlan(student.internshipPlan) === plan.code) &&
       student.internshipDurationMonths === plan.months &&
       student.internshipDurationDays === plan.days &&
       student.razorpayOrderId &&
@@ -1121,6 +1137,10 @@ export function canStudentSelectInternshipPlan(
     validDate(student.internshipSelectionWindowStartedAt) &&
     student.internshipSelectionWindowStartedAt.getTime() <=
       now.getTime() &&
+    validDate(student.resultDeclaredAt) &&
+    student.internshipSelectionWindowStartedAt.getTime() === student.resultDeclaredAt.getTime() &&
+    validDate(student.internshipSelectionDeadlineAt) &&
+    student.internshipSelectionDeadlineAt.getTime() === student.resultDeclaredAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS &&
     isFutureDate(
       student.internshipSelectionDeadlineAt,
       now,
@@ -1144,6 +1164,8 @@ export function canStudentStartCheckout(
     plan &&
       canStudentSelectInternshipPlan(student, now) &&
       student.internshipTrack &&
+      typeof student.internshipId === "string" &&
+      /^[a-f0-9]{24}$/.test(student.internshipId) &&
       validDate(student.internshipSelectionAt) &&
       student.internshipSelectionAt.getTime() <= now.getTime() &&
       student.internshipDurationMonths === plan.months &&
@@ -1438,11 +1460,23 @@ StudentSchema.pre(
   }
 
   if (
-    this.isModified("internshipSelectionAt") &&
+    (this.isModified("internshipSelectionWindowStartedAt") || this.isModified("internshipSelectionDeadlineAt")) &&
+    this.resultStatus === "passed" &&
+    (!validDate(this.resultDeclaredAt) || !validDate(this.internshipSelectionWindowStartedAt) ||
+      !validDate(this.internshipSelectionDeadlineAt) ||
+      this.internshipSelectionWindowStartedAt.getTime() !== this.resultDeclaredAt.getTime() ||
+      this.internshipSelectionDeadlineAt.getTime() !== this.resultDeclaredAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS)
+  ) {
+    this.invalidate("internshipSelectionDeadlineAt", "Selection window must match the official result declaration.");
+  }
+
+  if (
+    (this.isModified("internshipSelectionAt") || this.isModified("internshipId")) &&
     validDate(this.internshipSelectionAt)
   ) {
     if (
       !plan ||
+      !/^[a-f0-9]{24}$/.test(this.internshipId ?? "") ||
       !hasStudentMainAdminApproval(this) ||
       !hasStudentPassedAssessment(this)
     ) {

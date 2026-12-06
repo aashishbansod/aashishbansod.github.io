@@ -1,5 +1,6 @@
 import "server-only";
 
+import InternshipModel from "@/models/Internship";
 import StudentModel from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
@@ -97,6 +98,7 @@ export interface InternshipEligibility {
 }
 
 export interface InternshipStatus {
+  internshipId: string;
   studentId: string;
   applicationId: string;
   fullName: string;
@@ -139,6 +141,7 @@ export interface InternshipStatus {
 }
 
 export interface SelectInternshipServiceInput {
+  internshipId: string;
   studentId: string;
   plan: InternshipPlan | InternshipPlanCode;
   track: string;
@@ -385,7 +388,9 @@ const STUDENT_PROJECTION = [
   "assessmentSubmittedAt",
   "resultStatus",
   "resultDeclaredAt",
+  "resultVisibleAt",
   "internshipApplicationAllowed",
+  "internshipId",
   "internshipTrack",
   "internshipPlan",
   "internshipPlanCode",
@@ -1163,17 +1168,20 @@ function isAssessmentPassed(record: VerifiedRecord): boolean {
 async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   const now = new Date();
   const Attempt = await getAssessmentAttemptModel();
-  const attempt = await Attempt.findOne({ studentId: String(record._id) }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
+  const attempt = await Attempt.findOne({ studentId: String(record._id) }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain submittedAt evaluatedAt mcqAnswers.marksAwarded").maxTimeMS(8000).exec();
   const eligibility = attempt ? getAssessmentPlanEligibility(attempt, now) : null;
   const officialDeclared = validPastDate(attempt?.resultDeclaredAt, now);
   const officialDeadline = eligibility?.selectionDeadline;
   const declared = safeDate(record.resultDeclaredAt);
   const deadline = safeDate(record.internshipSelectionDeadlineAt);
   const started = safeDate(record.internshipSelectionWindowStartedAt);
-  const matches = Boolean(attempt && officialDeclared && officialDeadline &&
-    attempt.totalScore === numberValue(record.assessmentScore, -1) &&
+  const officialEvidence = Boolean(attempt && officialDeclared && officialDeadline &&
+    validPastDate(attempt.submittedAt, now) && Array.isArray(attempt.mcqAnswers) &&
+    attempt.mcqAnswers.every(answer => Number.isInteger(answer.marksAwarded) && answer.marksAwarded >= 0 && answer.marksAwarded <= 1) &&
+    attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) === attempt.totalScore &&
     assignedDomain(record) && assignedDomain(record) === normalizeDomain(attempt.domain) &&
     normalizeStatus(record.assessmentStatus) === "passed" && normalizeStatus(record.resultStatus) === "passed");
+  const matches = officialEvidence && attempt?.totalScore === numberValue(record.assessmentScore, -1);
   record[officialAssessment] = matches && Boolean(officialDeclared && officialDeadline &&
     declared?.getTime() === officialDeclared.getTime() && deadline?.getTime() === officialDeadline.getTime() &&
     (!started || started.getTime() === officialDeclared.getTime()));
@@ -1195,10 +1203,10 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   }
   record[blockedLedger] = blocked || pendingCount > 1 || verifiedCount > 1 || (Boolean(order) && verifiedCount + pendingCount !== 1);
   record[verifiedLedger] = verifiedCount === 1 && pendingCount === 0 && !record[blockedLedger];
-  if (!record[officialAssessment] && matches && officialDeclared && officialDeadline && eligibility?.eligible &&
+  if (!record[officialAssessment] && officialEvidence && attempt && officialDeclared && officialDeadline && eligibility?.eligible &&
       isApplicationApproved(record) && record.internshipApplicationAllowed === true &&
       record.journeyExpired !== true && record.internshipSelectionWindowExpired !== true &&
-      !record[blockedLedger] && !hasRazorpayOrder(record) && !hasRazorpayPayment(record) &&
+      !record[blockedLedger] && !record.internshipSelectionAt && !record.internshipPlanCode && !record.internshipPlan && !record.paymentAttemptGroupId && !hasRazorpayOrder(record) && !hasRazorpayPayment(record) &&
       !record.paymentCompletedAt && !record.paymentVerifiedAt && !record.paymentRefundedAt &&
       !["captured", "authorized"].includes(normalizeStatus(record.paymentGatewayPaymentStatus)) &&
       VALID_SELECTION_PAYMENT_STATUSES.has(normalizeStatus(record.paymentStatus) || "unpaid") &&
@@ -1207,15 +1215,14 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
       !TERMINAL_OPERATIONS_STATUSES.has(normalizeStatus(record.studentOpsStatus)) &&
       !["active", "completed", "suspended"].includes(normalizeStatus(record.dashboardStatus)) &&
       record.dashboardLoginEnabled !== true && record.dashboardCredentialsGenerated !== true && !record.dashboardDeactivatedAt &&
-      (record.resultDeclaredAt == null || declared && Math.abs(declared.getTime() - officialDeclared.getTime()) <= 1000) &&
-      (record.internshipSelectionWindowStartedAt == null || started && Math.abs(started.getTime() - officialDeclared.getTime()) <= 1000) &&
       (record.internshipSelectionDeadlineAt == null || deadline && deadline >= officialDeadline)) {
     const updatedAt = safeDate(record.updatedAt);
     if (!updatedAt || officialDeadline.getTime() <= Date.now()) return;
-    const canonical = { resultDeclaredAt: officialDeclared, internshipSelectionWindowStartedAt: officialDeclared, internshipSelectionDeadlineAt: officialDeadline };
+    const canonical = { assessmentScore: attempt.totalScore, assessmentPassingScore: ASSESSMENT_CONSTANTS.PASSING_MARKS, assessmentSubmittedAt: attempt.submittedAt, assessmentEvaluatedAt: validPastDate(attempt.evaluatedAt, now) || officialDeclared, resultDeclaredAt: officialDeclared, resultVisibleAt: officialDeclared, internshipSelectionWindowStartedAt: officialDeclared, internshipSelectionDeadlineAt: officialDeadline };
     const refreshed = await StudentModel.findOneAndUpdate({
       _id: record._id, updatedAt, applicationStatus: "approved", adminApprovalStatus: "approved",
-      assessmentStatus: "passed", resultStatus: "passed", assessmentScore: attempt?.totalScore,
+      assessmentStatus: "passed", resultStatus: "passed",
+      internshipSelectionAt: null, internshipPlanCode: { $in: [null, ""] }, internshipPlan: { $in: [null, ""] }, paymentAttemptGroupId: { $in: [null, ""] },
       internshipApplicationAllowed: true, isActive: { $ne: false }, accountLocked: { $ne: true }, loginEnabled: true,
       journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true },
       paymentStatus: { $in: Array.from(VALID_SELECTION_PAYMENT_STATUSES) }, paymentReconciliationRequired: { $ne: true },
@@ -2244,6 +2251,7 @@ function buildInternshipStatus(
       normalizeEmail(
         record.email,
       ),
+    internshipId: cleanString(record.internshipId, 24),
     internshipTrack:
       normalizeTrack(
         record.internshipTrack,
@@ -2391,6 +2399,11 @@ export async function selectInternship(
   input: SelectInternshipServiceInput,
 ): Promise<ServiceResult> {
   try {
+    const internshipId = typeof input?.internshipId === "string" ? input.internshipId.trim().toLowerCase() : "";
+    if (!/^[a-f0-9]{24}$/.test(internshipId)) {
+      return failure("A valid internship program ID is required.", "INVALID_INTERNSHIP_ID");
+    }
+
     const studentId =
       normalizeId(
         input?.studentId,
@@ -2483,8 +2496,19 @@ export async function selectInternship(
       return failure("The selected track must match the assigned assessment domain.", "INTERNSHIP_DOMAIN_MISMATCH");
     }
 
-    const now =
-      new Date();
+    const program = await InternshipModel.findById(internshipId)
+      .select("domain assessmentDomain status isPublic isSelectable endDate planCode durationMonths durationDays price priceInPaise currency")
+      .maxTimeMS(8000).lean().exec() as Record<string, unknown> | null;
+    const now = new Date();
+    if (!program || normalizeStatus(program.status) !== "active" || program.isPublic !== true || program.isSelectable !== true || (program.endDate != null && (!safeDate(program.endDate) || safeDate(program.endDate)!.getTime() <= now.getTime()))) {
+      return failure("The internship program is unavailable.", "INTERNSHIP_UNAVAILABLE");
+    }
+    if (normalizeDomain(program.domain || program.assessmentDomain) !== assignedDomain(student) || normalizeDomain(program.assessmentDomain || program.domain) !== assignedDomain(student)) {
+      return failure("The internship program does not match your assessment domain.", "INTERNSHIP_DOMAIN_MISMATCH");
+    }
+    if (normalizeInternshipPlanCode(program.planCode) !== plan.planCode || numberValue(program.durationMonths, -1) !== plan.durationMonths || (program.durationDays != null && numberValue(program.durationDays, -1) !== plan.durationDays) || normalizeCurrency(program.currency) !== plan.currency || (program.price == null && program.priceInPaise == null) || (program.price != null && numberValue(program.price, -1) !== plan.amount) || (program.priceInPaise != null && numberValue(program.priceInPaise, -1) !== plan.amountInPaise)) {
+      return failure("The internship pricing configuration is invalid.", "INTERNSHIP_PLAN_CONFIGURATION_MISMATCH");
+    }
 
     const eligibility =
       buildEligibility(
@@ -2535,6 +2559,7 @@ export async function selectInternship(
       );
 
     const sameSelection =
+      student.internshipId === internshipId &&
       currentPlan?.planCode ===
         plan.planCode &&
       existingTrack === track &&
@@ -2576,6 +2601,7 @@ export async function selectInternship(
               student.studentId,
               MAX_STUDENT_ID_LENGTH,
             ),
+          internshipId,
           planCode:
             plan.planCode,
           internshipPlan:
@@ -2770,6 +2796,7 @@ export async function selectInternship(
         filter,
         {
           $set: {
+            internshipId,
             internshipTrack:
               track,
             internshipPlan:
@@ -2836,6 +2863,7 @@ export async function selectInternship(
             updatedStudent.studentId,
             MAX_STUDENT_ID_LENGTH,
           ),
+        internshipId,
         planCode:
           plan.planCode,
         internshipPlan:

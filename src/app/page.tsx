@@ -1,393 +1,160 @@
-import type { Metadata } from "next";
 
+import type { Metadata } from "next";
+import Link from "next/link";
 import Navbar from "@/components/home/Navbar";
 import Hero from "@/components/home/Hero";
 import Benefits from "@/components/home/Benefits";
 import Categories from "@/components/home/Categories";
 import HowItWorks from "@/components/home/HowItWorks";
 import Footer from "@/components/home/Footer";
+import StructuredData from "@/components/seo/StructuredData";
+import { COMPANY, FOUNDER, SITE } from "@/config/seo";
+import { createPageMetadata } from "@/lib/seo";
 
-/* ============================================================================
-   CYBERNET CAREERS
-   HOMEPAGE
+const title =
+  "CyberNet Careers | CNT Software & Technology Internships";
 
-   PUBLIC INTERNSHIP DOMAINS
-   ----------------------------------------------------------------------------
-   Only these six domains are allowed on the homepage:
+const description =
+  `${SITE.name}, the internship platform of ${COMPANY.name} (CNT), founded by ${FOUNDER.name}, offers structured software development internships, skill assessments, practical projects and career development opportunities for students.`;
 
-   01. Java Full Stack Development
-   02. Python Full Stack Development
-   03. Frontend Development
-   04. Backend Development
-   05. Web Development
-   06. MERN Stack Development
-
-   Domain cards are rendered by:
-     @/components/home/Categories
-
-   Application availability is enforced server-side by the application API.
-============================================================================ */
-
-/* ============================================================================
-   SITE
-============================================================================ */
-
-const SITE_URL = "https://www.cncareers.me";
-
-const SITE_NAME = "CyberNet Careers";
-
-const SITE_DESCRIPTION =
-  "Explore CyberNet Careers internship opportunities for students across Java Full Stack Development, Python Full Stack Development, Frontend Development, Backend Development, Web Development and MERN Stack Development.";
-
-/* ============================================================================
-   APPROVED INTERNSHIP DOMAINS
-============================================================================ */
-
-const APPROVED_INTERNSHIP_DOMAINS = [
-  "Java Full Stack Development",
-  "Python Full Stack Development",
-  "Frontend Development",
-  "Backend Development",
-  "Web Development",
-  "MERN Stack Development",
-] as const;
-
-/* ============================================================================
-   PAGE SEO
-============================================================================ */
-
-export const metadata: Metadata = {
-  metadataBase: new URL(SITE_URL),
-
-  title: {
-    default:
-      "CyberNet Careers | Software & Technology Internships",
-    template:
-      "%s | CyberNet Careers",
-  },
-
-  description:
-    SITE_DESCRIPTION,
-
-  keywords: [
-    "CyberNet Careers",
-    "software development internship",
-    "technology internship",
-    "student internship",
-    "Java Full Stack Development internship",
-    "Python Full Stack Development internship",
-    "Frontend Development internship",
-    "Backend Development internship",
-    "Web Development internship",
-    "MERN Stack Development internship",
-    "Java internship",
-    "Python internship",
-    "React internship",
-    "Node.js internship",
-    "MongoDB internship",
-    "web development internship",
-    "software engineering internship",
-  ],
-
-  alternates: {
-    canonical: "/",
-  },
-
-  robots: {
-    index: true,
-    follow: true,
-
-    googleBot: {
-      index: true,
-      follow: true,
-      "max-image-preview":
-        "large",
-      "max-snippet": -1,
-      "max-video-preview": -1,
-    },
-  },
-
-  openGraph: {
-    type: "website",
-    url: SITE_URL,
-    siteName: SITE_NAME,
-
-    title:
-      "CyberNet Careers | Software & Technology Internships",
-
-    description:
-      SITE_DESCRIPTION,
-
-    images: [
-      {
-        url: "/og-image.png",
-        width: 1200,
-        height: 630,
-        alt:
-          "CyberNet Careers - Software and Technology Internships",
-      },
-    ],
-  },
-
-  twitter: {
-    card: "summary_large_image",
-
-    title:
-      "CyberNet Careers | Software & Technology Internships",
-
-    description:
-      SITE_DESCRIPTION,
-
-    images: [
-      "/og-image.png",
-    ],
-  },
-
-  category:
-    "Education",
-
-  applicationName:
-    SITE_NAME,
-};
-
-/* ============================================================================
-   STRUCTURED DATA
-============================================================================ */
-
-const structuredData = {
-  "@context":
-    "https://schema.org",
-
-  "@graph": [
-    {
-      "@type":
-        "Organization",
-
-      "@id":
-        `${SITE_URL}/#organization`,
-
-      name:
-        "CyberNet Careers",
-
-      url:
-        SITE_URL,
-    },
-
-    {
-      "@type":
-        "WebSite",
-
-      "@id":
-        `${SITE_URL}/#website`,
-
-      name:
-        "CyberNet Careers",
-
-      url:
-        SITE_URL,
-
-      publisher: {
-        "@id":
-          `${SITE_URL}/#organization`,
-      },
-    },
-
-    {
-      "@type":
-        "WebPage",
-
-      "@id":
-        `${SITE_URL}/#webpage`,
-
-      name:
-        "CyberNet Careers | Software & Technology Internships",
-
-      url:
-        SITE_URL,
-
-      description:
-        SITE_DESCRIPTION,
-
-      isPartOf: {
-        "@id":
-          `${SITE_URL}/#website`,
-      },
-
-      about: {
-        "@id":
-          `${SITE_URL}/#organization`,
-      },
-
-      mainEntity: {
-        "@type":
-          "ItemList",
-
-        name:
-          "CyberNet Careers Internship Domains",
-
-        numberOfItems:
-          APPROVED_INTERNSHIP_DOMAINS.length,
-
-        itemListElement:
-          APPROVED_INTERNSHIP_DOMAINS.map(
-            (domain, index) => ({
-              "@type":
-                "ListItem",
-
-              position:
-                index + 1,
-
-              name:
-                domain,
-            }),
-          ),
-      },
-    },
-  ],
-};
-
-/* ============================================================================
-   HOME PAGE
-============================================================================ */
+export const metadata: Metadata = createPageMetadata({
+  path: "/",
+  title,
+  description,
+});
 
 export default function HomePage() {
   return (
     <>
-      {/* ======================================================================
-          STRUCTURED DATA
-      ======================================================================= */}
-
-      <script
-        type="application/ld+json"
-        dangerouslySetInnerHTML={{
-          __html:
-            JSON.stringify(
-              structuredData,
-            ),
-        }}
+      <StructuredData
+        path="/"
+        title={title}
+        description={description}
       />
 
-      {/* ======================================================================
-          PAGE
-      ======================================================================= */}
-
-      <main
-        id="main-content"
-        className="
-          min-h-screen
-          w-full
-          overflow-x-hidden
-          bg-white
-          text-slate-950
-        "
-      >
-        {/* ====================================================================
-            NAVBAR
-        ===================================================================== */}
+      <div className="flex min-h-screen w-full flex-col bg-white text-slate-950">
+        <a
+          href="#main-content"
+          className="skip-link"
+        >
+          Skip to main content
+        </a>
 
         <Navbar />
 
-        {/* ====================================================================
-            HERO
-        ===================================================================== */}
-
-        <section
-          id="home"
-          aria-labelledby="home-heading"
-          className="scroll-mt-20"
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="min-w-0 flex-1"
         >
-          <h1
-            id="home-heading"
-            className="sr-only"
+          <div
+            id="home"
+            className="relative w-full scroll-mt-24"
           >
-            Software Development and Technology Internships for Students
-          </h1>
-
-          <Hero />
-        </section>
-
-        {/* ====================================================================
-            BENEFITS
-        ===================================================================== */}
-
-        <section
-          id="benefits"
-          aria-labelledby="benefits-heading"
-          className="
-            scroll-mt-20
-            w-full
-          "
-        >
-          <h2
-            id="benefits-heading"
-            className="sr-only"
-          >
-            Benefits of CyberNet Careers Internships
-          </h2>
+            <Hero />
+          </div>
 
           <Benefits />
-        </section>
-
-        {/* ====================================================================
-            INTERNSHIP DOMAINS
-        =====================================================================
-
-            IMPORTANT:
-            The Categories component contains ONLY the six approved domains.
-            No additional internship domain is added here.
-        ===================================================================== */}
-
-        <section
-          aria-labelledby="internships-heading"
-          className="
-            w-full
-            scroll-mt-20
-          "
-        >
-          <header className="sr-only">
-            <h2
-              id="internships-heading"
-            >
-              CyberNet Careers Internship Domains
-            </h2>
-
-            <p>
-              Explore the six available technology internship domains offered
-              through CyberNet Careers.
-            </p>
-          </header>
 
           <Categories />
-        </section>
-
-        {/* ====================================================================
-            HOW IT WORKS
-        ===================================================================== */}
-
-        <section
-          id="process"
-          aria-labelledby="process-heading"
-          className="
-            w-full
-            scroll-mt-20
-          "
-        >
-          <h2
-            id="process-heading"
-            className="sr-only"
-          >
-            How CyberNet Careers Internship Applications Work
-          </h2>
 
           <HowItWorks />
-        </section>
 
-        {/* ====================================================================
-            FOOTER
-        ===================================================================== */}
+          <section
+            aria-labelledby="career-cta-heading"
+            className="relative isolate overflow-hidden border-t border-slate-200 bg-slate-50 px-4 py-16 sm:px-6 sm:py-20 lg:px-8 lg:py-24"
+          >
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 -z-10 bg-[radial-gradient(ellipse_at_top,rgba(37,99,235,0.08),transparent_65%)]"
+            />
+
+            <div className="mx-auto flex w-full max-w-4xl flex-col items-center text-center">
+              <span className="inline-flex items-center gap-2 rounded-full border border-blue-200 bg-blue-50 px-4 py-2 text-xs font-semibold uppercase tracking-widest text-blue-700">
+                <span
+                  aria-hidden="true"
+                  className="size-2 rounded-full bg-blue-600"
+                />
+                Your next step
+              </span>
+
+              <h2
+                id="career-cta-heading"
+                className="mt-6 max-w-3xl text-balance text-3xl font-extrabold tracking-tight text-slate-950 sm:text-4xl lg:text-5xl"
+              >
+                Ready to start your{" "}
+                <span className="text-blue-600">
+                  technology career?
+                </span>
+              </h2>
+
+              <p className="mt-5 max-w-2xl text-pretty text-base leading-relaxed text-slate-600 sm:text-lg">
+                Explore structured internship programs, develop
+                practical technology skills and begin your learning
+                journey with CyberNet Careers.
+              </p>
+
+              <div className="mt-8 flex w-full max-w-xl flex-col items-stretch justify-center gap-3 sm:w-auto sm:flex-row sm:items-center">
+                <Link
+                  href="/apply"
+                  className="inline-flex min-h-12 items-center justify-center gap-3 rounded-xl bg-blue-600 px-7 py-3.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/15 transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600"
+                >
+                  Apply Now
+                  <span aria-hidden="true">→</span>
+                </Link>
+
+                <Link
+                  href="/internships"
+                  className="inline-flex min-h-12 items-center justify-center rounded-xl border border-slate-300 bg-white px-7 py-3.5 text-sm font-semibold text-slate-900 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600"
+                >
+                  Explore Internships
+                </Link>
+              </div>
+
+              <p className="mt-6 max-w-xl text-sm leading-relaxed text-slate-500">
+                Admission is subject to application verification,
+                Main Admin approval and the applicable assessment
+                and program eligibility requirements.
+              </p>
+
+              <nav
+                aria-label="Additional career resources"
+                className="mt-8 flex flex-wrap items-center justify-center gap-x-6 gap-y-4 border-t border-slate-200 pt-6 text-sm font-medium"
+              >
+                <Link
+                  href="/login"
+                  className="text-slate-600 transition-colors hover:text-blue-700"
+                >
+                  Student Login
+                </Link>
+
+                <Link
+                  href="/about"
+                  className="text-slate-600 transition-colors hover:text-blue-700"
+                >
+                  About CNT
+                </Link>
+
+                <Link
+                  href="/founder"
+                  className="text-slate-600 transition-colors hover:text-blue-700"
+                >
+                  Our Founder
+                </Link>
+
+                <Link
+                  href="/contact"
+                  className="text-slate-600 transition-colors hover:text-blue-700"
+                >
+                  Contact Us
+                </Link>
+              </nav>
+            </div>
+          </section>
+        </main>
 
         <Footer />
-      </main>
+      </div>
     </>
   );
 }

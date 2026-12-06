@@ -76,6 +76,7 @@ const SECURITY_HEADERS = Object.freeze({
   "Surrogate-Control": "no-store",
   Pragma: "no-cache",
   Expires: "0",
+  "Permissions-Policy": "camera=(), microphone=(), display-capture=()",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -273,10 +274,7 @@ function getPolicy(
   ) {
     return ["student"];
   }
-  if (pathname === "/api/proctoring/signal") {
-    return ["student", "admin"];
-  }
-  if (within(pathname, "/api/proctoring") ||
+  if (
       pathname === "/api/assessment/start" ||
       pathname === "/api/assessment/submit" ||
       pathname === "/api/assessment/result") {
@@ -608,7 +606,7 @@ function isTrustedOrigin(request: NextRequest, origin: string): boolean {
   const development = process.env.NODE_ENV !== "production";
   const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
   const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
-  for (const value of [process.env.PROCTORING_APP_ORIGIN, process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+  for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
     if (!value?.trim()) continue;
     try {
       const url = new URL(value.trim());
@@ -667,7 +665,7 @@ function isSafeRedirectPath(
   }
   try {
     const base =
-      "https\://internal.invalid";
+      "https://internal.invalid";
     const parsed = new URL(
       value,
       base,
@@ -841,6 +839,9 @@ export function proxy(
     normalizePathname(decodeURIComponent(rawPathname));
   const method =
     request.method.toUpperCase();
+  if (within(pathname, "/api/proctoring") || within(pathname, "/api/admin/proctoring") || within(pathname, "/admin/proctoring")) {
+    return createErrorResponse(request, requestId, 410, "FEATURE_REMOVED", "This feature is no longer available.");
+  }
   if (
     isUnsubscribeAction(
       request,
@@ -932,25 +933,7 @@ export function proxy(
       policy[0],
     );
   }
-  if (within(pathname, "/admin/proctoring") || within(pathname, "/api/admin/proctoring")) {
-    if (session.payload.sessionType !== "admin" ||
-        (session.payload.adminRole !== "Super Admin" && session.payload.adminRole !== "Assessment Manager")) {
-      return createErrorResponse(request, requestId, 403, "FORBIDDEN", "Live monitoring access is restricted.");
-    }
-  }
-  const monitoring = within(pathname, "/api/proctoring") || within(pathname, "/api/admin/proctoring");
-  if (monitoring && !isReadMethod(method) && method !== "OPTIONS") {
-    const origin = request.headers.get("origin");
-    if (!origin || !isTrustedOrigin(request, origin) || (request.headers.has("sec-fetch-site") && request.headers.get("sec-fetch-site") !== "same-origin")) return invalidOriginResponse(request, requestId);
-  }
-  const response = forward(request, requestId, true);
-  if (within(pathname, "/student/assessment")) {
-    response.headers.set("Permissions-Policy", "camera=(self), microphone=(self), display-capture=()");
-  }
-  else {
-    response.headers.set("Permissions-Policy", "camera=(), microphone=(), display-capture=()");
-  }
-  return response;
+  return forward(request, requestId, true);
 }
 export const config = {
   matcher: [

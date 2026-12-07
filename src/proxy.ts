@@ -1,3 +1,6 @@
+import connectDB from "@/lib/db";
+import StudentModel, { canStudentAccessInitialPortal, hasStudentVerifiedPayment } from "@/models/Student";
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { NextRequest, NextResponse } from "next/server";
 import {
   AUTH_COOKIE_NAME,
@@ -62,6 +65,7 @@ const SHARED_STUDENT_PATHS = [
 const PAYMENT_PATHS = new Set([
   "/api/payment/create-order",
   "/api/payment/verify",
+  "/api/payment/cancel",
 ]);
 const MAX_TOKEN_LENGTH = 8192;
 const MAX_REDIRECT_LENGTH = 2048;
@@ -275,9 +279,7 @@ function getPolicy(
     return ["student"];
   }
   if (
-      pathname === "/api/assessment/start" ||
-      pathname === "/api/assessment/submit" ||
-      pathname === "/api/assessment/result") {
+      within(pathname, "/api/assessment")) {
     return ["student"];
   }
   if (PAYMENT_PATHS.has(pathname)) {
@@ -353,7 +355,8 @@ function matchesPortal(
     case "student-dashboard":
       return (
         payload.role === "student" &&
-        payload.sessionType === "student-dashboard"
+        payload.sessionType === "student-dashboard" &&
+          isValidVersion(payload.sessionVersion)
       );
     default:
       return false;
@@ -820,9 +823,9 @@ function handleSessionApi(
     true,
   );
 }
-export function proxy(
+export async function proxy(
   request: NextRequest,
-): NextResponse {
+): Promise<NextResponse> {
   const requestId =
     crypto.randomUUID();
   const rawPathname =
@@ -933,6 +936,33 @@ export function proxy(
       policy[0],
     );
   }
+  if (session.portal === "student") {
+    try {
+      const payload = session.payload;
+      if (!/^[a-f0-9]{24}$/i.test(payload.sub)) {
+        return authenticationRequired(request, requestId, "student");
+      }
+      await connectDB();
+      const student = await StudentModel.findById(payload.sub).maxTimeMS(8000).lean().exec();
+      if (!student || !canStudentAccessInitialPortal(student) || student.emailVerified !== true ||
+          (student.studentId || student.email || "").trim().toLowerCase() !== payload.identifier.trim().toLowerCase()) {
+        return authenticationRequired(request, requestId, "student");
+      }
+      if (student.paymentStatus === "paid") {
+        const payments = await Payment.find({ orderId: student.razorpayOrderId, paymentId: student.razorpayPaymentId }).limit(2).maxTimeMS(8000).exec();
+        const payment = payments[0];
+        if (!hasStudentVerifiedPayment(student) || payments.length !== 1 || !payment ||
+            ![String(student._id), student.studentId].includes(String(payment.studentId)) ||
+            !student.applicationId || payment.applicationId !== student.applicationId ||
+            !student.internshipId || payment.internshipId !== student.internshipId ||
+            student.paymentReconciliationRequired || !hasVerifiedPaymentEvidence(payment)) {
+          return createErrorResponse(request, requestId, 403, "PAYMENT_RECONCILIATION_REQUIRED", "Payment verification requires review.");
+        }
+      }
+    } catch {
+      return createErrorResponse(request, requestId, 503, "AUTHORIZATION_UNAVAILABLE", "Unable to verify student access. Please try again shortly.", { retryable: true });
+    }
+  }
   return forward(request, requestId, true);
 }
 export const config = {
@@ -948,9 +978,8 @@ export const config = {
     "/api/auth/me",
     "/api/payment/create-order",
     "/api/payment/verify",
+  "/api/payment/cancel",
     "/api/proctoring/:path*",
-    "/api/assessment/start",
-    "/api/assessment/submit",
-    "/api/assessment/result",
+    "/api/assessment/:path*",
   ],
 };

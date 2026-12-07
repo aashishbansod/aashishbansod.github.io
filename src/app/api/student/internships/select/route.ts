@@ -6,8 +6,8 @@ import { randomUUID } from "node:crypto";
 import connectDB from "@/lib/db";
 import StudentModel from "@/models/Student";
 import InternshipModel from "@/models/Internship";
-import Payment from "@/models/Payment";
-import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
+import Payment, { hasClosedUnpaidCheckoutEvidence } from "@/models/Payment";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getVerifiedAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 
 import {
   AUTH_COOKIE_NAME,
@@ -102,6 +102,12 @@ const STUDENT_PROJECTION = [
   "_id",
   "studentId",
   "applicationId",
+  "email",
+  "credentialsGenerated",
+  "initialCredentialsRevokedAt",
+  "checkoutRevision",
+  "checkoutLifecycleStatus",
+  "checkoutClosedAt",
   "isActive",
   "emailVerified",
   "isEmailVerified",
@@ -1118,7 +1124,7 @@ function assertStudentAccountAvailable(
     );
   }
 
-  if (student.isActive === false || student.loginEnabled !== true) {
+  if (student.isActive === false || student.loginEnabled !== true || student.credentialsGenerated !== true || Boolean(student.initialCredentialsRevokedAt)) {
     throw new InternshipSelectionApiError(
       "STUDENT_LOGIN_DISABLED",
       "Your student login is currently disabled.",
@@ -1190,9 +1196,9 @@ async function assertAssessmentPassed(student: StudentRecord): Promise<void> {
   const Attempt = await getAssessmentAttemptModel();
   const attempt = await Attempt.findOne({ studentId: String(refreshed._id) })
     .sort({ createdAt: -1, _id: -1 })
-    .select("status passed totalScore resultDeclaredAt domain")
+    .select("+answerKey")
     .maxTimeMS(8000).exec();
-  const official = attempt ? getAssessmentPlanEligibility(attempt, new Date()) : null;
+  const official = attempt ? getVerifiedAssessmentPlanEligibility(attempt, new Date()) : null;
   const declared = safeDate(attempt?.resultDeclaredAt);
   if (!attempt || !official?.selectionDeadline || !declared ||
       score === null || !Number.isInteger(score) || score < ASSESSMENT_CONSTANTS.PASSING_MARKS ||
@@ -1209,21 +1215,25 @@ async function assertAssessmentPassed(student: StudentRecord): Promise<void> {
 async function assertPaymentLedgerAvailable(student: StudentRecord): Promise<void> {
   const records = await Payment.find({
     $or: [{ studentId: String(student._id) }, { studentId: student.studentId }],
-  }).select("status orderId paymentId reconciliationRequired reconciliationStatus archivedAt").limit(101).maxTimeMS(8000).lean().exec();
+  }).limit(101).maxTimeMS(8000).lean().exec();
   if (records.length > 100) {
     throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Your payment history requires administrative review.", 409);
   }
   const existingOrder = cleanString(student.razorpayOrderId, 200);
-  for (const raw of records) {
-    const record = asRecord(raw);
-    const status = normalizeStatus(record.status);
-    const order = cleanString(record.orderId, 200);
-    const reconciliation = normalizeStatus(record.reconciliationStatus);
-    if (record.reconciliationRequired === true || ["pending", "processing", "failed"].includes(reconciliation) ||
-        cleanString(record.paymentId, 200) || !["failed", "cancelled", "canceled", "expired"].includes(status) &&
-        !(existingOrder && order === existingOrder && status === "pending" && !record.archivedAt)) {
-      throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Existing payment activity must be reconciled before continuing.", 409);
+  let currentOrders = 0;
+  for (const record of records) {
+    if (record.studentId !== student.studentId || !student.applicationId || record.applicationId !== student.applicationId || record.reconciliationRequired === true) {
+      throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Payment ownership or reconciliation requires review.", 409);
     }
+    if (record.orderId !== existingOrder && hasClosedUnpaidCheckoutEvidence(record)) continue;
+    if (existingOrder && record.orderId === existingOrder && record.status === "pending" && !record.archivedAt && !record.paymentId && !record.verifiedAt && record.internshipId === student.internshipId && record.attemptGroupId === student.paymentAttemptGroupId && !["authorized", "captured"].includes(normalizeStatus(record.gatewayPaymentStatus)) && !["pending", "processing", "failed"].includes(normalizeStatus(record.reconciliationStatus))) {
+      currentOrders++;
+      continue;
+    }
+    throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Existing payment activity must be reconciled before continuing.", 409);
+  }
+  if (currentOrders !== (existingOrder ? 1 : 0) || Boolean(existingOrder) !== Boolean(student.paymentAttemptGroupId)) {
+    throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Checkout identity could not be confirmed.", 409);
   }
 }
 
@@ -1930,7 +1940,8 @@ function buildSelectionResponse(
     checkoutRemainingSeconds:
       checkout.remainingSeconds,
     checkoutExpired:
-      checkout.expired,
+      Boolean(existingOrderId) && checkout.expired,
+    checkoutRevision: finiteNumber(student.checkoutRevision) ?? 0,
     existingOrderId:
       existingOrderId || null,
     canResumeCheckout,
@@ -2089,11 +2100,27 @@ function handleApiError(
   return failure(
     "INTERNAL_SERVER_ERROR",
     operation === "DELETE"
-      ? "Unable to expire the internship selection session right now."
+      ? "Unable to release the internship selection right now."
       : "Unable to select this internship right now.",
     500,
     requestId,
   );
+}
+
+async function withSelectionReservation<T>(studentId: string, operation: () => Promise<T>): Promise<T> {
+  const locks = StudentModel.db.collection<{ _id: string; token: string; createdAt: Date }>("payment_order_reservations");
+  const token = randomUUID();
+  try {
+    await locks.insertOne({ _id: studentId, token, createdAt: new Date() });
+  } catch (error) {
+    if (isRecord(error) && error.code === 11000) throw new InternshipSelectionApiError("PAYMENT_ORDER_CREATION_IN_PROGRESS", "A checkout or selection operation is in progress. Refresh and retry.", 409);
+    throw error;
+  }
+  try {
+    return await operation();
+  } finally {
+    await locks.deleteOne({ _id: studentId, token });
+  }
 }
 
 export async function POST(
@@ -2475,7 +2502,7 @@ export async function POST(
 
     assertSelectionWindow(refreshedStudent, new Date());
     const result =
-      await selectInternship({
+      await withSelectionReservation(refreshedStudent.studentId, () => selectInternship({
         internshipId: input.internshipId,
         studentId:
           refreshedStudent.studentId,
@@ -2484,7 +2511,7 @@ export async function POST(
         track:
           authorizedTrack,
         startPreference,
-      });
+      }));
 
     if (!result.success) {
       const code =
@@ -2729,144 +2756,22 @@ export async function DELETE(
       );
     }
 
-    const selection =
-      getInternshipSelectionWindow(
-        student,
-        now,
-      );
-
-    if (
-      student.internshipSelectionWindowExpired === true
-    ) {
-      return success(
-        "INTERNSHIP_SELECTION_ALREADY_EXPIRED",
-        "Your internship selection session is already expired.",
-        {
-          expired: true,
-          selectionWindowExpired: true,
-          selectionDeadlineAt:
-            selection.deadlineAt,
-          selectionRemainingSeconds: 0,
-          dashboardStatus: "locked",
-          dashboardLoginEnabled: false,
-          idempotent: true,
-        },
-        requestId,
-      );
-    }
-
-    if (
-      !selection.valid ||
-      !selection.startedAt ||
-      !selection.deadlineAt
-    ) {
-      throw new InternshipSelectionApiError(
-        "SELECTION_WINDOW_UNAVAILABLE",
-        "Your internship selection window requires administrative review.",
-        409,
-      );
-    }
-
-    if (!selection.expired) {
-      throw new InternshipSelectionApiError(
-        "INTERNSHIP_SELECTION_WINDOW_ACTIVE",
-        "Your internship selection window is still active and cannot be expired prematurely.",
-        409,
-        {
-          expired: false,
-          selectionDeadlineAt:
-            selection.deadlineAt,
-          selectionRemainingSeconds:
-            selection.remainingSeconds,
-        },
-      );
-    }
-
-    const result =
-      await abandonInternshipSelection({
-        studentId: student.studentId,
-      });
-
+    const selection = assertSelectionWindow(student, new Date());
+    const result = await withSelectionReservation(student.studentId, () => abandonInternshipSelection({ studentId: student.studentId }));
     if (!result.success) {
-      const code =
-        cleanString(
-          result.code,
-          100,
-        ) ||
-        "INTERNSHIP_SELECTION_ABANDON_FAILED";
-
-      throw new InternshipSelectionApiError(
-        code,
-        cleanString(
-          result.message,
-          500,
-        ) ||
-          "The internship selection session could not be expired.",
-        getServiceFailureStatus(code),
-      );
+      const code = result.code || "INTERNSHIP_SELECTION_ABANDON_FAILED";
+      throw new InternshipSelectionApiError(code, result.message || "Selection could not be released.", getServiceFailureStatus(code));
     }
-
-    const latestStudent =
-      await findMainStudent(
-        authenticated.userId,
-      );
-
-    if (
-      cleanString(
-        latestStudent.razorpayOrderId,
-        200,
-      ) ||
-      cleanString(
-        latestStudent.razorpayPaymentId,
-        200,
-      ) ||
-      TERMINAL_PAYMENT_STATUSES.has(
-        normalizeStatus(
-          latestStudent.paymentStatus,
-        ),
-      ) ||
-      safeDate(
-        latestStudent.paymentVerifiedAt,
-      )
-    ) {
-      throw new InternshipSelectionApiError(
-        "INTERNSHIP_SELECTION_EXPIRE_CONFLICT",
-        "Payment activity was detected while finalizing the selection. Check your payment status.",
-        409,
-      );
-    }
-
-    if (
-      latestStudent.internshipSelectionWindowExpired !== true
-    ) {
-      throw new InternshipSelectionApiError(
-        "INTERNSHIP_EXPIRY_NOT_CONFIRMED",
-        "The selection expiry could not be confirmed. Refresh and try again.",
-        409,
-      );
-    }
-
-    return success(
-      "INTERNSHIP_SELECTION_EXPIRED",
-      "Your internship selection session has expired successfully.",
-      {
-        expired: true,
-        selectionWindowExpired: true,
-        selectionDeadlineAt:
-          selection.deadlineAt,
-        selectionRemainingSeconds: 0,
-        paymentStatus:
-          normalizeStatus(
-            latestStudent.paymentStatus,
-          ) || "unpaid",
-        dashboardStatus: "locked",
-        dashboardLoginEnabled: false,
-        reconciliationRequired: false,
-        idempotent: false,
-        nextStep: "CONTACT_SUPPORT",
-      },
-      requestId,
-    );
+    return success("INTERNSHIP_SELECTION_RELEASED", "Choose another plan within your original selection window.", {
+      expired: false,
+      selectionWindowExpired: false,
+      selectionDeadlineAt: selection.deadlineAt,
+      selectionRemainingSeconds: Math.max(0, Math.floor((safeDate(selection.deadlineAt)!.getTime() - Date.now()) / 1000)),
+      paymentStatus: "unpaid",
+      dashboardStatus: "locked",
+      dashboardLoginEnabled: false,
+      nextStep: "INTERNSHIP_SELECTION",
+    }, requestId);
   } catch (error) {
     return handleApiError(
       error,
@@ -2882,7 +2787,7 @@ function methodNotAllowed() {
       success: false,
       code: "METHOD_NOT_ALLOWED",
       message:
-        "Use POST to select an internship or DELETE to finalize an expired selection.",
+        "Use POST to select an internship or DELETE to release an unpaid selection.",
     },
     405,
     getRequestId(),

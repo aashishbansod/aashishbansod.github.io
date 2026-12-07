@@ -320,6 +320,10 @@ function serializePublicUser(user: AuthUser): JsonRecord {
     "permissionsVersion",
     "requiresPasswordChange",
     "internshipDurationMonths",
+    "internshipId",
+    "checkoutLifecycleStatus",
+    "internshipSelectionDeadlineAt",
+    "paymentReconciliationRequired",
   ] as const;
 
   const output: JsonRecord = {};
@@ -364,10 +368,15 @@ function getNextStep(user: AuthUser, portal: Portal): string {
     return "student-admin-review";
   }
 
-  if (status("paymentStatus") === "refunded") return "internships";
+  if (record.paymentReconciliationRequired === true ||
+      status("checkoutLifecycleStatus") === "reconciliation-required" ||
+      ["refunded", "reconciliation-required"].includes(status("paymentStatus"))) return "internships";
+
+  if (["cancelled", "expired", "failed", "superseded"].includes(status("checkoutLifecycleStatus"))) return "internships";
 
   const plan = status("internshipPlanCode");
-  if (["one-month", "three-months", "six-months"].includes(plan) &&
+  if (typeof record.internshipId === "string" && /^[a-f0-9]{24}$/.test(record.internshipId) &&
+      ["one-month", "three-months", "six-months"].includes(plan) &&
       ["selected", "payment-pending", "approved"].includes(status("internshipStatus"))) {
     return "payment";
   }
@@ -406,6 +415,7 @@ function setSessionCookie(
   response.cookies.set(name, token, {
     ...options,
     maxAge: Math.min(options.maxAge, maxAge),
+    expires: new Date(Date.now() + Math.min(options.maxAge, maxAge) * 1000),
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
@@ -566,6 +576,7 @@ function statusForError(code: string): number {
       "CREDENTIALS_EXPIRED",
       "LOGIN_DISABLED",
       "ASSESSMENT_NOT_PASSED",
+      "ASSESSMENT_RESULT_INVALID",
       "INTERNSHIP_NOT_APPROVED",
       "PAYMENT_NOT_VERIFIED",
       "STUDENT_OPS_NOT_APPROVED",
@@ -731,7 +742,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
 
     const identifier =
-      typeof data.identifier === "string" ? data.identifier.trim() : "";
+      typeof data.identifier === "string" ? data.identifier.normalize("NFKC").trim() : "";
     const password = typeof data.password === "string" ? data.password : "";
     const mode = getLoginMode(data.mode);
 
@@ -819,12 +830,20 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     const payload = verifyAccessToken(result.token);
     const remainingSeconds = payload ? payload.exp - Math.floor(Date.now() / 1000) : 0;
-    const expiresIn = Math.min(result.expiresIn, remainingSeconds);
+    const cookie = getCookieConfig(portal);
+    let expiresIn = Math.min(result.expiresIn, remainingSeconds, cookie.options.maxAge);
+    if (portal === "student" && normalize(result.user.resultStatus) === "passed" && normalize(result.user.paymentStatus) !== "paid") {
+      const deadline = Date.parse(result.user.internshipSelectionDeadlineAt ?? "");
+      const windowRemaining = Math.floor((deadline - Date.now()) / 1000);
+      if (!Number.isSafeInteger(windowRemaining) || windowRemaining <= 0) {
+        return invalidRequest("Your original 72-hour internship payment window has expired or is invalid.", "CREDENTIALS_EXPIRED", 403, requestId);
+      }
+      expiresIn = Math.min(expiresIn, windowRemaining);
+    }
     if (!Number.isSafeInteger(expiresIn) || expiresIn <= 0) {
       return invalidRequest("Unable to establish a valid session.", "AUTHENTICATION_ERROR", 500, requestId);
     }
 
-    const cookie = getCookieConfig(portal);
     const response = jsonResponse(
       {
         success: true,

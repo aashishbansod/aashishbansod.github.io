@@ -100,7 +100,6 @@ function normalizeEmail(value: unknown): string {
 function normalizeDomain(value: unknown): string {
   return cleanString(value).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
 }
-
 function asRecord(value: unknown): PlainRecord | null {
   if (
     value === null ||
@@ -523,7 +522,7 @@ function assertStudentAccount(
   student: StudentRecord,
   now = Date.now(),
 ): void {
-  if (student.loginEnabled !== true || student.isActive === false || student.credentialsGenerated !== true || student.journeyExpired === true || (toDate(student.credentialsExpiresAt)?.getTime() ?? 0) <= now || (student.journeyExpiresAt && (toDate(student.journeyExpiresAt)?.getTime() ?? 0) <= now)) {
+  if (student.loginEnabled !== true || student.isActive === false || student.credentialsGenerated !== true || student.journeyExpired === true || Boolean(student.initialCredentialsRevokedAt)) {
     fail(
       "STUDENT_ACCOUNT_DISABLED",
       "Your student account is disabled.",
@@ -683,6 +682,9 @@ function assertPaymentEligibility(
     student.paymentReconciliationRequired === true ||
     student.reconciliationRequired === true ||
     cleanString(student.razorpayPaymentId) ||
+      cleanString(student.paymentId) ||
+      toDate(student.paymentRefundedAt) ||
+      normalizeStatus(student.checkoutLifecycleStatus) === "reconciliation-required" ||
     toDate(student.paymentVerifiedAt) ||
     toDate(student.paymentCompletedAt) ||
     (toNumber(student.paymentRefundAmount) ?? 0) > 0
@@ -768,8 +770,9 @@ function getSelectionWindow(
     !deadlineAt ||
     startedAt.getTime() > now ||
     deadlineAt.getTime() <= startedAt.getTime() ||
-    deadlineAt.getTime() - startedAt.getTime() >
-      SELECTION_DURATION_MS
+    deadlineAt.getTime() - startedAt.getTime() !==
+      SELECTION_DURATION_MS ||
+    toDate(student.resultDeclaredAt)?.getTime() !== startedAt.getTime()
   ) {
     fail(
       "SELECTION_SESSION_NOT_INITIALIZED",
@@ -778,7 +781,8 @@ function getSelectionWindow(
     );
   }
   if (
-    student.internshipSelectionWindowExpired === true ||
+    student.internshipSelectionWindowOpen === false ||
+      student.internshipSelectionWindowExpired === true ||
     toDate(student.internshipSelectionExpiredAt) ||
     deadlineAt.getTime() <= now
   ) {
@@ -912,16 +916,16 @@ function assertInternshipConfiguration(
       503,
     );
   }
-  const studentDomain = normalizeDomain(
-    student.internshipTrack,
-  );
+  const studentDomain = normalizeDomain(student.assessmentDomain || student.selectedInternshipDomain || student.internshipDomain || student.selectedDomain || student.internshipTrack);
   const internshipDomain = normalizeDomain(
     internship.domain || internship.assessmentDomain,
   );
   if (
     !studentDomain ||
     !internshipDomain ||
-    studentDomain !== internshipDomain
+    studentDomain !== internshipDomain ||
+      normalizeDomain(student.internshipTrack) !== studentDomain ||
+      (internship.assessmentDomain && normalizeDomain(internship.assessmentDomain) !== studentDomain)
   ) {
     fail(
       "DOMAIN_MISMATCH",
@@ -1109,7 +1113,7 @@ export async function POST(
     });
     if (!result.success) {
       const status = Number.isInteger(result.status) && result.status >= 400 && result.status <= 599 ? result.status : 503;
-      return jsonResponse({ success: false, code: result.code, message: result.message, reconciliationRequired: /RECONCILIATION|CONFLICT|REFUND|MISMATCH/.test(result.code), retryable: result.code === "PAYMENT_ORDER_CREATION_IN_PROGRESS" }, status, requestId);
+      return jsonResponse({ success: false, code: result.code, message: result.message, reconciliationRequired: /RECONCILIATION|CONFLICT|REFUND|MISMATCH|CHECKOUT_EXPIRED|SAVE_FAILED|EXISTING_ORDER/.test(result.code), retryable: result.code === "PAYMENT_ORDER_CREATION_IN_PROGRESS" }, status, requestId);
     }
     const data = result.data;
     const current = await loadStudent(auth.userId);
@@ -1123,22 +1127,22 @@ export async function POST(
     const expires = toDate(data.checkoutExpiresAt);
     const storedExpiry = toDate(current.razorpayCheckoutExpiresAt);
     const now = Date.now();
-    if (data.internshipId !== context.internshipId || cleanString(current.internshipId) !== context.internshipId || data.razorpayOrderId !== data.orderId || cleanString(current.studentId) !== context.studentId || cleanString(current.applicationId) !== context.applicationId || !started || !expires || !storedExpiry || started.getTime() > now || expires.getTime() <= now || expires.getTime() > storedExpiry.getTime() || expires.getTime() <= started.getTime() || expires.getTime() > selection.deadlineAt.getTime() || expires.getTime() - started.getTime() > CHECKOUT_DURATION_MS || !isOrderId(data.orderId) || data.orderId !== cleanString(current.razorpayOrderId) || data.studentId !== context.studentId || data.plan.code !== context.plan.code || data.plan.amountInPaise !== context.plan.priceInPaise || data.plan.currency !== "INR" || !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(data.keyId)) {
+    if (data.internshipId !== context.internshipId || cleanString(current.internshipId) !== context.internshipId || data.razorpayOrderId !== data.orderId || cleanString(current.studentId) !== context.studentId || cleanString(current.applicationId) !== context.applicationId || !started || !expires || !storedExpiry || started.getTime() > now || expires.getTime() <= now || expires.getTime() > storedExpiry.getTime() || toDate(data.selectionDeadlineAt)?.getTime() !== selection.deadlineAt.getTime() || selection.deadlineAt.getTime() !== context.selection.deadlineAt.getTime() || ["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(normalizeStatus(current.checkoutLifecycleStatus)) || expires.getTime() <= started.getTime() || expires.getTime() > selection.deadlineAt.getTime() || expires.getTime() - started.getTime() > CHECKOUT_DURATION_MS || !isOrderId(data.orderId) || data.orderId !== cleanString(current.razorpayOrderId) || data.studentId !== context.studentId || data.plan.code !== context.plan.code || data.plan.amountInPaise !== context.plan.priceInPaise || data.plan.currency !== "INR" || !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(data.keyId)) {
       fail("PAYMENT_STATE_CHANGED", "Checkout could not be confirmed. Refresh payment status or contact support.", 409, { reconciliationRequired: true });
     }
     assertInternshipConfiguration(current, await loadInternship(input.internshipId), context.plan);
     const remainingSeconds = Math.max(0, Math.ceil((expires.getTime() - Date.now()) / 1000));
     if (!remainingSeconds) fail("CHECKOUT_EXPIRED", "Checkout has expired.", 409, { reconciliationRequired: true });
-    const durationSeconds = Math.floor((expires.getTime() - started.getTime()) / 1000);
+    const durationSeconds = Math.ceil((expires.getTime() - started.getTime()) / 1000);
     const title = getInternshipTitle(context.internship);
     return jsonResponse({ success: true, code: result.code, message: result.message, data: {
-      ...data, amount: context.plan.price, amountInPaise: context.plan.priceInPaise, currency: context.plan.currency,
+      ...data, checkoutExpiresInSeconds: remainingSeconds, amount: context.plan.price, amountInPaise: context.plan.priceInPaise, currency: context.plan.currency,
       internshipId: context.internshipId, planCode: context.plan.code, title, internshipTitle: title,
       duration: context.plan.duration, durationMonths: context.plan.durationMonths, durationDays: context.plan.durationDays,
       studentPlan: context.plan.studentPlan, applicationId: context.applicationId, receiptEmail: context.email,
       paymentVerified: false, ledgerRecorded: true, reusingExistingOrder: result.code === "PAYMENT_ORDER_REUSED",
       reconciliationRequired: false, checkoutExpired: false,
-      checkoutSession: { mode: "website-session", durationSeconds, remainingSeconds, startedAt: started.toISOString(), expiresAt: expires.toISOString(), gatewayOrderExpires: false, renewable: false },
+      checkoutSession: { mode: "website-session", durationSeconds, remainingSeconds, startedAt: started.toISOString(), expiresAt: expires.toISOString(), gatewayOrderExpires: false, renewable: false, retryRequiresSafeClosure: true },
       checkoutSessionDurationSeconds: durationSeconds, checkoutSessionRemainingSeconds: remainingSeconds,
       checkoutSessionStartedAt: started.toISOString(), checkoutSessionExpiresAt: expires.toISOString(), gatewayOrderExpires: false,
       selectionWindowExpired: false, selectionWindowExpiresAt: selection.deadlineAt.toISOString(),

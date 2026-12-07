@@ -108,8 +108,8 @@ type Stats = {
   activeInternships: number;
 };
 
-type PlanRow = { code: string; name: string; durationMonths: number; durationDays: number; amount: number; selected: number; paymentPending: number; verifiedPaid: number; operationsPending: number; dashboardActive: number; completed: number };
-type PlanFlow = { selectionOpen: number; selectionExpired: number; selected: number; paymentPending: number; verifiedPaid: number; operationsPending: number; dashboardActive: number; completed: number; paidWithoutVerifiedPlan: number; plans: PlanRow[] };
+type PlanRow = { retryAvailable: number; checkoutCancelled: number; checkoutExpired: number; reconciliationRequired: number; code: string; name: string; durationMonths: number; durationDays: number; amount: number; selected: number; paymentPending: number; verifiedPaid: number; operationsPending: number; dashboardActive: number; completed: number };
+type PlanFlow = { retryAvailable: number; checkoutCancelled: number; checkoutExpired: number; reconciliationRequired: number; selectionOpen: number; selectionExpired: number; selected: number; paymentPending: number; verifiedPaid: number; operationsPending: number; dashboardActive: number; completed: number; paidWithoutVerifiedPlan: number; plans: PlanRow[] };
 
 function parsePlanFlow(value: unknown): PlanFlow {
   if (!value || typeof value !== "object") throw new Error("Plan metrics unavailable.");
@@ -123,10 +123,10 @@ function parsePlanFlow(value: unknown): PlanFlow {
     if (!entry || typeof entry !== "object") throw new Error("Invalid plan record.");
     const row = entry as Record<string, unknown>;
     if (typeof row.code !== "string" || typeof row.name !== "string") throw new Error("Invalid plan identity.");
-    return { code: row.code, name: row.name, durationMonths: count(row.durationMonths), durationDays: count(row.durationDays), amount: count(row.amount), selected: count(row.selected), paymentPending: count(row.paymentPending), verifiedPaid: count(row.verifiedPaid), operationsPending: count(row.operationsPending), dashboardActive: count(row.dashboardActive), completed: count(row.completed) };
+    return { retryAvailable: count(row.retryAvailable), checkoutCancelled: count(row.checkoutCancelled), checkoutExpired: count(row.checkoutExpired), reconciliationRequired: count(row.reconciliationRequired), code: row.code, name: row.name, durationMonths: count(row.durationMonths), durationDays: count(row.durationDays), amount: count(row.amount), selected: count(row.selected), paymentPending: count(row.paymentPending), verifiedPaid: count(row.verifiedPaid), operationsPending: count(row.operationsPending), dashboardActive: count(row.dashboardActive), completed: count(row.completed) };
   });
   if (new Set(plans.map(p => p.code)).size !== 3 || new Set(plans.map(p => p.durationMonths)).size !== 3 || !plans.every(p => [[1,30,499],[3,90,999],[6,180,1699]].some(([m,d,a]) => p.durationMonths === m && p.durationDays === d && p.amount === a))) throw new Error("Plan catalog mismatch.");
-  return { selectionOpen: count(raw.selectionOpen), selectionExpired: count(raw.selectionExpired), selected: count(raw.selected), paymentPending: count(raw.paymentPending), verifiedPaid: count(raw.verifiedPaid), operationsPending: count(raw.operationsPending), dashboardActive: count(raw.dashboardActive), completed: count(raw.completed), paidWithoutVerifiedPlan: count(raw.paidWithoutVerifiedPlan), plans };
+  return { retryAvailable: count(raw.retryAvailable), checkoutCancelled: count(raw.checkoutCancelled), checkoutExpired: count(raw.checkoutExpired), reconciliationRequired: count(raw.reconciliationRequired), selectionOpen: count(raw.selectionOpen), selectionExpired: count(raw.selectionExpired), selected: count(raw.selected), paymentPending: count(raw.paymentPending), verifiedPaid: count(raw.verifiedPaid), operationsPending: count(raw.operationsPending), dashboardActive: count(raw.dashboardActive), completed: count(raw.completed), paidWithoutVerifiedPlan: count(raw.paidWithoutVerifiedPlan), plans };
 }
 
 type ApiResponse = {
@@ -136,7 +136,7 @@ type ApiResponse = {
   stats?: Partial<Stats>;
   database?: Partial<DatabaseUsage>;
   planFlow?: unknown;
-  meta?: { authenticated?: boolean; generatedAt?: string };
+  meta?: { authenticated?: boolean; generatedAt?: string; paymentMetricsBasis?: string; retryMetricsBasis?: string };
 };
 
 type NavItem = {
@@ -424,6 +424,7 @@ export default function AdminDashboardPage() {
       if (sequence !== requestSequence.current || controller.signal.aborted) return;
 
       if (data.meta?.authenticated !== true || !data.admin || typeof data.admin.role !== "string" || !data.stats || !data.database) throw new Error("Invalid dashboard response.");
+      if (data.meta.paymentMetricsBasis !== "stored-ledger-evidence" || data.meta.retryMetricsBasis !== "student-snapshot" || typeof data.meta.generatedAt !== "string" || !Number.isFinite(Date.parse(data.meta.generatedAt))) throw new Error("Invalid dashboard metrics contract.");
       const flow = parsePlanFlow(data.planFlow);
       for (const key of Object.keys(EMPTY_STATS) as (keyof Stats)[]) {
         const value = data.stats[key];
@@ -457,13 +458,13 @@ export default function AdminDashboardPage() {
         setOnline(false);
       }
 
-      setLastUpdated(new Date().toISOString());
+      setLastUpdated(data.meta.generatedAt);
     } catch {
       if (controller.signal.aborted && abortRef.current !== controller) return;
       if (sequence !== requestSequence.current) return;
       setDatabase(EMPTY_DB);
       setOnline(false);
-      setError(controller.signal.aborted ? "Dashboard request timed out. Please retry." : "Dashboard synchronization failed. Please retry.");
+      setError(controller.signal.aborted ? "Dashboard request timed out. Displayed counts may be stale. Please retry." : "Dashboard synchronization failed. Displayed counts may be stale. Please retry.");
     } finally {
       window.clearTimeout(timeout);
       if (abortRef.current === controller) abortRef.current = null;
@@ -555,7 +556,7 @@ export default function AdminDashboardPage() {
     stats.pendingApplications +
     stats.assessmentPending +
     stats.paymentApprovalPending +
-    stats.expiringWithin3Days + (planFlow?.operationsPending ?? 0) + (planFlow?.paidWithoutVerifiedPlan ?? 0) > 0;
+    stats.expiringWithin3Days + (planFlow?.operationsPending ?? 0) + (planFlow?.paidWithoutVerifiedPlan ?? 0) + (planFlow?.reconciliationRequired ?? 0) > 0;
 
   if (!authorized || loggingOut) return <main className="grid min-h-screen place-items-center bg-slate-100 p-6"><section className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm"><ShieldCheck className="mx-auto h-10 w-10 text-blue-700" /><h1 className="mt-4 text-xl font-bold">Main Admin workspace</h1><p role="status" className="mt-3 text-sm text-slate-600">{loggingOut ? "Signing out…" : loading ? "Verifying session and loading dashboard…" : error || "Session unavailable."}</p>{!loading && !loggingOut && <button type="button" onClick={() => void loadDashboard(true)} className="mt-5 rounded-xl bg-blue-700 px-5 py-3 text-white">Retry</button>}</section></main>;
 
@@ -889,13 +890,13 @@ export default function AdminDashboardPage() {
               )}
 
               {planFlow && <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
-                <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-widest text-blue-700">Enrollment lifecycle</p><h2 className="mt-1 text-2xl font-bold">Internship plan operations</h2><p className="mt-2 text-sm text-slate-500">90 MCQs · 90 minutes · 36/90 to pass · 72-hour selection window</p></div><span className="rounded-lg bg-slate-100 px-3 py-2 text-xs font-semibold">{error ? "Last successful snapshot" : "Server snapshot"}</span></div>
+                <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-widest text-blue-700">Enrollment lifecycle</p><h2 className="mt-1 text-2xl font-bold">Internship plan operations</h2><p className="mt-2 text-sm text-slate-500">90 MCQs · 90 minutes · 36/90 to pass · 72-hour selection and payment window · 10-minute checkout</p></div><span className="rounded-lg bg-slate-100 px-3 py-2 text-xs font-semibold">{error ? "Last successful snapshot" : "Server snapshot"}</span></div>
                 <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
-                  {[["Selection open", planFlow.selectionOpen], ["Selection expired", planFlow.selectionExpired], ["Plan selected", planFlow.selected], ["Payment pending", planFlow.paymentPending], ["Payment evidence recorded", planFlow.verifiedPaid], ["Operations review", planFlow.operationsPending], ["Dashboard active", planFlow.dashboardActive], ["Completed", planFlow.completed]].map(([label,value]) => <InfoTile key={String(label)} label={String(label)} value={formatNumber(value)} />)}
+                  {[["Selection open", planFlow.selectionOpen], ["Unpaid selection expired", planFlow.selectionExpired], ["Plan selected", planFlow.selected], ["Active checkout", planFlow.paymentPending], ["Potential retry eligibility", planFlow.retryAvailable], ["Cancelled / superseded checkout", planFlow.checkoutCancelled], ["Expired checkout", planFlow.checkoutExpired], ["Reconciliation required", planFlow.reconciliationRequired], ["Payment evidence recorded", planFlow.verifiedPaid], ["Operations review", planFlow.operationsPending], ["Dashboard active", planFlow.dashboardActive], ["Completed", planFlow.completed]].map(([label,value]) => <InfoTile key={String(label)} label={String(label)} value={formatNumber(value)} />)}
                 </div>
                 {planFlow.paidWithoutVerifiedPlan > 0 && <div role="alert" className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">{formatNumber(planFlow.paidWithoutVerifiedPlan)} paid student records lack consistent plan payment evidence. <button type="button" onClick={() => openModule("payments")} className="font-bold underline">Review payments</button></div>}
-                <div className="mt-5 grid gap-4 lg:grid-cols-3">{planFlow.plans.map(plan => <article key={plan.code} className="rounded-xl border border-slate-200 p-4"><div className="flex items-center justify-between gap-2"><h3 className="font-bold">{plan.name}</h3><span className="text-xl font-black text-blue-700">{formatMoney(plan.amount)}</span></div><p className="mt-1 text-xs text-slate-500">{plan.durationDays} days</p><div className="mt-4 grid grid-cols-2 gap-2"><InfoTile label="Selected" value={formatNumber(plan.selected)} /><InfoTile label="Payment evidence" value={formatNumber(plan.verifiedPaid)} /><InfoTile label="Review pending" value={formatNumber(plan.operationsPending)} /><InfoTile label="Dashboard active" value={formatNumber(plan.dashboardActive)} /><InfoTile label="Payment pending" value={formatNumber(plan.paymentPending)} /><InfoTile label="Completed" value={formatNumber(plan.completed)} /></div></article>)}</div>
-                <p className="mt-4 text-xs leading-5 text-slate-500">Counts reflect student records reported by the dashboard API, not an independent gateway reconciliation. Dashboard access requires verified payment and Student Operations approval. Lifecycle counts can overlap.</p>
+                <div className="mt-5 grid gap-4 lg:grid-cols-3">{planFlow.plans.map(plan => <article key={plan.code} className="rounded-xl border border-slate-200 p-4"><div className="flex items-center justify-between gap-2"><h3 className="font-bold">{plan.name}</h3><span className="text-xl font-black text-blue-700">{formatMoney(plan.amount)}</span></div><p className="mt-1 text-xs text-slate-500">{plan.durationDays} days</p><div className="mt-4 grid grid-cols-2 gap-2"><InfoTile label="Selected" value={formatNumber(plan.selected)} /><InfoTile label="Payment evidence" value={formatNumber(plan.verifiedPaid)} /><InfoTile label="Review pending" value={formatNumber(plan.operationsPending)} /><InfoTile label="Dashboard active" value={formatNumber(plan.dashboardActive)} /><InfoTile label="Active checkout" value={formatNumber(plan.paymentPending)} /><InfoTile label="Potential retry eligibility" value={formatNumber(plan.retryAvailable)} /><InfoTile label="Cancelled / superseded checkout" value={formatNumber(plan.checkoutCancelled)} /><InfoTile label="Expired checkout" value={formatNumber(plan.checkoutExpired)} /><InfoTile label="Reconciliation required" value={formatNumber(plan.reconciliationRequired)} /><InfoTile label="Completed" value={formatNumber(plan.completed)} /></div></article>)}</div>
+                <p className="mt-4 text-xs leading-5 text-slate-500">Counts reflect stored student and payment ledger evidence, not live Razorpay verification. Retry eligibility is indicative; the payment API authorizes each retry. Cancelled and expired counts describe student checkout states, not historical order totals. The original 72-hour deadline never resets. Dashboard access requires verified payment and Student Operations approval. Lifecycle counts can overlap.</p>
               </section>}
               <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(340px,0.85fr)]">
                 <section className="rounded-[22px] border border-slate-200/80 bg-white p-5 shadow-[0_2px_10px_rgba(15,23,42,0.03)] sm:p-6">
@@ -907,13 +908,13 @@ export default function AdminDashboardPage() {
                     </div>
                     <span className={`inline-flex w-fit items-center gap-2 rounded-full px-3 py-1.5 text-[10px] font-extrabold ${hasPendingWork ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}`}>
                       <span className={`h-1.5 w-1.5 rounded-full ${hasPendingWork ? "bg-amber-500" : "bg-emerald-500"}`} />
-                      {hasPendingWork ? "ACTION REQUIRED" : error ? "DATA STALE" : "ALL CLEAR"}
+                      {error ? "DATA STALE" : hasPendingWork ? "ACTION REQUIRED" : "ALL CLEAR"}
                     </span>
                   </div>
                   <div className="mt-5 grid gap-3 sm:grid-cols-2">
                     <QueueItem label="Pending applications" value={stats.pendingApplications} description="Applications awaiting review" icon={FileCheck2} onClick={() => openModule("applications")} tone="blue" />
                     <QueueItem label="Pending assessments" value={stats.assessmentPending} description="Assessment reviews pending" icon={ClipboardCheck} onClick={() => openModule("assessments")} tone="violet" />
-                    <QueueItem label="Payment review" value={stats.paymentApprovalPending} description="Payment evidence requiring review" icon={CreditCard} onClick={() => openModule("payments")} tone="amber" />
+                    <QueueItem label="Payment reconciliation" value={stats.paymentApprovalPending} description="Exceptional ledger records requiring review" icon={CreditCard} onClick={() => openModule("payments")} tone="amber" />
                     <QueueItem label="Expiring in 3 days" value={stats.expiringWithin3Days} description="Student plans nearing expiry" icon={CalendarClock} onClick={() => openModule("students")} tone="rose" />
                   </div>
                 </section>
@@ -922,8 +923,8 @@ export default function AdminDashboardPage() {
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <p className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-blue-600">Payment summary</p>
-                      <h2 className="mt-1 text-xl font-black tracking-tight text-slate-950">Recorded revenue</h2>
-                      <p className="mt-1 text-sm text-slate-500">Totals reported by the admin dashboard API.</p>
+                      <h2 className="mt-1 text-xl font-black tracking-tight text-slate-950">Verified ledger revenue</h2>
+                      <p className="mt-1 text-sm text-slate-500">Stored verified payment evidence; not live gateway settlement totals.</p>
                     </div>
                     <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
                       <CircleDollarSign className="h-5 w-5" />
@@ -931,9 +932,9 @@ export default function AdminDashboardPage() {
                   </div>
                   <p className="mt-6 text-3xl font-black tracking-tight text-slate-950 tabular-nums">{formatMoney(stats.revenue)}</p>
                   <div className="mt-5 grid grid-cols-3 gap-2">
-                    <InfoTile label="Paid" value={formatNumber(stats.paymentPaid)} />
-                    <InfoTile label="Pending" value={formatNumber(stats.paymentPending)} />
-                    <InfoTile label="Failed" value={formatNumber(stats.paymentFailed)} />
+                    <InfoTile label="Verified paid" value={formatNumber(stats.paymentPaid)} />
+                    <InfoTile label="Pending orders" value={formatNumber(stats.paymentPending)} />
+                    <InfoTile label="Failed / closed" value={formatNumber(stats.paymentFailed)} />
                   </div>
                   <button
                     type="button"

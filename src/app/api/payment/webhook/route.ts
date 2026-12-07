@@ -8,7 +8,7 @@ import connectDB from "@/lib/db";
 import StudentModel from "@/models/Student";
 import ApplicationModel from "@/models/Application";
 import Payment, { PAYMENT_PLAN_CONFIG, PAYMENT_FLOW_LIMITS, hasVerifiedPaymentEvidence, type IPayment } from "@/models/Payment";
-import { getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
+import { getAssessmentAttemptModel, getVerifiedAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 
 import { getStudentOperationsModel } from "@/models/StudentOperations";
 import { recordVerifiedPayment } from "@/services/student.service";
@@ -1337,8 +1337,7 @@ function getConfigurationConflict(
     return "ORDER_PLAN_METADATA_MISMATCH";
   }
   const ledgerInternshipId = String(ledger.internshipId ?? "");
-  const studentInternshipId = String(student.internshipId ?? "");
-  if (!/^[a-f0-9]{24}$/.test(studentInternshipId) || ledgerInternshipId !== studentInternshipId || notes.internshipId !== studentInternshipId) {
+  if (!/^[a-f0-9]{24}$/.test(ledgerInternshipId) || notes.internshipId !== ledgerInternshipId) {
     return "ORDER_INTERNSHIP_METADATA_MISMATCH";
   }
   if (!text(ledger.attemptGroupId, 120) || (notes.attemptGroupId && notes.attemptGroupId !== ledger.attemptGroupId)) {
@@ -1507,6 +1506,10 @@ function getEligibilityConflict(
     return "SUPERSEDED_PAYMENT_ORDER";
   }
 
+  if (ledger.checkoutClosure || ledger.checkoutClosedAt || text(student.internshipId, 24) !== text(ledger.internshipId, 24) || ["cancelled", "expired", "failed", "superseded", "reconciliation-required"].includes(statusOf(student.checkoutLifecycleStatus))) {
+    return "CLOSED_OR_SUPERSEDED_CHECKOUT_CAPTURE";
+  }
+
   if (
     getStudentPlan(
       student,
@@ -1596,9 +1599,7 @@ function getEligibilityConflict(
   }
 
   if (
-    statusOf(
-      student.studentOpsApprovalStatus,
-    ) !== "pending" ||
+    !["pending", "not-ready"].includes(statusOf(student.studentOpsApprovalStatus)) ||
     student.dashboardLoginEnabled ===
       true
   ) {
@@ -2086,6 +2087,7 @@ async function flagReconciliation(
     },
     {
       $set: {
+        paymentReconciliationRequired: true,
         dashboardLoginEnabled:
           false,
         dashboardStatus:
@@ -2100,6 +2102,13 @@ async function flagReconciliation(
       runValidators: true,
     },
   ).exec();
+
+  if (context.attempt.status === "captured" || context.attempt.status === "authorized") {
+    await StudentModel.updateOne({
+      _id: context.studentObjectId,
+      paymentStatus: { $nin: ["paid", "refunded"] },
+    }, { $set: { paymentReconciliationRequired: true } }, { runValidators: true }).exec();
+  }
 
   await suspendOperationsAccess(
     context,
@@ -2189,6 +2198,8 @@ async function commitVerifiedLedger(
           CURRENCY,
         archivedAt:
           null,
+        checkoutClosure: { $in: [null, ""] },
+        checkoutClosedAt: null,
         reconciliationRequired: {
           $ne: true,
         },
@@ -2352,8 +2363,8 @@ async function handleCapturedPayment(
     if (storedCapture && (!context.attempt.capturedAt || storedCapture < context.attempt.capturedAt)) context.attempt.capturedAt = storedCapture;
   }
   if (!context.attempt.capturedAt && validPaymentId(context.ledger.paymentId) === context.paymentId) context.attempt.capturedAt = validDate(context.ledger.gatewayPaymentCapturedAt);
-  if (!context.attempt.capturedAt) throw new WebhookError("CAPTURE_TIMESTAMP_UNAVAILABLE", 503);
   await persistAttempt(context);
+  if (!context.attempt.capturedAt) return reconciliationResponse(context, "CAPTURE_TIMESTAMP_UNAVAILABLE");
   await refreshContext(context);
   const refreshedConflict = getConfigurationConflict(context);
   if (refreshedConflict) return reconciliationResponse(context, refreshedConflict);
@@ -2450,8 +2461,8 @@ async function handleCapturedPayment(
   const alreadyVerified = isSameStudentPayment(context) && hasVerifiedLedger(context);
   if (!alreadyVerified) {
     const officialModel = await getAssessmentAttemptModel();
-    const officialAttempt = await officialModel.findOne({ studentId: context.studentObjectId }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
-    const officialEligibility = officialAttempt ? getAssessmentPlanEligibility(officialAttempt, context.attempt.createdAt) : null;
+    const officialAttempt = await officialModel.findOne({ studentId: context.studentObjectId }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+    const officialEligibility = officialAttempt ? getVerifiedAssessmentPlanEligibility(officialAttempt, context.attempt.createdAt) : null;
     const storedDeadline = validDate(context.ledger.selectionWindowExpiresAt);
     const normalizeDomain = (value: unknown) => text(value, 200).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
     const domain = normalizeDomain(context.student.assessmentDomain || context.student.selectedInternshipDomain || context.student.internshipDomain || context.student.selectedDomain || context.student.internshipTrack);
@@ -2667,6 +2678,13 @@ async function handleCapturedPayment(
 async function handleNonCapturedPayment(
   context: PaymentContext,
 ): Promise<NextResponse> {
+  if (context.ledger.checkoutClosure || context.ledger.checkoutClosedAt || validOrderId(context.student.razorpayOrderId) !== context.orderId) {
+    const conflict = getConfigurationConflict(context);
+    if (conflict) throw new WebhookError(conflict, 503);
+    await persistAttempt(context);
+    if (context.attempt.status === "authorized") return reconciliationResponse(context, "CLOSED_CHECKOUT_AUTHORIZATION");
+    return acknowledge(context.webhook, { code: "CLOSED_CHECKOUT_EVENT_RECORDED", ignored: true });
+  }
   if (["success", "refunded", "expired"].includes(statusOf(context.ledger.status))) {
     return acknowledge(context.webhook, { ignored: true, code: "FINAL_PAYMENT_STATE_PRESERVED" });
   }

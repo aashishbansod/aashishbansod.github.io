@@ -4,8 +4,9 @@ import { cookies } from "next/headers";
 import { isValidObjectId } from "mongoose";
 import { randomUUID } from "node:crypto";
 import connectDB from "@/lib/db";
-import StudentModel, { canStudentAccessInitialPortal, canStudentAccessDashboard, canStudentSelectInternshipPlan, canStudentStartCheckout, hasStudentPassedAssessment, hasStudentVerifiedPayment } from "@/models/Student";
+import StudentModel, { canStudentAccessInitialPortal, canStudentAccessDashboard, canStudentSelectInternshipPlan, canStudentStartCheckout, canStudentReplaceInternshipPlan, canStudentUseCheckout, getStudentSelectionDeadline, isStudentEnrollmentExpired, hasStudentMainAdminApproval, hasStudentPassedAssessment, hasStudentVerifiedPayment } from "@/models/Student";
 import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
+import getAssessmentAttemptModel, { hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
 import Payment, {
   hasVerifiedPaymentEvidence,
 } from "@/models/Payment";
@@ -113,11 +114,15 @@ const STRING_FIELDS = [
   "razorpayPaymentId",
   "paymentCurrency",
   "paymentVerificationSource",
+  "checkoutLifecycleStatus",
+  "checkoutCloseReason",
   "lastAttendanceDate",
   "todayAttendanceStatus",
 ] as const;
 const DATE_FIELDS = [
   "dateOfBirth",
+  "checkoutClosedAt",
+  "initialCredentialsRevokedAt",
   "razorpayCheckoutCreatedAt",
   "razorpayCheckoutExpiresAt",
   "paymentRefundedAt",
@@ -155,6 +160,7 @@ const DATE_FIELDS = [
 ] as const;
 const NUMBER_FIELDS = [
   "assessmentScore",
+  "checkoutRevision",
   "assessmentPassingScore",
   "internshipDurationDays",
   "internshipDurationMonths",
@@ -221,6 +227,7 @@ const PROFILE_PROJECTION = [
   ...STATUS_FIELDS,
   ...BOOLEAN_FIELDS,
   "studentOpsApprovedBy",
+  "adminApprovedBy",
   "dashboardDeactivatedAt",
   "dashboardSessionVersion",
   "lockedUntil",
@@ -830,9 +837,10 @@ async function verifyPaymentLedger(
   const email = stringValue(
     student.email,
   ).toLowerCase();
+  const unresolved = await Payment.exists({ studentId: { $in: [String(student._id ?? ""), studentId].filter(Boolean) }, reconciliationRequired: true }).maxTimeMS(8000).exec();
   const result = {
     verified: false,
-    reconciliationRequired: student.paymentReconciliationRequired === true || normalizePaymentStatus(student.paymentStatus) === "paid",
+    reconciliationRequired: Boolean(unresolved) || student.paymentReconciliationRequired === true || normalizePaymentStatus(student.paymentStatus) === "paid",
     verifiedAt: null as string | null,
     verificationSource: "",
     amount: null as number | null,
@@ -886,6 +894,8 @@ async function verifyPaymentLedger(
     stringValue(record.email).toLowerCase() ===
     email;
   const planMatches =
+    /^[a-f0-9]{24}$/.test(stringValue(student.internshipId)) &&
+    stringValue(record.internshipId) === stringValue(student.internshipId) &&
     normalizePlanCode(record.planCode) ===
       plan.code &&
     numberValue(record.planDurationDays) ===
@@ -898,7 +908,7 @@ async function verifyPaymentLedger(
     record.reconciliationStatus,
   );
   const reconciliationRequired =
-    record.reconciliationRequired === true ||
+    Boolean(unresolved) || record.reconciliationRequired === true ||
     student.paymentReconciliationRequired === true ||
     [
       "pending",
@@ -953,6 +963,7 @@ function deriveWorkspace(
   student: SafeRecord,
   payment: PaymentEvidence,
   now: number,
+  officialAssessment: boolean,
 ) {
   const plan = resolvePlan(student);
   const start = timestamp(
@@ -968,12 +979,8 @@ function deriveWorkspace(
   const dashboardStatus = statusValue(
     student.dashboardStatus,
   );
-  const mainAdminApproved =
-    statusValue(student.applicationStatus) ===
-      "approved" &&
-    statusValue(student.adminApprovalStatus) ===
-      "approved";
-  const assessmentPassed = hasStudentPassedAssessment(student as Parameters<typeof hasStudentPassedAssessment>[0]);
+  const mainAdminApproved = hasStudentMainAdminApproval(student as Parameters<typeof hasStudentMainAdminApproval>[0]);
+  const assessmentPassed = officialAssessment;
   const operationsApproved =
     statusValue(
       student.studentOpsApprovalStatus,
@@ -1292,11 +1299,13 @@ function buildStudentProfile(
   student: SafeRecord,
   payment: PaymentEvidence,
   now: number,
+  officialAssessment: boolean,
 ): SafeRecord {
   const workspace = deriveWorkspace(
     student,
     payment,
     now,
+    officialAssessment,
   );
   const attendance = buildAttendance(
     student,
@@ -1350,24 +1359,16 @@ function buildStudentProfile(
   for (const field of BOOLEAN_FIELDS) {
     profile[field] = student[field] === true;
   }
-  const journeyExpiry = timestamp(
-    student.journeyExpiresAt,
-  );
-  const journeyExpired =
-    !workspace.active &&
-    !workspace.completed &&
-    (
-      student.journeyExpired === true ||
-      (
-        journeyExpiry !== null &&
-        journeyExpiry <= now
-      )
-    );
-  const selectionDeadline = timestamp(
-    student.internshipSelectionDeadlineAt,
-  );
-  const selectionAllowed = !journeyExpired && !isLocked(student.accountLocked, student.lockedUntil, now) && student.isActive !== false && student.loginEnabled === true && !payment.verified && !payment.reconciliationRequired && canStudentSelectInternshipPlan(student as Parameters<typeof canStudentSelectInternshipPlan>[0], new Date(now));
-  const checkoutAllowed = selectionAllowed && canStudentStartCheckout(student as Parameters<typeof canStudentStartCheckout>[0], new Date(now));
+  const flowStudent = student as Parameters<typeof canStudentSelectInternshipPlan>[0];
+  const clock = new Date(now);
+  const journeyExpired = !payment.verified && isStudentEnrollmentExpired(flowStudent, clock);
+  const selectionDeadline = getStudentSelectionDeadline(flowStudent)?.getTime() ?? null;
+  const selectionAllowed = officialAssessment && !journeyExpired && !payment.verified && !payment.reconciliationRequired && canStudentReplaceInternshipPlan(flowStudent, clock);
+  const canResumeCheckout = officialAssessment && !payment.verified && !payment.reconciliationRequired && canStudentUseCheckout(flowStudent, clock);
+  const checkoutAllowed = officialAssessment && !payment.verified && !payment.reconciliationRequired && canStudentStartCheckout(flowStudent, clock) && (selectionAllowed || canResumeCheckout);
+  const checkoutExpiry = timestamp(student.razorpayCheckoutExpiresAt);
+  const hasExistingOrder = Boolean(stringValue(student.razorpayOrderId));
+  const checkoutExpired = hasExistingOrder && (checkoutExpiry === null || checkoutExpiry <= now);
   const selectionExpired = !payment.verified && (student.internshipSelectionWindowExpired === true || (selectionDeadline !== null && selectionDeadline <= now));
   const taskFeed = permissions.tasks
     ? sanitizeTasks(student.todayTasks)
@@ -1687,8 +1688,16 @@ function buildStudentProfile(
     flow: {
       selectionAllowed,
       checkoutAllowed,
+      canChangePlan: selectionAllowed,
+      canResumeCheckout,
+      hasExistingOrder,
+      checkoutExpired,
+      checkoutRemainingSeconds: checkoutExpiry === null ? 0 : Math.max(0, Math.ceil((checkoutExpiry - now) / 1000)),
+      checkoutLifecycleStatus: stringValue(student.checkoutLifecycleStatus) || "none",
+      reconciliationRequired: payment.reconciliationRequired,
+      checkoutClosureRequired: hasExistingOrder && !canResumeCheckout && !payment.verified,
       selectionWindowExpired: selectionExpired,
-      selectionDeadline: dateValue(student.internshipSelectionDeadlineAt),
+      selectionDeadline: selectionDeadline === null ? null : new Date(selectionDeadline).toISOString(),
       remainingSeconds: selectionDeadline === null ? 0 : Math.max(0, Math.ceil((selectionDeadline - now) / 1000)),
       paymentVerified: payment.verified,
       operationsApprovalStatus: payment.verified ? statusValue(student.studentOpsApprovalStatus) || "pending" : "not-eligible",
@@ -2042,6 +2051,7 @@ function buildUpdateFilter(
   }
   for (const field of [
     "sessionVersion",
+    "dashboardSessionVersion",
     "tokenVersion",
   ]) {
     const version = integerValue(
@@ -2053,20 +2063,30 @@ function buildUpdateFilter(
   }
   return filter;
 }
+async function verifyOfficialAssessment(student: SafeRecord): Promise<boolean> {
+  if (!hasStudentPassedAssessment(student as Parameters<typeof hasStudentPassedAssessment>[0])) return false;
+  const Attempt = await getAssessmentAttemptModel();
+  const attempt = await Attempt.findOne({ studentId: student._id as import("mongoose").Types.ObjectId }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed") return false;
+  const normalizeDomain = (value: unknown) => stringValue(value).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+  const domain = normalizeDomain(firstString(student.assessmentDomain, student.selectedInternshipDomain, student.internshipDomain, student.selectedDomain, student.internshipTrack));
+  return Boolean(domain && domain === normalizeDomain(attempt.domain) && attempt.totalScore === integerValue(student.assessmentScore) && timestamp(attempt.resultDeclaredAt) === timestamp(student.resultDeclaredAt));
+}
 async function createProfileResponse(
   student: SafeRecord,
   requestId: string,
   message: string,
   auth: StudentAuthentication,
 ) {
-  const payment = await verifyPaymentLedger(
-    student,
-  );
+  const [payment, officialAssessment] = await Promise.all([verifyPaymentLedger(student), verifyOfficialAssessment(student)]);
+  assertStudentAccess(student, auth, Date.now());
+  if (auth.dashboard && !officialAssessment) throw new ProfileError(403, "ASSESSMENT_VERIFICATION_REQUIRED", "Your assessment requires verification.");
   if (auth.dashboard && !payment.verified) throw new ProfileError(403, "PAYMENT_VERIFICATION_REQUIRED", "Your payment requires verification.");
   const profile = buildStudentProfile(
     student,
     payment,
     Date.now(),
+    officialAssessment,
   );
   return response(
     {

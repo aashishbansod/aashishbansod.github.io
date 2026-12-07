@@ -1,5 +1,5 @@
 import "server-only";
-import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import Payment, { hasVerifiedPaymentEvidence, hasClosedUnpaidCheckoutEvidence } from "@/models/Payment";
 import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 import mongoose, {
   type ClientSession,
@@ -8,7 +8,7 @@ import mongoose, {
 import crypto from "node:crypto";
 
 import AdminModel from "@/models/Admin";
-import StudentModelSource from "@/models/Student";
+import StudentModelSource, { canStudentAccessInitialPortal, canStudentReplaceInternshipPlan } from "@/models/Student";
 import ApplicationModelSource, { INTERNSHIP_PLAN_PRICES } from "@/models/Application";
 import { getStudentOperationsModel } from "@/models/StudentOperations";
 
@@ -1046,34 +1046,14 @@ function createHoursExpiryDate(hours: number, from = new Date()): Date {
 
 
 function ensureInternshipSelectionDeadline(student: StudentDocument): Date {
-  const existingDeadline = dateOrNull(student.internshipSelectionDeadlineAt);
-  if (existingDeadline) {
-    return existingDeadline;
+  const declared = dateOrNull(student.resultDeclaredAt);
+  const started = dateOrNull(student.internshipSelectionWindowStartedAt);
+  const deadline = dateOrNull(student.internshipSelectionDeadlineAt);
+  if (!declared || !started || !deadline || declared.getTime() > Date.now() || started.getTime() !== declared.getTime() || deadline.getTime() !== createHoursExpiryDate(INTERNSHIP_SELECTION_WINDOW_HOURS, declared).getTime()) {
+    throw new StudentServiceError("ASSESSMENT_RECORD_CONFLICT", "The official selection deadline requires reconciliation.", 409);
   }
-
-  const startedAt =
-    dateOrNull(student.internshipSelectionWindowStartedAt) ||
-    dateOrNull(student.assessmentEvaluatedAt) ||
-    dateOrNull(student.resultDeclaredAt) ||
-    dateOrNull(student.assessmentSubmittedAt);
-
-  if (!startedAt || startedAt.getTime() > Date.now()) {
-    throw new StudentServiceError("ASSESSMENT_RECORD_CONFLICT", "The official assessment result date is unavailable.", 409);
-  }
-
-  const deadline = createHoursExpiryDate(
-    INTERNSHIP_SELECTION_WINDOW_HOURS,
-    startedAt,
-  );
-
-  student.internshipSelectionWindowStartedAt = startedAt;
-  student.internshipSelectionDeadlineAt = deadline;
-  student.internshipSelectionWindowExpired = false;
-  student.internshipSelectionExpiredAt = null;
-
   return deadline;
 }
-
 
 function expireUnpaidSelectionJourney(student: StudentDocument, now = new Date()): void {
   if (isStatus(student.paymentStatus, "paid")) {
@@ -1087,6 +1067,7 @@ function expireUnpaidSelectionJourney(student: StudentDocument, now = new Date()
   student.journeyExpiresAt =
     dateOrNull(student.journeyExpiresAt) || now;
   student.loginEnabled = false;
+  student.initialCredentialsRevokedAt = now;
   student.internshipApplicationAllowed = false;
   student.internshipStatus = "expired";
 
@@ -2284,6 +2265,7 @@ export async function resendCredentials(
       };
     }
 
+    if (student.initialCredentialsRevokedAt || student.journeyExpired || student.internshipSelectionWindowExpired || student.paymentStatus === "paid" || (student.resultStatus === "passed" && ensureInternshipSelectionDeadline(student).getTime() <= Date.now())) throw new StudentServiceError("CREDENTIAL_REISSUE_NOT_ALLOWED", "Expired or completed enrollment cannot be reopened by resending credentials.", 409);
     const temporaryPassword =
       generateSecurePassword(
         MAIN_PASSWORD_LENGTH,
@@ -2443,10 +2425,7 @@ export async function startAssessment(
       };
     }
 
-    if (
-      student.loginEnabled !==
-      true
-    ) {
+    if (!canStudentAccessInitialPortal(student)) {
       return {
         success: false,
         message:
@@ -2460,7 +2439,6 @@ export async function startAssessment(
       !isStatus(
         student.assessmentStatus,
         "not-started",
-        "failed",
       )
     ) {
       return {
@@ -2784,6 +2762,7 @@ export async function selectInternship(
     if (!cleanString(input.track) && !cleanString(student.internshipTrack)) {
       return { success: false, message: "An internship track is required.", code: "INTERNSHIP_TRACK_REQUIRED" };
     }
+    if (!canStudentReplaceInternshipPlan(student, now)) throw new StudentServiceError("SELECTION_NOT_REPLACEABLE", "The current checkout must be safely closed first.", 409);
     const selectedPlan = INTERNSHIP_PLANS[plan];
     const selectedAt = new Date();
     const selectionStartedAt =
@@ -2794,6 +2773,8 @@ export async function selectInternship(
       selectedAt;
     const atomicFilter: Record<string, unknown> = {
       _id: student._id,
+      updatedAt: student.updatedAt,
+      paymentReconciliationRequired: { $ne: true },
       applicationStatus: "approved",
       adminApprovalStatus: "approved",
       assessmentStatus: "passed",
@@ -2906,147 +2887,36 @@ export async function selectInternship(
 }
 
 
-export async function abandonInternshipSelection(
-  input: {
-    studentId: string;
-  },
-): Promise<ServiceResult> {
+export async function abandonInternshipSelection(input: { studentId: string }): Promise<ServiceResult> {
   try {
     await ensureDatabase();
-
-    const studentId = assertNonEmpty(input.studentId, "Student ID");
-    const student = await findStudentById(studentId);
-
-    if (!student) {
-      return {
-        success: false,
-        message: "Student account was not found.",
-        code: "STUDENT_NOT_FOUND",
-      };
-    }
-
-    if (isStatus(student.paymentStatus, "paid")) {
-      return {
-        success: false,
-        message: "Verified payment cannot be expired or reversed from the internship selection screen.",
-        code: "PAYMENT_ALREADY_VERIFIED",
-      };
-    }
-
-    if (isStatus(student.paymentStatus, "refunded")) {
-      return {
-        success: false,
-        message: "A refunded payment cannot be changed through internship selection.",
-        code: "PAYMENT_REFUNDED",
-      };
-    }
-
-    if (cleanString(student.razorpayOrderId)) {
-      return {
-        success: false,
-        message: "A Razorpay payment order already exists. Complete or reconcile that payment before leaving this session.",
-        code: "PAYMENT_ORDER_ALREADY_CREATED",
-      };
-    }
-
-    if (
-      !isStatus(student.applicationStatus, "approved") ||
-      !isStatus(student.assessmentStatus, "passed")
-    ) {
-      return {
-        success: false,
-        message: "Internship selection is not available for this student.",
-        code: "INTERNSHIP_NOT_AVAILABLE",
-      };
-    }
-
-    if (student.internshipSelectionWindowExpired === true) {
-      return {
-        success: true,
-        message: "The internship selection session is already expired.",
-        code: "INTERNSHIP_SELECTION_ALREADY_EXPIRED",
-        data: {
-          expired: true,
-          paymentStatus: cleanString(student.paymentStatus) || "unpaid",
-        },
-      };
-    }
-
+    const student = await findStudentById(assertNonEmpty(input.studentId, "Student ID"));
+    if (!student) throw new StudentServiceError("STUDENT_NOT_FOUND", "Student account was not found.", 404);
+    const deadline = ensureInternshipSelectionDeadline(student);
     const now = new Date();
-    const updatedStudent = await StudentModel.findOneAndUpdate(
-      {
-        _id: student._id,
-        paymentStatus: { $nin: ["paid", "refunded"] },
-        internshipSelectionWindowExpired: { $ne: true },
-        $and: [
-          {
-            $or: [
-              { razorpayPaymentId: { $exists: false } },
-              { razorpayPaymentId: null },
-              { razorpayPaymentId: "" },
-            ],
-          },
-        ],
-      },
-      {
-        $set: {
-          internshipSelectionWindowExpired: true,
-          internshipSelectionExpiredAt: now,
-          internshipStatus: "expired",
-          internshipApplicationAllowed: false,
-        },
-      },
-      {
-        new: true,
-        runValidators: true,
-        context: "query",
-      },
-    ).exec();
-
-    if (!updatedStudent) {
-      const latestStudent = await findStudentById(studentId);
-
-      if (latestStudent && isStatus(latestStudent.paymentStatus, "paid")) {
-        return {
-          success: false,
-          message: "Verified payment cannot be expired or reversed from the internship selection screen.",
-          code: "PAYMENT_ALREADY_VERIFIED",
-        };
+    if (!canStudentAccessInitialPortal(student, now) || student.paymentReconciliationRequired || !isStatus(student.paymentStatus, "unpaid", "pending", "failed", "expired") || student.razorpayPaymentId || student.paymentVerifiedAt || student.paymentCompletedAt || student.paymentRefundedAt) {
+      throw new StudentServiceError("SELECTION_NOT_REPLACEABLE", "The current selection cannot be released.", 409);
+    }
+    const orderId = cleanString(student.razorpayOrderId);
+    const groupId = cleanString(student.paymentAttemptGroupId);
+    if (orderId || groupId) {
+      if (!orderId || !groupId) throw new StudentServiceError("PAYMENT_ORDER_CONFLICT", "Checkout identity requires reconciliation.", 409);
+      const records = await Payment.find({ orderId }).limit(2).lean().exec();
+      const ledger = records[0];
+      if (records.length !== 1 || !ledger || ledger.studentId !== student.studentId || ledger.applicationId !== student.applicationId || ledger.internshipId !== student.internshipId || !hasClosedUnpaidCheckoutEvidence(ledger, now)) {
+        throw new StudentServiceError("PAYMENT_ORDER_ALREADY_CREATED", "Verified unpaid checkout closure is required before selecting another plan.", 409);
       }
-
-      return {
-        success: false,
-        message: "The internship session could not be expired because the student record changed. Refresh and try again.",
-        code: "INTERNSHIP_SELECTION_EXPIRE_CONFLICT",
-      };
     }
-
-    try {
-      await syncStudentOperationsRecord(updatedStudent.toObject());
-    } catch (syncError) {
-      console.error("[StudentService] Abandoned internship selection mirror sync failed:", syncError);
-    }
-
-    return {
-      success: true,
-      message: "Internship selection session expired successfully.",
-      code: "INTERNSHIP_SELECTION_EXPIRED",
-      data: {
-        studentId: updatedStudent.studentId,
-        expired: true,
-        expiredAt: updatedStudent.internshipSelectionExpiredAt,
-        paymentStatus: updatedStudent.paymentStatus,
-        internshipStatus: updatedStudent.internshipStatus,
-      },
-    };
+    const atomicFilter: Record<string, unknown> = { _id: student._id, updatedAt: student.updatedAt, internshipSelectionDeadlineAt: { $gt: now }, paymentStatus: { $in: ["unpaid", "pending", "failed", "expired"] }, paymentReconciliationRequired: { $ne: true }, razorpayPaymentId: { $in: [null, ""] } };
+    const updated = await StudentModel.findOneAndUpdate(atomicFilter, { $set: {
+      internshipId: "", internshipPlan: "", internshipPlanCode: "", internshipDurationMonths: 0, internshipDurationDays: 0, internshipSelectionAt: null, internshipStatus: "available", paymentStatus: "unpaid", paymentAmount: 0, razorpayOrderId: "", paymentAttemptGroupId: "", razorpayCheckoutCreatedAt: null, razorpayCheckoutExpiresAt: null, paymentExpiredAt: null, checkoutLifecycleStatus: orderId ? "superseded" : "none", checkoutClosedAt: orderId ? now : null, checkoutCloseReason: orderId ? "Verified unpaid checkout released" : ""
+    }, $inc: { checkoutRevision: 1 } }, { new: true, runValidators: true }).exec();
+    if (!updated) throw new StudentServiceError("SELECTION_CONFLICT", "Selection changed. Refresh and retry.", 409);
+    return { success: true, code: "INTERNSHIP_SELECTION_RELEASED", message: "Select another plan within the original deadline.", data: { expired: false, selectionDeadlineAt: deadline, paymentStatus: "unpaid" } };
   } catch (error) {
-    return handleServiceError(
-      "[StudentService] abandonInternshipSelection",
-      error,
-    );
+    return handleServiceError("[StudentService] abandonInternshipSelection", error);
   }
 }
-
 
 export async function markPaymentPending(
   input: {
@@ -3155,6 +3025,7 @@ export async function markPaymentPending(
       };
     }
 
+    if (!canStudentAccessInitialPortal(student) || student.paymentReconciliationRequired || student.razorpayPaymentId) throw new StudentServiceError("PAYMENT_NOT_ELIGIBLE", "Checkout is not available.", 409);
     const existingOrderId = cleanString(student.razorpayOrderId);
 
     if (existingOrderId && existingOrderId !== orderId) {
@@ -3187,6 +3058,9 @@ export async function markPaymentPending(
     const updatedStudent = await StudentModel.findOneAndUpdate(
       {
         _id: student._id,
+        updatedAt: student.updatedAt,
+        paymentReconciliationRequired: { $ne: true },
+        internshipSelectionDeadlineAt: { $gt: new Date() },
         paymentStatus: { $nin: ["paid", "refunded"] },
         internshipStatus: "payment-pending",
         applicationStatus: "approved",
@@ -3214,6 +3088,10 @@ export async function markPaymentPending(
       },
       {
         $set: {
+          checkoutLifecycleStatus: "pending",
+          checkoutClosedAt: null,
+          checkoutCloseReason: "",
+          razorpayCheckoutCreatedAt: dateOrNull(student.razorpayCheckoutCreatedAt) || new Date(),
           razorpayOrderId: orderId,
           internshipPlanCode: getInternshipPlanCode(selectedPlan),
           paymentCurrency: officialPlan.currency,
@@ -3491,6 +3369,8 @@ export async function recordVerifiedPayment(
       razorpayOrderId: orderId,
       razorpayPaymentId: paymentId,
       paymentStatus: "paid",
+      checkoutLifecycleStatus: "verified",
+      paymentReconciliationRequired: false,
       internshipSelectionWindowExpired: false,
       journeyExpired: false,
       paymentCompletedAt: verifiedAt,
@@ -3676,7 +3556,7 @@ async function assertOperationsPaymentEvidence(student: StudentDocument): Promis
   if (records.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || normalizeEmail(payment.email) !== normalizeEmail(student.email) || payment.status !== "success" || payment.archivedAt ||
       evidence?.reconciliationRequired === true || payment.studentId !== student.studentId ||
       payment.applicationId !== student.applicationId || !student.applicationId ||
-      payment.orderId !== orderId || payment.paymentId !== paymentId ||
+      payment.orderId !== orderId || payment.paymentId !== paymentId || payment.internshipId !== student.internshipId || !/^[a-f0-9]{24}$/.test(student.internshipId || "") ||
       payment.planCode !== getInternshipPlanCode(planKey) || payment.planDurationDays !== plan.durationDays ||
       payment.amount !== plan.amount || payment.currency !== plan.currency ||
       !ledgerVerifiedAt || ledgerVerifiedAt.getTime() > now || !validSource || source !== student.paymentVerificationSource ||

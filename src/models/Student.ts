@@ -3,12 +3,10 @@ import mongoose, {
   type InferSchemaType,
   type Model,
 } from "mongoose";
-
 export type StudentInternshipPlanCode =
   | "ONE_MONTH"
   | "THREE_MONTHS"
   | "SIX_MONTHS";
-
 export const STUDENT_INTERNSHIP_PLANS = {
   ONE_MONTH: {
     code: "ONE_MONTH",
@@ -38,7 +36,6 @@ export const STUDENT_INTERNSHIP_PLANS = {
     amountInPaise: 169900,
   },
 } as const;
-
 export const STUDENT_FLOW_LIMITS = Object.freeze({
   INITIAL_CREDENTIALS_MS: 72 * 60 * 60 * 1000,
   PLAN_SELECTION_MS: 72 * 60 * 60 * 1000,
@@ -47,64 +44,52 @@ export const STUDENT_FLOW_LIMITS = Object.freeze({
   MAX_LOGIN_ATTEMPTS: 5,
   LOGIN_LOCK_MS: 30 * 60 * 1000,
 });
-
 export function normalizeStudentInternshipPlan(
   value: unknown,
 ): StudentInternshipPlanCode | null {
   if (typeof value !== "string") return null;
-
   const normalized = value
     .trim()
     .toUpperCase()
     .replace(/[\s-]+/g, "_");
-
   switch (normalized) {
     case "ONE_MONTH":
     case "1_MONTH":
     case "1_MONTHS":
       return "ONE_MONTH";
-
     case "THREE_MONTHS":
     case "3_MONTH":
     case "3_MONTHS":
       return "THREE_MONTHS";
-
     case "SIX_MONTHS":
     case "6_MONTH":
     case "6_MONTHS":
       return "SIX_MONTHS";
-
     default:
       return null;
   }
 }
-
 export function getStudentInternshipPlan(value: unknown) {
   const code = normalizeStudentInternshipPlan(value);
   return code ? STUDENT_INTERNSHIP_PLANS[code] : null;
 }
-
 const nullableDate = {
   type: Date,
   default: null,
 } as const;
-
 const booleanField = {
   type: Boolean,
   default: false,
 } as const;
-
 const indexedBoolean = {
   type: Boolean,
   default: false,
   index: true,
 } as const;
-
 const trueBoolean = {
   type: Boolean,
   default: true,
 } as const;
-
 const percentageField = {
   type: Number,
   default: 0,
@@ -115,14 +100,12 @@ const percentageField = {
     message: "Percentage must be a finite number.",
   },
 } as const;
-
 const nullableScore = {
   type: Number,
   default: null,
   min: 0,
   max: 100,
 } as const;
-
 function textField(maxlength = 200) {
   return {
     type: String,
@@ -131,7 +114,6 @@ function textField(maxlength = 200) {
     maxlength,
   } as const;
 }
-
 function requiredText(maxlength: number, minlength = 1) {
   return {
     type: String,
@@ -141,7 +123,6 @@ function requiredText(maxlength: number, minlength = 1) {
     maxlength,
   } as const;
 }
-
 function integerField(
   defaultValue = 0,
   maximum = Number.MAX_SAFE_INTEGER,
@@ -157,7 +138,6 @@ function integerField(
     },
   } as const;
 }
-
 function optionalIdentifier(maxlength = 60) {
   return {
     type: String,
@@ -170,7 +150,6 @@ function optionalIdentifier(maxlength = 60) {
     },
   } as const;
 }
-
 function adminReference() {
   return {
     type: Schema.Types.ObjectId,
@@ -178,7 +157,6 @@ function adminReference() {
     default: null,
   } as const;
 }
-
 function secureHashField() {
   return {
     type: String,
@@ -187,13 +165,10 @@ function secureHashField() {
     maxlength: 255,
   } as const;
 }
-
 function isValidWebUrl(value: string): boolean {
   if (!value) return true;
-
   try {
     const url = new URL(value);
-
     return (
       (url.protocol === "https:" || url.protocol === "http:") &&
       Boolean(url.hostname) &&
@@ -204,7 +179,6 @@ function isValidWebUrl(value: string): boolean {
     return false;
   }
 }
-
 function urlField(maxlength = 1000) {
   return {
     type: String,
@@ -217,7 +191,6 @@ function urlField(maxlength = 1000) {
     },
   } as const;
 }
-
 function removePrivateFields(
   _document: unknown,
   result: object,
@@ -227,11 +200,9 @@ function removePrivateFields(
   Reflect.deleteProperty(result, "razorpaySignature");
   return result;
 }
-
 const StudentSchema = new Schema(
   {
     applicationId: optionalIdentifier(50),
-
     fullName: {
       ...requiredText(120, 2),
       set: (value: unknown) =>
@@ -239,7 +210,6 @@ const StudentSchema = new Schema(
           ? value.trim().replace(/\s+/g, " ")
           : value,
     },
-
     email: {
       type: String,
       required: [true, "Email is required."],
@@ -252,10 +222,8 @@ const StudentSchema = new Schema(
         "Enter a valid email address.",
       ],
     },
-
     emailVerified: indexedBoolean,
     emailVerifiedAt: nullableDate,
-
     phone: {
       type: String,
       required: [true, "Phone number is required."],
@@ -270,7 +238,6 @@ const StudentSchema = new Schema(
         "Enter a valid phone number.",
       ],
     },
-
     dateOfBirth: {
       ...nullableDate,
       validate: {
@@ -281,7 +248,6 @@ const StudentSchema = new Schema(
         message: "Date of birth cannot be in the future.",
       },
     },
-
     gender: {
       type: String,
       enum: [
@@ -292,27 +258,22 @@ const StudentSchema = new Schema(
       ],
       default: "prefer-not-to-say",
     },
-
     fatherName: textField(120),
     motherName: textField(120),
     parentGuardianName: textField(120),
     parentGuardianPhone: textField(20),
     emergencyContact: textField(30),
-
     address: textField(500),
     city: textField(100),
     state: textField(100),
     pincode: textField(10),
-
     collegeName: requiredText(200),
     university: requiredText(200),
     course: requiredText(120),
     branchStream: requiredText(120),
-
     year: textField(50),
     semester: textField(50),
     cgpa: textField(20),
-
     backlogStatus: {
       type: String,
       enum: [
@@ -323,36 +284,29 @@ const StudentSchema = new Schema(
       ],
       default: "not-disclosed",
     },
-
     linkedinUrl: urlField(500),
     githubUrl: urlField(500),
     portfolioUrl: urlField(500),
     resumeUrl: urlField(),
     collegeIdUrl: urlField(),
     photoUrl: urlField(),
-
     isActive: trueBoolean,
     studentId: optionalIdentifier(50),
     loginPasswordHash: secureHashField(),
-
     credentialsGenerated: indexedBoolean,
     credentialsGeneratedAt: nullableDate,
     credentialsExpiresAt: nullableDate,
-
     loginEnabled: indexedBoolean,
     loginEnabledAt: nullableDate,
     lastLoginAt: nullableDate,
     loginAttempts: integerField(),
-
     accountLocked: indexedBoolean,
     lockedUntil: nullableDate,
     passwordChangedAt: nullableDate,
     mustChangePassword: trueBoolean,
-
     journeyStartedAt: nullableDate,
     journeyExpiresAt: nullableDate,
     journeyExpired: indexedBoolean,
-
     applicationStatus: {
       type: String,
       enum: [
@@ -366,26 +320,21 @@ const StudentSchema = new Schema(
       default: "draft",
       index: true,
     },
-
     submittedAt: nullableDate,
     batchName: textField(120),
     batchDate: nullableDate,
-
     adminApprovalStatus: {
       type: String,
       enum: ["pending", "approved", "rejected"],
       default: "pending",
       index: true,
     },
-
     adminApprovedBy: adminReference(),
     adminApprovedAt: nullableDate,
     adminReviewedAt: nullableDate,
     adminRejectionReason: textField(1000),
-
     applicationApprovalEmailSent: booleanField,
     applicationApprovalEmailSentAt: nullableDate,
-
     assessmentStatus: {
       type: String,
       enum: [
@@ -400,37 +349,30 @@ const StudentSchema = new Schema(
       default: "not-started",
       index: true,
     },
-
     assessmentScore: {
       ...nullableScore,
       max: 90,
       validate: { validator: (value: number | null) => value === null || Number.isSafeInteger(value), message: "Assessment score must be a whole number out of 90." },
     },
-
     assessmentPassingScore: {
       type: Number,
       default: 36,
       enum: [36],
     },
-
     assessmentAttemptCount: integerField(),
     assessmentStartedAt: nullableDate,
     assessmentSubmittedAt: nullableDate,
     assessmentEvaluatedAt: nullableDate,
-
     resultDeclaredAt: nullableDate,
     resultVisibleAt: nullableDate,
-
     resultStatus: {
       type: String,
       enum: ["pending", "passed", "failed"],
       default: "pending",
       index: true,
     },
-
     internshipApplicationAllowed: indexedBoolean,
     internshipTrack: textField(150),
-
     internshipId: {
       type: String,
       trim: true,
@@ -442,13 +384,11 @@ const StudentSchema = new Schema(
         message: "Invalid internship reference.",
       },
     },
-
     skills: {
       type: [String],
       default: [],
       set: (value: unknown) => {
         if (!Array.isArray(value)) return value;
-
         return [
           ...new Set(
             value
@@ -466,7 +406,6 @@ const StudentSchema = new Schema(
         message: "A maximum of 100 skills is allowed.",
       },
     },
-
     internshipPlan: {
       type: String,
       enum: [
@@ -481,7 +420,6 @@ const StudentSchema = new Schema(
       default: "",
       trim: true,
     },
-
     internshipPlanCode: {
       type: String,
       enum: [
@@ -493,16 +431,13 @@ const StudentSchema = new Schema(
       default: "",
       index: true,
     },
-
     internshipDurationMonths: integerField(0, 120),
     internshipDurationDays: integerField(0, 366),
-
     internshipSelectionAt: nullableDate,
     internshipSelectionWindowStartedAt: nullableDate,
     internshipSelectionDeadlineAt: nullableDate,
     internshipSelectionExpiredAt: nullableDate,
     internshipSelectionWindowExpired: indexedBoolean,
-
     internshipStatus: {
       type: String,
       enum: [
@@ -520,14 +455,12 @@ const StudentSchema = new Schema(
       default: "locked",
       index: true,
     },
-
     startPreference: textField(100),
     internshipStartedAt: nullableDate,
     internshipEndsAt: nullableDate,
     internshipActivatedAt: nullableDate,
     internshipApprovedBy: adminReference(),
     internshipCompletedAt: nullableDate,
-
     paymentStatus: {
       type: String,
       enum: [
@@ -540,7 +473,6 @@ const StudentSchema = new Schema(
       default: "unpaid",
       index: true,
     },
-
     paymentAmount: {
       type: Number,
       default: 0,
@@ -552,7 +484,6 @@ const StudentSchema = new Schema(
         message: "Invalid payment amount.",
       },
     },
-
     paymentCurrency: {
       type: String,
       trim: true,
@@ -561,19 +492,25 @@ const StudentSchema = new Schema(
       default: "INR",
       match: /^[A-Z]{3}$/,
     },
-
     razorpayOrderId: textField(120),
     razorpayPaymentId: textField(120),
-
     paymentAttemptGroupId: {
       ...textField(120),
       index: true,
     },
-
+    checkoutLifecycleStatus: {
+      type: String,
+      enum: ["none", "created", "pending", "cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"],
+      default: "none",
+    },
+    checkoutRevision: integerField(),
+    checkoutClosedAt: nullableDate,
+    checkoutCloseReason: textField(120),
+    paymentReconciliationRequired: booleanField,
+    initialCredentialsRevokedAt: nullableDate,
     razorpayCheckoutCreatedAt: nullableDate,
     razorpayCheckoutExpiresAt: nullableDate,
     paymentExpiredAt: nullableDate,
-
     paymentVerificationSource: {
       type: String,
       enum: [
@@ -585,7 +522,6 @@ const StudentSchema = new Schema(
       ],
       default: "",
     },
-
     razorpaySignature: {
       type: String,
       trim: true,
@@ -593,27 +529,22 @@ const StudentSchema = new Schema(
       select: false,
       maxlength: 512,
     },
-
     paymentCompletedAt: nullableDate,
     paymentVerifiedAt: nullableDate,
     paymentFailedAt: nullableDate,
     paymentRefundedAt: nullableDate,
-
     receiptEmailSent: booleanField,
     receiptEmailSentAt: nullableDate,
-
     studentOpsApprovalStatus: {
       type: String,
       enum: ["pending", "approved", "rejected"],
       default: "pending",
       index: true,
     },
-
     studentOpsApprovedBy: adminReference(),
     studentOpsApprovedAt: nullableDate,
     studentOpsRejectionReason: textField(1000),
     studentOpsReviewedAt: nullableDate,
-
     studentOpsStatus: {
       type: String,
       enum: [
@@ -629,33 +560,27 @@ const StudentSchema = new Schema(
       default: "not-ready",
       index: true,
     },
-
     studentOpsActivatedAt: nullableDate,
     studentOpsSuspendedAt: nullableDate,
     studentOpsSuspensionReason: textField(1000),
     studentOpsCompletedAt: nullableDate,
-
     dashboardSessionVersion: {
       ...integerField(),
       default: undefined,
     },
     dashboardStudentId: optionalIdentifier(60),
     dashboardPasswordHash: secureHashField(),
-
     dashboardCredentialsGenerated: indexedBoolean,
     dashboardCredentialsGeneratedAt: nullableDate,
     dashboardCredentialsExpiresAt: nullableDate,
-
     dashboardLoginEnabled: indexedBoolean,
     dashboardLoginEnabledAt: nullableDate,
     dashboardLastLoginAt: nullableDate,
     dashboardPasswordChangedAt: nullableDate,
     dashboardMustChangePassword: trueBoolean,
     dashboardLoginAttempts: integerField(),
-
     dashboardAccountLocked: indexedBoolean,
     dashboardLockedUntil: nullableDate,
-
     dashboardStatus: {
       type: String,
       enum: [
@@ -668,14 +593,11 @@ const StudentSchema = new Schema(
       default: "locked",
       index: true,
     },
-
     dashboardActivatedAt: nullableDate,
     dashboardDeactivatedAt: nullableDate,
     dashboardDeactivationReason: textField(1000),
-
     dashboardCredentialsEmailSent: booleanField,
     dashboardCredentialsEmailSentAt: nullableDate,
-
     learningStatus: {
       type: String,
       enum: [
@@ -686,49 +608,38 @@ const StudentSchema = new Schema(
       ],
       default: "not-started",
     },
-
     currentLearningDay: integerField(),
     totalLearningDays: integerField(),
     dailyCodingProblemsCompleted: integerField(),
     dailyTasksCompleted: integerField(),
     completedLearningDays: integerField(),
-
     taskCompletionPercentage: percentageField,
     currentTaskId: textField(100),
-
     lastTaskAssignedAt: nullableDate,
     lastTaskSubmittedAt: nullableDate,
-
     totalTasksAssigned: integerField(),
     totalTasksSubmitted: integerField(),
     totalTasksApproved: integerField(),
-
     attendanceDaysPresent: integerField(),
     attendanceDaysAbsent: integerField(),
     lastAttendanceAt: nullableDate,
-
     projectFolderReference: textField(500),
-
     currentProjectId: {
       type: Schema.Types.ObjectId,
       ref: "Project",
       default: null,
     },
-
     currentProjectName: textField(200),
-
     projectStartedAt: nullableDate,
     projectCompletedAt: nullableDate,
     projectSubmittedAt: nullableDate,
     projectReviewedAt: nullableDate,
     projectReviewNotes: textField(2000),
-
     weeklyAssessmentSubmittedAt: nullableDate,
     saturdayAssessmentSubmittedAt: nullableDate,
     lastWeeklyAssessmentAt: nullableDate,
     lastSaturdayAssessmentAt: nullableDate,
     weeklyAssessmentCount: integerField(),
-
     projectStatus: {
       type: String,
       enum: [
@@ -742,11 +653,9 @@ const StudentSchema = new Schema(
       default: "not-started",
       index: true,
     },
-
     projectCompletionPercentage: percentageField,
     learningProgressPercentage: percentageField,
     attendancePercentage: percentageField,
-
     weeklyAssessmentStatus: {
       type: String,
       enum: [
@@ -759,7 +668,6 @@ const StudentSchema = new Schema(
       ],
       default: "locked",
     },
-
     saturdayAssessmentStatus: {
       type: String,
       enum: [
@@ -772,10 +680,8 @@ const StudentSchema = new Schema(
       ],
       default: "locked",
     },
-
     weeklyAssessmentScore: nullableScore,
     saturdayAssessmentScore: nullableScore,
-
     certificateStatus: {
       type: String,
       enum: [
@@ -787,22 +693,17 @@ const StudentSchema = new Schema(
       default: "not-eligible",
       index: true,
     },
-
     certificateId: textField(100),
     certificateGeneratedAt: nullableDate,
-
     whatsappJoined: booleanField,
     lastNotificationAt: nullableDate,
-
     consentTerms: booleanField,
     consentPrivacy: booleanField,
     consentDeclaration: booleanField,
     consentUpdates: booleanField,
     consentAcceptedAt: nullableDate,
-
     notes: textField(3000),
     approvedAt: nullableDate,
-
     operationsSyncStatus: {
       type: String,
       enum: [
@@ -814,7 +715,6 @@ const StudentSchema = new Schema(
       default: "not-required",
       index: true,
     },
-
     operationsStudentRef: textField(100),
     operationsLastSyncedAt: nullableDate,
     operationsSyncError: textField(500),
@@ -835,22 +735,18 @@ const StudentSchema = new Schema(
     },
   },
 );
-
 StudentSchema.index(
   { applicationId: 1 },
   { unique: true, sparse: true },
 );
-
 StudentSchema.index(
   { studentId: 1 },
   { unique: true, sparse: true },
 );
-
 StudentSchema.index(
   { dashboardStudentId: 1 },
   { unique: true, sparse: true },
 );
-
 StudentSchema.index(
   { razorpayOrderId: 1 },
   {
@@ -860,7 +756,6 @@ StudentSchema.index(
     },
   },
 );
-
 StudentSchema.index(
   { razorpayPaymentId: 1 },
   {
@@ -870,7 +765,6 @@ StudentSchema.index(
     },
   },
 );
-
 StudentSchema.index(
   { certificateId: 1 },
   {
@@ -880,181 +774,147 @@ StudentSchema.index(
     },
   },
 );
-
 StudentSchema.index({
   applicationStatus: 1,
   createdAt: -1,
 });
-
 StudentSchema.index({
   adminApprovalStatus: 1,
   createdAt: -1,
 });
-
 StudentSchema.index({
   adminApprovalStatus: 1,
   assessmentStatus: 1,
 });
-
 StudentSchema.index({
   assessmentStatus: 1,
   resultStatus: 1,
 });
-
 StudentSchema.index({
   accountLocked: 1,
   lockedUntil: 1,
 });
-
 StudentSchema.index({
   credentialsExpiresAt: 1,
   loginEnabled: 1,
 });
-
 StudentSchema.index({
   internshipStatus: 1,
   internshipPlan: 1,
 });
-
 StudentSchema.index({
   internshipPlanCode: 1,
   paymentStatus: 1,
   updatedAt: -1,
 });
-
 StudentSchema.index({
   paymentAttemptGroupId: 1,
   updatedAt: -1,
 });
-
 StudentSchema.index({
   paymentStatus: 1,
   razorpayCheckoutExpiresAt: 1,
 });
-
+StudentSchema.index({ checkoutLifecycleStatus: 1, razorpayCheckoutExpiresAt: 1 });
 StudentSchema.index({
   paymentStatus: 1,
   paymentCompletedAt: -1,
 });
-
 StudentSchema.index({
   paymentStatus: 1,
   adminApprovalStatus: 1,
   studentOpsApprovalStatus: 1,
 });
-
 StudentSchema.index({
   studentOpsApprovalStatus: 1,
   paymentStatus: 1,
   createdAt: -1,
 });
-
 StudentSchema.index({
   studentOpsStatus: 1,
   createdAt: -1,
 });
-
 StudentSchema.index({
   dashboardStatus: 1,
   dashboardLoginEnabled: 1,
 });
-
 StudentSchema.index({
   dashboardLoginEnabled: 1,
   dashboardCredentialsExpiresAt: 1,
 });
-
 StudentSchema.index({
   internshipStatus: 1,
   internshipEndsAt: 1,
 });
-
 StudentSchema.index({
   dashboardAccountLocked: 1,
   dashboardLockedUntil: 1,
 });
-
 StudentSchema.index({
   learningStatus: 1,
   internshipStatus: 1,
 });
-
 StudentSchema.index({
   projectStatus: 1,
   projectCompletionPercentage: -1,
 });
-
 StudentSchema.index({
   weeklyAssessmentStatus: 1,
 });
-
 StudentSchema.index({
   saturdayAssessmentStatus: 1,
 });
-
 StudentSchema.index({
   journeyExpiresAt: 1,
   journeyExpired: 1,
 });
-
 StudentSchema.index({
   internshipSelectionWindowExpired: 1,
   paymentStatus: 1,
   internshipSelectionDeadlineAt: 1,
 });
-
 StudentSchema.index({
   certificateStatus: 1,
   internshipStatus: 1,
 });
-
 StudentSchema.index({
   operationsSyncStatus: 1,
   updatedAt: 1,
 });
-
 StudentSchema.index({
   credentialsGenerated: 1,
   credentialsExpiresAt: 1,
 });
-
 StudentSchema.index({
   assessmentStatus: 1,
   internshipApplicationAllowed: 1,
 });
-
 StudentSchema.index({
   internshipStatus: 1,
   paymentStatus: 1,
   updatedAt: -1,
 });
-
 StudentSchema.index({
   adminApprovalStatus: 1,
   assessmentStatus: 1,
   internshipApplicationAllowed: 1,
   internshipSelectionDeadlineAt: 1,
 });
-
 StudentSchema.index({
   dashboardStatus: 1,
   studentOpsStatus: 1,
   updatedAt: -1,
 });
-
 export type StudentDocument = InferSchemaType<
   typeof StudentSchema
 >;
-
 type StudentFlowRecord = Partial<StudentDocument>;
-
 function validDate(value: unknown): value is Date {
   return (
     value instanceof Date &&
     Number.isFinite(value.getTime())
   );
 }
-
 function isFutureDate(
   value: unknown,
   now: Date,
@@ -1064,7 +924,6 @@ function isFutureDate(
     value.getTime() > now.getTime()
   );
 }
-
 export function hasStudentMainAdminApproval(
   student: StudentFlowRecord,
 ): boolean {
@@ -1075,7 +934,6 @@ export function hasStudentMainAdminApproval(
     student.adminApprovalStatus === "approved"
   );
 }
-
 export function hasStudentPassedAssessment(
   student: StudentFlowRecord,
 ): boolean {
@@ -1090,7 +948,6 @@ export function hasStudentPassedAssessment(
     student.resultDeclaredAt.getTime() <= Date.now()
   );
 }
-
 export function hasStudentVerifiedPayment(
   student: StudentFlowRecord,
 ): boolean {
@@ -1098,7 +955,6 @@ export function hasStudentVerifiedPayment(
     student.internshipPlanCode ||
       student.internshipPlan,
   );
-
   return Boolean(
     plan &&
       student.paymentStatus === "paid" &&
@@ -1122,7 +978,32 @@ export function hasStudentVerifiedPayment(
       ].includes(student.paymentVerificationSource ?? ""),
   );
 }
-
+export function getStudentSelectionDeadline(student: StudentFlowRecord): Date | null {
+  if (!hasStudentPassedAssessment(student) || !validDate(student.resultDeclaredAt)) return null;
+  const deadline = student.resultDeclaredAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS;
+  if (!validDate(student.internshipSelectionWindowStartedAt) ||
+      student.internshipSelectionWindowStartedAt.getTime() !== student.resultDeclaredAt.getTime() ||
+      !validDate(student.internshipSelectionDeadlineAt) ||
+      student.internshipSelectionDeadlineAt.getTime() !== deadline) return null;
+  return new Date(deadline);
+}
+export function isStudentEnrollmentExpired(student: StudentFlowRecord, now = new Date()): boolean {
+  if (hasStudentVerifiedPayment(student)) return false;
+  if (student.journeyExpired || student.initialCredentialsRevokedAt || student.internshipSelectionWindowExpired) return true;
+  if (hasStudentPassedAssessment(student)) {
+    const deadline = getStudentSelectionDeadline(student);
+    return !deadline || deadline.getTime() <= now.getTime();
+  }
+  return !isFutureDate(student.credentialsExpiresAt, now) ||
+    Boolean(student.journeyExpiresAt && !isFutureDate(student.journeyExpiresAt, now));
+}
+export function canStudentReplaceInternshipPlan(student: StudentFlowRecord, now = new Date()): boolean {
+  return canStudentSelectInternshipPlan(student, now) &&
+    !student.razorpayOrderId && !student.razorpayPaymentId && !student.paymentAttemptGroupId &&
+    !student.paymentCompletedAt && !student.paymentVerifiedAt && !student.paymentRefundedAt &&
+    !student.paymentReconciliationRequired &&
+    !["created", "pending", "verified", "reconciliation-required"].includes(student.checkoutLifecycleStatus ?? "none");
+}
 export function canStudentSelectInternshipPlan(
   student: StudentFlowRecord,
   now = new Date(),
@@ -1131,6 +1012,12 @@ export function canStudentSelectInternshipPlan(
     hasStudentMainAdminApproval(student) &&
     hasStudentPassedAssessment(student) &&
     student.internshipApplicationAllowed === true &&
+    canStudentAccessInitialPortal(student, now) &&
+    !student.paymentReconciliationRequired &&
+    !student.razorpayPaymentId &&
+    !student.paymentCompletedAt &&
+    !student.paymentVerifiedAt &&
+    !student.paymentRefundedAt &&
     student.internshipSelectionWindowExpired !== true &&
     student.paymentStatus !== "paid" &&
     student.paymentStatus !== "refunded" &&
@@ -1147,10 +1034,10 @@ export function canStudentSelectInternshipPlan(
     ) &&
     student.internshipStatus !== "active" &&
     student.internshipStatus !== "completed" &&
-    student.internshipStatus !== "rejected"
+    student.internshipStatus !== "rejected" &&
+    student.internshipStatus !== "expired"
   );
 }
-
 export function canStudentStartCheckout(
   student: StudentFlowRecord,
   now = new Date(),
@@ -1159,7 +1046,6 @@ export function canStudentStartCheckout(
     student.internshipPlanCode ||
       student.internshipPlan,
   );
-
   return Boolean(
     plan &&
       canStudentSelectInternshipPlan(student, now) &&
@@ -1168,13 +1054,15 @@ export function canStudentStartCheckout(
       /^[a-f0-9]{24}$/.test(student.internshipId) &&
       validDate(student.internshipSelectionAt) &&
       student.internshipSelectionAt.getTime() <= now.getTime() &&
+      validDate(student.resultDeclaredAt) &&
+      student.internshipSelectionAt.getTime() >= student.resultDeclaredAt.getTime() &&
+      (!student.internshipPlan || normalizeStudentInternshipPlan(student.internshipPlan) === plan.code) &&
       student.internshipDurationMonths === plan.months &&
       student.internshipDurationDays === plan.days &&
       student.paymentAmount === plan.amount &&
       student.paymentCurrency === "INR",
   );
 }
-
 export function canStudentUseCheckout(
   student: StudentFlowRecord,
   now = new Date(),
@@ -1184,13 +1072,20 @@ export function canStudentUseCheckout(
     student.paymentStatus === "pending" &&
     Boolean(student.razorpayOrderId) &&
     Boolean(student.paymentAttemptGroupId) &&
+    !["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(student.checkoutLifecycleStatus ?? "none") &&
+    validDate(student.razorpayCheckoutCreatedAt) &&
+    validDate(student.razorpayCheckoutExpiresAt) &&
+    student.razorpayCheckoutCreatedAt.getTime() <= now.getTime() &&
+    student.razorpayCheckoutExpiresAt.getTime() > student.razorpayCheckoutCreatedAt.getTime() &&
+    student.razorpayCheckoutExpiresAt.getTime() <= student.razorpayCheckoutCreatedAt.getTime() + STUDENT_FLOW_LIMITS.PAYMENT_CHECKOUT_MS &&
+    validDate(student.internshipSelectionDeadlineAt) &&
+    student.razorpayCheckoutExpiresAt.getTime() <= student.internshipSelectionDeadlineAt.getTime() &&
     isFutureDate(
       student.razorpayCheckoutExpiresAt,
       now,
     )
   );
 }
-
 export function canStudentOperationsApprove(
   student: StudentFlowRecord,
 ): boolean {
@@ -1202,7 +1097,6 @@ export function canStudentOperationsApprove(
     student.studentOpsStatus === "pending-review"
   );
 }
-
 export function canStudentActivateDashboard(
   student: StudentFlowRecord,
 ): boolean {
@@ -1223,7 +1117,6 @@ export function canStudentActivateDashboard(
       (validDate(student.dashboardLockedUntil) && student.dashboardLockedUntil.getTime() <= Date.now()))
   );
 }
-
 export function canStudentAccessDashboard(
   student: StudentFlowRecord,
   now = new Date(),
@@ -1247,7 +1140,6 @@ export function canStudentAccessDashboard(
     !isFutureDate(student.dashboardLockedUntil, now)
   );
 }
-
 export function canStudentAccessInitialPortal(
   student: StudentFlowRecord,
   now = new Date(),
@@ -1261,40 +1153,32 @@ export function canStudentAccessInitialPortal(
       (validDate(student.lockedUntil) && student.lockedUntil.getTime() <= now.getTime())) &&
     student.journeyExpired !== true &&
     !isFutureDate(student.lockedUntil, now) &&
-    isFutureDate(student.credentialsExpiresAt, now) &&
-    (!student.journeyExpiresAt ||
-      isFutureDate(student.journeyExpiresAt, now))
+    !student.initialCredentialsRevokedAt &&
+    !isStudentEnrollmentExpired(student, now)
   );
 }
-
 StudentSchema.pre(
   "validate",
   function validateStudentFlow(
     this: mongoose.HydratedDocument<StudentDocument>,
   ) {
   const now = new Date();
-
   const planCode = normalizeStudentInternshipPlan(
     this.internshipPlanCode,
   );
-
   const legacyPlanCode = normalizeStudentInternshipPlan(
     this.internshipPlan,
   );
-
   const selectedPlanCode = planCode ?? legacyPlanCode;
-
   const plan = selectedPlanCode
     ? STUDENT_INTERNSHIP_PLANS[selectedPlanCode]
     : null;
-
   const planChanged =
     this.isNew ||
     this.isModified("internshipPlanCode") ||
     this.isModified("internshipPlan") ||
     this.isModified("internshipDurationMonths") ||
     this.isModified("internshipDurationDays");
-
   const paymentChanged =
     this.isNew ||
     this.isModified("paymentStatus") ||
@@ -1308,21 +1192,18 @@ StudentSchema.pre(
     this.isModified("paymentAttemptGroupId") ||
     this.isModified("razorpayCheckoutCreatedAt") ||
     this.isModified("razorpayCheckoutExpiresAt");
-
   if (this.internshipPlanCode && !planCode) {
     this.invalidate(
       "internshipPlanCode",
       "Invalid internship plan code.",
     );
   }
-
   if (this.internshipPlan && !legacyPlanCode) {
     this.invalidate(
       "internshipPlan",
       "Invalid internship plan.",
     );
   }
-
   if (
     planCode &&
     legacyPlanCode &&
@@ -1333,14 +1214,12 @@ StudentSchema.pre(
       "Internship plan and plan code do not match.",
     );
   }
-
   if (plan && planChanged) {
     this.internshipPlanCode = plan.code;
     this.internshipPlan = plan.legacyName;
     this.internshipDurationMonths = plan.months;
     this.internshipDurationDays = plan.days;
   }
-
   if (
     !plan &&
     (this.internshipDurationMonths > 0 ||
@@ -1352,7 +1231,6 @@ StudentSchema.pre(
       "Internship duration requires a valid plan.",
     );
   }
-
   if (plan && (planChanged || paymentChanged)) {
     if (
       this.paymentAmount > 0 &&
@@ -1363,7 +1241,6 @@ StudentSchema.pre(
         "Payment amount does not match the selected plan.",
       );
     }
-
     if (this.paymentCurrency !== "INR") {
       this.invalidate(
         "paymentCurrency",
@@ -1371,7 +1248,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     this.isModified("adminApprovalStatus") &&
     this.adminApprovalStatus === "approved"
@@ -1382,21 +1258,18 @@ StudentSchema.pre(
         "Main Admin approval requires an application ID.",
       );
     }
-
     if (!this.adminApprovedBy) {
       this.invalidate(
         "adminApprovedBy",
         "Approving administrator is required.",
       );
     }
-
     if (!validDate(this.adminApprovedAt)) {
       this.invalidate(
         "adminApprovedAt",
         "Main Admin approval timestamp is required.",
       );
     }
-
     if (this.applicationStatus !== "approved") {
       this.invalidate(
         "applicationStatus",
@@ -1404,7 +1277,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     this.isModified("resultStatus") &&
     this.resultStatus === "passed" &&
@@ -1415,7 +1287,6 @@ StudentSchema.pre(
       "A passing result requires a valid passed assessment.",
     );
   }
-
   if (
     this.isModified("internshipApplicationAllowed") &&
     this.internshipApplicationAllowed &&
@@ -1427,7 +1298,6 @@ StudentSchema.pre(
       "Main Admin approval and a passed assessment are required.",
     );
   }
-
   if (
     this.isModified("internshipSelectionWindowStartedAt") &&
     validDate(this.internshipSelectionWindowStartedAt)
@@ -1439,7 +1309,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     validDate(this.internshipSelectionWindowStartedAt) &&
     validDate(this.internshipSelectionDeadlineAt)
@@ -1447,7 +1316,6 @@ StudentSchema.pre(
     const duration =
       this.internshipSelectionDeadlineAt.getTime() -
       this.internshipSelectionWindowStartedAt.getTime();
-
     if (
       duration <= 0 ||
       duration > STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS
@@ -1458,7 +1326,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     (this.isModified("internshipSelectionWindowStartedAt") || this.isModified("internshipSelectionDeadlineAt")) &&
     this.resultStatus === "passed" &&
@@ -1469,7 +1336,6 @@ StudentSchema.pre(
   ) {
     this.invalidate("internshipSelectionDeadlineAt", "Selection window must match the official result declaration.");
   }
-
   if (
     (this.isModified("internshipSelectionAt") || this.isModified("internshipId")) &&
     validDate(this.internshipSelectionAt)
@@ -1485,7 +1351,6 @@ StudentSchema.pre(
         "Student is not eligible to select an internship plan.",
       );
     }
-
     if (
       !validDate(this.internshipSelectionWindowStartedAt) ||
       !validDate(this.internshipSelectionDeadlineAt) ||
@@ -1501,14 +1366,12 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     this.internshipSelectionWindowExpired &&
     !this.internshipSelectionExpiredAt
   ) {
     this.internshipSelectionExpiredAt = now;
   }
-
   if (
     this.isModified("razorpayCheckoutCreatedAt") &&
     validDate(this.razorpayCheckoutCreatedAt) &&
@@ -1519,7 +1382,6 @@ StudentSchema.pre(
         STUDENT_FLOW_LIMITS.PAYMENT_CHECKOUT_MS,
     );
   }
-
   if (
     validDate(this.razorpayCheckoutCreatedAt) &&
     validDate(this.razorpayCheckoutExpiresAt)
@@ -1527,7 +1389,6 @@ StudentSchema.pre(
     const checkoutDuration =
       this.razorpayCheckoutExpiresAt.getTime() -
       this.razorpayCheckoutCreatedAt.getTime();
-
     if (
       checkoutDuration <= 0 ||
       checkoutDuration >
@@ -1539,7 +1400,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     paymentChanged &&
     this.paymentStatus === "pending"
@@ -1550,35 +1410,30 @@ StudentSchema.pre(
         "Pending payment requires a selected plan.",
       );
     }
-
     if (!plan || this.paymentAmount !== plan.amount) {
       this.invalidate(
         "paymentAmount",
         "Pending payment requires the exact plan amount.",
       );
     }
-
-    if (!this.razorpayOrderId) {
+    if (!this.razorpayOrderId && (this.paymentAttemptGroupId || this.razorpayCheckoutCreatedAt || this.razorpayCheckoutExpiresAt)) {
       this.invalidate(
         "razorpayOrderId",
         "Pending payment requires a Razorpay order ID.",
       );
     }
-
-    if (!this.paymentAttemptGroupId) {
+    if (this.razorpayOrderId && !this.paymentAttemptGroupId) {
       this.invalidate(
         "paymentAttemptGroupId",
         "Payment attempt group is required.",
       );
     }
-
-    if (!validDate(this.razorpayCheckoutExpiresAt)) {
+    if (this.razorpayOrderId && (!validDate(this.razorpayCheckoutCreatedAt) || !validDate(this.razorpayCheckoutExpiresAt))) {
       this.invalidate(
         "razorpayCheckoutExpiresAt",
         "Checkout expiry timestamp is required.",
       );
     }
-
     if (
       this.isModified("paymentStatus") &&
       !canStudentStartCheckout(this, now)
@@ -1589,7 +1444,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     this.paymentStatus === "paid" &&
     (paymentChanged || planChanged)
@@ -1600,7 +1454,6 @@ StudentSchema.pre(
         "Paid status requires complete verified payment evidence.",
       );
     }
-
     if (
       !hasStudentMainAdminApproval(this) ||
       !hasStudentPassedAssessment(this)
@@ -1611,7 +1464,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     this.isModified("studentOpsApprovalStatus") &&
     this.studentOpsApprovalStatus === "approved"
@@ -1626,14 +1478,12 @@ StudentSchema.pre(
         "Student Operations approval requires verified enrollment.",
       );
     }
-
     if (!this.studentOpsApprovedBy) {
       this.invalidate(
         "studentOpsApprovedBy",
         "Approving administrator is required.",
       );
     }
-
     if (!validDate(this.studentOpsApprovedAt)) {
       this.invalidate(
         "studentOpsApprovedAt",
@@ -1641,7 +1491,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     this.isModified("credentialsGeneratedAt") &&
     validDate(this.credentialsGeneratedAt) &&
@@ -1652,7 +1501,6 @@ StudentSchema.pre(
         STUDENT_FLOW_LIMITS.INITIAL_CREDENTIALS_MS,
     );
   }
-
   if (
     this.isModified("loginEnabled") &&
     this.loginEnabled
@@ -1661,7 +1509,7 @@ StudentSchema.pre(
       !hasStudentMainAdminApproval(this) ||
       !this.studentId ||
       !this.credentialsGenerated ||
-      !isFutureDate(this.credentialsExpiresAt, now)
+      isStudentEnrollmentExpired(this, now)
     ) {
       this.invalidate(
         "loginEnabled",
@@ -1669,7 +1517,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     this.isModified("internshipStartedAt") &&
     validDate(this.internshipStartedAt) &&
@@ -1681,7 +1528,6 @@ StudentSchema.pre(
         plan.days * STUDENT_FLOW_LIMITS.DAY_MS,
     );
   }
-
   if (
     validDate(this.internshipStartedAt) &&
     validDate(this.internshipEndsAt) &&
@@ -1693,7 +1539,6 @@ StudentSchema.pre(
       "Internship end date must be after its start date.",
     );
   }
-
   if (
     plan &&
     validDate(this.internshipStartedAt) &&
@@ -1704,11 +1549,9 @@ StudentSchema.pre(
   ) {
     const expectedDuration =
       plan.days * STUDENT_FLOW_LIMITS.DAY_MS;
-
     const actualDuration =
       this.internshipEndsAt.getTime() -
       this.internshipStartedAt.getTime();
-
     if (actualDuration !== expectedDuration) {
       this.invalidate(
         "internshipEndsAt",
@@ -1716,21 +1559,17 @@ StudentSchema.pre(
       );
     }
   }
-
   const activatingInternship =
     this.isModified("internshipStatus") &&
     this.internshipStatus === "active";
-
   const activatingOperations =
     this.isModified("studentOpsStatus") &&
     this.studentOpsStatus === "active";
-
   const activatingDashboard =
     (this.isModified("dashboardStatus") &&
       this.dashboardStatus === "active") ||
     (this.isModified("dashboardLoginEnabled") &&
       this.dashboardLoginEnabled);
-
   if (
     activatingInternship ||
     activatingOperations ||
@@ -1742,7 +1581,6 @@ StudentSchema.pre(
         "Activation requires approved and verified enrollment.",
       );
     }
-
     if (
       !validDate(this.internshipStartedAt) ||
       !isFutureDate(this.internshipEndsAt, now)
@@ -1753,7 +1591,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (activatingDashboard) {
     if (
       !this.dashboardStudentId ||
@@ -1772,7 +1609,6 @@ StudentSchema.pre(
       );
     }
   }
-
   if (
     (this.isModified("loginPasswordHash") || this.isModified("credentialsGenerated") || this.isModified("loginEnabled")) &&
     this.isSelected("loginPasswordHash") &&
@@ -1784,7 +1620,6 @@ StudentSchema.pre(
       "Generated credentials require a password hash.",
     );
   }
-
   if (
     (this.isModified("dashboardPasswordHash") || this.isModified("dashboardCredentialsGenerated") || this.isModified("dashboardLoginEnabled")) &&
     this.isSelected("dashboardPasswordHash") &&
@@ -1796,13 +1631,11 @@ StudentSchema.pre(
       "Dashboard credentials require a password hash.",
     );
   }
-
   if (this.isActive === false || this.adminApprovalStatus === "rejected" || this.applicationStatus === "rejected" || this.applicationStatus === "expired") {
     this.loginEnabled = false;
     this.dashboardLoginEnabled = false;
     if (this.dashboardStatus === "active") this.dashboardStatus = "suspended";
   }
-
   if (
     this.paymentStatus === "refunded" ||
     this.adminApprovalStatus === "rejected" ||
@@ -1813,12 +1646,10 @@ StudentSchema.pre(
     this.internshipStatus === "rejected"
   ) {
     this.dashboardLoginEnabled = false;
-
     if (this.dashboardStatus === "active") {
       this.dashboardStatus = "suspended";
     }
   }
-
   if (
     this.isModified("certificateStatus") &&
     ["generated", "verified"].includes(
@@ -1831,7 +1662,6 @@ StudentSchema.pre(
         "Certificate ID is required.",
       );
     }
-
     if (!validDate(this.certificateGeneratedAt)) {
       this.invalidate(
         "certificateGeneratedAt",
@@ -1841,7 +1671,6 @@ StudentSchema.pre(
   }
   },
 );
-
 StudentSchema.pre(
   ["updateOne", "updateMany", "findOneAndUpdate"],
   function validateStudentUpdate() {
@@ -1849,9 +1678,7 @@ StudentSchema.pre(
       runValidators: true,
       context: "query",
     });
-
     const update = this.getUpdate();
-
     if (Array.isArray(update)) {
       throw new Error(
         "Aggregation pipeline updates are not permitted for student records.",
@@ -1859,18 +1686,14 @@ StudentSchema.pre(
     }
   },
 );
-
 export { StudentSchema };
-
 const existingStudentModel = mongoose.models.Student as
   | Model<StudentDocument>
   | undefined;
-
 const StudentModel: Model<StudentDocument> =
   existingStudentModel ??
   mongoose.model<StudentDocument>(
     "Student",
     StudentSchema,
   );
-
 export default StudentModel;

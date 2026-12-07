@@ -12,14 +12,13 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const API_VERSION = "12.0.0";
+const API_VERSION = "13.0.0";
 const REFRESH_INTERVAL_MS = 30_000;
 const QUERY_TIMEOUT_MS = 8_000;
 const RECENT_ACTIVITY_MS = 5 * 60 * 1000;
 const EXPIRY_WARNING_MS = 3 * 24 * 60 * 60 * 1000;
 const ALLOWED_ADMIN_ROLES = new Set(["super_admin", "admin", "hr"]);
 
-const PAYMENT_PAID_STATUSES = ["paid", "captured", "success", "successful", "Paid", "CAPTURED"];
 const PAYMENT_PENDING_STATUSES = ["pending", "created", "Pending", "PENDING"];
 const PAYMENT_FAILED_STATUSES = ["failed", "cancelled", "canceled", "Failed", "FAILED"];
 
@@ -218,7 +217,7 @@ async function getApplicationStats(db: Db) {
 async function getAssessmentStats(db: Db) {
   const students = db.collection<Document>("students");
   const [total, pending, active, passed, failed] = await Promise.all([
-    db.collection<Document>("assessments").countDocuments({}, queryOptions()),
+    db.collection<Document>("assessmentattempts").countDocuments({}, queryOptions()),
     students.countDocuments({ assessmentStatus: { $in: ["not-started", "not_started", "scheduled", "submitted", "evaluated"] } }, queryOptions()),
     students.countDocuments({ assessmentStatus: { $in: ["in-progress", "in_progress", "active"] } }, queryOptions()),
     students.countDocuments({ assessmentStatus: { $in: ["passed", "Pass", "PASSED"] } }, queryOptions()),
@@ -280,86 +279,39 @@ async function getStudentStats(db: Db, now: Date) {
 }
 
 async function getPaymentStats(db: Db): Promise<PaymentStats> {
-  const payments = db.collection<Document>("payments");
-  const paymentCollectionCount = await payments.countDocuments({}, queryOptions());
-
-  if (paymentCollectionCount > 0) {
-    const [total, pending, paid, failed, approvalPending, revenueResult] = await Promise.all([
-      Promise.resolve(paymentCollectionCount),
-      payments.countDocuments({ status: { $in: PAYMENT_PENDING_STATUSES } }, queryOptions()),
-      payments.countDocuments({ status: { $in: PAYMENT_PAID_STATUSES } }, queryOptions()),
-      payments.countDocuments({ status: { $in: PAYMENT_FAILED_STATUSES } }, queryOptions()),
-      payments.countDocuments({
-        status: { $in: PAYMENT_PAID_STATUSES },
-        adminApprovalStatus: { $in: ["pending", "Pending"] },
-      }, queryOptions()),
-      payments.aggregate<{ total: number }>([
-        { $match: { status: { $in: PAYMENT_PAID_STATUSES } } },
-        {
-          $group: {
-            _id: null,
-            total: {
-              $sum: {
-                $convert: {
-                  input: { $ifNull: ["$amount", "$paymentAmount"] },
-                  to: "double",
-                  onError: 0,
-                  onNull: 0,
-                },
-              },
-            },
-          },
-        },
-      ], { maxTimeMS: QUERY_TIMEOUT_MS }).toArray(),
-    ]);
-
-    return {
-      total,
-      pending,
-      paid,
-      failed,
-      approvalPending,
-      revenue: numberOf(revenueResult[0]?.total),
-    };
-  }
-
-  const students = db.collection<Document>("students");
-  const [pending, paid, failed, approvalPending, revenueResult] = await Promise.all([
-    students.countDocuments({ paymentStatus: { $in: ["pending", "Pending"] } }, queryOptions()),
-    students.countDocuments({ paymentStatus: { $in: ["paid", "Paid"] } }, queryOptions()),
-    students.countDocuments({ paymentStatus: { $in: ["failed", "Failed"] } }, queryOptions()),
-    students.countDocuments({
-      paymentStatus: { $in: ["paid", "Paid"] },
-      adminApprovalStatus: { $in: ["pending", "Pending"] },
-    }, queryOptions()),
-    students.aggregate<{ total: number }>([
-      { $match: { paymentStatus: { $in: ["paid", "Paid"] } } },
-      {
-        $group: {
-          _id: null,
-          total: {
-            $sum: {
-              $convert: {
-                input: "$paymentAmount",
-                to: "double",
-                onError: 0,
-                onNull: 0,
-              },
-            },
-          },
-        },
-      },
-    ], { maxTimeMS: QUERY_TIMEOUT_MS }).toArray(),
-  ]);
-
-  return {
-    total: pending + paid + failed,
-    pending,
-    paid,
-    failed,
-    approvalPending,
-    revenue: numberOf(revenueResult[0]?.total),
-  };
+  const rows = await db.collection<Document>("payments").aggregate<PaymentStats>([
+    { $match: { archivedAt: null } },
+    { $set: { verified: { $and: [
+      { $eq: ["$status", "success"] },
+      { $eq: ["$currency", "INR"] },
+      { $eq: ["$gatewayPaymentStatus", "captured"] },
+      { $eq: ["$gatewayOrderStatus", "paid"] },
+      { $eq: [{ $type: "$verifiedAt" }, "date"] },
+      { $lte: ["$verifiedAt", "$$NOW"] },
+      { $ne: [{ $ifNull: ["$paymentId", ""] }, ""] },
+      { $ne: ["$reconciliationRequired", true] },
+      { $eq: [{ $ifNull: ["$checkoutClosure", ""] }, ""] },
+      { $eq: [{ $ifNull: ["$checkoutClosedAt", null] }, null] },
+      { $eq: [{ $ifNull: ["$totalRefundedAmountInPaise", 0] }, 0] },
+      { $eq: [{ $ifNull: ["$totalRefundedAmount", 0] }, 0] },
+      { $in: ["$verificationSource", ["razorpay_checkout", "razorpay_webhook", "admin_reconciliation"]] },
+      { $or: Object.values(STUDENT_INTERNSHIP_PLANS).map(plan => ({ $and: [
+        { $eq: ["$planCode", plan.code] }, { $eq: ["$amount", plan.amount] },
+        { $eq: ["$planDurationDays", plan.days] },
+      ] })) },
+    ] } } },
+    { $group: {
+      _id: null,
+      total: { $sum: 1 },
+      pending: { $sum: { $cond: [{ $and: [{ $in: ["$status", PAYMENT_PENDING_STATUSES] }, { $eq: [{ $ifNull: ["$checkoutClosure", ""] }, ""] }] }, 1, 0] } },
+      paid: { $sum: { $cond: ["$verified", 1, 0] } },
+      failed: { $sum: { $cond: [{ $in: ["$status", [...PAYMENT_FAILED_STATUSES, "expired"]] }, 1, 0] } },
+      approvalPending: { $sum: { $cond: [{ $eq: ["$reconciliationRequired", true] }, 1, 0] } },
+      revenue: { $sum: { $cond: ["$verified", "$amount", 0] } },
+    } },
+  ], queryOptions()).toArray();
+  const row = rows[0];
+  return { total: row?.total ?? 0, pending: row?.pending ?? 0, paid: row?.paid ?? 0, failed: row?.failed ?? 0, approvalPending: row?.approvalPending ?? 0, revenue: row?.revenue ?? 0 };
 }
 
 async function getCertificateCount(db: Db): Promise<number> {
@@ -398,6 +350,10 @@ async function getPlanFlow(db: Db, now: Date) {
     operationsPending: number;
     dashboardActive: number;
     completed: number;
+    retryAvailable: number;
+    checkoutCancelled: number;
+    checkoutExpired: number;
+    reconciliationRequired: number;
   }>([
     { $set: { plan: { $switch: {
       branches: plans.map((plan) => ({
@@ -412,8 +368,18 @@ async function getPlanFlow(db: Db, now: Date) {
       })),
       default: null,
     } } } },
+    { $lookup: {
+      from: "payments", localField: "razorpayOrderId", foreignField: "orderId",
+      let: { sid: "$studentId", aid: "$applicationId", iid: "$internshipId", pid: "$razorpayPaymentId", plan: "$plan", amount: "$paymentAmount" },
+      pipeline: [{ $match: { status: "success", archivedAt: null, currency: "INR", gatewayPaymentStatus: "captured", gatewayOrderStatus: "paid", reconciliationRequired: { $ne: true }, checkoutClosure: { $in: [null, ""] }, checkoutClosedAt: null, totalRefundedAmountInPaise: { $in: [null, 0] }, verifiedAt: { $type: "date", $lte: now }, $expr: { $and: [
+        { $eq: ["$studentId", "$$sid"] }, { $eq: ["$applicationId", "$$aid"] }, { $eq: ["$internshipId", "$$iid"] }, { $eq: ["$paymentId", "$$pid"] }, { $eq: ["$planCode", "$$plan"] }, { $eq: ["$amount", "$$amount"] },
+      ] } } }, { $project: { _id: 1 } }, { $limit: 2 }], as: "verifiedLedger",
+    } },
     { $set: { verifiedPaid: { $and: [
       paid,
+      { $eq: [{ $size: "$verifiedLedger" }, 1] },
+      { $ne: ["$paymentReconciliationRequired", true] },
+      { $eq: [{ $ifNull: ["$paymentRefundedAt", null] }, null] },
       { $eq: ["$paymentCurrency", "INR"] },
       { $or: plans.map((plan) => ({ $and: [
         { $eq: ["$plan", plan.code] },
@@ -444,6 +410,11 @@ async function getPlanFlow(db: Db, now: Date) {
         { $eq: [{ $type: "$internshipSelectionWindowStartedAt" }, "date"] },
         { $lte: ["$internshipSelectionWindowStartedAt", now] },
         { $gt: ["$internshipSelectionDeadlineAt", now] },
+        { $eq: ["$internshipSelectionWindowStartedAt", "$resultDeclaredAt"] },
+        { $eq: ["$internshipSelectionDeadlineAt", { $add: [{ $convert: { input: "$resultDeclaredAt", to: "date", onError: null, onNull: null } }, 259200000] }] },
+        { $ne: ["$paymentReconciliationRequired", true] },
+        { $eq: ["$loginEnabled", true] },
+        { $eq: [{ $ifNull: ["$initialCredentialsRevokedAt", null] }, null] },
         { $ne: ["$isActive", false] },
       ] }),
       selectionExpired: count({ $and: [
@@ -454,7 +425,26 @@ async function getPlanFlow(db: Db, now: Date) {
           { $and: [ { $eq: [{ $type: "$internshipSelectionDeadlineAt" }, "date"] }, { $lte: ["$internshipSelectionDeadlineAt", now] } ] },
         ] },
       ] }),
-      paymentPending: count({ $and: [selected, { $eq: ["$paymentStatus", "pending"] }] }),
+      paymentPending: count({ $and: [selected, { $eq: ["$paymentStatus", "pending"] }, { $in: ["$checkoutLifecycleStatus", ["created", "pending"]] }, { $gt: ["$razorpayCheckoutExpiresAt", now] }, { $gt: ["$internshipSelectionDeadlineAt", now] }] }),
+      retryAvailable: count({ $and: [
+        { $eq: ["$applicationStatus", "approved"] }, { $eq: ["$adminApprovalStatus", "approved"] },
+        { $eq: ["$assessmentStatus", "passed"] }, { $eq: ["$resultStatus", "passed"] },
+        { $eq: ["$internshipApplicationAllowed", true] }, { $eq: ["$loginEnabled", true] },
+        { $ne: ["$isActive", false] }, { $ne: ["$journeyExpired", true] },
+        { $ne: ["$internshipSelectionWindowExpired", true] }, { $ne: ["$paymentReconciliationRequired", true] },
+        { $eq: [{ $ifNull: ["$initialCredentialsRevokedAt", null] }, null] },
+        { $gt: ["$internshipSelectionDeadlineAt", now] },
+        { $eq: ["$internshipSelectionWindowStartedAt", "$resultDeclaredAt"] },
+        { $eq: ["$internshipSelectionDeadlineAt", { $add: [{ $convert: { input: "$resultDeclaredAt", to: "date", onError: null, onNull: null } }, 259200000] }] },
+        { $in: ["$paymentStatus", ["unpaid", "failed", "expired", "pending"]] },
+        { $eq: [{ $ifNull: ["$razorpayOrderId", ""] }, ""] },
+        { $eq: [{ $ifNull: ["$paymentAttemptGroupId", ""] }, ""] },
+        { $eq: [{ $ifNull: ["$razorpayPaymentId", ""] }, ""] },
+        { $in: [{ $ifNull: ["$checkoutLifecycleStatus", "none"] }, ["none", "cancelled", "expired", "failed", "superseded"]] },
+      ] }),
+      checkoutCancelled: count({ $in: ["$checkoutLifecycleStatus", ["cancelled", "superseded"]] }),
+      checkoutExpired: count({ $or: [{ $eq: ["$checkoutLifecycleStatus", "expired"] }, { $and: [{ $in: ["$checkoutLifecycleStatus", ["created", "pending"]] }, { $eq: [{ $type: "$razorpayCheckoutExpiresAt" }, "date"] }, { $lte: ["$razorpayCheckoutExpiresAt", now] }] }] }),
+      reconciliationRequired: count({ $or: [{ $eq: ["$paymentReconciliationRequired", true] }, { $eq: ["$checkoutLifecycleStatus", "reconciliation-required"] }] }),
       paid: count(paid),
       verifiedPaid: count({ $eq: ["$verifiedPaid", true] }),
       operationsPending: count({ $and: [
@@ -469,7 +459,7 @@ async function getPlanFlow(db: Db, now: Date) {
   const totals = {
     students: 0, selected: 0, selectionOpen: 0, selectionExpired: 0,
     paymentPending: 0, paid: 0, verifiedPaid: 0, operationsPending: 0,
-    dashboardActive: 0, completed: 0,
+    dashboardActive: 0, completed: 0, retryAvailable: 0, checkoutCancelled: 0, checkoutExpired: 0, reconciliationRequired: 0,
   };
   for (const row of rows) {
     for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += row[key];
@@ -487,7 +477,7 @@ async function getPlanFlow(db: Db, now: Date) {
         selected: row?.selected ?? 0, paymentPending: row?.paymentPending ?? 0,
         paid: row?.paid ?? 0, verifiedPaid: row?.verifiedPaid ?? 0,
         operationsPending: row?.operationsPending ?? 0,
-        dashboardActive: row?.dashboardActive ?? 0, completed: row?.completed ?? 0,
+        dashboardActive: row?.dashboardActive ?? 0, completed: row?.completed ?? 0, retryAvailable: row?.retryAvailable ?? 0, checkoutCancelled: row?.checkoutCancelled ?? 0, checkoutExpired: row?.checkoutExpired ?? 0, reconciliationRequired: row?.reconciliationRequired ?? 0,
       };
     }),
   };
@@ -606,10 +596,12 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       meta: {
         generatedAt: now.toISOString(),
         authenticated: true,
+        paymentMetricsBasis: "stored-ledger-evidence",
+        retryMetricsBasis: "student-snapshot",
         role: admin.role,
         version: API_VERSION,
         refreshIntervalMs: REFRESH_INTERVAL_MS,
-        dataSources: ["main_database.students", "main_database.applications", "main_database.assessments", "main_database.internships", "main_database.payments", "main_database.certificates"],
+        dataSources: ["main_database.students", "main_database.applications", "main_database.assessmentattempts", "main_database.internships", "main_database.payments", "main_database.certificates"],
       },
     });
   } catch (error) {
@@ -630,6 +622,7 @@ export async function HEAD(request: NextRequest): Promise<NextResponse> {
     const payload = await authenticateAdmin(request);
     if (!payload) return new NextResponse(null, { status: 401, headers: jsonResponse(null).headers });
     if (payload.sessionType !== "admin" || !payload.permissions.dashboard || !ALLOWED_ADMIN_ROLES.has(normalize(payload.adminRole))) return new NextResponse(null, { status: 403, headers: jsonResponse(null).headers });
+    await connectDB();
     const admin = await loadAdmin(payload.id, payload.adminRole);
     return new NextResponse(null, { status: admin ? 200 : 403, headers: jsonResponse(null).headers });
   } catch {

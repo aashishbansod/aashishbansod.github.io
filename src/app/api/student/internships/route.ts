@@ -4,9 +4,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 
 import connectDB from "@/lib/db";
-import StudentModel, { hasStudentVerifiedPayment } from "@/models/Student";
+import StudentModel, { hasStudentVerifiedPayment, isStudentEnrollmentExpired } from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
-import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getVerifiedAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 import { INTERNSHIP_PLAN_PRICES } from "@/models/Application";
 
 import {
@@ -66,6 +66,16 @@ const STUDENT_PROJECTION = [
   "accountLocked",
   "lockedUntil",
   "journeyExpired",
+  "initialCredentialsRevokedAt",
+  "checkoutRevision",
+  "checkoutLifecycleStatus",
+  "checkoutClosedAt",
+  "paymentAttemptGroupId",
+  "assessmentDomain",
+  "selectedInternshipDomain",
+  "internshipDomain",
+  "selectedDomain",
+  "internshipSelectionWindowOpen",
   "applicationStatus",
   "adminApprovalStatus",
   "adminApprovedAt",
@@ -80,6 +90,7 @@ const STUDENT_PROJECTION = [
   "resultDeclaredAt",
   "internshipApplicationAllowed",
   "internshipStatus",
+  "internshipId",
   "internshipTrack",
   "internshipPlan",
   "internshipPlanCode",
@@ -515,6 +526,7 @@ function assertTrustedReadOrigin(
 async function authenticateStudent(
   request: NextRequest,
 ): Promise<AuthenticatedStudent> {
+  if (request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME).length > 1 || request.cookies.getAll(AUTH_COOKIE_NAME).length > 1) throw new InternshipStatusApiError("INVALID_STUDENT_SESSION", "Conflicting session cookies.", 401);
   const studentToken = request.cookies.get(
     STUDENT_AUTH_COOKIE_NAME,
   )?.value;
@@ -610,6 +622,7 @@ async function resolveStudent(
   })
     .select(STUDENT_PROJECTION)
     .limit(2)
+    .maxTimeMS(8000)
     .lean()
     .exec();
 
@@ -649,7 +662,7 @@ function assertStudentAccountAvailable(
   const lockedUntil = safeDate(student.lockedUntil);
 
   if (
-    student.accountLocked === true ||
+    (student.accountLocked === true && !lockedUntil) ||
     (
       lockedUntil &&
       lockedUntil.getTime() > now.getTime()
@@ -662,7 +675,7 @@ function assertStudentAccountAvailable(
     );
   }
 
-  if (student.loginEnabled !== true || student.isActive === false || student.credentialsGenerated !== true || !safeDate(student.credentialsExpiresAt) || remainingSeconds(student.credentialsExpiresAt, now) === 0) {
+  if (student.loginEnabled !== true || student.isActive === false || student.credentialsGenerated !== true || Boolean(student.initialCredentialsRevokedAt) || student.journeyExpired === true || isStudentEnrollmentExpired(student as Parameters<typeof isStudentEnrollmentExpired>[0], now)) {
     throw new InternshipStatusApiError(
       "STUDENT_LOGIN_DISABLED",
       "Your student login is currently disabled.",
@@ -726,6 +739,7 @@ function getAssessmentState(
 
   const validScore =
     score !== null &&
+    Number.isInteger(score) &&
     score >= 0 &&
     score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS;
 
@@ -814,6 +828,7 @@ function getSelectedPlan(
 
   const valid = Boolean(
     plan &&
+    isObjectId(student.internshipId) &&
     [INTERNSHIP_PLAN_PRICES.ONE_MONTH, INTERNSHIP_PLAN_PRICES.THREE_MONTHS, INTERNSHIP_PLAN_PRICES.SIX_MONTHS].some(amount => amount === plan.amount) &&
     track &&
     amount === plan.amount &&
@@ -1014,7 +1029,7 @@ async function verifyLedger(student: StudentRecord, planState: ReturnType<typeof
   const email = cleanString(student.email, 254).toLowerCase();
   const verifiedAt = historicalDate(record.verifiedAt, new Date());
   return (owner === String(student._id) || owner === student.studentId) &&
-    (!hasValue(record.applicationId) || record.applicationId === student.applicationId) &&
+    Boolean(student.applicationId) && record.applicationId === student.applicationId && record.internshipId === student.internshipId &&
     Boolean(email) && cleanString(record.email, 254).toLowerCase() === email &&
     normalizeInternshipPlanCode(record.planCode) === planState.planCode &&
     finiteNumber(record.planDurationDays) === planState.plan.durationDays &&
@@ -1888,9 +1903,11 @@ export async function GET(
 
     const assessment = getAssessmentState(student);
     const Attempt = await getAssessmentAttemptModel();
-    const attempt = await Attempt.findOne({ studentId: String(student._id) }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
-    const officialEligibility = attempt ? getAssessmentPlanEligibility(attempt, now) : null;
-    const officialPass = Boolean(attempt && officialEligibility?.selectionDeadline && attempt.totalScore === assessment.score);
+    const attempt = await Attempt.findOne({ studentId: String(student._id) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+    const officialEligibility = attempt ? getVerifiedAssessmentPlanEligibility(attempt, now) : null;
+    const normalizeDomain = (value: unknown) => cleanString(value, 180).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+    const assignedDomain = normalizeDomain(student.assessmentDomain || student.selectedInternshipDomain || student.internshipDomain || student.selectedDomain || student.internshipTrack);
+    const officialPass = Boolean(attempt && officialEligibility?.selectionDeadline && attempt.totalScore === assessment.score && assignedDomain && normalizeDomain(attempt.domain) === assignedDomain && isoDate(attempt.resultDeclaredAt) === isoDate(student.resultDeclaredAt));
     assessment.passed = assessment.passed && officialPass;
     assessment.requiresReview = assessment.requiresReview || (assessment.resultStatus === "passed" && !assessment.passed);
 
@@ -1960,13 +1977,15 @@ export async function GET(
       selectionStartedAt.getTime() <= now.getTime() &&
       selectionDeadlineAt.getTime() >
         selectionStartedAt.getTime() &&
+      selectionStartedAt.getTime() === safeDate(attempt?.resultDeclaredAt)?.getTime() &&
+      storedDeadline?.getTime() === officialDeadline?.getTime() &&
       selectionDeadlineAt.getTime() -
-        selectionStartedAt.getTime() <=
+        selectionStartedAt.getTime() ===
         maximumSelectionDuration;
 
     const selectionExpired =
       student.journeyExpired === true ||
-      (safeDate(student.journeyExpiresAt)?.getTime() ?? Infinity) <= now.getTime() ||
+      student.internshipSelectionWindowOpen === false ||
       student.internshipSelectionWindowExpired === true ||
       hasValue(student.internshipSelectionExpiredAt) ||
       (
@@ -2052,23 +2071,13 @@ export async function GET(
       Boolean(readinessResult.data) &&
       !snapshotChanged;
 
-    const reconciliationRequired =
-      payment.reconciliationRequired ||
-      (
-        !payment.verified &&
-        readiness.reconciliationRequired === true
-      ) ||
-      (
-        payment.hasExistingOrder &&
-        !payment.verified &&
-        !payment.refunded &&
-        (
-          checkoutExpired ||
-          selectionExpired ||
-          !planState.valid ||
-          payment.status !== "pending"
-        )
-      );
+    const checkoutRevision = finiteNumber(student.checkoutRevision) ?? 0;
+    const checkoutLedger = payment.hasExistingOrder && payment.validOrderId
+      ? await Payment.find({ orderId: payment.orderId }).limit(2).maxTimeMS(8000).lean().exec()
+      : [];
+    const ledger = asRecord(checkoutLedger[0]);
+    const closureCandidate = !snapshotChanged && applicationApproved && assessment.passed && selectionValid && !selectionExpired && !payment.verified && !payment.refunded && !payment.hasPaymentEvidence && !payment.reconciliationRequired && payment.hasExistingOrder && planState.valid && Number.isSafeInteger(checkoutRevision) && checkoutRevision >= 0 && checkoutLedger.length === 1 && ledger.studentId === student.studentId && ledger.applicationId === student.applicationId && ledger.internshipId === student.internshipId && Boolean(student.paymentAttemptGroupId) && ledger.attemptGroupId === student.paymentAttemptGroupId && !ledger.paymentId && !ledger.verifiedAt && !ledger.archivedAt && ledger.reconciliationRequired !== true && ledger.requiresPaymentReconciliation !== true && !["pending", "processing", "failed"].includes(normalizeStatus(ledger.reconciliationStatus)) && ["pending", "failed", "expired"].includes(normalizeStatus(ledger.status)) && ["pending", "failed", "expired"].includes(payment.status) && !["authorized", "captured"].includes(normalizeStatus(ledger.gatewayPaymentStatus));
+    const reconciliationRequired = payment.reconciliationRequired || (!payment.verified && readiness.reconciliationRequired === true && !closureCandidate) || (payment.hasExistingOrder && !payment.verified && !payment.refunded && !closureCandidate && (checkoutExpired || selectionExpired || !planState.valid || payment.status !== "pending"));
 
     const lifecycleAllowsSelection =
       !BLOCKED_SELECTION_STATES.has(internshipStatus) &&
@@ -2087,6 +2096,7 @@ export async function GET(
       !payment.refunded &&
       !payment.hasPaymentEvidence &&
       !payment.hasExistingOrder &&
+      !student.paymentAttemptGroupId &&
       !reconciliationRequired &&
       payment.status !== "paid" &&
       payment.status !== "refunded";
@@ -2235,6 +2245,8 @@ export async function GET(
               student.internshipApplicationAllowed === true,
             internshipStatus:
               internshipStatus || "not-started",
+            internshipId: isObjectId(student.internshipId) ? student.internshipId : null,
+            checkoutRevision,
             internshipTrack: planState.track,
             internshipPlan:
               planState.plan?.name ?? "",
@@ -2311,7 +2323,10 @@ export async function GET(
             passingScore: assessment.passingScore,
             internshipApplicationAllowed:
               student.internshipApplicationAllowed === true,
+            reason: canSelectInternship ? "Student is eligible to select an internship." : closureCandidate ? "Close or resume your existing checkout before selecting another plan." : reconciliationRequired ? "Payment requires reconciliation." : snapshotChanged ? "Your account changed. Refresh to continue." : payment.verified ? "Payment is already verified." : selectionExpired ? "Your selection window has expired." : serviceEligibility.eligible ? "Internship selection is not currently available." : serviceEligibility.reason,
             eligible: canSelectInternship,
+            canCancelCheckout: closureCandidate,
+            checkoutClosureRequired: closureCandidate && !canResumeCheckout,
             canSelectInternship,
             selectionWindowValid: selectionValid,
             selectionWindowExpired: selectionExpired,
@@ -2363,7 +2378,10 @@ export async function GET(
             canResumeCheckout,
             hasExistingOrder: payment.hasExistingOrder,
             existingOrderId:
-              canResumeCheckout ? payment.orderId : null,
+              (canResumeCheckout || closureCandidate) ? payment.orderId : null,
+            checkoutRevision,
+            canCancelCheckout: closureCandidate,
+            checkoutClosureRequired: closureCandidate && !canResumeCheckout,
             reconciliationRequired,
             completedAt: payment.completedAt,
             verifiedAt: payment.verifiedAt,

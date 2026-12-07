@@ -1,6 +1,6 @@
 import "server-only";
-
-import StudentModel from "@/models/Student";
+import StudentModel, { hasStudentVerifiedPayment } from "@/models/Student";
+import { getAssessmentAttemptModel, hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
 import AdminModel from "@/models/Admin";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import {
@@ -27,19 +27,16 @@ import {
   type AdminRole,
   type AuthSessionType,
 } from "@/lib/auth";
-
 export interface LoginInput {
   identifier: string;
   password: string;
   mode?: AuthenticationMode | "auto";
 }
-
 export type AuthenticationMode =
   | "admin"
   | "student-admin"
   | "student"
   | "student-dashboard";
-
 export interface AuthUser {
   id: string;
   userType: "student" | "admin";
@@ -60,6 +57,10 @@ export interface AuthUser {
   resultStatus?: string;
   internshipStatus?: string;
   paymentStatus?: string;
+  internshipId?: string;
+  checkoutLifecycleStatus?: string;
+  internshipSelectionDeadlineAt?: string;
+  paymentReconciliationRequired?: boolean;
   internshipPlan?: string;
   internshipPlanCode?: string;
   internshipDurationMonths?: number;
@@ -80,7 +81,6 @@ export interface AuthUser {
   mainAdminApprovalStatus?: string;
   requiresPasswordChange?: boolean;
 }
-
 export interface LoginSuccess {
   success: true;
   message: string;
@@ -88,18 +88,14 @@ export interface LoginSuccess {
   token: string;
   expiresIn: number;
 }
-
 export interface LoginFailure {
   success: false;
   message: string;
   code: string;
   retryAfter?: number;
 }
-
 export type LoginResult = LoginSuccess | LoginFailure;
-
 export const AUTH_SESSION_MAX_AGE = AUTH_TOKEN_EXPIRES_IN_SECONDS;
-
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOCK_TIME_MS = 15 * 60 * 1000;
 const MAX_IDENTIFIER_LENGTH = 254;
@@ -108,15 +104,12 @@ const MAX_PASSWORD_LENGTH = 128;
 const MAX_NAME_LENGTH = 120;
 const REQUIRE_EMAIL_VERIFICATION =
   process.env.REQUIRE_EMAIL_VERIFICATION === "true";
-
 const INTERNSHIP_PLANS = {
   ONE_MONTH: { name: "1 Month", legacyName: "1 month", months: 1, days: 30, amount: 499 },
   THREE_MONTHS: { name: "3 Months", legacyName: "3 months", months: 3, days: 90, amount: 999 },
   SIX_MONTHS: { name: "6 Months", legacyName: "6 months", months: 6, days: 180, amount: 1699 },
 } as const;
-
 type InternshipPlanCode = keyof typeof INTERNSHIP_PLANS;
-
 function resolveInternshipPlan(student: DatabaseRecord): InternshipPlanCode | null {
   const code = stringValue(student.internshipPlanCode || student.planCode)
     .toUpperCase()
@@ -125,7 +118,6 @@ function resolveInternshipPlan(student: DatabaseRecord): InternshipPlanCode | nu
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim();
-
   if (code) {
     if (["ONE_MONTH", "1_MONTH", "1_MONTHS", "1M"].includes(code)) return "ONE_MONTH";
     if (["THREE_MONTHS", "3_MONTH", "3_MONTHS", "3M"].includes(code)) return "THREE_MONTHS";
@@ -137,62 +129,50 @@ function resolveInternshipPlan(student: DatabaseRecord): InternshipPlanCode | nu
   if (legacy === "6 months") return "SIX_MONTHS";
   return null;
 }
-
 function validatePaidPlan(student: DatabaseRecord): LoginFailure | null {
   const planCode = resolveInternshipPlan(student);
   if (!planCode) {
     return failure("A valid internship plan is not linked to this payment.", "INTERNSHIP_PLAN_INVALID");
   }
-
   const plan = INTERNSHIP_PLANS[planCode];
   const amount = numberValue(student.paymentAmount, -1);
   const currency = stringValue(student.paymentCurrency).toUpperCase();
   const months = numberValue(student.internshipDurationMonths, -1);
   const days = numberValue(student.internshipDurationDays, -1);
-
   if (amount !== plan.amount || currency !== "INR") {
     return failure("Verified payment amount or currency does not match the selected internship plan.", "PAYMENT_PLAN_MISMATCH");
   }
-
   if (months !== plan.months || days !== plan.days) {
     return failure("Internship duration does not match the selected plan.", "INTERNSHIP_DURATION_MISMATCH");
   }
-
   if (!/^order_[A-Za-z0-9]+$/.test(stringValue(student.razorpayOrderId)) || !/^pay_[A-Za-z0-9]+$/.test(stringValue(student.razorpayPaymentId)) || !dateValue(student.paymentVerifiedAt) || dateValue(student.paymentVerifiedAt)!.getTime() > Date.now() || !["razorpay_checkout", "razorpay_webhook", "admin_reconciliation"].includes(stringValue(student.paymentVerificationSource)) || student.paymentReconciliationRequired === true || !!student.paymentRefundedAt || numberValue(student.paymentRefundAmount) > 0) {
     return failure("Payment transaction details are incomplete. Contact Main Admin for reconciliation.", "PAYMENT_RECONCILIATION_REQUIRED");
   }
-
   return null;
 }
-
 function isDatabaseUnavailable(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-
   const candidate = error as {
     name?: unknown;
     code?: unknown;
     message?: unknown;
   };
-
   const name = typeof candidate.name === "string" ? candidate.name : "";
   const code = typeof candidate.code === "string" ? candidate.code : "";
   if (code === "STUDENT_DATABASE_NOT_READY") return true;
   const message = typeof candidate.message === "string" ? candidate.message : "";
-
   return (
     /MongoServerSelectionError|MongooseServerSelectionError|MongoNetworkError|MongoNetworkTimeoutError|MongoNotConnectedError|MongoTopologyClosedError/i.test(name) ||
     /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ECONNRESET|EHOSTUNREACH/i.test(code) ||
     /server selection timed out|failed to connect|not connected to MongoDB|connection refused/i.test(message)
   );
 }
-
 function databaseUnavailableFailure(): LoginFailure {
   return failure(
     "Authentication is temporarily unavailable. Please try again later.",
     "DATABASE_UNAVAILABLE",
   );
 }
-
 function logAuthenticationFailure(context: string, error: unknown): void {
   const candidate =
     error !== null && typeof error === "object"
@@ -204,16 +184,13 @@ function logAuthenticationFailure(context: string, error: unknown): void {
     typeof candidate.code === "string" || typeof candidate.code === "number"
       ? String(candidate.code).slice(0, 40)
       : undefined;
-
   console.error(`[CyberNet Auth] ${context}.`, {
     errorName,
     ...(errorCode ? { errorCode } : {}),
   });
 }
-
 type DatabaseRecord = Record<string, unknown>;
 type StudentAdminModel = Awaited<ReturnType<typeof getStudentAdminModel>>;
-
 const VALID_ADMIN_ROLES: readonly AdminRole[] = [
   "Super Admin",
   "Admin",
@@ -222,15 +199,12 @@ const VALID_ADMIN_ROLES: readonly AdminRole[] = [
   "Support",
   "Student Operations Admin",
 ];
-
 function stringValue(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
-
 function safeString(value: unknown, fallback = ""): string {
   return stringValue(value) || fallback;
 }
-
 function idString(value: unknown): string {
   if (value === null || value === undefined) return "";
   try {
@@ -239,57 +213,46 @@ function idString(value: unknown): string {
     return "";
   }
 }
-
 function normalizeEmail(value: string): string {
   return value.trim().toLowerCase();
 }
-
 function normalizeAdminId(value: string): string {
   return value.trim().toUpperCase();
 }
-
 function normalizeStudentId(value: string): string {
   return value.trim().toUpperCase();
 }
-
 function asRecord(value: unknown): DatabaseRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as DatabaseRecord)
     : {};
 }
-
 function dateValue(value: unknown): Date | null {
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
   if (typeof value !== "string" && typeof value !== "number") return null;
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date;
 }
-
 function numberValue(value: unknown, fallback = 0): number {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
 }
-
 function normalizedStatus(value: unknown): string {
   return stringValue(value).toLowerCase().replace(/[\s-]+/g, "_");
 }
-
 function isStatus(value: unknown, ...allowed: string[]): boolean {
   const status = normalizedStatus(value);
   return allowed.some((candidate) => normalizedStatus(candidate) === status);
 }
-
 function normalizeAdminRole(value: unknown): AdminRole {
   const role = stringValue(value);
   return VALID_ADMIN_ROLES.includes(role as AdminRole)
     ? (role as AdminRole)
     : "Admin";
 }
-
 function isStudentOperationsAdmin(value: unknown): boolean {
   return value === "Student Operations Admin";
 }
-
 export async function hashUserPassword(password: string): Promise<string> {
   if (
     typeof password !== "string" ||
@@ -302,7 +265,6 @@ export async function hashUserPassword(password: string): Promise<string> {
   }
   return hashPassword(password);
 }
-
 export async function verifyUserPassword(
   password: string,
   storedPassword: string,
@@ -316,54 +278,44 @@ export async function verifyUserPassword(
   ) {
     return false;
   }
-
   try {
     return await verifyPassword(password, storedPassword);
   } catch {
     return false;
   }
 }
-
 function getAdminSecurity(admin: DatabaseRecord): DatabaseRecord {
   return asRecord(admin.security);
 }
-
 function isLocked(lockedFlag: unknown, lockedUntilValue: unknown): boolean {
   if (lockedFlag !== true) return false;
   const lockedUntil = dateValue(lockedUntilValue);
   return !lockedUntil || lockedUntil.getTime() > Date.now();
 }
-
 function lockRemaining(lockedUntilValue: unknown): number {
   const lockedUntil = dateValue(lockedUntilValue);
   if (!lockedUntil) return Math.ceil(LOCK_TIME_MS / 1000);
   return Math.max(1, Math.ceil((lockedUntil.getTime() - Date.now()) / 1000));
 }
-
 function adminIsLocked(admin: DatabaseRecord): boolean {
   const security = getAdminSecurity(admin);
   return isLocked(security.accountLocked, security.lockedUntil);
 }
-
 function studentAdminIsLocked(admin: DatabaseRecord): boolean {
   const security = getAdminSecurity(admin);
   return isLocked(security.accountLocked, security.lockedUntil);
 }
-
 function studentMainIsLocked(student: DatabaseRecord): boolean {
   return isLocked(student.accountLocked, student.lockedUntil);
 }
-
 function dashboardIsLocked(student: DatabaseRecord): boolean {
   return isLocked(student.dashboardAccountLocked, student.dashboardLockedUntil);
 }
-
 async function clearExpiredAdminLock(admin: DatabaseRecord): Promise<void> {
   const security = getAdminSecurity(admin);
   if (security.accountLocked !== true) return;
   const until = dateValue(security.lockedUntil);
   if (!until || until.getTime() > Date.now()) return;
-
   await AdminModel.updateOne(
     { _id: admin._id, "security.accountLocked": true, "security.lockedUntil": { $lte: new Date() } },
     {
@@ -376,7 +328,6 @@ async function clearExpiredAdminLock(admin: DatabaseRecord): Promise<void> {
     { runValidators: true },
   ).exec();
 }
-
 async function clearExpiredStudentAdminLock(
   admin: DatabaseRecord,
   model: StudentAdminModel,
@@ -385,7 +336,6 @@ async function clearExpiredStudentAdminLock(
   if (security.accountLocked !== true) return;
   const until = dateValue(security.lockedUntil);
   if (!until || until.getTime() > Date.now()) return;
-
   await model.updateOne(
     { _id: admin._id, "security.accountLocked": true, "security.lockedUntil": { $lte: new Date() } },
     {
@@ -398,28 +348,24 @@ async function clearExpiredStudentAdminLock(
     { runValidators: true },
   ).exec();
 }
-
 async function clearExpiredStudentMainLock(
   student: DatabaseRecord,
 ): Promise<void> {
   if (student.accountLocked !== true) return;
   const until = dateValue(student.lockedUntil);
   if (!until || until.getTime() > Date.now()) return;
-
   await StudentModel.updateOne(
     { _id: student._id, accountLocked: true, lockedUntil: { $lte: new Date() } },
     { $set: { accountLocked: false, lockedUntil: null, loginAttempts: 0 } },
     { runValidators: true },
   ).exec();
 }
-
 async function clearExpiredDashboardLock(
   student: DatabaseRecord,
 ): Promise<void> {
   if (student.dashboardAccountLocked !== true) return;
   const until = dateValue(student.dashboardLockedUntil);
   if (!until || until.getTime() > Date.now()) return;
-
   await StudentModel.updateOne(
     { _id: student._id, dashboardAccountLocked: true, dashboardLockedUntil: { $lte: new Date() } },
     {
@@ -432,7 +378,6 @@ async function clearExpiredDashboardLock(
     { runValidators: true },
   ).exec();
 }
-
 function sanitizeAdmin(admin: DatabaseRecord): AuthUser {
   const adminId = normalizeAdminId(stringValue(admin.adminId));
   const email = normalizeEmail(stringValue(admin.email));
@@ -452,7 +397,6 @@ function sanitizeAdmin(admin: DatabaseRecord): AuthUser {
     authenticationMode: "admin",
   };
 }
-
 function sanitizeStudentAdmin(admin: DatabaseRecord): AuthUser {
   const adminId = normalizeAdminId(stringValue(admin.adminId));
   const email = normalizeEmail(stringValue(admin.email));
@@ -464,7 +408,6 @@ function sanitizeStudentAdmin(admin: DatabaseRecord): AuthUser {
   if (typeof sessionVersion !== "number" || !Number.isSafeInteger(sessionVersion) || sessionVersion < 0 || typeof permissionsVersion !== "number" || !Number.isSafeInteger(permissionsVersion) || permissionsVersion < 1) {
     throw new Error("Invalid Student Operations session metadata.");
   }
-
   return {
     id: idString(admin._id),
     userType: "admin",
@@ -492,7 +435,6 @@ function sanitizeStudentAdmin(admin: DatabaseRecord): AuthUser {
     mainAdminApprovalStatus: stringValue(admin.mainAdminApprovalStatus),
   };
 }
-
 function sanitizeStudent(
   student: DatabaseRecord,
   mode: "student" | "student-dashboard",
@@ -502,7 +444,6 @@ function sanitizeStudent(
     stringValue(student.dashboardStudentId),
   );
   const email = normalizeEmail(stringValue(student.email));
-
   return {
     id: idString(student._id),
     userType: "student",
@@ -525,6 +466,10 @@ function sanitizeStudent(
     resultStatus: stringValue(student.resultStatus),
     internshipStatus: stringValue(student.internshipStatus),
     paymentStatus: stringValue(student.paymentStatus),
+    internshipId: stringValue(student.internshipId),
+    checkoutLifecycleStatus: stringValue(student.checkoutLifecycleStatus),
+    internshipSelectionDeadlineAt: dateValue(student.internshipSelectionDeadlineAt)?.toISOString(),
+    paymentReconciliationRequired: student.paymentReconciliationRequired === true,
     internshipPlan: stringValue(student.internshipPlan),
     internshipPlanCode: stringValue(student.internshipPlanCode),
     internshipDurationMonths: numberValue(student.internshipDurationMonths),
@@ -542,7 +487,6 @@ function sanitizeStudent(
     ...(mode === "student-dashboard" ? { requiresPasswordChange: student.dashboardMustChangePassword !== false } : {}),
   };
 }
-
 async function findAdmin(identifier: string): Promise<DatabaseRecord | null> {
   const email = normalizeEmail(identifier);
   const adminId = normalizeAdminId(identifier);
@@ -552,7 +496,6 @@ async function findAdmin(identifier: string): Promise<DatabaseRecord | null> {
     .exec();
   return admin ? asRecord(admin) : null;
 }
-
 async function findStudentAdmin(
   identifier: string,
 ): Promise<{ admin: DatabaseRecord | null; model: StudentAdminModel }> {
@@ -571,7 +514,6 @@ async function findStudentAdmin(
   if (matches.length > 1) throw new Error("Ambiguous Student Operations account identifier.");
   return { admin: matches.length === 1 ? asRecord(matches[0]) : null, model };
 }
-
 async function findStudentForMainLogin(
   identifier: string,
 ): Promise<DatabaseRecord | null> {
@@ -583,7 +525,6 @@ async function findStudentForMainLogin(
     .exec();
   return student ? asRecord(student) : null;
 }
-
 async function findStudentForDashboardLogin(
   identifier: string,
 ): Promise<DatabaseRecord | null> {
@@ -597,19 +538,15 @@ async function findStudentForDashboardLogin(
     .exec();
   return student ? asRecord(student) : null;
 }
-
 function getAdminPasswordHash(admin: DatabaseRecord): string {
   return stringValue(admin.password);
 }
-
 function getStudentMainPasswordHash(student: DatabaseRecord): string {
   return stringValue(student.loginPasswordHash);
 }
-
 function getStudentDashboardPasswordHash(student: DatabaseRecord): string {
   return stringValue(student.dashboardPasswordHash);
 }
-
 async function updateAdminLogin(admin: DatabaseRecord): Promise<boolean> {
   const result = await AdminModel.updateOne(
     ({
@@ -633,10 +570,8 @@ async function updateAdminLogin(admin: DatabaseRecord): Promise<boolean> {
     },
     { runValidators: true },
   ).exec();
-
   return result.matchedCount === 1;
 }
-
 async function updateStudentAdminLogin(
   admin: DatabaseRecord,
   model: StudentAdminModel,
@@ -665,10 +600,8 @@ async function updateStudentAdminLogin(
     },
     { runValidators: true },
   ).exec();
-
   return result.matchedCount === 1;
 }
-
 async function updateStudentMainLogin(student: DatabaseRecord): Promise<boolean> {
   const result = await StudentModel.updateOne(
     ({
@@ -691,10 +624,8 @@ async function updateStudentMainLogin(student: DatabaseRecord): Promise<boolean>
     },
     { runValidators: true },
   ).exec();
-
   return result.matchedCount === 1;
 }
-
 async function updateStudentDashboardLogin(
   student: DatabaseRecord,
 ): Promise<boolean> {
@@ -720,10 +651,8 @@ async function updateStudentDashboardLogin(
     },
     { runValidators: true },
   ).exec();
-
   return result.matchedCount === 1;
 }
-
 async function registerFailedLogin(
   kind: "admin" | "student" | "dashboard",
   record: DatabaseRecord,
@@ -746,16 +675,13 @@ async function registerFailedLogin(
       : kind === "dashboard"
         ? "dashboardLockedUntil"
         : "lockedUntil";
-
   const filter = { _id: record._id };
   const update = { $inc: { [attemptsField]: 1 } };
-
   if (kind === "admin") {
     await AdminModel.updateOne(filter, update).exec();
   } else {
     await StudentModel.updateOne(filter, update).exec();
   }
-
   const updatedRecord =
     kind === "admin"
       ? asRecord(
@@ -770,7 +696,6 @@ async function registerFailedLogin(
             .lean()
             .exec(),
         );
-
   const updatedSecurity = getAdminSecurity(updatedRecord);
   const attempts = Math.max(
     0,
@@ -783,7 +708,6 @@ async function registerFailedLogin(
     ),
   );
   const locked = attempts >= MAX_LOGIN_ATTEMPTS;
-
   if (locked) {
     const lockUpdate = {
       $set: {
@@ -792,20 +716,17 @@ async function registerFailedLogin(
       },
     };
     const lockFilter = { ...filter, [lockField]: { $ne: true } };
-
     if (kind === "admin") {
       await AdminModel.updateOne(lockFilter, lockUpdate).exec();
     } else {
       await StudentModel.updateOne(lockFilter, lockUpdate).exec();
     }
   }
-
   return {
     locked,
     retryAfter: locked ? Math.ceil(LOCK_TIME_MS / 1000) : 0,
   };
 }
-
 async function registerFailedStudentAdminLogin(
   admin: DatabaseRecord,
   model: StudentAdminModel,
@@ -836,7 +757,6 @@ async function registerFailedStudentAdminLogin(
   const security = getAdminSecurity(current);
   return { locked: studentAdminIsLocked(current), retryAfter: studentAdminIsLocked(current) ? lockRemaining(security.lockedUntil) : 0 };
 }
-
 function invalidCredentials(): LoginFailure {
   return {
     success: false,
@@ -844,7 +764,6 @@ function invalidCredentials(): LoginFailure {
     code: "INVALID_CREDENTIALS",
   };
 }
-
 function validateLoginInput(
   input: LoginInput,
 ):
@@ -853,7 +772,6 @@ function validateLoginInput(
   const identifier =
     typeof input?.identifier === "string" ? input.identifier.normalize("NFKC").trim() : "";
   const password = typeof input?.password === "string" ? input.password : "";
-
   if (!identifier || !password) {
     return {
       valid: false,
@@ -864,7 +782,6 @@ function validateLoginInput(
       },
     };
   }
-
   if (
     identifier.length > MAX_IDENTIFIER_LENGTH ||
     !identifier.trim() ||
@@ -879,7 +796,6 @@ function validateLoginInput(
       },
     };
   }
-
   if (
     password.length < MIN_PASSWORD_LENGTH ||
     password.length > MAX_PASSWORD_LENGTH ||
@@ -894,14 +810,11 @@ function validateLoginInput(
       },
     };
   }
-
   return { valid: true, identifier, password };
 }
-
 function failure(message: string, code: string): LoginFailure {
   return { success: false, message, code };
 }
-
 function getSessionTypeForUser(user: AuthUser): AuthSessionType {
   if (user.authenticationMode === "student-admin") return "student-admin";
   if (user.userType === "admin") return "admin";
@@ -909,15 +822,12 @@ function getSessionTypeForUser(user: AuthUser): AuthSessionType {
     ? "student-dashboard"
     : "student";
 }
-
 function createUserToken(user: AuthUser): string {
   if (!user.id || !user.identifier) {
     throw new Error("Cannot create a session without a user ID and identifier.");
   }
-
   const sessionType = getSessionTypeForUser(user);
   const role = user.userType;
-
   const coreUser: CoreAuthUser = {
     id: user.id,
     identifier: user.identifier,
@@ -927,31 +837,25 @@ function createUserToken(user: AuthUser): string {
     ...(user.sessionVersion !== undefined ? { sessionVersion: user.sessionVersion } : {}),
     ...(user.permissionsVersion !== undefined ? { permissionsVersion: user.permissionsVersion } : {}),
   };
-
   if (sessionType === "student-admin" && (user.sessionVersion === undefined || user.permissionsVersion === undefined)) {
     throw new Error("Student Operations sessions require current authorization versions.");
   }
   return createAccessToken(coreUser);
 }
-
 async function authenticateAdmin(
   admin: DatabaseRecord,
   password: string,
 ): Promise<LoginResult> {
   await clearExpiredAdminLock(admin);
-
   if (!VALID_ADMIN_ROLES.includes(stringValue(admin.role) as AdminRole) || isStudentOperationsAdmin(admin.role)) {
     return failure("Admin account role is not configured correctly.", "AUTHENTICATION_ERROR");
   }
-
   if (admin.isActive === false) {
     return failure("This admin account is inactive.", "ACCOUNT_DISABLED");
   }
-
   if (admin.isEmailVerified === false) {
     return failure("Please verify the Main Admin email before signing in.", "EMAIL_NOT_VERIFIED");
   }
-
   if (adminIsLocked(admin)) {
     const security = getAdminSecurity(admin);
     return {
@@ -961,7 +865,6 @@ async function authenticateAdmin(
       retryAfter: lockRemaining(security.lockedUntil),
     };
   }
-
   const storedPassword = getAdminPasswordHash(admin);
   if (!storedPassword) {
     return failure(
@@ -969,7 +872,6 @@ async function authenticateAdmin(
       "AUTHENTICATION_ERROR",
     );
   }
-
   if (!(await verifyUserPassword(password, storedPassword))) {
     const failed = await registerFailedLogin("admin", admin);
     if (failed.locked) {
@@ -982,12 +884,10 @@ async function authenticateAdmin(
     }
     return invalidCredentials();
   }
-
   const user = sanitizeAdmin(admin);
   if (!user.id || !user.identifier || !user.email) {
     return failure("Admin account is not configured correctly.", "AUTHENTICATION_ERROR");
   }
-
   const accountStillActive = await updateAdminLogin(admin);
   if (!accountStillActive) {
     return failure(
@@ -995,7 +895,6 @@ async function authenticateAdmin(
       "ACCOUNT_DISABLED",
     );
   }
-
   return {
     success: true,
     message: "Admin login successful.",
@@ -1004,7 +903,6 @@ async function authenticateAdmin(
     expiresIn: AUTH_SESSION_MAX_AGE,
   };
 }
-
 async function authenticateStudentAdmin(
   admin: DatabaseRecord,
   password: string,
@@ -1014,23 +912,18 @@ async function authenticateStudentAdmin(
   const refreshed = await model.findById(admin._id).select("+password").lean().exec();
   if (!refreshed) return invalidCredentials();
   admin = asRecord(refreshed);
-
   if (admin.role !== "Student Operations Admin") {
     return failure("Student Admin role is not configured correctly.", "AUTHENTICATION_ERROR");
   }
-
   if (admin.isEmailVerified !== true) {
     return failure("Please verify your Student Operations Admin email before signing in.", "EMAIL_NOT_VERIFIED");
   }
-
   if (admin.registrationStatus !== "active") {
     return failure("Student Operations Admin registration is not active yet.", "REGISTRATION_NOT_ACTIVE");
   }
-
   if (admin.isActive !== true) {
     return failure("This Student Operations Admin account is inactive.", "ACCOUNT_DISABLED");
   }
-
   if (studentAdminIsLocked(admin)) {
     const security = getAdminSecurity(admin);
     return {
@@ -1040,7 +933,6 @@ async function authenticateStudentAdmin(
       retryAfter: lockRemaining(security.lockedUntil),
     };
   }
-
   const storedPassword = stringValue(admin.password);
   if (!storedPassword) {
     return failure(
@@ -1048,7 +940,6 @@ async function authenticateStudentAdmin(
       "AUTHENTICATION_ERROR",
     );
   }
-
   if (!(await verifyUserPassword(password, storedPassword))) {
     const failed = await registerFailedStudentAdminLogin(admin, model);
     if (failed.locked) {
@@ -1061,7 +952,6 @@ async function authenticateStudentAdmin(
     }
     return invalidCredentials();
   }
-
   if (!canStudentAdminAccessPortal(admin as StudentAdminAccessRecord)) {
     return failure("Student Operations portal access is not enabled. Contact Main Admin.", "PORTAL_ACCESS_DENIED");
   }
@@ -1082,7 +972,6 @@ async function authenticateStudentAdmin(
   if (revokedAt && Math.floor(Date.now() / 1000) * 1000 <= revokedAt.getTime()) {
     return failure("Account sessions were recently revoked. Please sign in again.", "SESSION_CHANGED");
   }
-
   return {
     success: true,
     message: "Student Operations Admin login successful.",
@@ -1091,8 +980,19 @@ async function authenticateStudentAdmin(
     expiresIn: AUTH_SESSION_MAX_AGE,
   };
 }
-
-function validateMainStudentWorkflow(student: DatabaseRecord): LoginFailure | null {
+function normalizeAssessmentDomain(value: unknown): string {
+  return stringValue(value).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+}
+async function validateOfficialResult(student: DatabaseRecord): Promise<LoginFailure | null> {
+  const model = await getAssessmentAttemptModel();
+  const attempt = await model.findOne({ studentId: idString(student._id) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+  const domain = normalizeAssessmentDomain(student.assessmentDomain || student.selectedInternshipDomain || student.internshipDomain || student.selectedDomain || student.internshipTrack);
+  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || !domain || domain !== normalizeAssessmentDomain(attempt.domain) || attempt.totalScore !== student.assessmentScore || dateValue(attempt.resultDeclaredAt)?.getTime() !== dateValue(student.resultDeclaredAt)?.getTime()) {
+    return failure("Official assessment result requires verification.", "ASSESSMENT_RESULT_INVALID");
+  }
+  return null;
+}
+async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<LoginFailure | null> {
   if (!isStatus(student.applicationStatus, "approved")) {
     if (isStatus(student.applicationStatus, "pending", "submitted", "under review")) {
       return failure(
@@ -1105,36 +1005,52 @@ function validateMainStudentWorkflow(student: DatabaseRecord): LoginFailure | nu
     }
     return failure("Your application is not approved yet.", "APPLICATION_NOT_APPROVED");
   }
-
   if (!isStatus(student.adminApprovalStatus, "approved")) {
     return failure(
       "Main Admin approval is required before student login.",
       "MAIN_ADMIN_APPROVAL_REQUIRED",
     );
   }
-
   if (REQUIRE_EMAIL_VERIFICATION && student.emailVerified !== true) {
     return failure("Please verify your email before signing in.", "EMAIL_NOT_VERIFIED");
   }
-
   if (student.credentialsGenerated !== true) {
     return failure("Student credentials have not been generated yet.", "CREDENTIALS_NOT_GENERATED");
   }
   if (student.loginEnabled !== true) {
     return failure("Student login is currently disabled.", "LOGIN_DISABLED");
   }
-
+  if (!stringValue(student.applicationId) || student.initialCredentialsRevokedAt || student.journeyExpired === true || student.isActive === false || studentMainIsLocked(student)) {
+    return failure("Initial portal access is no longer available.", "CREDENTIALS_EXPIRED");
+  }
+  const now = Date.now();
+  const passed = isStatus(student.assessmentStatus, "passed") && isStatus(student.resultStatus, "passed");
+  if (passed || isStatus(student.paymentStatus, "paid")) {
+    if (!passed) return failure("Official assessment is not passed.", "ASSESSMENT_RESULT_INVALID");
+    const resultError = await validateOfficialResult(student);
+    if (resultError) return resultError;
+    if (isStatus(student.paymentStatus, "paid")) {
+      const planError = validatePaidPlan(student);
+      if (planError) return planError;
+      if (!hasStudentVerifiedPayment(student as Parameters<typeof hasStudentVerifiedPayment>[0])) return failure("Payment requires verification.", "PAYMENT_RECONCILIATION_REQUIRED");
+      return validateDashboardLedger(student);
+    }
+    const declared = dateValue(student.resultDeclaredAt)?.getTime();
+    const start = dateValue(student.internshipSelectionWindowStartedAt)?.getTime();
+    const deadline = dateValue(student.internshipSelectionDeadlineAt)?.getTime();
+    if (declared === undefined || start !== declared || deadline !== declared + 72 * 3600000 || student.internshipSelectionWindowExpired === true || deadline <= now) {
+      return failure("Your original 72-hour internship payment window has expired or is invalid.", "CREDENTIALS_EXPIRED");
+    }
+    return null;
+  }
   const expiresAt = dateValue(student.credentialsExpiresAt);
-  if (expiresAt && expiresAt.getTime() <= Date.now()) {
-    return failure(
-      "Your student credentials have expired. Please contact the administration.",
-      "CREDENTIALS_EXPIRED",
-    );
+  const journeyExpiresAt = dateValue(student.journeyExpiresAt);
+  if (!expiresAt || expiresAt.getTime() <= now || (journeyExpiresAt && journeyExpiresAt.getTime() <= now)) {
+    return failure("Your student credentials have expired. Please contact the administration.", "CREDENTIALS_EXPIRED");
   }
 
   return null;
 }
-
 async function authenticateStudentMain(
   student: DatabaseRecord,
   password: string,
@@ -1143,11 +1059,9 @@ async function authenticateStudentMain(
   const refreshed = await StudentModel.findById(student._id).select("+loginPasswordHash").lean().exec();
   if (!refreshed) return invalidCredentials();
   student = asRecord(refreshed);
-
   if (student.isActive === false) {
     return failure("This student account is inactive.", "ACCOUNT_DISABLED");
   }
-
   if (studentMainIsLocked(student)) {
     return {
       success: false,
@@ -1156,12 +1070,10 @@ async function authenticateStudentMain(
       retryAfter: lockRemaining(student.lockedUntil),
     };
   }
-
   const storedPassword = getStudentMainPasswordHash(student);
   if (!storedPassword) {
     return failure("Student account credentials are not configured correctly.", "AUTHENTICATION_ERROR");
   }
-
   if (!(await verifyUserPassword(password, storedPassword))) {
     const failed = await registerFailedLogin("student", student);
     if (failed.locked) {
@@ -1174,15 +1086,12 @@ async function authenticateStudentMain(
     }
     return invalidCredentials();
   }
-
-  const workflowError = validateMainStudentWorkflow(student);
+  const workflowError = await validateMainStudentWorkflow(student);
   if (workflowError) return workflowError;
-
   const user = sanitizeStudent(student, "student");
   if (!user.id || !user.identifier) {
     return failure("Student account is not configured correctly.", "AUTHENTICATION_ERROR");
   }
-
   const accountStillEligible = await updateStudentMainLogin(student);
   if (!accountStillEligible) {
     return failure(
@@ -1190,16 +1099,23 @@ async function authenticateStudentMain(
       "LOGIN_DISABLED",
     );
   }
-
+  const current = await StudentModel.findById(student._id).select("+loginPasswordHash").maxTimeMS(8000).lean().exec();
+  const currentStudent = asRecord(current);
+  if (!current || getStudentMainPasswordHash(currentStudent) !== storedPassword) return failure("Account authorization changed. Please sign in again.", "SESSION_CHANGED");
+  const currentError = await validateMainStudentWorkflow(currentStudent);
+  if (currentError) return currentError;
+  const currentUser = sanitizeStudent(currentStudent, "student");
+  const deadline = isStatus(currentStudent.paymentStatus, "paid") ? null : dateValue(isStatus(currentStudent.resultStatus, "passed") ? currentStudent.internshipSelectionDeadlineAt : currentStudent.credentialsExpiresAt);
+  const expiresIn = deadline ? Math.min(AUTH_SESSION_MAX_AGE, Math.floor((deadline.getTime() - Date.now()) / 1000)) : AUTH_SESSION_MAX_AGE;
+  if (expiresIn < 1) return failure("Student credentials have expired.", "CREDENTIALS_EXPIRED");
   return {
     success: true,
     message: "Student login successful.",
-    user,
-    token: createUserToken(user),
-    expiresIn: AUTH_SESSION_MAX_AGE,
+    user: currentUser,
+    token: createUserToken(currentUser),
+    expiresIn,
   };
 }
-
 async function validateDashboardLedger(student: DatabaseRecord): Promise<LoginFailure | null> {
   const planCode = resolveInternshipPlan(student);
   if (!planCode) return failure("Invalid internship plan.", "INTERNSHIP_PLAN_INVALID");
@@ -1222,6 +1138,7 @@ async function validateDashboardLedger(student: DatabaseRecord): Promise<LoginFa
     payment.status !== "success" ||
     payment.archivedAt ||
     payment.reconciliationRequired === true ||
+    student.paymentReconciliationRequired === true ||
     ["pending", "processing", "failed"].includes(stringValue(payment.reconciliationStatus)) ||
     numberValue(payment.totalRefundedAmount) > 0 ||
     numberValue(payment.totalRefundedAmountInPaise) > 0 ||
@@ -1229,12 +1146,11 @@ async function validateDashboardLedger(student: DatabaseRecord): Promise<LoginFa
   ) {
     return failure("Payment requires verification by Main Admin.", "PAYMENT_RECONCILIATION_REQUIRED");
   }
-  if (payment.applicationId && stringValue(payment.applicationId) !== stringValue(student.applicationId)) {
+  if (!stringValue(student.applicationId) || stringValue(payment.applicationId) !== stringValue(student.applicationId) || !/^[a-f0-9]{24}$/.test(stringValue(student.internshipId)) || stringValue(payment.internshipId) !== stringValue(student.internshipId)) {
     return failure("Payment identity requires reconciliation.", "PAYMENT_RECONCILIATION_REQUIRED");
   }
   return null;
 }
-
 async function loadAuthorizedOperations(student: DatabaseRecord) {
   const model = await getStudentOperationsModel();
   const records = await model.find({ mainStudentId: idString(student._id) })
@@ -1260,7 +1176,6 @@ async function loadAuthorizedOperations(student: DatabaseRecord) {
   ) return null;
   return record;
 }
-
 async function validateDashboardWorkflow(
   student: DatabaseRecord,
 ): Promise<LoginFailure | null> {
@@ -1288,7 +1203,6 @@ async function validateDashboardWorkflow(
   if (!isStatus(student.paymentStatus, "paid")) {
     return failure("Internship payment has not been verified.", "PAYMENT_NOT_VERIFIED");
   }
-
   const paymentPlanError = validatePaidPlan(student);
   if (paymentPlanError) return paymentPlanError;
   if (!isStatus(student.studentOpsApprovalStatus, "approved")) {
@@ -1306,7 +1220,6 @@ async function validateDashboardWorkflow(
   if (student.dashboardCredentialsGenerated !== true) {
     return failure("Dashboard credentials have not been generated yet.", "DASHBOARD_CREDENTIALS_NOT_GENERATED");
   }
-
   const start = dateValue(student.internshipStartedAt);
   const end = dateValue(student.internshipEndsAt);
   const plan = resolveInternshipPlan(student);
@@ -1320,7 +1233,8 @@ async function validateDashboardWorkflow(
       "DASHBOARD_CREDENTIALS_EXPIRED",
     );
   }
-
+  const officialError = await validateOfficialResult(student);
+  if (officialError) return officialError;
   const ledgerError = await validateDashboardLedger(student);
   if (ledgerError) return ledgerError;
   if (!(await loadAuthorizedOperations(student))) {
@@ -1328,18 +1242,15 @@ async function validateDashboardWorkflow(
   }
   return null;
 }
-
 export async function loginStudentDashboard(
   input: LoginInput,
 ): Promise<LoginResult> {
   try {
     const validation = validateLoginInput(input);
     if (!validation.valid) return validation.result;
-
     await connectDB();
     let student = await findStudentForDashboardLogin(validation.identifier);
     if (!student) return invalidCredentials();
-
     await clearExpiredDashboardLock(student);
     const refreshed = await StudentModel.findById(student._id).select("+dashboardPasswordHash").lean().exec();
     if (!refreshed) return invalidCredentials();
@@ -1355,10 +1266,8 @@ export async function loginStudentDashboard(
         retryAfter: lockRemaining(student.dashboardLockedUntil),
       };
     }
-
     const storedPassword = getStudentDashboardPasswordHash(student);
     if (!storedPassword) return invalidCredentials();
-
     if (!(await verifyUserPassword(validation.password, storedPassword))) {
       const failed = await registerFailedLogin("dashboard", student);
       if (failed.locked) {
@@ -1371,15 +1280,12 @@ export async function loginStudentDashboard(
       }
       return invalidCredentials();
     }
-
     const workflowError = await validateDashboardWorkflow(student);
     if (workflowError) return workflowError;
-
     const user = sanitizeStudent(student, "student-dashboard");
     if (!user.id || !user.identifier) {
       return failure("Student dashboard account is not configured correctly.", "AUTHENTICATION_ERROR");
     }
-
     const accountStillEligible = await updateStudentDashboardLogin(student);
     if (!accountStillEligible) {
       return failure(
@@ -1387,7 +1293,6 @@ export async function loginStudentDashboard(
         "DASHBOARD_LOGIN_NOT_ENABLED",
       );
     }
-
     const current = await StudentModel.findById(student._id).select("+dashboardPasswordHash").lean().exec();
     if (!current) return invalidCredentials();
     const currentStudent = asRecord(current);
@@ -1416,7 +1321,6 @@ export async function loginStudentDashboard(
         return failure("Attendance could not be recorded safely. Please retry or contact Student Operations.", "ATTENDANCE_RECORDING_FAILED");
       }
     }
-
     return {
       success: true,
       message: "Student dashboard login successful.",
@@ -1431,15 +1335,12 @@ export async function loginStudentDashboard(
       : failure("Unable to complete dashboard login.", "INTERNAL_SERVER_ERROR");
   }
 }
-
 export async function login(input: LoginInput): Promise<LoginResult> {
   try {
     const validation = validateLoginInput(input);
     if (!validation.valid) return validation.result;
-
     const identifier = validation.identifier;
     const mode = input.mode ?? "auto";
-
     if (
       mode !== "auto" &&
       mode !== "admin" &&
@@ -1449,20 +1350,17 @@ export async function login(input: LoginInput): Promise<LoginResult> {
     ) {
       return failure("Invalid authentication mode.", "INVALID_AUTH_MODE");
     }
-
     if (mode === "student-dashboard") {
       return loginStudentDashboard(validation);
     }
-
     if (mode !== "student-admin") await connectDB();
-
     if (mode === "student" || mode === "auto") {
       const student = await findStudentForMainLogin(identifier);
       if (student) {
-        if (mode === "student") return authenticateStudentMain(student, validation.password);
+        if (mode === "student") return await authenticateStudentMain(student, validation.password);
         const mainHash = getStudentMainPasswordHash(student);
         if (mainHash && await verifyUserPassword(validation.password, mainHash)) {
-          return authenticateStudentMain(student, validation.password);
+          return await authenticateStudentMain(student, validation.password);
         }
         const dashboard = await findStudentForDashboardLogin(identifier);
         if (dashboard && idString(dashboard._id) === idString(student._id)) {
@@ -1474,22 +1372,20 @@ export async function login(input: LoginInput): Promise<LoginResult> {
       }
       if (mode === "student") return invalidCredentials();
     }
-
     if (mode === "admin" || mode === "auto") {
       const admin = await findAdmin(identifier);
       if (admin && !isStudentOperationsAdmin(admin.role)) {
         if (mode === "admin" || await verifyUserPassword(validation.password, getAdminPasswordHash(admin))) {
-          return authenticateAdmin(admin, validation.password);
+          return await authenticateAdmin(admin, validation.password);
         }
       }
       if (mode === "admin") return invalidCredentials();
     }
-
     if (mode === "student-admin" || mode === "auto") {
       try {
         const match = await findStudentAdmin(identifier);
         if (match.admin && (mode === "student-admin" || await verifyUserPassword(validation.password, getAdminPasswordHash(match.admin)))) {
-          return authenticateStudentAdmin(match.admin, validation.password, match.model);
+          return await authenticateStudentAdmin(match.admin, validation.password, match.model);
         }
       } catch (error) {
         logAuthenticationFailure("Student Operations authentication lookup failed", error);
@@ -1497,18 +1393,16 @@ export async function login(input: LoginInput): Promise<LoginResult> {
       }
       if (mode === "student-admin") return invalidCredentials();
     }
-
     if (mode === "auto") {
       const student = await findStudentForMainLogin(identifier);
-      if (student) return authenticateStudentMain(student, validation.password);
+      if (student) return await authenticateStudentMain(student, validation.password);
       const admin = await findAdmin(identifier);
-      if (admin && !isStudentOperationsAdmin(admin.role)) return authenticateAdmin(admin, validation.password);
+      if (admin && !isStudentOperationsAdmin(admin.role)) return await authenticateAdmin(admin, validation.password);
       const dashboard = await findStudentForDashboardLogin(identifier);
       if (dashboard) return loginStudentDashboard(validation);
       const match = await findStudentAdmin(identifier);
-      if (match.admin) return authenticateStudentAdmin(match.admin, validation.password, match.model);
+      if (match.admin) return await authenticateStudentAdmin(match.admin, validation.password, match.model);
     }
-
     return invalidCredentials();
   } catch (error) {
     logAuthenticationFailure("Login failed", error);
@@ -1517,7 +1411,6 @@ export async function login(input: LoginInput): Promise<LoginResult> {
       : failure("Unable to complete login.", "INTERNAL_SERVER_ERROR");
   }
 }
-
 export async function canAccessStudentDashboard(
   studentId: string,
 ): Promise<{ allowed: boolean; code: string; message: string }> {
@@ -1530,12 +1423,10 @@ export async function canAccessStudentDashboard(
         message: "Student ID is required.",
       };
     }
-
     await connectDB();
     const student = await StudentModel.findOne({ studentId: normalizedId })
       .lean()
       .exec();
-
     if (!student) {
       return {
         allowed: false,
@@ -1543,7 +1434,6 @@ export async function canAccessStudentDashboard(
         message: "Student account was not found.",
       };
     }
-
     const record = asRecord(student);
     if (record.isActive === false) {
       return {
@@ -1552,7 +1442,6 @@ export async function canAccessStudentDashboard(
         message: "This student account is inactive.",
       };
     }
-
     const workflowError = await validateDashboardWorkflow(record);
     if (workflowError) {
       return {
@@ -1561,7 +1450,6 @@ export async function canAccessStudentDashboard(
         message: workflowError.message,
       };
     }
-
     return {
       allowed: true,
       code: "DASHBOARD_ACCESS_GRANTED",
@@ -1578,13 +1466,10 @@ export async function canAccessStudentDashboard(
     };
   }
 }
-
 export { verifyAccessToken as verifySessionToken };
-
 export function createSessionToken(user: AuthUser): string {
   return createUserToken(user);
 }
-
 export function createUserSession(user: AuthUser): {
   token: string;
   expiresIn: number;
@@ -1594,7 +1479,6 @@ export function createUserSession(user: AuthUser): {
     expiresIn: AUTH_SESSION_MAX_AGE,
   };
 }
-
 const authService = {
   login,
   loginStudentDashboard,
@@ -1605,5 +1489,4 @@ const authService = {
   verifyUserPassword,
   verifySessionToken: verifyAccessToken,
 };
-
 export default authService;

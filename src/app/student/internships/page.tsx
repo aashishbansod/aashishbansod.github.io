@@ -36,8 +36,11 @@ type Profile = {
   paymentVerified?: boolean;
   razorpayOrderId?: string | null;
   razorpayPaymentId?: string | null;
+  checkoutRevision?: number;
+  flow?: { selectionAllowed?: boolean; canChangePlan?: boolean; checkoutAllowed?: boolean; canResumeCheckout?: boolean; hasExistingOrder?: boolean; checkoutExpired?: boolean; checkoutClosureRequired?: boolean; reconciliationRequired?: boolean; paymentVerified?: boolean; selectionWindowExpired?: boolean; remainingSeconds?: number };
 };
-type Eligibility = { eligible: boolean; applicationApproved?: boolean; assessmentPassed?: boolean; internshipApplicationAllowed?: boolean; reasonCode?: string; reason?: string; paymentReady?: boolean; canResumeCheckout?: boolean; reconciliationRequired?: boolean; requiresRefresh?: boolean };
+type Eligibility = { eligible: boolean; canCancelCheckout?: boolean; checkoutClosureRequired?: boolean; applicationApproved?: boolean; assessmentPassed?: boolean; internshipApplicationAllowed?: boolean; reasonCode?: string; reason?: string; paymentReady?: boolean; canResumeCheckout?: boolean; reconciliationRequired?: boolean; requiresRefresh?: boolean };
+type CheckoutState = { orderId: string; revision: number | null; exists: boolean; canCancel: boolean; canResume: boolean; remaining: number; received: number };
 type RawPlan = {
   internshipId?: string; planCode?: string; duration?: string; durationMonths?: number | string;
   price?: number | string; priceInPaise?: number | string; currency?: string; stipend?: string | number;
@@ -203,6 +206,7 @@ export default function StudentInternshipsPage() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [programs, setPrograms] = useState<Program[]>([]);
   const [eligibility, setEligibility] = useState<Eligibility | null>(null);
+  const [checkout, setCheckout] = useState<CheckoutState | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
@@ -215,6 +219,7 @@ export default function StudentInternshipsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
   const [selectionUncertain, setSelectionUncertain] = useState(false);
+  const [releaseError, setReleaseError] = useState("");
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [flow, setFlow] = useState<{ deadline: number; received: number; remaining: number; selection: boolean; checkout: boolean; verified: boolean; dashboard: boolean; expired: boolean } | null>(null);
   const loadLock = useRef(false);
@@ -225,6 +230,7 @@ export default function StudentInternshipsPage() {
     if (refresh) setRefreshing(true);
     else setLoading(true);
     setFlow(null);
+    setCheckout(null);
     setChosenProgram(null);
     setChosenPlan(null);
     setFormError("");
@@ -234,7 +240,7 @@ export default function StudentInternshipsPage() {
       const pp: unknown = await pr.json().catch(() => null);
       if (pr.status === 401) { router.replace("/login?next=/student/internships"); return; }
       if (!pr.ok || !pp || typeof pp !== "object" || (pp as Payload).success !== true) throw new Error(getError(pp, "Unable to verify your student account."));
-      const next = getProfile(pp);
+      let next = getProfile(pp);
       if (!next) throw new Error("Student profile response was invalid.");
       if (!str(next.studentId)) throw new Error("Student profile response was invalid.");
       setProfile(next);
@@ -278,7 +284,32 @@ export default function StudentInternshipsPage() {
       if (eligibilityRoot.success !== true || !eligibilityValue || typeof eligibilityValue.eligible !== "boolean") {
         throw new Error("Internship eligibility response was invalid.");
       }
+      if (eligibilityValue.requiresRefresh) {
+        const refreshed = await fetch("/api/student/profile", { credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json" } });
+        const body = await refreshed.json().catch(() => null);
+        if (refreshed.status === 401) { router.replace("/login?next=/student/internships"); return; }
+        const updated = getProfile(body);
+        if (!refreshed.ok || body?.success !== true || !updated || updated.studentId !== next.studentId) throw new Error("Unable to refresh student eligibility.");
+        next = updated;
+        setProfile(next);
+      }
+      const payment = eligibilityData.payment as Record<string, unknown> | undefined;
+      const checkoutData = payment?.checkout as Record<string, unknown> | undefined;
+      const revision = payment?.checkoutRevision;
+      const orderId = str(payment?.existingOrderId);
+      const checkoutRemaining = num(checkoutData?.remainingSeconds);
+      const checkoutState: CheckoutState = {
+        orderId,
+        revision: typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : null,
+        exists: payment?.hasExistingOrder === true || next.flow?.hasExistingOrder === true || Boolean(str(next.razorpayOrderId)),
+        canCancel: payment?.canCancelCheckout === true && eligibilityValue.canCancelCheckout === true,
+        canResume: payment?.canResumeCheckout === true && eligibilityValue.canResumeCheckout === true,
+        remaining: checkoutRemaining === null ? 0 : Math.max(0, Math.min(600, checkoutRemaining)),
+        received: Date.now(),
+      };
+      setCheckout(checkoutState);
       setEligibility(eligibilityValue);
+      setSelectionUncertain(false);
       const resultRequestedAt = Date.now();
       const rr = await fetch("/api/assessment/result", { credentials: "same-origin", cache: "no-store", redirect: "error", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(15000) });
       if (rr.status === 401) { router.replace("/login?next=/student/internships"); return; }
@@ -289,7 +320,7 @@ export default function StudentInternshipsPage() {
       const deadline = Date.parse(f.selectionDeadlineAt);
       const serverTime = Date.parse(rd.serverTime);
       const remaining = Number.isFinite(deadline) && Number.isFinite(serverTime) && typeof f.remainingSeconds === "number" && Number.isFinite(f.remainingSeconds) ? Math.max(0, Math.min(259200, f.remainingSeconds, Math.floor((deadline - serverTime) / 1000))) : 0;
-      const nextFlow = { deadline, received: Date.now(), remaining: Math.max(0, remaining - Math.ceil(Math.max(0, Date.now() - resultRequestedAt) / 1000)), selection: f.selectionAllowed === true && rd.eligibility?.internshipSelectionUnlocked === true, checkout: f.checkoutAllowed === true, verified: f.paymentVerified === true, dashboard: f.paymentVerified === true && f.operationsApprovalStatus === "approved" && f.dashboardAccessAllowed === true, expired: f.selectionWindowExpired === true };
+      const nextFlow = { deadline, received: Date.now(), remaining: Math.max(0, remaining - Math.ceil(Math.max(0, Date.now() - resultRequestedAt) / 1000)), selection: next.flow?.canChangePlan === true && eligibilityValue.eligible === true && !checkoutState.exists && !eligibilityValue.requiresRefresh && !eligibilityValue.reconciliationRequired, checkout: next.flow?.checkoutAllowed === true || next.flow?.canResumeCheckout === true, verified: f.paymentVerified === true && payment?.verified === true, dashboard: f.paymentVerified === true && f.operationsApprovalStatus === "approved" && f.dashboardAccessAllowed === true, expired: f.selectionWindowExpired === true };
       setFlow(nextFlow);
       if (!nextFlow.selection || nextFlow.expired || remaining <= 0) return;
       const official = new Map<PlanCode, number>();
@@ -317,10 +348,12 @@ export default function StudentInternshipsPage() {
     const refreshOnReturn = () => { void loadData(true); };
     const onVisible = () => { if (document.visibilityState === "visible") refreshOnReturn(); };
     window.addEventListener("pageshow", refreshOnReturn);
+    window.addEventListener("focus", refreshOnReturn);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("pageshow", refreshOnReturn);
+      window.removeEventListener("focus", refreshOnReturn);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [loadData]);
@@ -329,7 +362,7 @@ export default function StudentInternshipsPage() {
   const paymentInProgress = Boolean(
     profile &&
     !["paid", "refunded"].includes(status(profile.paymentStatus)) &&
-    str(profile.razorpayOrderId) &&
+    (checkout?.exists || profile.flow?.hasExistingOrder === true || str(profile.razorpayOrderId)) &&
     !str(profile.razorpayPaymentId) && !str(profile.paymentId) && !profile.paymentReconciliationRequired
   );
   const hasUnpaidSession = Boolean(
@@ -349,13 +382,15 @@ export default function StudentInternshipsPage() {
     profile &&
     approved(profile) &&
     passed(profile) &&
-    eligibility?.eligible === true && !eligibility.requiresRefresh && !eligibility.reconciliationRequired &&
+    profile.flow?.canChangePlan === true && eligibility?.eligible === true && !eligibility.requiresRefresh && !eligibility.reconciliationRequired &&
     flow?.selection === true && remainingSeconds > 0 && !refreshing && !error && !selectionUncertain &&
     !serverSessionExpired &&
-    !paymentInProgress &&
+    !paymentInProgress && !checkout?.exists && !profile.flow?.hasExistingOrder && !profile.paymentVerified && !flow?.verified &&
     !str(profile.razorpayPaymentId) && !str(profile.paymentId) && !profile.paymentReconciliationRequired &&
     !["paid", "refunded"].includes(status(profile.paymentStatus))
   );
+  const checkoutSeconds = checkout ? Math.max(0, Math.floor(checkout.remaining - Math.max(0, clockNow - checkout.received) / 1000)) : 0;
+  const checkoutCountdown = `${String(Math.floor(checkoutSeconds / 60)).padStart(2, "0")}:${String(checkoutSeconds % 60).padStart(2, "0")}`;
   const assignedDomain = str(profile?.assessmentDomain) ||
     str(profile?.selectedInternshipDomain) ||
     str(profile?.internshipDomain) ||
@@ -386,8 +421,30 @@ export default function StudentInternshipsPage() {
       return aa === bb ? a.localeCompare(b) : aa ? -1 : 1;
     });
   }, [filtered, assignedDomain]);
+  async function releaseCheckout() {
+    if (!profile || submitLock.current || loadLock.current || refreshing || serverSessionExpired || profile.paymentReconciliationRequired || profile.flow?.reconciliationRequired || profile.paymentVerified || str(profile.paymentId)) return;
+    const orderId = checkout?.orderId || "";
+    const revision = checkout?.revision;
+    if (!checkout?.canCancel || eligibility?.requiresRefresh || eligibility?.reconciliationRequired || flow?.verified || str(profile.razorpayPaymentId)) return;
+    if (!/^order_[a-zA-Z0-9]+$/.test(orderId) || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) { setReleaseError("Checkout details are unavailable. Refresh your status."); return; }
+    submitLock.current = true;
+    setSubmitting(true);
+    setReleaseError("");
+    try {
+      const response = await fetch("/api/payment/cancel", { method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(30000), headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ orderId, checkoutRevision: revision }) });
+      const payload = await response.json().catch(() => null);
+      if (response.status === 401) { router.replace("/login?next=/student/internships"); return; }
+      if (!response.ok || payload?.success !== true || payload?.data?.selectionReleased !== true || payload?.data?.orderId !== orderId || payload?.data?.paymentVerified !== false) throw new Error(getError(payload, "Checkout could not be safely released. Refresh payment status."));
+    } catch (e) {
+      setReleaseError(e instanceof Error ? e.message : "Unable to release checkout.");
+    } finally {
+      submitLock.current = false;
+      setSubmitting(false);
+      await loadData(true);
+    }
+  }
   function openProgram(p: Program) {
-    if (!canSelect) return;
+    if (!canSelect || loadLock.current || submitLock.current) return;
     setChosenProgram(p); setChosenPlan(null);
     setDob(typeof profile?.dateOfBirth === "string" ? profile.dateOfBirth.slice(0, 10) : "");
     setFormError("");
@@ -439,16 +496,16 @@ export default function StudentInternshipsPage() {
   if (error || !profile) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-lg rounded-3xl border border-red-100 bg-white p-8 text-center shadow-xl"><ShieldCheck className="mx-auto text-red-600" size={32}/><h1 className="mt-4 text-2xl font-black">Unable to verify account</h1><p className="mt-3 text-sm leading-6 text-slate-600">{error || "Student profile could not be verified."}</p><button onClick={() => void loadData()} className="mt-6 rounded-xl bg-blue-600 px-5 py-3 font-bold text-white">Try again</button></section></main>;
   if (!approved(profile)) return <LockedScreen title="Application approval required" message="Internship selection remains locked until the Main Admin approves your application." action="Check status" onAction={() => void loadData(true)} refreshing={refreshing}/>;
   if (!assignedDomain) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-amber-200 bg-white p-8 text-center shadow-xl"><LockKeyhole className="mx-auto text-amber-600" size={32}/><h1 className="mt-4 text-2xl font-black">Internship domain not assigned</h1><p className="mt-3 text-sm leading-6 text-slate-600">Your student profile does not contain a selected internship or assessment domain yet. Please contact Student Operations to correct your profile. Other domains remain hidden.</p><button onClick={() => void loadData(true)} disabled={refreshing} className="mt-6 rounded-xl border px-5 py-3 text-sm font-bold disabled:opacity-60"><RefreshCw size={15} className={`mr-2 inline ${refreshing?"animate-spin":""}`}/>Refresh profile</button></section></main>;
-  if (profile.paymentReconciliationRequired || eligibility?.reconciliationRequired || status(profile.paymentStatus) === "reconciliation-required" || (paymentInProgress && !eligibility?.canResumeCheckout)) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-amber-200 bg-white p-8 text-center shadow-xl"><Clock3 className="mx-auto text-amber-600" size={34}/><p className="mt-4 text-xs font-black uppercase tracking-[.2em] text-blue-700">Payment reconciliation</p><h1 className="mt-3 text-2xl font-black">Payment status is being confirmed</h1><p className="mt-3 text-sm leading-6 text-slate-600">A Razorpay order is already linked to your internship selection. Do not create another order or select a different plan until the existing payment is reconciled. Refresh this page after confirmation.</p><button onClick={() => void loadData(true)} disabled={refreshing} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white disabled:opacity-60"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""}/>Refresh payment status</button></section></main>;
-  if (["paid", "refunded"].includes(status(profile.paymentStatus))) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-emerald-200 bg-white p-8 text-center shadow-xl"><ShieldCheck className="mx-auto text-emerald-600" size={34}/><p className="mt-4 text-xs font-black uppercase tracking-[.2em] text-emerald-700">Enrollment status</p><h1 className="mt-3 text-2xl font-black">{status(profile.paymentStatus) === "paid" ? (flow?.verified ? "Payment verified" : "Payment status recorded") : "Payment refunded"}</h1><p className="mt-3 text-sm leading-6 text-slate-600">{status(profile.paymentStatus) === "paid" ? "Your payment status has been recorded. Dashboard access requires verified payment and Student Operations approval." : "This payment is marked as refunded. Contact support for the next step."}</p><button onClick={() => router.push(flow?.dashboard ? "/student/dashboard" : "/student/assessment/result")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white">Continue <ArrowRight size={16}/></button></section></main>;
-  if (flow?.checkout && !serverSessionExpired && (eligibility?.paymentReady || eligibility?.canResumeCheckout) && !eligibility.requiresRefresh && !eligibility.reconciliationRequired) {
+  if (profile.paymentReconciliationRequired || eligibility?.reconciliationRequired || status(profile.paymentStatus) === "reconciliation-required" || profile.flow?.reconciliationRequired) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-amber-200 bg-white p-8 text-center shadow-xl"><Clock3 className="mx-auto text-amber-600" size={34}/><p className="mt-4 text-xs font-black uppercase tracking-[.2em] text-blue-700">Payment reconciliation</p><h1 className="mt-3 text-2xl font-black">Payment status is being confirmed</h1><p className="mt-3 text-sm leading-6 text-slate-600">A Razorpay order is already linked to your internship selection. Do not create another order or select a different plan until the existing payment is reconciled. Refresh this page after confirmation.</p><button onClick={() => void loadData(true)} disabled={refreshing} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white disabled:opacity-60"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""}/>Refresh payment status</button></section></main>;
+  if (profile.paymentVerified || flow?.verified || ["paid", "refunded"].includes(status(profile.paymentStatus))) return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border border-emerald-200 bg-white p-8 text-center shadow-xl"><ShieldCheck className="mx-auto text-emerald-600" size={34}/><p className="mt-4 text-xs font-black uppercase tracking-[.2em] text-emerald-700">Enrollment status</p><h1 className="mt-3 text-2xl font-black">{(profile.paymentVerified || flow?.verified || status(profile.paymentStatus) === "paid") ? (flow?.verified ? "Payment verified" : "Payment status recorded") : "Payment refunded"}</h1><p className="mt-3 text-sm leading-6 text-slate-600">{(profile.paymentVerified || flow?.verified || status(profile.paymentStatus) === "paid") ? "Your payment status has been recorded. Dashboard access requires verified payment and Student Operations approval." : "This payment is marked as refunded. Contact support for the next step."}</p><button onClick={() => router.push(flow?.dashboard ? "/student/dashboard" : "/student/assessment/result")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white">Continue <ArrowRight size={16}/></button></section></main>;
+  if (paymentInProgress && !serverSessionExpired) {
     const savedId = str(profile.internshipId);
     const savedCode = resolvePlan(profile.internshipPlanCode, null);
-    const recoverable = /^[a-f0-9]{24}$/i.test(savedId) && savedCode !== null && !profile.paymentReconciliationRequired && !str(profile.paymentId);
-    return <LockedScreen title="Plan already selected" message={recoverable ? "Your saved plan is ready for secure checkout." : "Your plan is saved, but the server has not supplied its internship identifier. Refresh your status or contact support before making payment."} action={recoverable ? "Continue to payment" : "Refresh status"} onAction={() => { if (recoverable && savedCode) router.push(`/student/payment?${new URLSearchParams({ internshipId: savedId, planCode: savedCode })}`); else void loadData(true); }} refreshing={refreshing}/>;
+    const resume = checkout?.canResume === true && checkoutSeconds > 0 && !refreshing && !eligibility?.requiresRefresh && profile.flow?.canResumeCheckout === true && /^[a-f0-9]{24}$/i.test(savedId) && savedCode !== null;
+    return <main className="grid min-h-screen place-items-center bg-slate-50 p-5"><section className="w-full max-w-xl rounded-3xl border bg-white p-8 text-center shadow-xl"><Clock3 className="mx-auto text-blue-600" size={34}/><h1 className="mt-4 text-2xl font-black">{resume ? "Resume your checkout" : "Release previous checkout"}</h1><p className="mt-3 text-sm leading-6 text-slate-600">Continue your existing checkout if available, or request a secure release before choosing another plan. Your original payment deadline remains unchanged.</p><p className="mt-4 font-mono text-xl font-bold">{countdown}</p><p className="mt-2 text-sm text-slate-600">{checkoutSeconds > 0 ? `Checkout remaining: ${checkoutCountdown}` : "Checkout expired or unavailable. Request a secure release."}</p>{releaseError && <p role="alert" className="mt-4 text-sm text-red-700">{releaseError}</p>}<div className="mt-6 flex flex-wrap justify-center gap-3">{resume && <button disabled={submitting || refreshing} onClick={() => router.push(`/student/payment?${new URLSearchParams({ internshipId: savedId, planCode: savedCode! })}`)} className="rounded-xl bg-blue-600 px-5 py-3 font-bold text-white disabled:opacity-50">Continue payment</button>}<button disabled={submitting || refreshing || remainingSeconds <= 0 || !checkout?.canCancel || eligibility?.requiresRefresh} onClick={() => void releaseCheckout()} className="rounded-xl border px-5 py-3 font-bold disabled:opacity-50">{submitting ? "Checking payment…" : "Cancel checkout and choose plan"}</button><button disabled={submitting || refreshing} onClick={() => void loadData(true)} className="rounded-xl border px-5 py-3 font-bold disabled:opacity-50">Refresh status</button></div></section></main>;
   }
   if (serverSessionExpired) return <LockedScreen title="Selection window expired" message="Contact Student Operations for assistance." action="View result" onAction={() => router.push("/student/assessment/result")} refreshing={false}/>;
-  if (!passed(profile) || eligibility?.eligible !== true || !flow?.selection) return <main className="grid min-h-screen place-items-center bg-gradient-to-b from-blue-50 via-slate-50 to-white p-4 sm:p-8"><section className="w-full max-w-2xl overflow-hidden rounded-[2rem] border border-slate-200 bg-white shadow-2xl shadow-blue-950/10"><div className="bg-gradient-to-br from-slate-950 via-blue-950 to-blue-700 p-8 text-white sm:p-10"><div className="flex items-center gap-3"><div className="grid h-12 w-12 place-items-center rounded-2xl bg-white/10"><LockKeyhole size={25}/></div><div><p className="text-xs font-black uppercase tracking-[.2em] text-blue-200">Student pathway</p><p className="mt-1 text-sm font-bold">Internship selection locked</p></div></div><h1 className="mt-8 text-3xl font-black sm:text-4xl">{!passed(profile) ? "Pass your assessment to unlock internships" : "Internship selection is not available yet"}</h1><p className="mt-4 max-w-xl text-sm leading-7 text-blue-100">{eligibility?.reason || (!passed(profile) ? "Active programs and paid plans stay hidden until your official result is recorded as Passed. A pending result does not unlock selection." : "Your eligibility is being checked against the official student record. Refresh your status or contact support if this continues.")}</p></div><div className="grid gap-3 p-6 sm:grid-cols-3 sm:p-8">{[{title:"Complete",body:"Finish the technical assessment."},{title:"Result verified",body:"Wait until the official result says Passed."},{title:"Select program",body:"Choose a domain and duration after unlock."}].map((x,i)=><div key={x.title} className="rounded-2xl border border-slate-200 p-4"><BadgeCheck className="text-blue-600" size={21}/><p className="mt-3 text-sm font-extrabold">{i+1}. {x.title}</p><p className="mt-1 text-xs leading-5 text-slate-500">{x.body}</p></div>)}</div><div className="flex flex-col gap-3 border-t bg-slate-50 p-6 sm:flex-row sm:justify-between sm:p-8"><button onClick={() => void loadData(true)} disabled={refreshing} className="inline-flex items-center justify-center gap-2 rounded-xl border bg-white px-5 py-3 text-sm font-bold disabled:opacity-60"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""}/> Refresh result</button><button onClick={() => !passed(profile) ? router.push("/student/assessment") : void loadData(true)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-extrabold text-white hover:bg-blue-700">{!passed(profile) ? "Go to assessment" : "Check eligibility again"} <ArrowRight size={17}/></button></div></section></main>;
+  if (!passed(profile) || eligibility?.eligible !== true || !flow?.selection) return <main className="grid min-h-screen place-items-center bg-gradient-to-b from-blue-50 via-slate-50 to-white p-4 sm:p-8"><section className="w-full max-w-2xl overflow-hidden rounded-[2rem] border border-slate-200 bg-white shadow-2xl shadow-blue-950/10"><div className="bg-gradient-to-br from-slate-950 via-blue-950 to-blue-700 p-8 text-white sm:p-10"><div className="flex items-center gap-3"><div className="grid h-12 w-12 place-items-center rounded-2xl bg-white/10"><LockKeyhole size={25}/></div><div><p className="text-xs font-black uppercase tracking-[.2em] text-blue-200">Student pathway</p><p className="mt-1 text-sm font-bold">Internship selection locked</p></div></div><h1 className="mt-8 text-3xl font-black sm:text-4xl">{!passed(profile) ? "Pass your assessment to unlock internships" : "Internship selection is not available yet"}</h1><p className="mt-4 max-w-xl text-sm leading-7 text-blue-100">{(eligibility?.eligible === false ? eligibility.reason : "") || (!passed(profile) ? "Active programs and paid plans stay hidden until your official result is recorded as Passed. A pending result does not unlock selection." : "Your eligibility is being checked against the official student record. Refresh your status or contact support if this continues.")}</p></div><div className="grid gap-3 p-6 sm:grid-cols-3 sm:p-8">{[{title:"Complete",body:"Finish the technical assessment."},{title:"Result verified",body:"Wait until the official result says Passed."},{title:"Select program",body:"Choose a domain and duration after unlock."}].map((x,i)=><div key={x.title} className="rounded-2xl border border-slate-200 p-4"><BadgeCheck className="text-blue-600" size={21}/><p className="mt-3 text-sm font-extrabold">{i+1}. {x.title}</p><p className="mt-1 text-xs leading-5 text-slate-500">{x.body}</p></div>)}</div><div className="flex flex-col gap-3 border-t bg-slate-50 p-6 sm:flex-row sm:justify-between sm:p-8"><button onClick={() => void loadData(true)} disabled={refreshing} className="inline-flex items-center justify-center gap-2 rounded-xl border bg-white px-5 py-3 text-sm font-bold disabled:opacity-60"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""}/> Refresh result</button><button onClick={() => !passed(profile) ? router.push("/student/assessment") : void loadData(true)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-extrabold text-white hover:bg-blue-700">{!passed(profile) ? "Go to assessment" : "Check eligibility again"} <ArrowRight size={17}/></button></div></section></main>;
   return <main className="min-h-screen bg-slate-50 text-slate-950">
     <header className="border-b border-slate-200 bg-white">
       <div className="mx-auto max-w-6xl px-4 py-7 sm:px-6 lg:px-8 lg:py-9">
@@ -458,8 +515,8 @@ export default function StudentInternshipsPage() {
           </span>
           <h1 className="mt-4 text-3xl font-black tracking-tight sm:text-4xl">Choose your internship plan</h1>
           <p className="mt-2 max-w-xl text-sm leading-6 text-slate-600">Select a program from your assigned domain and choose the duration that fits your goals.</p>
-          {hasUnpaidSession && <div className="mt-5 flex flex-col items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-center sm:flex-row sm:justify-center"><span className="inline-flex items-center gap-2 text-sm font-bold text-amber-900"><Clock3 size={16}/> Selection window active</span><span className="font-mono text-lg font-black tabular-nums text-amber-950">{countdown}</span><span className="text-xs text-amber-800">72-hour selection window · complete your plan selection</span></div>}
-          {serverSessionExpired && <div role="status" className="mt-5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-800">Your 72-hour internship selection window has expired. Contact support if you need assistance.</div>}
+          {hasUnpaidSession && <div className="mt-5 flex flex-col items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-center sm:flex-row sm:justify-center"><span className="inline-flex items-center gap-2 text-sm font-bold text-amber-900"><Clock3 size={16}/> Selection window active</span><span className="font-mono text-lg font-black tabular-nums text-amber-950">{countdown}</span><span className="text-xs text-amber-800">72-hour selection window · complete verified payment</span></div>}
+          {serverSessionExpired && <div role="status" className="mt-5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-800">Your 72-hour internship payment window has expired. Contact support if you need assistance.</div>}
           {selectionUncertain && <div role="alert" className="mt-3 max-w-xl rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">Check your saved selection before trying again. Refresh programs to verify the current server status.</div>}
           <div className="mt-5 flex flex-wrap justify-center gap-2">
           <button onClick={() => void handleBack()} disabled={submitting} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-bold text-slate-700 hover:border-red-200 hover:text-red-700 disabled:opacity-60">

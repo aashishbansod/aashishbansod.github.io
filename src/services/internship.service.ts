@@ -2,7 +2,7 @@ import "server-only";
 
 import InternshipModel from "@/models/Internship";
 import StudentModel from "@/models/Student";
-import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import Payment, { hasVerifiedPaymentEvidence, hasClosedUnpaidCheckoutEvidence } from "@/models/Payment";
 import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
 import connectDB from "@/lib/db";
@@ -421,6 +421,10 @@ const STUDENT_PROJECTION = [
   "razorpayCheckoutCreatedAt",
   "razorpayCheckoutExpiresAt",
   "paymentAttemptGroupId",
+  "checkoutRevision",
+  "checkoutLifecycleStatus",
+  "checkoutClosedAt",
+  "checkoutCloseReason",
   "studentOpsApprovalStatus",
   "studentOpsApprovedAt",
   "studentOpsApprovedBy",
@@ -1177,6 +1181,7 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   const started = safeDate(record.internshipSelectionWindowStartedAt);
   const officialEvidence = Boolean(attempt && officialDeclared && officialDeadline &&
     validPastDate(attempt.submittedAt, now) && Array.isArray(attempt.mcqAnswers) &&
+    attempt.mcqAnswers.length <= ASSESSMENT_CONSTANTS.TOTAL_MARKS &&
     attempt.mcqAnswers.every(answer => Number.isInteger(answer.marksAwarded) && answer.marksAwarded >= 0 && answer.marksAwarded <= 1) &&
     attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) === attempt.totalScore &&
     assignedDomain(record) && assignedDomain(record) === normalizeDomain(attempt.domain) &&
@@ -1197,9 +1202,13 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
     const state = normalizeStatus(row.status);
     const conflict = row.reconciliationRequired === true || ["pending", "processing", "failed"].includes(normalizeStatus(row.reconciliationStatus));
     if (conflict) { blocked = true; continue; }
+    const owned = String(row.studentId) === String(record.studentId) && Boolean(record.applicationId) && String(row.applicationId) === String(record.applicationId) && normalizeEmail(row.email) === normalizeEmail(record.email) && Boolean(normalizeEmail(record.email));
+    if (!owned) { blocked = true; continue; }
+    if (hasClosedUnpaidCheckoutEvidence(payment, now) && row.orderId !== order) continue;
+    if (row.internshipId !== record.internshipId || !/^[a-f0-9]{24}$/.test(String(record.internshipId || ""))) { blocked = true; continue; }
     if (plan && order && paymentId && row.orderId === order && row.paymentId === paymentId && state === "success" && !row.archivedAt && (!row.applicationId || String(row.applicationId) === String(record.applicationId)) && normalizeEmail(row.email) === normalizeEmail(record.email) && normalizeEmail(record.email) && normalizeInternshipPlanCode(row.planCode) === plan.planCode && numberValue(row.planDurationDays, -1) === plan.durationDays && numberValue(row.amount, -1) === plan.amount && row.currency === plan.currency && numberValue(row.totalRefundedAmount, 0) === 0 && numberValue(row.totalRefundedAmountInPaise, 0) === 0 && validPastDate(row.verifiedAt, now) && hasVerifiedPaymentEvidence(payment)) { verifiedCount++; continue; }
     if (order && row.orderId === order && state === "pending" && !row.paymentId && !row.archivedAt) { pendingCount++; continue; }
-    if (row.paymentId || !["failed", "cancelled", "canceled", "expired"].includes(state)) blocked = true;
+    blocked = true;
   }
   record[blockedLedger] = blocked || pendingCount > 1 || verifiedCount > 1 || (Boolean(order) && verifiedCount + pendingCount !== 1);
   record[verifiedLedger] = verifiedCount === 1 && pendingCount === 0 && !record[blockedLedger];
@@ -2779,6 +2788,9 @@ export async function selectInternship(
     }
 
     filter.updatedAt = updatedAt;
+    filter.paymentAttemptGroupId = { $in: [null, ""] };
+    filter.paymentVerifiedAt = null;
+    filter.checkoutRevision = student.checkoutRevision == null ? { $in: [null, 0] } : student.checkoutRevision;
     filter.internshipSelectionDeadlineAt = { $eq: selection.deadlineAt, $gt: new Date() };
 
     if (
@@ -2822,6 +2834,10 @@ export async function selectInternship(
             internshipStatus:
               "payment-pending",
             startPreference,
+            checkoutLifecycleStatus: "none",
+            checkoutClosedAt: null,
+            checkoutCloseReason: "",
+            paymentExpiredAt: null,
             paymentStatus:
               "pending",
             paymentAmount:
@@ -3290,6 +3306,12 @@ function buildPaymentReadiness(
     };
   }
 
+  if (!/^[a-f0-9]{24}$/.test(String(record.internshipId || ""))) {
+    return { ...base, reasonCode: "INVALID_INTERNSHIP_ID", reason: "A valid selected internship is required." };
+  }
+  if (!checkout.hasOrder && cleanString(record.paymentAttemptGroupId, 200)) {
+    return { ...base, reasonCode: "PAYMENT_RECONCILIATION_REQUIRED", reason: "Checkout identity requires reconciliation.", reconciliationRequired: true };
+  }
   if ((record as VerifiedRecord)[blockedLedger]) {
     return { ...base, reasonCode: "PAYMENT_RECONCILIATION_REQUIRED", reason: "Existing payment activity requires administrative review.", reconciliationRequired: true };
   }

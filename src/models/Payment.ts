@@ -3,27 +3,22 @@ import mongoose, {
   type Model,
   type HydratedDocument,
 } from "mongoose";
-
 import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "./Application";
-
 export type PaymentStatus =
   | "success"
   | "pending"
   | "failed"
   | "refunded"
   | "expired";
-
 export type ReceiptEmailStatus =
   | "pending"
   | "sent"
   | "failed"
   | "not_required";
-
 export type InternshipPlanCode =
   | "ONE_MONTH"
   | "THREE_MONTHS"
   | "SIX_MONTHS";
-
 export type LegacyInternshipPlanCode =
   | "1_MONTH"
   | "3_MONTHS"
@@ -31,17 +26,14 @@ export type LegacyInternshipPlanCode =
   | "1 month"
   | "3 months"
   | "6 months";
-
 export type InternshipPlanInput =
   | InternshipPlanCode
   | LegacyInternshipPlanCode;
-
 export type PaymentVerificationSource =
   | "razorpay_checkout"
   | "razorpay_webhook"
   | "admin_reconciliation"
   | "legacy";
-
 export type PaymentAttemptStatus =
   | "created"
   | "authorized"
@@ -50,7 +42,6 @@ export type PaymentAttemptStatus =
   | "refunded"
   | "pending"
   | "unknown";
-
 export type PaymentAdminAction =
   | "payment_verified"
   | "payment_reconciled"
@@ -62,20 +53,17 @@ export type PaymentAdminAction =
   | "receipt_resend"
   | "manual_review"
   | "payment_note_updated";
-
 export type PaymentAdminReviewStatus =
   | "not_required"
   | "pending"
   | "approved"
   | "rejected";
-
 export type PaymentReconciliationStatus =
   | "not_required"
   | "pending"
   | "processing"
   | "completed"
   | "failed";
-
 export interface PaymentPlan {
   code: InternshipPlanCode;
   name: string;
@@ -83,7 +71,6 @@ export interface PaymentPlan {
   amount: number;
   amountInPaise: number;
 }
-
 export const PAYMENT_PLAN_CONFIG: Record<
   InternshipPlanCode,
   PaymentPlan
@@ -110,12 +97,10 @@ export const PAYMENT_PLAN_CONFIG: Record<
     amountInPaise: INTERNSHIP_PLAN_PRICES_IN_PAISE.SIX_MONTHS,
   },
 };
-
 Object.freeze(PAYMENT_PLAN_CONFIG.ONE_MONTH);
 Object.freeze(PAYMENT_PLAN_CONFIG.THREE_MONTHS);
 Object.freeze(PAYMENT_PLAN_CONFIG.SIX_MONTHS);
 Object.freeze(PAYMENT_PLAN_CONFIG);
-
 export const PAYMENT_FLOW_LIMITS = Object.freeze({
   CHECKOUT_DURATION_MINUTES: 10,
   CHECKOUT_DURATION_MS: 600000,
@@ -127,7 +112,6 @@ export const PAYMENT_FLOW_LIMITS = Object.freeze({
   MAX_AMOUNT: 10000000,
   MAX_AUDIT_VALUE_SIZE: 10000,
 });
-
 const PAYMENT_STATUSES: PaymentStatus[] = [
   "success",
   "pending",
@@ -135,14 +119,12 @@ const PAYMENT_STATUSES: PaymentStatus[] = [
   "refunded",
   "expired",
 ];
-
 const RECEIPT_EMAIL_STATUSES: ReceiptEmailStatus[] = [
   "pending",
   "sent",
   "failed",
   "not_required",
 ];
-
 const ATTEMPT_STATUSES: PaymentAttemptStatus[] = [
   "created",
   "authorized",
@@ -152,21 +134,18 @@ const ATTEMPT_STATUSES: PaymentAttemptStatus[] = [
   "pending",
   "unknown",
 ];
-
 const VERIFICATION_SOURCES: PaymentVerificationSource[] = [
   "razorpay_checkout",
   "razorpay_webhook",
   "admin_reconciliation",
   "legacy",
 ];
-
 const ADMIN_REVIEW_STATUSES: PaymentAdminReviewStatus[] = [
   "not_required",
   "pending",
   "approved",
   "rejected",
 ];
-
 const RECONCILIATION_STATUSES: PaymentReconciliationStatus[] = [
   "not_required",
   "pending",
@@ -174,30 +153,25 @@ const RECONCILIATION_STATUSES: PaymentReconciliationStatus[] = [
   "completed",
   "failed",
 ];
-
 const PLAN_CODES: InternshipPlanCode[] = [
   "ONE_MONTH",
   "THREE_MONTHS",
   "SIX_MONTHS",
 ];
-
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RAZORPAY_ORDER_PATTERN = /^order_[A-Za-z0-9]{1,80}$/;
 const RAZORPAY_PAYMENT_PATTERN = /^pay_[A-Za-z0-9]{1,80}$/;
 const RAZORPAY_REFUND_PATTERN = /^rfnd_[A-Za-z0-9]{1,80}$/;
-
 export function normalizePaymentPlanCode(
   value: unknown,
 ): InternshipPlanCode | null {
   if (typeof value !== "string") {
     return null;
   }
-
   const normalized = value
     .trim()
     .toUpperCase()
     .replace(/[\s-]+/g, "_");
-
   switch (normalized) {
     case "ONE_MONTH":
     case "ONE_MONTHS":
@@ -205,36 +179,30 @@ export function normalizePaymentPlanCode(
     case "1_MONTHS":
     case "1M":
       return "ONE_MONTH";
-
     case "THREE_MONTHS":
     case "THREE_MONTH":
     case "3_MONTHS":
     case "3_MONTH":
     case "3M":
       return "THREE_MONTHS";
-
     case "SIX_MONTHS":
     case "SIX_MONTH":
     case "6_MONTHS":
     case "6_MONTH":
     case "6M":
       return "SIX_MONTHS";
-
     default:
       return null;
   }
 }
-
 export function getPaymentPlanConfig(
   value: unknown,
 ): PaymentPlan | null {
   const code = normalizePaymentPlanCode(value);
-
   return code
     ? { ...PAYMENT_PLAN_CONFIG[code] }
     : null;
 }
-
 export interface IPaymentAuditEntry {
   action: string;
   performedBy: string;
@@ -244,7 +212,6 @@ export interface IPaymentAuditEntry {
   newValue: Record<string, unknown>;
   createdAt: Date;
 }
-
 export interface IPaymentAttempt {
   paymentId: string;
   status: PaymentAttemptStatus;
@@ -262,66 +229,58 @@ export interface IPaymentAttempt {
   refundedAt: Date | null;
   updatedAt: Date;
 }
+export type PaymentCheckoutClosure = "" | "cancelled" | "expired" | "failed" | "superseded";
 
 export interface IPayment {
+  checkoutRevision?: number;
+  checkoutClosedAt?: Date | null;
+  checkoutCloseReason?: string;
+  checkoutClosure?: PaymentCheckoutClosure;
+  gatewayClosureCheckedAt?: Date | null;
   studentName: string;
   studentId: string;
   applicationId?: string;
   email: string;
   internship: string;
   internshipId?: string;
-
   planCode: InternshipPlanCode | "";
   planName: string;
   planDurationDays: number;
-
   amount: number;
   currency: string;
   status: PaymentStatus;
   method: string;
-
   paymentId: string;
   orderId: string;
   attemptGroupId: string;
-
   paymentAttempts?: IPaymentAttempt[];
-
   checkoutExpiresAt: Date | null;
   selectionWindowExpiresAt?: Date | null;
   expiredAt: Date | null;
-
   verifiedAt: Date | null;
   verificationSource: PaymentVerificationSource | "";
-
   gatewayOrderStatus?: string;
   gatewayPaymentStatus?: string;
-
   totalRefundedAmount?: number;
   totalRefundedAmountInPaise?: number;
   refundId?: string;
   refundStatus?: string;
   refundedAt?: Date | null;
-
   notes: string;
-
   archivedAt: Date | null;
   archivedBy: string;
-
   receiptEmailStatus: ReceiptEmailStatus;
   receiptEmailSentAt: Date | null;
   receiptEmailLastAttemptAt: Date | null;
   receiptEmailAttempts: number;
   receiptEmailError: string;
-
   isManuallyEdited: boolean;
   lastEditedAt: Date | null;
   lastEditedBy: string;
-
   adminReviewStatus?: PaymentAdminReviewStatus;
   adminReviewedAt?: Date | null;
   adminReviewedBy?: string;
   adminReviewReason?: string;
-
   reconciliationStatus?: PaymentReconciliationStatus;
   reconciliationRequired?: boolean;
   reconciliationReason?: string;
@@ -329,18 +288,13 @@ export interface IPayment {
   reconciliationLastAttemptAt?: Date | null;
   reconciledAt?: Date | null;
   reconciledBy?: string;
-
   gatewayOrderCreatedAt?: Date | null;
   gatewayPaymentCapturedAt?: Date | null;
-
   auditHistory: IPaymentAuditEntry[];
-
   createdAt: Date;
   updatedAt: Date;
 }
-
 export type PaymentDocument = HydratedDocument<IPayment>;
-
 function isValidAmount(value: number): boolean {
   if (
     typeof value !== "number" ||
@@ -350,21 +304,17 @@ function isValidAmount(value: number): boolean {
   ) {
     return false;
   }
-
   const paise = Math.round(value * 100);
-
   return (
     Number.isSafeInteger(paise) &&
     Math.abs(value * 100 - paise) < 1e-7
   );
 }
-
 function isValidNonNegativeAmount(
   value: number,
 ): boolean {
   return value === 0 || isValidAmount(value);
 }
-
 function isValidPaise(value: number): boolean {
   return (
     Number.isSafeInteger(value) &&
@@ -372,14 +322,12 @@ function isValidPaise(value: number): boolean {
     value <= PAYMENT_FLOW_LIMITS.MAX_AMOUNT * 100
   );
 }
-
 function isValidDate(value: unknown): value is Date {
   return (
     value instanceof Date &&
     Number.isFinite(value.getTime())
   );
 }
-
 function isValidOptionalDate(value: unknown): boolean {
   return (
     value === null ||
@@ -387,11 +335,9 @@ function isValidOptionalDate(value: unknown): boolean {
     isValidDate(value)
   );
 }
-
 function isValidInteger(value: number): boolean {
   return Number.isSafeInteger(value);
 }
-
 function isSafeAuditValue(value: unknown): boolean {
   if (
     value === null ||
@@ -399,17 +345,14 @@ function isSafeAuditValue(value: unknown): boolean {
   ) {
     return true;
   }
-
   if (
     typeof value !== "object" ||
     Array.isArray(value)
   ) {
     return false;
   }
-
   try {
     const serialized = JSON.stringify(value);
-
     if (
       typeof serialized !== "string" ||
       Buffer.byteLength(serialized, "utf8") >
@@ -417,9 +360,7 @@ function isSafeAuditValue(value: unknown): boolean {
     ) {
       return false;
     }
-
     const parsed: unknown = JSON.parse(serialized);
-
     const inspect = (
       item: unknown,
       depth: number,
@@ -427,27 +368,23 @@ function isSafeAuditValue(value: unknown): boolean {
       if (depth > 12) {
         return false;
       }
-
       if (
         item === null ||
         typeof item !== "object"
       ) {
         return true;
       }
-
       if (Array.isArray(item)) {
         return item.every((entry) =>
           inspect(entry, depth + 1),
         );
       }
-
       return Object.entries(
         item as Record<string, unknown>,
       ).every(([key, entry]) => {
         const normalized = key
           .toLowerCase()
           .replace(/[^a-z0-9]/g, "");
-
         if (
           key.startsWith("$") ||
           key.includes(".") ||
@@ -473,17 +410,14 @@ function isSafeAuditValue(value: unknown): boolean {
         ) {
           return false;
         }
-
         return inspect(entry, depth + 1);
       });
     };
-
     return inspect(parsed, 0);
   } catch {
     return false;
   }
 }
-
 function optionalText(
   maxlength = 200,
 ) {
@@ -494,7 +428,6 @@ function optionalText(
     maxlength,
   };
 }
-
 function requiredText(
   maxlength = 200,
 ) {
@@ -505,7 +438,6 @@ function requiredText(
     maxlength,
   };
 }
-
 function nullableDate() {
   return {
     type: Date,
@@ -516,7 +448,6 @@ function nullableDate() {
     },
   };
 }
-
 function requiredDate() {
   return {
     type: Date,
@@ -528,7 +459,6 @@ function requiredDate() {
     },
   };
 }
-
 function nonNegativeInteger(
   maximum: number,
   defaultValue = 0,
@@ -544,17 +474,12 @@ function nonNegativeInteger(
     },
   };
 }
-
 const auditEntrySchema = new Schema<IPaymentAuditEntry>(
   {
     action: requiredText(80),
-
     performedBy: requiredText(120),
-
     performedByRole: optionalText(80),
-
     reason: optionalText(500),
-
     previousValue: {
       type: Schema.Types.Mixed,
       default: () => ({}),
@@ -563,7 +488,6 @@ const auditEntrySchema = new Schema<IPaymentAuditEntry>(
         message: "Invalid previous audit value.",
       },
     },
-
     newValue: {
       type: Schema.Types.Mixed,
       default: () => ({}),
@@ -572,7 +496,6 @@ const auditEntrySchema = new Schema<IPaymentAuditEntry>(
         message: "Invalid new audit value.",
       },
     },
-
     createdAt: requiredDate(),
   },
   {
@@ -582,7 +505,6 @@ const auditEntrySchema = new Schema<IPaymentAuditEntry>(
     minimize: false,
   },
 );
-
 const paymentAttemptSchema = new Schema<IPaymentAttempt>(
   {
     paymentId: {
@@ -594,14 +516,12 @@ const paymentAttemptSchema = new Schema<IPaymentAttempt>(
         message: "Invalid Razorpay payment ID.",
       },
     },
-
     status: {
       type: String,
       enum: ATTEMPT_STATUSES,
       default: "created",
       required: true,
     },
-
     amount: {
       type: Number,
       required: true,
@@ -612,7 +532,6 @@ const paymentAttemptSchema = new Schema<IPaymentAttempt>(
         message: "Invalid payment attempt amount.",
       },
     },
-
     amountInPaise: {
       type: Number,
       required: true,
@@ -623,7 +542,6 @@ const paymentAttemptSchema = new Schema<IPaymentAttempt>(
         message: "Invalid payment attempt amount in paise.",
       },
     },
-
     currency: {
       type: String,
       trim: true,
@@ -632,25 +550,15 @@ const paymentAttemptSchema = new Schema<IPaymentAttempt>(
       enum: ["INR"],
       required: true,
     },
-
     method: optionalText(80),
-
     errorCode: optionalText(120),
-
     errorDescription: optionalText(500),
-
     errorSource: optionalText(100),
-
     createdAt: requiredDate(),
-
     authorizedAt: nullableDate(),
-
     capturedAt: nullableDate(),
-
     failedAt: nullableDate(),
-
     refundedAt: nullableDate(),
-
     updatedAt: requiredDate(),
   },
   {
@@ -660,7 +568,6 @@ const paymentAttemptSchema = new Schema<IPaymentAttempt>(
     minimize: false,
   },
 );
-
 paymentAttemptSchema.pre(
   "validate",
   function () {
@@ -673,7 +580,6 @@ paymentAttemptSchema.pre(
         "Payment attempt amount values do not match.",
       );
     }
-
     if (
       [
         "authorized",
@@ -687,7 +593,6 @@ paymentAttemptSchema.pre(
         "A gateway payment ID is required.",
       );
     }
-
     if (
       this.status === "captured" &&
       !isValidDate(this.capturedAt)
@@ -697,7 +602,6 @@ paymentAttemptSchema.pre(
         "Captured payment attempts require a capture timestamp.",
       );
     }
-
     if (
       isValidDate(this.capturedAt) &&
       this.capturedAt.getTime() >
@@ -710,7 +614,6 @@ paymentAttemptSchema.pre(
     }
   },
 );
-
 function validatePaymentAttempts(
   attempts: IPaymentAttempt[],
 ): boolean {
@@ -721,14 +624,11 @@ function validatePaymentAttempts(
   ) {
     return false;
   }
-
   const paymentIds = new Set<string>();
-
   for (const attempt of attempts) {
     if (!attempt) {
       return false;
     }
-
     if (attempt.paymentId) {
       if (
         !RAZORPAY_PAYMENT_PATTERN.test(
@@ -738,10 +638,8 @@ function validatePaymentAttempts(
       ) {
         return false;
       }
-
       paymentIds.add(attempt.paymentId);
     }
-
     if (
       !ATTEMPT_STATUSES.includes(attempt.status) ||
       attempt.currency !== "INR" ||
@@ -753,21 +651,16 @@ function validatePaymentAttempts(
       return false;
     }
   }
-
   return true;
 }
-
 export const paymentSchema = new Schema<IPayment>(
   {
     studentName: optionalText(200),
-
     studentId: requiredText(200),
-
     applicationId: {
       ...optionalText(200),
       index: true,
     },
-
     email: {
       ...optionalText(254),
       lowercase: true,
@@ -778,14 +671,13 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Invalid payment email address.",
       },
     },
-
     internship: optionalText(200),
-
     internshipId: {
-      ...optionalText(100),
+      ...optionalText(24),
+      lowercase: true,
+      validate: { validator: (value: string) => !value || /^[a-f0-9]{24}$/.test(value), message: "Invalid internship ID." },
       index: true,
     },
-
     planCode: {
       type: String,
       enum: ["", ...PLAN_CODES],
@@ -799,18 +691,14 @@ export const paymentSchema = new Schema<IPayment>(
         ) {
           return "";
         }
-
         return (
           normalizePaymentPlanCode(value) ||
           value
         );
       },
     },
-
     planName: optionalText(80),
-
     planDurationDays: nonNegativeInteger(3650),
-
     amount: {
       type: Number,
       required: true,
@@ -821,7 +709,6 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Payment amount must be a valid INR amount.",
       },
     },
-
     currency: {
       type: String,
       trim: true,
@@ -830,7 +717,6 @@ export const paymentSchema = new Schema<IPayment>(
       enum: ["INR"],
       required: true,
     },
-
     status: {
       type: String,
       enum: PAYMENT_STATUSES,
@@ -838,12 +724,10 @@ export const paymentSchema = new Schema<IPayment>(
       required: true,
       index: true,
     },
-
     method: {
       ...optionalText(80),
       default: "Razorpay",
     },
-
     paymentId: {
       ...optionalText(100),
       validate: {
@@ -853,7 +737,6 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Invalid Razorpay payment ID.",
       },
     },
-
     orderId: {
       ...optionalText(100),
       validate: {
@@ -863,12 +746,10 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Invalid Razorpay order ID.",
       },
     },
-
     attemptGroupId: {
       ...optionalText(120),
       index: true,
     },
-
     paymentAttempts: {
       type: [paymentAttemptSchema],
       default: () => [],
@@ -877,41 +758,36 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Payment attempt history is invalid or duplicated.",
       },
     },
-
     checkoutExpiresAt: {
       ...nullableDate(),
       index: true,
     },
-
     selectionWindowExpiresAt: {
       ...nullableDate(),
       index: true,
     },
-
+    checkoutRevision: nonNegativeInteger(Number.MAX_SAFE_INTEGER),
+    checkoutClosedAt: nullableDate(),
+    checkoutCloseReason: optionalText(120),
+    checkoutClosure: { type: String, enum: ["", "cancelled", "expired", "failed", "superseded"], default: "" },
+    gatewayClosureCheckedAt: nullableDate(),
     expiredAt: nullableDate(),
-
     verifiedAt: nullableDate(),
-
     verificationSource: {
       type: String,
       enum: ["", ...VERIFICATION_SOURCES],
       default: "",
     },
-
     gatewayOrderStatus: {
       ...optionalText(80),
       lowercase: true,
     },
-
     gatewayPaymentStatus: {
       ...optionalText(80),
       lowercase: true,
     },
-
     gatewayOrderCreatedAt: nullableDate(),
-
     gatewayPaymentCapturedAt: nullableDate(),
-
     totalRefundedAmount: {
       type: Number,
       default: 0,
@@ -922,7 +798,6 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Invalid total refunded amount.",
       },
     },
-
     totalRefundedAmountInPaise: {
       type: Number,
       default: 0,
@@ -933,7 +808,6 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Invalid refunded amount in paise.",
       },
     },
-
     refundId: {
       ...optionalText(100),
       validate: {
@@ -943,23 +817,17 @@ export const paymentSchema = new Schema<IPayment>(
         message: "Invalid Razorpay refund ID.",
       },
     },
-
     refundStatus: {
       ...optionalText(80),
       lowercase: true,
     },
-
     refundedAt: nullableDate(),
-
     notes: optionalText(2000),
-
     archivedAt: {
       ...nullableDate(),
       index: true,
     },
-
     archivedBy: optionalText(120),
-
     receiptEmailStatus: {
       type: String,
       enum: RECEIPT_EMAIL_STATUSES,
@@ -967,64 +835,45 @@ export const paymentSchema = new Schema<IPayment>(
       required: true,
       index: true,
     },
-
     receiptEmailSentAt: nullableDate(),
-
     receiptEmailLastAttemptAt: nullableDate(),
-
     receiptEmailAttempts: nonNegativeInteger(
       PAYMENT_FLOW_LIMITS.MAX_RECEIPT_ATTEMPTS,
     ),
-
     receiptEmailError: {
       ...optionalText(500),
       select: false,
     },
-
     isManuallyEdited: {
       type: Boolean,
       default: false,
       index: true,
     },
-
     lastEditedAt: nullableDate(),
-
     lastEditedBy: optionalText(120),
-
     adminReviewStatus: {
       type: String,
       enum: ADMIN_REVIEW_STATUSES,
       default: "not_required",
       index: true,
     },
-
     adminReviewedAt: nullableDate(),
-
     adminReviewedBy: optionalText(120),
-
     adminReviewReason: optionalText(500),
-
     reconciliationStatus: {
       type: String,
       enum: RECONCILIATION_STATUSES,
       default: "not_required",
     },
-
     reconciliationRequired: {
       type: Boolean,
       default: false,
     },
-
     reconciliationReason: optionalText(1000),
-
     reconciliationAttempts: nonNegativeInteger(1000),
-
     reconciliationLastAttemptAt: nullableDate(),
-
     reconciledAt: nullableDate(),
-
     reconciledBy: optionalText(120),
-
     auditHistory: {
       type: [auditEntrySchema],
       default: () => [],
@@ -1052,40 +901,33 @@ export const paymentSchema = new Schema<IPayment>(
     },
   },
 );
-
 paymentSchema.pre(
   "validate",
   function () {
     const now = Date.now();
-
     const normalizedPlan = normalizePaymentPlanCode(
       this.planCode,
     );
-
     const plan = normalizedPlan
       ? PAYMENT_PLAN_CONFIG[normalizedPlan]
       : null;
-
     const attempts = this.paymentAttempts || [];
-
     const capturedAttempts = attempts.filter(
       (attempt) =>
         attempt.status === "captured",
     );
-
     const hasCapturedEvidence =
       capturedAttempts.length > 0 ||
       this.gatewayPaymentStatus === "captured" ||
       this.gatewayOrderStatus === "paid";
-
     const isFinalPayment =
       this.status === "success" ||
       this.status === "refunded";
-
     const isNewGatewayPayment =
       this.isNew && Boolean(this.orderId);
-
     if (isNewGatewayPayment) {
+      if (!/^[a-f0-9]{24}$/.test(this.internshipId || "")) this.invalidate("internshipId", "A valid selected internship ID is required.");
+      if (!this.attemptGroupId) this.invalidate("attemptGroupId", "A checkout attempt group is required.");
       if (!this.email || !EMAIL_PATTERN.test(this.email)) {
         this.invalidate("email", "A valid student email is required.");
       }
@@ -1106,11 +948,9 @@ paymentSchema.pre(
         this.invalidate("checkoutExpiresAt", "New checkout must have an active payment window.");
       }
     }
-
     if (!this.isNew && this.isModified("orderId") && !this.orderId) {
       this.invalidate("orderId", "Gateway order identity cannot be cleared.");
     }
-
     if (
       this.planCode &&
       !normalizedPlan
@@ -1120,7 +960,6 @@ paymentSchema.pre(
         "The selected internship plan is invalid.",
       );
     }
-
     if (
       isNewGatewayPayment &&
       !plan
@@ -1130,19 +969,15 @@ paymentSchema.pre(
         "A valid internship plan is required.",
       );
     }
-
     if (plan) {
       this.planCode = plan.code;
-
       if (!this.planName) {
         this.planName = plan.name;
       }
-
       if (!this.planDurationDays) {
         this.planDurationDays =
           plan.durationDays;
       }
-
       if (
         this.planName !== plan.name
       ) {
@@ -1151,7 +986,6 @@ paymentSchema.pre(
           "Plan name does not match the selected plan.",
         );
       }
-
       if (
         this.planDurationDays !==
         plan.durationDays
@@ -1161,7 +995,6 @@ paymentSchema.pre(
           "Plan duration does not match the selected plan.",
         );
       }
-
       if (
         this.amount !== plan.amount
       ) {
@@ -1171,7 +1004,6 @@ paymentSchema.pre(
         );
       }
     }
-
     if (
       this.currency !== "INR"
     ) {
@@ -1180,7 +1012,6 @@ paymentSchema.pre(
         "Only INR payments are supported.",
       );
     }
-
     if (
       isNewGatewayPayment &&
       !this.applicationId
@@ -1190,7 +1021,6 @@ paymentSchema.pre(
         "A valid student application is required.",
       );
     }
-
     if (
       isNewGatewayPayment &&
       !this.internship
@@ -1200,7 +1030,6 @@ paymentSchema.pre(
         "An internship track is required.",
       );
     }
-
     if (
       isNewGatewayPayment &&
       this.status === "pending" &&
@@ -1211,7 +1040,6 @@ paymentSchema.pre(
         "Pending gateway payments require a checkout expiry.",
       );
     }
-
     if (
       isValidDate(this.checkoutExpiresAt) &&
       isValidDate(this.selectionWindowExpiresAt) &&
@@ -1223,7 +1051,6 @@ paymentSchema.pre(
         "Checkout expiry cannot exceed the internship selection deadline.",
       );
     }
-
     if (
       isValidDate(this.gatewayOrderCreatedAt) &&
       isValidDate(this.checkoutExpiresAt)
@@ -1231,7 +1058,6 @@ paymentSchema.pre(
       const checkoutDuration =
         this.checkoutExpiresAt.getTime() -
         this.gatewayOrderCreatedAt.getTime();
-
       if (
         checkoutDuration <= 0 ||
         checkoutDuration >
@@ -1243,7 +1069,6 @@ paymentSchema.pre(
         );
       }
     }
-
     if (
       this.isNew &&
       this.status === "pending" &&
@@ -1257,13 +1082,10 @@ paymentSchema.pre(
         "Checkout expiry exceeds the allowed payment window.",
       );
     }
-
     const refundedAmount =
       this.totalRefundedAmount ?? 0;
-
     const refundedPaise =
       this.totalRefundedAmountInPaise ?? 0;
-
     if (
       !isValidNonNegativeAmount(refundedAmount) ||
       !isValidPaise(refundedPaise) ||
@@ -1275,7 +1097,6 @@ paymentSchema.pre(
         "Refund amount values are inconsistent.",
       );
     }
-
     if (
       refundedPaise >
       Math.round(this.amount * 100)
@@ -1285,7 +1106,6 @@ paymentSchema.pre(
         "The refunded amount cannot exceed the original payment amount.",
       );
     }
-
     if (
       !validatePaymentAttempts(attempts)
     ) {
@@ -1294,7 +1114,6 @@ paymentSchema.pre(
         "Payment attempt history is invalid.",
       );
     }
-
     for (const attempt of attempts) {
       if (
         plan &&
@@ -1305,25 +1124,21 @@ paymentSchema.pre(
           "paymentAttempts",
           "Payment attempt amount does not match the selected plan.",
         );
-
         break;
       }
     }
-
     if (this.status === "success" && isValidDate(this.gatewayPaymentCapturedAt) && isValidDate(this.checkoutExpiresAt) && this.gatewayPaymentCapturedAt.getTime() > this.checkoutExpiresAt.getTime() && !(this.verificationSource === "admin_reconciliation" && this.reconciliationStatus === "completed" && this.adminReviewStatus === "approved")) {
       this.reconciliationRequired = true;
       this.reconciliationStatus = "pending";
       this.reconciliationReason = "Capture occurred after checkout expiry; Main Admin reconciliation is required.";
       this.adminReviewStatus = "pending";
     }
-
     if (this.status === "success" && refundedPaise > 0) {
       this.reconciliationRequired = true;
       this.reconciliationStatus = "pending";
       this.reconciliationReason = "Partial refund requires Main Admin reconciliation.";
       this.adminReviewStatus = "pending";
     }
-
     if (
       capturedAttempts.length > 1
     ) {
@@ -1333,7 +1148,6 @@ paymentSchema.pre(
         "Multiple captured payments require Main Admin reconciliation.";
       this.adminReviewStatus = "pending";
     }
-
     if (isFinalPayment) {
       if (
         !RAZORPAY_PAYMENT_PATTERN.test(
@@ -1345,7 +1159,6 @@ paymentSchema.pre(
           "A finalized payment requires a valid Razorpay payment ID.",
         );
       }
-
       if (
         !isValidDate(this.verifiedAt)
       ) {
@@ -1362,7 +1175,6 @@ paymentSchema.pre(
           "Payment verification time cannot be in the future.",
         );
       }
-
       if (
         !this.verificationSource ||
         !VERIFICATION_SOURCES.includes(
@@ -1374,7 +1186,6 @@ paymentSchema.pre(
           "An explicit payment verification source is required.",
         );
       }
-
       if (
         this.verificationSource === "legacy" &&
         (
@@ -1388,7 +1199,6 @@ paymentSchema.pre(
           "Legacy verification cannot finalize a new payment.",
         );
       }
-
       if (
         this.verificationSource !== "legacy" &&
         !RAZORPAY_ORDER_PATTERN.test(
@@ -1400,7 +1210,6 @@ paymentSchema.pre(
           "A verified Razorpay order ID is required.",
         );
       }
-
       if (
         this.verificationSource !== "legacy" &&
         !plan
@@ -1410,7 +1219,6 @@ paymentSchema.pre(
           "A finalized internship payment requires a valid plan.",
         );
       }
-
       if (
         this.verificationSource ===
           "razorpay_checkout" ||
@@ -1425,7 +1233,6 @@ paymentSchema.pre(
             "The gateway order must be confirmed as paid.",
           );
         }
-
         if (
           this.status === "success" &&
           this.gatewayPaymentStatus !== "captured"
@@ -1435,12 +1242,10 @@ paymentSchema.pre(
             "The gateway payment must be confirmed as captured.",
           );
         }
-
         const matchingAttempt = attempts.find(
           (attempt) =>
             attempt.paymentId === this.paymentId,
         );
-
         if (
           !matchingAttempt ||
           (
@@ -1461,7 +1266,6 @@ paymentSchema.pre(
           );
         }
       }
-
       if (
         this.verificationSource ===
         "admin_reconciliation"
@@ -1479,7 +1283,6 @@ paymentSchema.pre(
         }
       }
     }
-
     if (
       this.status === "success"
     ) {
@@ -1492,20 +1295,27 @@ paymentSchema.pre(
           "A fully refunded payment cannot remain successful.",
         );
       }
-
       if (
         this.receiptEmailStatus === "not_required"
       ) {
         this.receiptEmailStatus = "pending";
       }
-
       if (
         this.adminReviewStatus === "not_required"
       ) {
         this.adminReviewStatus = "pending";
       }
     }
-
+    if (this.checkoutClosure) {
+      if (!isValidDate(this.checkoutClosedAt) || !this.checkoutCloseReason || !isValidDate(this.gatewayClosureCheckedAt) || this.gatewayClosureCheckedAt.getTime() > now || this.checkoutClosedAt.getTime() > now || this.gatewayClosureCheckedAt.getTime() < this.checkoutClosedAt.getTime()) {
+        this.invalidate("checkoutClosure", "Checkout closure requires a timestamp, reason and subsequent gateway check.");
+      }
+      if (hasCapturedEvidence || this.verifiedAt || attempts.some(attempt => attempt.status === "authorized")) {
+        this.reconciliationRequired = true;
+        this.reconciliationStatus = "pending";
+        this.reconciliationReason = "Gateway payment evidence exists for a closed checkout.";
+      }
+    }
     if (
       this.status === "expired"
     ) {
@@ -1519,7 +1329,6 @@ paymentSchema.pre(
           "A captured or verified payment cannot be marked expired.",
         );
       }
-
       if (
         isValidDate(this.checkoutExpiresAt) &&
         this.checkoutExpiresAt.getTime() > now
@@ -1529,17 +1338,14 @@ paymentSchema.pre(
           "The checkout window has not expired.",
         );
       }
-
       if (
         !isValidDate(this.expiredAt)
       ) {
         this.expiredAt = new Date();
       }
-
       this.receiptEmailStatus = "not_required";
       this.receiptEmailSentAt = null;
     }
-
     if (
       this.status === "failed"
     ) {
@@ -1552,11 +1358,9 @@ paymentSchema.pre(
           "A captured or verified payment cannot be marked failed.",
         );
       }
-
       this.receiptEmailStatus = "not_required";
       this.receiptEmailSentAt = null;
     }
-
     if (
       this.status === "refunded"
     ) {
@@ -1569,7 +1373,6 @@ paymentSchema.pre(
           "Refunded status requires a confirmed full refund.",
         );
       }
-
       if (
         !RAZORPAY_REFUND_PATTERN.test(
           this.refundId || "",
@@ -1580,7 +1383,6 @@ paymentSchema.pre(
           "A valid gateway refund ID is required.",
         );
       }
-
       if (
         this.refundStatus !== "processed"
       ) {
@@ -1589,7 +1391,6 @@ paymentSchema.pre(
           "The gateway refund must be confirmed as processed.",
         );
       }
-
       if (
         !isValidDate(this.refundedAt)
       ) {
@@ -1599,7 +1400,6 @@ paymentSchema.pre(
         );
       }
     }
-
     if (
       this.receiptEmailStatus === "sent"
     ) {
@@ -1611,7 +1411,6 @@ paymentSchema.pre(
           "Receipt delivery requires an explicit sent timestamp.",
         );
       }
-
       if (
         !isFinalPayment
       ) {
@@ -1621,7 +1420,6 @@ paymentSchema.pre(
         );
       }
     }
-
     if (
       this.archivedAt &&
       !this.archivedBy
@@ -1631,7 +1429,6 @@ paymentSchema.pre(
         "Administrator identity is required when archiving a payment.",
       );
     }
-
     if (
       this.isManuallyEdited &&
       (
@@ -1644,11 +1441,9 @@ paymentSchema.pre(
         "Manual payment changes require administrator details.",
       );
     }
-
     if (this.adminReviewStatus === "approved" && this.status !== "success" && this.status !== "refunded") {
       this.invalidate("adminReviewStatus", "Payment approval requires a finalized payment.");
     }
-
     if (
       this.adminReviewStatus === "approved" ||
       this.adminReviewStatus === "rejected"
@@ -1662,7 +1457,6 @@ paymentSchema.pre(
           "Completed payment reviews require administrator details.",
         );
       }
-
       if (
         this.adminReviewStatus === "rejected" &&
         !this.adminReviewReason
@@ -1673,7 +1467,6 @@ paymentSchema.pre(
         );
       }
     }
-
     if (
       this.reconciliationStatus === "completed"
     ) {
@@ -1686,10 +1479,10 @@ paymentSchema.pre(
           "Completed reconciliation requires administrator details.",
         );
       }
-
-      this.reconciliationRequired = false;
+      if (this.verificationSource === "admin_reconciliation" && this.adminReviewStatus === "approved" && !this.checkoutClosure && capturedAttempts.length <= 1 && refundedPaise === 0) {
+        this.reconciliationRequired = false;
+      }
     }
-
     if (
       this.reconciliationStatus === "pending" ||
       this.reconciliationStatus === "processing" ||
@@ -1697,7 +1490,6 @@ paymentSchema.pre(
     ) {
       this.reconciliationRequired = true;
     }
-
     if (
       this.reconciliationRequired &&
       !this.reconciliationReason
@@ -1707,7 +1499,6 @@ paymentSchema.pre(
         "Payment reconciliation requires a reason.",
       );
     }
-
     if (
       this.auditHistory.length >
       PAYMENT_FLOW_LIMITS.MAX_AUDIT_ENTRIES
@@ -1719,7 +1510,6 @@ paymentSchema.pre(
     }
   },
 );
-
 paymentSchema.pre(
   "updateOne",
   function () {
@@ -1731,7 +1521,6 @@ paymentSchema.pre(
     });
   },
 );
-
 paymentSchema.pre(
   "updateMany",
   function () {
@@ -1743,7 +1532,6 @@ paymentSchema.pre(
     });
   },
 );
-
 paymentSchema.pre(
   "findOneAndUpdate",
   function () {
@@ -1755,7 +1543,6 @@ paymentSchema.pre(
     });
   },
 );
-
 paymentSchema.pre(
   "replaceOne",
   function () {
@@ -1764,7 +1551,6 @@ paymentSchema.pre(
     });
   },
 );
-
 paymentSchema.pre(
   "findOneAndReplace",
   function () {
@@ -1773,7 +1559,6 @@ paymentSchema.pre(
     });
   },
 );
-
 export function isPaymentCheckoutExpired(
   payment: Pick<
     IPayment,
@@ -1787,20 +1572,17 @@ export function isPaymentCheckoutExpired(
   ) {
     return false;
   }
-
   if (
     payment.status === "expired"
   ) {
     return true;
   }
-
   return (
     !isValidDate(payment.checkoutExpiresAt) ||
     payment.checkoutExpiresAt.getTime() <=
       now.getTime()
   );
 }
-
 export function getPaymentCheckoutRemainingSeconds(
   payment: Pick<
     IPayment,
@@ -1814,7 +1596,6 @@ export function getPaymentCheckoutRemainingSeconds(
   ) {
     return 0;
   }
-
   return Math.max(
     0,
     Math.ceil(
@@ -1825,7 +1606,6 @@ export function getPaymentCheckoutRemainingSeconds(
     ),
   );
 }
-
 export function isPaymentSelectionWindowExpired(
   payment: Pick<
     IPayment,
@@ -1841,14 +1621,12 @@ export function isPaymentSelectionWindowExpired(
       now.getTime()
   );
 }
-
 export function hasVerifiedPaymentEvidence(
   payment: IPayment,
 ): boolean {
   const plan = getPaymentPlanConfig(
     payment.planCode,
   );
-
   if (
     !plan ||
     payment.status !== "success" ||
@@ -1866,6 +1644,7 @@ export function hasVerifiedPaymentEvidence(
     payment.verifiedAt.getTime() >
       Date.now() ||
     payment.reconciliationRequired ||
+    Boolean(payment.checkoutClosure || payment.checkoutClosedAt) ||
     Boolean(payment.archivedAt) ||
     payment.adminReviewStatus === "rejected" ||
     ["pending", "processing", "failed"].includes(payment.reconciliationStatus || "not_required") ||
@@ -1884,12 +1663,10 @@ export function hasVerifiedPaymentEvidence(
   ) {
     return false;
   }
-
   const matchingCapture = payment.paymentAttempts?.find(attempt => attempt.paymentId === payment.paymentId && attempt.status === "captured");
   if (!matchingCapture || matchingCapture.amount !== plan.amount || matchingCapture.amountInPaise !== plan.amountInPaise || matchingCapture.currency !== "INR" || !isValidDate(matchingCapture.capturedAt) || matchingCapture.capturedAt.getTime() > payment.verifiedAt.getTime() || matchingCapture.capturedAt.getTime() < payment.gatewayOrderCreatedAt.getTime() || payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured") {
     return false;
   }
-
   if (
     payment.verificationSource ===
     "admin_reconciliation"
@@ -1901,7 +1678,6 @@ export function hasVerifiedPaymentEvidence(
       isValidDate(payment.adminReviewedAt)
     );
   }
-
   if (
     payment.verificationSource !==
       "razorpay_checkout" &&
@@ -1910,11 +1686,9 @@ export function hasVerifiedPaymentEvidence(
   ) {
     return false;
   }
-
   if (matchingCapture.capturedAt.getTime() > payment.checkoutExpiresAt.getTime()) {
     return false;
   }
-
   return (
     payment.gatewayOrderStatus === "paid" &&
     payment.gatewayPaymentStatus === "captured" &&
@@ -1929,6 +1703,20 @@ export function hasVerifiedPaymentEvidence(
       ),
     )
   );
+}
+export function hasClosedUnpaidCheckoutEvidence(payment: IPayment, now = new Date()): boolean {
+  return Boolean(payment.checkoutClosure) &&
+    ["failed", "expired"].includes(payment.status) &&
+    !payment.archivedAt && !payment.paymentId && !payment.verifiedAt &&
+    !payment.reconciliationRequired && !requiresPaymentReconciliation(payment) &&
+    isValidDate(payment.checkoutClosedAt) && isValidDate(payment.gatewayClosureCheckedAt) &&
+    payment.checkoutClosedAt.getTime() <= payment.gatewayClosureCheckedAt.getTime() &&
+    payment.gatewayClosureCheckedAt.getTime() <= now.getTime() &&
+    Boolean(payment.checkoutCloseReason) &&
+    ["created", "attempted"].includes(payment.gatewayOrderStatus || "") &&
+    (!payment.gatewayPaymentStatus || payment.gatewayPaymentStatus === "failed") &&
+    (payment.paymentAttempts || []).every(attempt => attempt.status === "failed") &&
+    (payment.totalRefundedAmountInPaise ?? 0) === 0;
 }
 
 export function canAdminReviewPayment(
@@ -1946,7 +1734,6 @@ export function canAdminReviewPayment(
     )
   );
 }
-
 export function requiresPaymentReconciliation(
   payment: IPayment,
 ): boolean {
@@ -1963,14 +1750,12 @@ export function requiresPaymentReconciliation(
   ) {
     return true;
   }
-
   if (
     payment.status === "success" &&
     !hasVerifiedPaymentEvidence(payment)
   ) {
     return true;
   }
-
   if (
     payment.status !== "success" &&
     payment.status !== "refunded" &&
@@ -1985,10 +1770,8 @@ export function requiresPaymentReconciliation(
   ) {
     return true;
   }
-
   return false;
 }
-
 paymentSchema.index(
   {
     paymentId: 1,
@@ -2004,7 +1787,6 @@ paymentSchema.index(
     },
   },
 );
-
 paymentSchema.index(
   {
     orderId: 1,
@@ -2020,7 +1802,6 @@ paymentSchema.index(
     },
   },
 );
-
 paymentSchema.index(
   {
     studentId: 1,
@@ -2030,7 +1811,6 @@ paymentSchema.index(
     name: "payments_student_created_at",
   },
 );
-
 paymentSchema.index(
   {
     applicationId: 1,
@@ -2040,7 +1820,6 @@ paymentSchema.index(
     name: "payments_application_created_at",
   },
 );
-
 paymentSchema.index(
   {
     internshipId: 1,
@@ -2050,7 +1829,6 @@ paymentSchema.index(
     name: "payments_internship_status",
   },
 );
-
 paymentSchema.index(
   {
     status: 1,
@@ -2060,7 +1838,6 @@ paymentSchema.index(
     name: "payments_status_created_at",
   },
 );
-
 paymentSchema.index(
   {
     status: 1,
@@ -2071,7 +1848,6 @@ paymentSchema.index(
     name: "payments_admin_status_archive_created_at",
   },
 );
-
 paymentSchema.index(
   {
     receiptEmailStatus: 1,
@@ -2081,7 +1857,6 @@ paymentSchema.index(
     name: "payments_receipt_email_delivery",
   },
 );
-
 paymentSchema.index(
   {
     archivedAt: 1,
@@ -2091,7 +1866,6 @@ paymentSchema.index(
     name: "payments_archive_created_at",
   },
 );
-
 paymentSchema.index(
   {
     studentId: 1,
@@ -2102,7 +1876,6 @@ paymentSchema.index(
     name: "payments_student_attempt_group",
   },
 );
-
 paymentSchema.index(
   {
     studentId: 1,
@@ -2113,7 +1886,6 @@ paymentSchema.index(
     name: "payments_student_status_created_at",
   },
 );
-
 paymentSchema.index(
   {
     attemptGroupId: 1,
@@ -2124,7 +1896,6 @@ paymentSchema.index(
     name: "payments_attempt_group_status",
   },
 );
-
 paymentSchema.index(
   {
     status: 1,
@@ -2134,7 +1905,6 @@ paymentSchema.index(
     name: "payments_status_checkout_expiry",
   },
 );
-
 paymentSchema.index(
   {
     status: 1,
@@ -2144,7 +1914,6 @@ paymentSchema.index(
     name: "payments_selection_window_expiry",
   },
 );
-
 paymentSchema.index(
   {
     createdAt: -1,
@@ -2153,7 +1922,6 @@ paymentSchema.index(
     name: "payments_created_at",
   },
 );
-
 paymentSchema.index(
   {
     email: 1,
@@ -2163,7 +1931,6 @@ paymentSchema.index(
     name: "payments_email_created_at",
   },
 );
-
 paymentSchema.index(
   {
     verificationSource: 1,
@@ -2173,7 +1940,6 @@ paymentSchema.index(
     name: "payments_verification_source_verified_at",
   },
 );
-
 paymentSchema.index(
   {
     adminReviewStatus: 1,
@@ -2183,7 +1949,6 @@ paymentSchema.index(
     name: "payments_admin_review_status",
   },
 );
-
 paymentSchema.index(
   {
     "paymentAttempts.paymentId": 1,
@@ -2193,7 +1958,6 @@ paymentSchema.index(
     sparse: true,
   },
 );
-
 paymentSchema.index(
   {
     "paymentAttempts.status": 1,
@@ -2203,7 +1967,6 @@ paymentSchema.index(
     name: "payments_attempt_status_updated_at",
   },
 );
-
 paymentSchema.index(
   {
     reconciliationRequired: 1,
@@ -2214,7 +1977,6 @@ paymentSchema.index(
     name: "payments_reconciliation_queue",
   },
 );
-
 paymentSchema.index(
   {
     studentId: 1,
@@ -2226,7 +1988,6 @@ paymentSchema.index(
     name: "payments_student_application_status",
   },
 );
-
 paymentSchema.index(
   { applicationId: 1 },
   {
@@ -2238,7 +1999,6 @@ paymentSchema.index(
     },
   },
 );
-
 const Payment: Model<IPayment> =
   (
     mongoose.models.Payment as
@@ -2249,5 +2009,4 @@ const Payment: Model<IPayment> =
     "Payment",
     paymentSchema,
   );
-
 export default Payment;

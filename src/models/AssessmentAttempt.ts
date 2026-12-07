@@ -24,6 +24,7 @@ export const ASSESSMENT_CONSTANTS = {
   TOTAL_DURATION_SECONDS: 5400,
   PLAN_SELECTION_WINDOW_HOURS: 72,
 } as const;
+Object.freeze(ASSESSMENT_CONSTANTS);
 
 export const ASSESSMENT_ATTEMPT_STATUS = [
   "in-progress",
@@ -750,6 +751,9 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
   const questions = Array.isArray(document.questions) ? document.questions : [];
   const questionIds = new Set(questions.map((question) => question.questionId));
   const answers = Array.isArray(document.mcqAnswers) ? document.mcqAnswers : [];
+  if (this.isNew && !document.answerKey) {
+    document.invalidate("answerKey", "New attempts require the complete official answer key.");
+  }
   if (document.answerKey) {
     const entries = document.answerKey instanceof Map
       ? Array.from(document.answerKey.entries())
@@ -769,14 +773,18 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
     document.invalidate("resultSynchronizedAt", "Only an officially declared result may be synchronized.");
   }
 
-  if (document.passed && document.status !== "passed") {
+  if (document.passed && !["passed", "evaluating"].includes(document.status)) {
     document.invalidate("passed", "Only a passed assessment may grant eligibility.");
   }
-  if (document.status === "in-progress" && (document.currentPhase !== "mcq" || document.totalScore !== 0 || answers.some((answer) => answer.marksAwarded !== 0))) {
+  if (document.status === "in-progress" && (document.currentPhase !== "mcq" || document.totalScore !== 0 || document.mcqScore !== 0 || document.resultDeclaredAt || document.submittedAt || answers.some((answer) => answer.marksAwarded !== 0))) {
     document.invalidate("status", "An active attempt cannot contain a final score.");
   }
 
   for (const answer of answers) {
+    if (validDate(document.startedAt) && validDate(answer.answeredAt) && answer.answeredAt < document.startedAt) {
+      document.invalidate("mcqAnswers", "An answer cannot precede the assessment start.");
+      break;
+    }
     if (!questionIds.has(answer.questionId)) {
       document.invalidate("mcqAnswers", "An answer references a question outside this attempt.");
       break;
@@ -870,6 +878,9 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
   }
 
   if (["passed", "failed"].includes(document.status)) {
+    if (document.submittedBy === "student" && answers.length !== C.MCQ_COUNT) {
+      document.invalidate("mcqAnswers", "Manual submission requires all 90 answers.");
+    }
     if (document.currentPhase !== "completed") {
       document.invalidate("currentPhase", "A finalized assessment must be in the completed phase.");
     }
@@ -932,6 +943,52 @@ export function getAssessmentPlanEligibility(
   }
   const expired = now.getTime() >= selectionDeadline.getTime();
   return { eligible: !expired, selectionDeadline, expired };
+}
+
+export function hasOfficialAssessmentEvidence(attempt: IAssessmentAttempt, now = new Date()): boolean {
+  if (!validDate(now) || !["passed", "failed"].includes(attempt.status) ||
+      attempt.currentPhase !== "completed" || !validateQuestionSnapshot(attempt.questions) ||
+      !validDate(attempt.startedAt) || !validDate(attempt.mcqStartedAt) ||
+      !validDate(attempt.mcqDeadline) || !validDate(attempt.finalDeadline) ||
+      !validDate(attempt.submittedAt) || !validDate(attempt.evaluatedAt) ||
+      !validDate(attempt.resultDeclaredAt) || attempt.resultDeclaredAt > now ||
+      attempt.submittedAt < attempt.startedAt || attempt.evaluatedAt < attempt.submittedAt ||
+      attempt.resultDeclaredAt < attempt.evaluatedAt ||
+      Math.abs(attempt.mcqStartedAt.getTime() - attempt.startedAt.getTime()) > 1000 ||
+      Math.abs(attempt.finalDeadline.getTime() - attempt.startedAt.getTime() - C.TOTAL_DURATION_SECONDS * 1000) > 1000 ||
+      Math.abs(attempt.mcqDeadline.getTime() - attempt.finalDeadline.getTime()) > 1000 ||
+      !attempt.answerKey || !Array.isArray(attempt.mcqAnswers) ||
+      attempt.mcqAnswers.length > C.MCQ_COUNT ||
+      (attempt.submittedBy === "student" && attempt.mcqAnswers.length !== C.MCQ_COUNT) ||
+      attempt.codingScore !== 0 || (attempt.codingAnswers?.length ?? 0) !== 0 ||
+      attempt.passingMarks !== C.PASSING_MARKS) return false;
+
+  const key = attempt.answerKey instanceof Map ? attempt.answerKey : new Map(Object.entries(attempt.answerKey));
+  const ids = new Set(attempt.questions.map(question => question.questionId));
+  if (key.size !== C.MCQ_COUNT || [...ids].some(id => !OPTION_IDS.includes(key.get(id) as (typeof OPTION_IDS)[number]))) return false;
+  const seen = new Set<string>();
+  let score = 0;
+  for (const answer of attempt.mcqAnswers) {
+    if (!answer || !ids.has(answer.questionId) || seen.has(answer.questionId) ||
+        !OPTION_IDS.includes(answer.answer as (typeof OPTION_IDS)[number]) ||
+        !validDate(answer.answeredAt) || answer.answeredAt < attempt.startedAt ||
+        answer.answeredAt > attempt.submittedAt) return false;
+    seen.add(answer.questionId);
+    const marks = key.get(answer.questionId) === answer.answer ? 1 : 0;
+    if (answer.marksAwarded !== marks) return false;
+    score += marks;
+  }
+  const passed = score >= C.PASSING_MARKS;
+  return attempt.mcqScore === score && attempt.totalScore === score &&
+    attempt.percentage === Math.round(score / C.TOTAL_MARKS * 10000) / 100 &&
+    attempt.passed === passed && attempt.status === (passed ? "passed" : "failed");
+}
+
+export function getVerifiedAssessmentPlanEligibility(attempt: IAssessmentAttempt, now = new Date()): ReturnType<typeof getAssessmentPlanEligibility> {
+  if (!hasOfficialAssessmentEvidence(attempt, now)) {
+    return { eligible: false, selectionDeadline: null, expired: false };
+  }
+  return getAssessmentPlanEligibility(attempt, now);
 }
 
 AssessmentAttemptSchema.index({ studentId: 1, createdAt: -1, _id: -1 });

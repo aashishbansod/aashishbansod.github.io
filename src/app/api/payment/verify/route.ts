@@ -212,6 +212,7 @@ function fail(
     {
       success: false,
       verified: false,
+      canCreateAnotherOrder: false,
       code,
       message,
       reconciliationRequired: /RECONCILIATION|REVIEW_REQUIRED|CONFIRMATION_PENDING|MISMATCH/.test(code),
@@ -567,11 +568,13 @@ async function loadStudent(userId: string): Promise<UnknownRecord> {
 
 function assertAccount(student: UnknownRecord): void {
   ensure(student.isActive !== false && student.loginEnabled === true && student.emailVerified === true && student.credentialsGenerated === true, "STUDENT_ACCOUNT_DISABLED", "A valid student account is required.", 403);
+  ensure(statusOf(student.adminApprovalStatus) === "approved" && statusOf(student.applicationStatus) === "approved" && /^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) && (validDate(student.adminApprovedAt)?.getTime() ?? Infinity) <= Date.now(), "APPLICATION_NOT_APPROVED", "Payment requires valid Main Admin approval.", 403);
   ensure(student.accountLocked !== true || (validDate(student.lockedUntil)?.getTime() ?? Infinity) <= Date.now(), "STUDENT_ACCOUNT_LOCKED", "Your student account is locked.", 423);
 }
 
 async function loadLedger(orderId: string): Promise<UnknownRecord> {
-  const ledger = asRecord(await Payment.findOne({ orderId }).maxTimeMS(8000).lean().exec());
+  const records = await Payment.find({ orderId }).limit(2).maxTimeMS(8000).lean().exec();
+  const ledger = records.length === 1 ? asRecord(records[0]) : null;
   ensure(ledger, "PAYMENT_ORDER_NOT_FOUND", "Payment order requires reconciliation. Do not pay again.", 409);
   return ledger;
 }
@@ -579,6 +582,7 @@ async function loadLedger(orderId: string): Promise<UnknownRecord> {
 function assertBinding(student: UnknownRecord, ledger: UnknownRecord, input: VerificationInput): void {
   const plan = PAYMENT_PLAN_CONFIG[input.planCode];
   ensure(text(student.studentId) && text(student.applicationId) && text(student.email) && text(ledger.studentId) === text(student.studentId) && text(ledger.applicationId) === text(student.applicationId) && text(ledger.email).toLowerCase() === text(student.email).toLowerCase(), "ORDER_OWNERSHIP_MISMATCH", "Payment order does not belong to this student.", 403);
+  ensure(!ledger.checkoutClosure && !ledger.checkoutClosedAt, "CLOSED_CHECKOUT_RECONCILIATION_REQUIRED", "This checkout was closed. If debited, do not pay again. Contact support.", 409);
   ensure(text(student.razorpayOrderId) === input.razorpayOrderId && text(ledger.orderId) === input.razorpayOrderId, "ORDER_MISMATCH", "Payment order requires reconciliation. Do not pay again.", 409);
   ensure(normalizePlan(student.internshipPlanCode) === input.planCode && normalizePlan(ledger.planCode) === input.planCode && ledger.amount === plan.amount && ledger.planDurationDays === plan.durationDays && ledger.currency === "INR" && student.paymentAmount === plan.amount && student.paymentCurrency === "INR", "PLAN_MISMATCH", "Payment plan requires reconciliation. Do not pay again.", 409);
   ensure(!ledger.archivedAt && statusOf(ledger.status) !== "refunded" && statusOf(student.paymentStatus) !== "refunded", "PAYMENT_REVIEW_REQUIRED", "Payment requires administrative review.", 409);
@@ -596,24 +600,25 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const input = await parseRequest(request);
     await connectDB();
     const student = await loadStudent(auth.userId);
-    ensure(text(student.razorpayOrderId) === input.razorpayOrderId, "ORDER_MISMATCH", "Payment order does not belong to this account.", 403);
     const ledger = await loadLedger(input.razorpayOrderId);
     assertAccount(student);
     assertBinding(student, ledger, input);
     const result = await verifyPayment({ internshipId: input.internshipId, studentId: text(student.studentId), razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, razorpaySignature: input.razorpaySignature });
     if (!result.success) {
       const processing = ["PAYMENT_NOT_CAPTURED", "RAZORPAY_ORDER_SETTLEMENT_PENDING"].includes(result.code);
+      const reconciliationRequired = !processing && /RECONCILIATION|COMMIT_CONFIRMATION|REFUND|MISMATCH|CONFLICT|REVIEW_REQUIRED/.test(result.code);
       const status = processing ? 202 : Number.isInteger(result.status) && result.status >= 400 && result.status <= 599 ? result.status : 503;
-      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired: !processing && /RECONCILIATION|COMMIT_CONFIRMATION|REFUND/.test(result.code), retryable: processing || (status >= 500 && !/RECONCILIATION|COMMIT_CONFIRMATION|REFUND/.test(result.code)) }, status);
+      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired, retryable: processing || (status >= 500 && !reconciliationRequired), canCreateAnotherOrder: false }, status);
     }
     const [current, confirmed] = await Promise.all([loadStudent(auth.userId), loadLedger(input.razorpayOrderId)]);
     assertBinding(current, confirmed, input);
+    ensure(current.paymentReconciliationRequired !== true && confirmed.reconciliationRequired !== true, "PAYMENT_CONFIRMATION_PENDING", "Payment requires reconciliation. Do not pay again.", 409);
     ensure(result.data.internshipId === input.internshipId && result.data.studentId === text(current.studentId) && result.data.razorpayOrderId === input.razorpayOrderId && result.data.razorpayPaymentId === input.razorpayPaymentId && result.data.amount === PAYMENT_PLAN_CONFIG[input.planCode].amount && result.data.currency === "INR" && result.data.reconciliationRequired === false, "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
     ensure(hasVerifiedPaymentEvidence(confirmed as unknown as IPayment) && hasStudentVerifiedPayment(current as Parameters<typeof hasStudentVerifiedPayment>[0]) && statusOf(current.paymentStatus) === "paid" && current.razorpayPaymentId === input.razorpayPaymentId && confirmed.paymentId === input.razorpayPaymentId && validDate(current.paymentVerifiedAt), "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
     const approval = statusOf(current.studentOpsApprovalStatus) || "pending";
     const dashboardActive = canStudentAccessDashboard(current as Parameters<typeof canStudentAccessDashboard>[0]);
     const plan = PAYMENT_PLAN_CONFIG[input.planCode];
-    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: result.message, data: { ...result.data, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: objectId(current.internshipId), planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, dashboardStatus: dashboardActive ? "active" : "locked", dashboardLoginEnabled: dashboardActive, dashboardCredentialsGenerated: dashboardActive, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, nextStep: dashboardActive ? "DASHBOARD" : "OPERATIONS_REVIEW" } });
+    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: result.message, data: { ...result.data, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: objectId(current.internshipId), planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, dashboardStatus: dashboardActive ? "active" : "locked", dashboardLoginEnabled: dashboardActive, dashboardCredentialsGenerated: dashboardActive, checkoutLifecycleStatus: "verified", canCreateAnotherOrder: false, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, nextStep: dashboardActive ? "DASHBOARD" : "OPERATIONS_REVIEW" } });
   } catch (error) {
     return handleError(error, requestId);
   }

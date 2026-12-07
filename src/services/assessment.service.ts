@@ -1,10 +1,12 @@
 import "server-only";
 import mongoose, { type Model } from "mongoose";
 import { connectDB } from "@/lib/db";
-import StudentModel from "@/models/Student";
+import StudentModel, { canStudentReplaceInternshipPlan } from "@/models/Student";
 import getAssessmentAttemptModel, {
   ASSESSMENT_CONSTANTS,
   getAssessmentPlanEligibility,
+  hasOfficialAssessmentEvidence,
+  getVerifiedAssessmentPlanEligibility,
   type AssessmentPhase,
   type IAssessmentAttempt,
 } from "@/models/AssessmentAttempt";
@@ -187,7 +189,7 @@ async function findStudentAndAttempt(
   const attempt = await Attempt.findOne({
     attemptId: cleanString(attemptId, MAX_ID_LENGTH),
     studentId: student._id,
-  }).exec();
+  }).select("+answerKey").exec();
   return attempt ? { student, attempt } : null;
 }
 async function findActiveAttempt(studentObjectId: mongoose.Types.ObjectId) {
@@ -321,19 +323,19 @@ async function synchronizeOfficialResult(studentId: string, attemptId: string): 
   const passed = status === "passed";
   const Attempt = await getAttemptModel();
   const latest = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("_id").lean().exec();
-  if (!latest || String(latest._id) !== String(attempt._id) || !["passed", "failed"].includes(status) || !Number.isSafeInteger(score) || score < 0 || score > C.TOTAL_MARKS || passed !== isPassingScore(score) || attempt.passed !== passed || !declared || declared.getTime() > Date.now() || !safeDate(attempt.submittedAt) || attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) !== score) {
+  if (!hasOfficialAssessmentEvidence(attempt) || !latest || String(latest._id) !== String(attempt._id) || !["passed", "failed"].includes(status) || !Number.isSafeInteger(score) || score < 0 || score > C.TOTAL_MARKS || passed !== isPassingScore(score) || attempt.passed !== passed || !declared || declared.getTime() > Date.now() || !safeDate(attempt.submittedAt) || attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) !== score) {
     throw new AssessmentServiceError("ASSESSMENT_EVIDENCE_INVALID", "Official assessment evidence requires reconciliation.", 409);
   }
   const domain = normalizeDomain(record.assessmentDomain || record.selectedInternshipDomain || record.internshipDomain || record.selectedDomain || record.internshipTrack);
   if (!domain || domain !== normalizeDomain(attempt.domain) || normalizeStatus(record.applicationStatus) !== "approved" || normalizeStatus(record.adminApprovalStatus) !== "approved") {
     throw new AssessmentServiceError("ASSESSMENT_RECORD_CONFLICT", "Assessment domain or application approval does not match the official record.", 409);
   }
-  const official = getAssessmentPlanEligibility(attempt);
+  const official = getVerifiedAssessmentPlanEligibility(attempt);
   const deadline = official.selectionDeadline;
   const currentDeadline = safeDate(record.internshipSelectionDeadlineAt);
   const matches = normalizeStatus(record.assessmentStatus) === status && normalizeStatus(record.resultStatus) === status && record.assessmentScore === score && safeDate(record.resultDeclaredAt)?.getTime() === declared.getTime() && (!passed || (!!deadline && currentDeadline?.getTime() === deadline.getTime() && safeDate(record.internshipSelectionWindowStartedAt)?.getTime() === declared.getTime()));
-  if (matches) return record;
-  if (record.internshipSelectionAt || record.internshipPlanCode || record.razorpayOrderId || record.razorpayPaymentId || normalizeStatus(record.paymentStatus) !== "unpaid" || record.journeyExpired === true || record.internshipSelectionWindowExpired === true || record.isActive === false || record.accountLocked === true || record.loginEnabled !== true || (passed && currentDeadline && deadline && currentDeadline < deadline)) {
+  if (matches && (!passed || !official.eligible || record.internshipApplicationAllowed === true || record.paymentStatus === "paid")) return record;
+  if (record.internshipSelectionAt || record.internshipPlanCode || record.razorpayOrderId || record.razorpayPaymentId || record.paymentAttemptGroupId || record.paymentVerifiedAt || record.paymentCompletedAt || record.paymentRefundedAt || record.paymentReconciliationRequired === true || record.initialCredentialsRevokedAt || normalizeStatus(record.paymentStatus) !== "unpaid" || record.journeyExpired === true || record.internshipSelectionWindowExpired === true || record.isActive === false || record.accountLocked === true || record.loginEnabled !== true || (passed && currentDeadline && deadline && currentDeadline < deadline)) {
     throw new AssessmentServiceError("ASSESSMENT_RECORD_CONFLICT", "Assessment lifecycle requires reconciliation.", 409);
   }
   if (!["passed", "failed"].includes(normalizeStatus(record.assessmentStatus))) {
@@ -343,9 +345,9 @@ async function synchronizeOfficialResult(studentId: string, attemptId: string): 
   const refreshed = await findStudent(studentId);
   if (!refreshed) throw new AssessmentServiceError("STUDENT_NOT_FOUND", "Student account was not found.", 404);
   const snapshot = refreshed.toObject() as unknown as AnyRecord;
-  const filter = { _id: student._id, updatedAt: snapshot.updatedAt, applicationStatus: "approved", adminApprovalStatus: "approved", paymentStatus: "unpaid", internshipSelectionAt: null, internshipPlanCode: { $in: [null, ""] }, razorpayOrderId: { $in: [null, ""] }, razorpayPaymentId: { $in: [null, ""] }, journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true } };
+  const filter = { _id: student._id, updatedAt: snapshot.updatedAt, applicationStatus: "approved", adminApprovalStatus: "approved", paymentStatus: "unpaid", internshipSelectionAt: null, internshipPlanCode: { $in: [null, ""] }, razorpayOrderId: { $in: [null, ""] }, razorpayPaymentId: { $in: [null, ""] }, paymentAttemptGroupId: { $in: [null, ""] }, paymentVerifiedAt: null, paymentCompletedAt: null, paymentRefundedAt: null, paymentReconciliationRequired: { $ne: true }, initialCredentialsRevokedAt: null, isActive: { $ne: false }, loginEnabled: true, accountLocked: { $ne: true }, journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true } };
   const fields: AnyRecord = { assessmentScore: score, assessmentPassingScore: C.PASSING_MARKS, assessmentStatus: status, resultStatus: status, resultDeclaredAt: declared, resultVisibleAt: declared, assessmentSubmittedAt: attempt.submittedAt, assessmentEvaluatedAt: safeDate(attempt.evaluatedAt) ?? declared, internshipApplicationAllowed: passed && official.eligible };
-  if (passed && deadline) Object.assign(fields, { internshipSelectionWindowStartedAt: declared, internshipSelectionDeadlineAt: deadline, internshipSelectionWindowExpired: official.expired, internshipStatus: official.eligible ? "available" : snapshot.internshipStatus });
+  if (passed && deadline) Object.assign(fields, { internshipSelectionWindowStartedAt: declared, internshipSelectionDeadlineAt: deadline, internshipSelectionWindowExpired: official.expired, internshipStatus: official.eligible ? "available" : "expired", internshipSelectionExpiredAt: official.expired ? deadline : null });
   const updated = await StudentModel.findOneAndUpdate(filter as unknown as Parameters<typeof StudentModel.findOneAndUpdate>[0], { $set: fields }, { returnDocument: "after", runValidators: true }).exec();
   if (!updated) throw new AssessmentServiceError("ASSESSMENT_FINALIZED_SYNC_PENDING", "Student lifecycle changed during synchronization. Retry safely.", 409);
   return updated.toObject() as unknown as AnyRecord;
@@ -369,8 +371,8 @@ function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
       student.loginEnabled === true && student.accountLocked !== true &&
       normalizeStatus(student.resultStatus) === "passed" &&
       student.internshipApplicationAllowed === true &&
-      official?.eligible === true && !!deadline && !expired && !student.internshipSelectionAt &&
-      !student.internshipPlanCode,
+      official?.eligible === true && !!deadline && !expired &&
+      canStudentReplaceInternshipPlan(student as Parameters<typeof canStudentReplaceInternshipPlan>[0]),
     internshipSelectionDeadlineAt: deadline,
     internshipSelectionRemainingSeconds: remaining,
     internshipSelectionWindowExpired: expired,
@@ -770,15 +772,25 @@ export async function finalizeAssessmentAttempt(input: {
     }
     const Attempt = await getAttemptModel();
     const now = new Date();
+    const finalFields = {
+      mcqScore, codingScore, totalScore: score, percentage: calculatePercentage(score),
+      passingMarks: C.PASSING_MARKS, passed, status: passed ? "passed" as const : "failed" as const,
+      currentPhase: "completed" as const, evaluatedAt: now, resultDeclaredAt: now, lastActivityAt: now,
+    };
+    const candidate = { ...attempt.toObject(), ...finalFields } as IAssessmentAttempt;
+    if (!hasOfficialAssessmentEvidence(candidate, now)) {
+      return { success: false, message: "Final result does not match the official question snapshot and answer key.", code: "ASSESSMENT_EVIDENCE_INVALID" };
+    }
+    const latest = await Attempt.findOne({ studentId: found.student._id }).sort({ createdAt: -1, _id: -1 }).select("_id").lean().exec();
+    if (!latest || String(latest._id) !== String(attempt._id)) {
+      return { success: false, message: "Only the latest assessment attempt can be finalized.", code: "FINALIZATION_CONFLICT" };
+    }
     const update = await Attempt.updateOne(
-      { _id: attempt._id, status: { $in: EVALUATION_STATUSES }, totalScore: score, updatedAt: attempt.updatedAt },
+      { _id: attempt._id, studentId: found.student._id, status: { $in: EVALUATION_STATUSES }, totalScore: score, updatedAt: attempt.updatedAt },
       {
-        $set: {
-          mcqScore, codingScore, totalScore: score, percentage: calculatePercentage(score),
-          passingMarks: C.PASSING_MARKS, passed, status: passed ? "passed" : "failed",
-          currentPhase: "completed", evaluatedAt: now, resultDeclaredAt: now, lastActivityAt: now,
-        },
+        $set: finalFields,
       },
+      { runValidators: true },
     ).exec();
     if (!update.modifiedCount) {
       const latest = await Attempt.findById(attempt._id).lean().exec() as AnyRecord | null;

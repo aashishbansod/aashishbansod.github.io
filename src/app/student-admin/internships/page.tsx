@@ -2227,7 +2227,7 @@ function PermissionLink({
   children: ReactNode;
 }) {
   if (
-    permissions[permission] === false
+    permissions[permission] !== true
   ) {
     return (
       <span
@@ -3771,6 +3771,102 @@ function MobileStudentCard({
   );
 }
 
+function InternshipCatalog() {
+  const [rows, setRows] = useState<UnknownRecord[]>([]);
+  const [caps, setCaps] = useState<UnknownRecord>({});
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [filter, setFilter] = useState("all");
+  const [plan, setPlan] = useState("all");
+  const [busy, setBusy] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [editing, setEditing] = useState<UnknownRecord | null>(null);
+  const [title, setTitle] = useState("");
+  const [domain, setDomain] = useState("");
+  const [description, setDescription] = useState("");
+  const [capacity, setCapacity] = useState("0");
+  const [createPlan, setCreatePlan] = useState("all");
+  const mutation = useRef(false);
+  const endpoint = "/api/student-admin/internships";
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    let current = true;
+    const params = new URLSearchParams({page: String(page), limit: "10", status: filter, planCode: plan});
+    void (async () => {
+      await Promise.resolve();
+      if (!current) return;
+      setBusy(true);
+      setCaps({});
+      setRows([]);
+      setError("");
+      try {
+        const response = await fetch(`${endpoint}?${params}`, {credentials: "same-origin", cache: "no-store", signal: controller.signal});
+        const payload = record(await response.json());
+        if (!response.ok || payload.success !== true) throw new Error(text(payload.message) || "Catalog unavailable.");
+        const data = record(payload.data);
+        if (!Array.isArray(data.internships)) throw new Error("Invalid catalog response.");
+        if (!current) return;
+        setRows(data.internships.filter(isRecord));
+        setCaps(record(data.capabilities));
+        setTotal(integer(record(data.pagination).total) ?? 0);
+      } catch (e) {
+        if (current) setError(e instanceof Error ? e.message : "Catalog unavailable.");
+      } finally {
+        if (current) setBusy(false);
+        window.clearTimeout(timeout);
+      }
+    })();
+    return () => { current = false; controller.abort(); window.clearTimeout(timeout); };
+  }, [page, filter, plan, revision]);
+  const reset = () => { setEditing(null); setTitle(""); setDomain(""); setDescription(""); setCapacity("0"); setCreatePlan("all"); };
+  const mutate = async (body: UnknownRecord, method: "POST" | "PATCH") => {
+    if (mutation.current || busy) return;
+    mutation.current = true;
+    setSaving(true);
+    setError("");
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    try {
+      const response = await fetch(endpoint, {method, credentials: "same-origin", cache: "no-store", signal: controller.signal, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+      const payload = record(await response.json());
+      if (!response.ok || payload.success !== true) throw new Error(text(payload.message) || "Catalog update failed.");
+      reset();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Update could not be confirmed. Refresh before retrying.");
+      setCaps({});
+      return;
+    } finally {
+      window.clearTimeout(timeout);
+      mutation.current = false;
+      setSaving(false);
+    }
+    setRevision(v => v + 1);
+  };
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (caps[editing ? "canUpdateInternships" : "canCreateInternships"] !== true) return;
+    const n = Number(capacity);
+    if (title.trim().length < 3 || !domain.trim() || !/^\d+$/.test(capacity) || !Number.isSafeInteger(n) || n > 100000000) { setError("Enter a valid title, domain and capacity."); return; }
+    const fields = {title: title.trim(), description: description.trim(), maxStudents: n};
+    if (editing) {
+      if (!text(editing.updatedAt)) return;
+      void mutate({...fields, id: text(editing.id), updatedAt: text(editing.updatedAt)}, "PATCH");
+    } else void mutate({...fields, domain: domain.trim(), status: "draft", ...(createPlan === "all" ? {createAllPlans: true} : {planCode: createPlan})}, "POST");
+  };
+  return <section className={`${PANEL} space-y-5 p-5`}>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-bold">Internship plan catalog</h2><p className="text-sm text-slate-500">Catalog publication does not approve or activate student enrollment.</p></div><button className={BUTTON} disabled={busy || saving} onClick={() => setRevision(v => v + 1)}>Refresh catalog</button></div>
+    <div className="grid gap-3 sm:grid-cols-3">{PLAN_CODES.map(code => <div key={code} className="rounded-xl border border-slate-200 p-4"><strong>{PLAN_DETAILS[code].name}</strong><p className="text-sm text-slate-600">{PLAN_DETAILS[code].days} days · ₹{PLAN_DETAILS[code].amount}</p></div>)}</div>
+    {(caps.canCreateInternships === true || (editing && caps.canUpdateInternships === true)) && <form onSubmit={submit} className="grid gap-3 rounded-xl border border-slate-200 p-4 sm:grid-cols-2"><h3 className="font-semibold sm:col-span-2">{editing ? "Edit internship" : "Create draft internship"}</h3><label>Title<input className={INPUT} required minLength={3} maxLength={200} value={title} onChange={e => setTitle(e.target.value)} /></label><label>Domain<input className={INPUT} required maxLength={150} disabled={!!editing} value={domain} onChange={e => setDomain(e.target.value)} /></label><label>Plan<select className={INPUT} disabled={!!editing} value={createPlan} onChange={e => setCreatePlan(e.target.value)}><option value="all">All three plans</option>{PLAN_CODES.map(code => <option key={code} value={code}>{PLAN_DETAILS[code].name}</option>)}</select></label><label>Capacity (0 = unlimited)<input className={INPUT} type="number" min={0} max={100000000} step={1} required value={capacity} onChange={e => setCapacity(e.target.value)} /></label><label className="sm:col-span-2">Description<textarea className={INPUT} maxLength={5000} value={description} onChange={e => setDescription(e.target.value)} /></label><div className="flex gap-2"><button className={PRIMARY} disabled={busy || saving} type="submit">{saving ? "Saving…" : editing ? "Save changes" : "Create draft"}</button><button type="button" className={BUTTON} onClick={reset} disabled={saving}>Reset</button></div></form>}
+    {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+    <div className="grid gap-3 sm:grid-cols-2"><label>Status<select className={INPUT} value={filter} disabled={saving} onChange={e => {setFilter(e.target.value); setPage(1);}}>{["all","draft","active","inactive","closed"].map(s => <option key={s}>{s}</option>)}</select></label><label>Plan filter<select className={INPUT} value={plan} disabled={saving} onChange={e => {setPlan(e.target.value); setPage(1);}}><option value="all">All plans</option>{PLAN_CODES.map(code => <option key={code} value={code}>{PLAN_DETAILS[code].name}</option>)}</select></label></div>
+    {busy ? <p role="status">Loading catalog…</p> : <div className="space-y-3">{rows.map(row => <article key={text(row.id)} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 p-4"><div><h3 className="font-semibold">{text(row.title)}</h3><p className="text-sm text-slate-600">{text(row.domain)} · {text(row.duration)} · {text(row.status)} · {integer(row.enrolledStudents) ?? "—"} enrolled</p><p className="text-xs text-slate-500">{row.applicationOpen === true ? "Applications open" : "Applications unavailable"}{row.reviewRequired === true ? " · Review required" : ""}</p></div><div className="flex flex-wrap gap-2">{caps.canUpdateInternships === true && !!text(row.updatedAt) && text(row.status) !== "closed" && <button className={BUTTON} disabled={saving} onClick={() => {setEditing(row); setTitle(text(row.title)); setDomain(text(row.domain)); setDescription(text(row.description)); setCapacity(String(integer(row.maxStudents) ?? 0)); setCreatePlan(text(row.planCode));}}>Edit</button>}{(["activate", "deactivate", "close"] as const).filter(action => !!text(row.updatedAt) && text(row.status) !== "closed" && (action === "activate" ? caps.canActivateInternships === true && row.planConfigurationValid === true && text(row.status) !== "active" : action === "deactivate" ? caps.canUpdateInternships === true && text(row.status) === "active" : caps.canCloseInternships === true)).map(action => <button key={action} className={BUTTON} disabled={saving} onClick={() => {if (window.confirm(`${action} this catalog record? Existing student enrollment is not changed.`)) void mutate({id: text(row.id), updatedAt: text(row.updatedAt), action, ...(action === "activate" ? {isPublic: true, isSelectable: true} : {})}, "PATCH");}}>{label(action)}</button>)}</div></article>)}{!rows.length && !error && <p>No catalog records found.</p>}</div>}
+    <div className="flex items-center justify-between"><button className={BUTTON} disabled={busy || saving || page <= 1} onClick={() => setPage(p => p - 1)}>Previous</button><span className="text-sm">Page {page} · {total} records</span><button className={BUTTON} disabled={busy || saving || page * 10 >= total} onClick={() => setPage(p => p + 1)}>Next</button></div>
+  </section>;
+}
+
 export default function StudentAdminInternshipsPage() {
   const [snapshot, setSnapshot] =
     useState<Snapshot | null>(null);
@@ -3847,6 +3943,7 @@ export default function StudentAdminInternshipsPage() {
       new URLSearchParams({
         page: String(page),
         limit: String(PAGE_SIZE),
+        view: "internships",
       });
 
     if (search) {
@@ -4066,7 +4163,7 @@ export default function StudentAdminInternshipsPage() {
 
         if (
           directory.permissions
-            .internships === false
+            .internships !== true
         ) {
           blockedRef.current = true;
 
@@ -4615,6 +4712,7 @@ export default function StudentAdminInternshipsPage() {
       aria-busy={loading}
       className="mx-auto w-full max-w-[1800px] space-y-6 pb-8 text-slate-800"
     >
+      <InternshipCatalog />
       <header className="flex flex-col justify-between gap-4 xl:flex-row xl:items-center">
         <div>
           <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-blue-600">
@@ -4769,8 +4867,8 @@ export default function StudentAdminInternshipsPage() {
             </p>
 
             <div className="mt-6 flex flex-wrap gap-2">
-              {permissions.manageInternshipTasks !==
-                false && (
+              {permissions.manageInternshipTasks ===
+                true && (
                 <Link
                   href="/student-admin/tasks"
                   className={PRIMARY}
@@ -4785,8 +4883,8 @@ export default function StudentAdminInternshipsPage() {
                 </Link>
               )}
 
-              {permissions.manageInternshipProjects !==
-                false && (
+              {permissions.manageInternshipProjects ===
+                true && (
                 <Link
                   href="/student-admin/projects"
                   className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/10"

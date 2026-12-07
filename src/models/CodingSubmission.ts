@@ -1,5 +1,4 @@
-
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import {
   Schema,
   type Connection,
@@ -7,7 +6,7 @@ import {
   type Model,
 } from "mongoose";
 import { connectStudentDB } from "@/lib/student-db";
-
+import { getCodingPlanCode } from "./CodingQuestion";
 export const SUBMISSION_STATUSES = [
   "submitted",
   "queued",
@@ -22,14 +21,12 @@ export const SUBMISSION_STATUSES = [
   "under-review",
   "rejected",
 ] as const;
-
 export const EVALUATION_STATUSES = [
   "pending",
   "running",
   "completed",
   "failed",
 ] as const;
-
 export const SUBMISSION_LANGUAGES = [
   "JavaScript",
   "TypeScript",
@@ -39,25 +36,19 @@ export const SUBMISSION_LANGUAGES = [
   "C++",
   "SQL",
 ] as const;
-
 export type SubmissionStatus =
   (typeof SUBMISSION_STATUSES)[number];
-
 export type EvaluationStatus =
   (typeof EVALUATION_STATUSES)[number];
-
 export type SubmissionLanguage =
   (typeof SUBMISSION_LANGUAGES)[number];
-
 const COLLECTION_NAME = "coding_submissions";
-
 const MAX_CODE_LENGTH = 100000;
 const MAX_OUTPUT_LENGTH = 20000;
 const MAX_ERROR_LENGTH = 20000;
 const MAX_REVIEW_LENGTH = 5000;
 const MAX_TEST_RESULTS = 200;
 const MAX_TEST_OUTPUT_LENGTH = 10000;
-
 const testResultSchema = new Schema(
   {
     testCaseIndex: {
@@ -127,19 +118,18 @@ const testResultSchema = new Schema(
     strict: "throw",
   },
 );
-
 const codingSubmissionSchema = new Schema(
   {
     submissionId: {
       type: String,
       required: true,
-      unique: true,
       immutable: true,
       default: () => randomUUID(),
       maxlength: [100, "Submission ID is too long."],
     },
-
     idempotencyKey: {
+      select: false,
+      immutable: true,
       type: String,
       trim: true,
       maxlength: [
@@ -148,8 +138,8 @@ const codingSubmissionSchema = new Schema(
       ],
       default: "",
     },
-
     studentOperationsId: {
+      immutable: true,
       type: String,
       required: [true, "Student Operations ID is required."],
       trim: true,
@@ -159,8 +149,8 @@ const codingSubmissionSchema = new Schema(
       ],
       index: true,
     },
-
     mainStudentId: {
+      immutable: true,
       type: String,
       required: [true, "Main Student ID is required."],
       trim: true,
@@ -169,7 +159,6 @@ const codingSubmissionSchema = new Schema(
         "Main Student ID cannot exceed 100 characters.",
       ],
     },
-
     studentId: {
       type: String,
       trim: true,
@@ -177,8 +166,8 @@ const codingSubmissionSchema = new Schema(
       maxlength: [80, "Student ID cannot exceed 80 characters."],
       default: "",
     },
-
     dashboardStudentId: {
+      immutable: true,
       type: String,
       required: [true, "Dashboard Student ID is required."],
       trim: true,
@@ -188,7 +177,6 @@ const codingSubmissionSchema = new Schema(
         "Dashboard Student ID cannot exceed 80 characters.",
       ],
     },
-
     studentName: {
       type: String,
       required: [true, "Student name is required."],
@@ -199,7 +187,6 @@ const codingSubmissionSchema = new Schema(
         "Student name cannot exceed 120 characters.",
       ],
     },
-
     studentEmail: {
       type: String,
       required: [true, "Student email is required."],
@@ -214,14 +201,12 @@ const codingSubmissionSchema = new Schema(
         "Enter a valid student email.",
       ],
     },
-
     questionId: {
       type: Schema.Types.ObjectId,
       ref: "CodingQuestion",
       required: [true, "Coding question reference is required."],
       immutable: true,
     },
-
     questionCode: {
       type: String,
       trim: true,
@@ -232,7 +217,6 @@ const codingSubmissionSchema = new Schema(
       ],
       default: "",
     },
-
     questionTitle: {
       type: String,
       required: [true, "Question title is required."],
@@ -242,8 +226,8 @@ const codingSubmissionSchema = new Schema(
         "Question title cannot exceed 180 characters.",
       ],
     },
-
     track: {
+      immutable: true,
       type: String,
       required: [true, "Internship track is required."],
       trim: true,
@@ -252,19 +236,22 @@ const codingSubmissionSchema = new Schema(
         "Internship track cannot exceed 150 characters.",
       ],
     },
-
+    planCode: { type: String, enum: ["ONE_MONTH", "THREE_MONTHS", "SIX_MONTHS"], required: true, immutable: true },
+    durationDays: { type: Number, enum: [30, 90, 180], required: true, immutable: true },
+    questionVersion: { type: Number, min: 1, validate: Number.isInteger, default: 1, immutable: true },
     dayNumber: {
+      immutable: true,
       type: Number,
       required: [true, "Question day number is required."],
       min: [1, "Day number must be at least 1."],
-      max: [365, "Day number cannot exceed 365."],
+      max: [180, "Day number cannot exceed 180."],
       validate: {
         validator: Number.isInteger,
         message: "Day number must be a whole number.",
       },
     },
-
     attemptNumber: {
+      immutable: true,
       type: Number,
       required: true,
       min: [1, "Attempt number must be at least 1."],
@@ -275,8 +262,8 @@ const codingSubmissionSchema = new Schema(
         message: "Attempt number must be a whole number.",
       },
     },
-
     language: {
+      immutable: true,
       type: String,
       enum: {
         values: SUBMISSION_LANGUAGES,
@@ -284,8 +271,9 @@ const codingSubmissionSchema = new Schema(
       },
       required: true,
     },
-
     sourceCode: {
+      select: false,
+      immutable: true,
       type: String,
       required: [true, "Source code is required."],
       trim: false,
@@ -295,14 +283,14 @@ const codingSubmissionSchema = new Schema(
         "Source code cannot exceed 100000 characters.",
       ],
     },
-
     sourceCodeHash: {
+      select: false,
+      immutable: true,
       type: String,
       trim: true,
       maxlength: [128, "Source code hash is too long."],
       default: "",
     },
-
     status: {
       type: String,
       enum: {
@@ -313,7 +301,6 @@ const codingSubmissionSchema = new Schema(
       default: "submitted",
       index: true,
     },
-
     evaluationStatus: {
       type: String,
       enum: {
@@ -324,7 +311,6 @@ const codingSubmissionSchema = new Schema(
       default: "pending",
       index: true,
     },
-
     totalTestCases: {
       type: Number,
       min: [0, "Total test cases cannot be negative."],
@@ -335,7 +321,6 @@ const codingSubmissionSchema = new Schema(
         message: "Total test cases must be a whole number.",
       },
     },
-
     passedTestCases: {
       type: Number,
       min: [0, "Passed test cases cannot be negative."],
@@ -346,7 +331,6 @@ const codingSubmissionSchema = new Schema(
         message: "Passed test cases must be a whole number.",
       },
     },
-
     failedTestCases: {
       type: Number,
       min: [0, "Failed test cases cannot be negative."],
@@ -357,42 +341,36 @@ const codingSubmissionSchema = new Schema(
         message: "Failed test cases must be a whole number.",
       },
     },
-
     score: {
       type: Number,
       min: [0, "Score cannot be negative."],
       max: [100000, "Score is too large."],
       default: 0,
     },
-
     maxScore: {
       type: Number,
       min: [0, "Maximum score cannot be negative."],
       max: [100000, "Maximum score is too large."],
       default: 0,
     },
-
     scorePercentage: {
       type: Number,
       min: [0, "Score percentage cannot be negative."],
       max: [100, "Score percentage cannot exceed 100."],
       default: 0,
     },
-
     executionTimeMs: {
       type: Number,
       min: [0, "Execution time cannot be negative."],
       max: [3600000, "Execution time is too large."],
       default: 0,
     },
-
     memoryUsedKb: {
       type: Number,
       min: [0, "Memory usage cannot be negative."],
       max: [1073741824, "Memory usage is too large."],
       default: 0,
     },
-
     compileOutput: {
       type: String,
       maxlength: [
@@ -401,7 +379,6 @@ const codingSubmissionSchema = new Schema(
       ],
       default: "",
     },
-
     runtimeOutput: {
       type: String,
       maxlength: [
@@ -410,7 +387,6 @@ const codingSubmissionSchema = new Schema(
       ],
       default: "",
     },
-
     errorMessage: {
       type: String,
       maxlength: [
@@ -419,8 +395,8 @@ const codingSubmissionSchema = new Schema(
       ],
       default: "",
     },
-
     testResults: {
+      select: false,
       type: [testResultSchema],
       default: [],
       validate: {
@@ -430,34 +406,28 @@ const codingSubmissionSchema = new Schema(
         message: `A submission cannot contain more than ${MAX_TEST_RESULTS} test results.`,
       },
     },
-
     submittedAt: {
       type: Date,
       required: true,
       default: Date.now,
       immutable: true,
     },
-
     evaluationStartedAt: {
       type: Date,
       default: null,
     },
-
     evaluatedAt: {
       type: Date,
       default: null,
     },
-
     lastExecutionAt: {
       type: Date,
       default: null,
     },
-
     reviewedAt: {
       type: Date,
       default: null,
     },
-
     reviewedBy: {
       type: String,
       trim: true,
@@ -467,7 +437,6 @@ const codingSubmissionSchema = new Schema(
       ],
       default: "",
     },
-
     reviewStatus: {
       type: String,
       enum: {
@@ -476,7 +445,6 @@ const codingSubmissionSchema = new Schema(
       },
       default: "not-reviewed",
     },
-
     reviewNotes: {
       type: String,
       trim: true,
@@ -486,19 +454,18 @@ const codingSubmissionSchema = new Schema(
       ],
       default: "",
     },
-
     isLatestAttempt: {
       type: Boolean,
       default: true,
       index: true,
     },
-
     isPractice: {
+      immutable: true,
       type: Boolean,
       default: false,
     },
-
     metadata: {
+      select: false,
       type: Schema.Types.Mixed,
       default: undefined,
     },
@@ -507,13 +474,12 @@ const codingSubmissionSchema = new Schema(
     timestamps: true,
     collection: COLLECTION_NAME,
     strict: "throw",
-    versionKey: false,
+    versionKey: "__v",
     minimize: true,
     optimisticConcurrency: true,
     autoIndex: process.env.NODE_ENV !== "production",
   },
 );
-
 codingSubmissionSchema.index(
   {
     submissionId: 1,
@@ -523,7 +489,6 @@ codingSubmissionSchema.index(
     unique: true,
   },
 );
-
 codingSubmissionSchema.index(
   {
     idempotencyKey: 1,
@@ -539,7 +504,6 @@ codingSubmissionSchema.index(
     },
   },
 );
-
 codingSubmissionSchema.index(
   {
     studentOperationsId: 1,
@@ -550,7 +514,6 @@ codingSubmissionSchema.index(
     name: "submission_student_question_attempt",
   },
 );
-
 codingSubmissionSchema.index(
   {
     mainStudentId: 1,
@@ -560,7 +523,6 @@ codingSubmissionSchema.index(
     name: "submission_student_history",
   },
 );
-
 codingSubmissionSchema.index(
   {
     dashboardStudentId: 1,
@@ -571,7 +533,6 @@ codingSubmissionSchema.index(
     name: "submission_dashboard_status_history",
   },
 );
-
 codingSubmissionSchema.index(
   {
     questionId: 1,
@@ -582,7 +543,6 @@ codingSubmissionSchema.index(
     name: "submission_question_status_history",
   },
 );
-
 codingSubmissionSchema.index(
   {
     evaluationStatus: 1,
@@ -592,7 +552,6 @@ codingSubmissionSchema.index(
     name: "submission_evaluation_queue",
   },
 );
-
 codingSubmissionSchema.index(
   {
     reviewStatus: 1,
@@ -602,7 +561,6 @@ codingSubmissionSchema.index(
     name: "submission_review_queue",
   },
 );
-
 codingSubmissionSchema.index(
   {
     track: 1,
@@ -613,48 +571,86 @@ codingSubmissionSchema.index(
     name: "submission_track_day_history",
   },
 );
-
 codingSubmissionSchema.pre(
   "validate",
   function validateCodingSubmission() {
+    const plan = getCodingPlanCode(this.durationDays);
+    if (!plan || this.planCode !== plan || this.dayNumber > this.durationDays) {
+      this.invalidate("planCode", "Submission plan, duration and day must match.");
+    }
+    if (this.isNew || this.isModified("sourceCode")) {
+      if (typeof this.sourceCode !== "string" || !this.sourceCode.trim() || Buffer.byteLength(this.sourceCode, "utf8") > MAX_CODE_LENGTH) {
+        this.invalidate("sourceCode", "Invalid source code.");
+      } else {
+        this.sourceCodeHash = createHash("sha256").update(this.sourceCode, "utf8").digest("hex");
+      }
+    }
+    if (this.isNew && (!this.idempotencyKey || !/^[A-Za-z0-9_-]{16,128}$/.test(this.idempotencyKey))) {
+      this.invalidate("idempotencyKey", "A valid idempotency key is required.");
+    }
+    if (this.isNew && (this.status !== "submitted" || this.evaluationStatus !== "pending" || this.reviewStatus !== "not-reviewed" || this.score !== 0 || this.passedTestCases !== 0 || this.failedTestCases !== 0 || this.evaluatedAt || this.reviewedAt || this.evaluationStartedAt || this.testResults?.length)) {
+      this.invalidate("status", "New submissions must await trusted evaluation.");
+    }
+    const now = Date.now();
+    for (const date of [this.submittedAt, this.evaluationStartedAt, this.evaluatedAt, this.reviewedAt, this.lastExecutionAt]) {
+      if (date && (!Number.isFinite(date.getTime()) || date.getTime() > now || (this.submittedAt && date < this.submittedAt))) this.invalidate("submittedAt", "Invalid submission chronology.");
+    }
+    if (this.evaluatedAt && (!this.evaluationStartedAt || this.evaluatedAt < this.evaluationStartedAt)) this.invalidate("evaluatedAt", "Evaluation chronology is invalid.");
+    if (this.reviewedAt && (!this.evaluatedAt || this.reviewedAt < this.evaluatedAt)) this.invalidate("reviewedAt", "Review must follow evaluation.");
+    if (this.isNew || this.isModified("testResults") || this.isModified("status") || this.isModified("score") || this.isModified("evaluationStatus")) {
+      const results = this.testResults;
+      if (!Array.isArray(results)) {
+        this.invalidate("testResults", "Load test results before evaluation updates.");
+      } else {
+        const indices = new Set<number>();
+        let passed = 0;
+        let points = 0;
+        let bytes = 0;
+        for (const result of results) {
+          if (indices.has(result.testCaseIndex) || result.testCaseIndex >= this.totalTestCases) this.invalidate("testResults", "Invalid or duplicate test index.");
+          indices.add(result.testCaseIndex);
+          if (result.passed) passed++;
+          if (!Number.isInteger(result.pointsAwarded) || (!result.passed && result.pointsAwarded !== 0)) this.invalidate("testResults", "Invalid test points.");
+          points += result.pointsAwarded;
+          bytes += Buffer.byteLength(result.actualOutput || "") + Buffer.byteLength(result.expectedOutput || "") + Buffer.byteLength(result.errorMessage || "");
+        }
+        if (bytes > 2_000_000) this.invalidate("testResults", "Test result payload exceeds limit.");
+        if (this.evaluationStatus === "completed" && (results.length !== this.totalTestCases || passed !== this.passedTestCases || results.length - passed !== this.failedTestCases || points !== this.score)) this.invalidate("testResults", "Completed evaluation evidence does not match totals.");
+        if (this.status === "accepted" && (this.totalTestCases < 1 || this.passedTestCases !== this.totalTestCases || this.failedTestCases !== 0 || this.maxScore < 1 || this.score !== this.maxScore)) this.invalidate("status", "Acceptance requires all tests and full score.");
+      }
+    }
+    if (!Number.isInteger(this.score) || !Number.isInteger(this.maxScore)) this.invalidate("score", "Scores must be integers.");
+    this.scorePercentage = this.maxScore > 0 ? Math.round(this.score / this.maxScore * 10000) / 100 : 0;
+
     if (typeof this.studentOperationsId === "string") {
       this.studentOperationsId = this.studentOperationsId.trim();
     }
-
     if (typeof this.mainStudentId === "string") {
       this.mainStudentId = this.mainStudentId.trim();
     }
-
     if (typeof this.studentId === "string") {
       this.studentId = this.studentId.trim().toUpperCase();
     }
-
     if (typeof this.dashboardStudentId === "string") {
       this.dashboardStudentId = this.dashboardStudentId
         .trim()
         .toUpperCase();
     }
-
     if (typeof this.studentName === "string") {
       this.studentName = this.studentName.replace(/\s+/g, " ").trim();
     }
-
     if (typeof this.studentEmail === "string") {
       this.studentEmail = this.studentEmail.trim().toLowerCase();
     }
-
     if (typeof this.questionCode === "string") {
       this.questionCode = this.questionCode.trim().toUpperCase();
     }
-
     if (typeof this.questionTitle === "string") {
       this.questionTitle = this.questionTitle.replace(/\s+/g, " ").trim();
     }
-
     if (typeof this.track === "string") {
       this.track = this.track.replace(/\s+/g, " ").trim();
     }
-
     if (
       Number.isInteger(this.passedTestCases) &&
       Number.isInteger(this.failedTestCases) &&
@@ -667,7 +663,6 @@ codingSubmissionSchema.pre(
         "Passed and failed test cases cannot exceed total test cases.",
       );
     }
-
     if (
       Number.isInteger(this.totalTestCases) &&
       Number.isInteger(this.testResults?.length) &&
@@ -678,7 +673,6 @@ codingSubmissionSchema.pre(
         "Test results cannot exceed total test cases.",
       );
     }
-
     if (
       Number.isFinite(this.score) &&
       Number.isFinite(this.maxScore) &&
@@ -689,7 +683,6 @@ codingSubmissionSchema.pre(
         "Score cannot exceed the maximum score.",
       );
     }
-
     if (
       this.status === "accepted" &&
       this.evaluationStatus !== "completed"
@@ -699,7 +692,6 @@ codingSubmissionSchema.pre(
         "Accepted submissions must have completed evaluation.",
       );
     }
-
     if (
       this.evaluationStatus === "completed" &&
       !this.evaluatedAt
@@ -709,7 +701,6 @@ codingSubmissionSchema.pre(
         "Completed evaluations require an evaluation date.",
       );
     }
-
     if (
       this.reviewStatus !== "not-reviewed" &&
       (!this.reviewedAt || !this.reviewedBy)
@@ -719,7 +710,6 @@ codingSubmissionSchema.pre(
         "Reviewed submissions require reviewer information and a review date.",
       );
     }
-
     if (
       this.reviewStatus === "approved" &&
       this.status !== "accepted"
@@ -731,47 +721,42 @@ codingSubmissionSchema.pre(
     }
   },
 );
-
+codingSubmissionSchema.index({ studentOperationsId: 1, questionId: 1, attemptNumber: 1 }, { unique: true, name: "uniq_coding_student_question_attempt" });
+codingSubmissionSchema.set("toJSON", {
+  transform(_doc, ret) {
+    for (const key of ["testResults", "sourceCode", "sourceCodeHash", "idempotencyKey", "metadata", "compileOutput", "runtimeOutput", "errorMessage"]) Reflect.deleteProperty(ret, key);
+    return ret;
+  },
+});
 export type CodingSubmissionDocument = InferSchemaType<
   typeof codingSubmissionSchema
 >;
-
 const modelRegistry = new WeakMap<
   Connection,
   Model<CodingSubmissionDocument>
 >();
-
 export async function getCodingSubmissionModel(): Promise<
   Model<CodingSubmissionDocument>
 > {
   const connection = await connectStudentDB();
-
   const cached = modelRegistry.get(connection);
-
   if (cached) {
     return cached;
   }
-
   const existing = connection.models.CodingSubmission as
     | Model<CodingSubmissionDocument>
     | undefined;
-
   if (existing) {
     modelRegistry.set(connection, existing);
     return existing;
   }
-
   const model = connection.model<CodingSubmissionDocument>(
     "CodingSubmission",
     codingSubmissionSchema,
     COLLECTION_NAME,
   );
-
   modelRegistry.set(connection, model);
-
   return model;
 }
-
 export const getCodingSubmission = getCodingSubmissionModel;
-
 export default getCodingSubmissionModel;

@@ -17,7 +17,6 @@ import {
   CircleAlert,
   Clock3,
   CreditCard,
-  Download,
   Eye,
   FileSpreadsheet,
   LockKeyhole,
@@ -35,7 +34,6 @@ const API = "/api/student-admin/payments";
 const PAGE_SIZE = 25;
 const REFRESH_INTERVAL = 30000;
 const REQUEST_TIMEOUT = 25000;
-const MAX_PDF_SIZE = 20 * 1024 * 1024;
 
 const PLANS = {
   ONE_MONTH: {
@@ -142,7 +140,11 @@ type Payment = {
   operationsStatus: string;
   dashboardStatus: string;
   dashboardLoginEnabled: boolean | null;
+  paymentReviewEligible: boolean;
   receiptAvailable: boolean | null;
+  matchesStudentPayment: boolean;
+  studentLinked: boolean;
+  studentPaymentStatus: string;
   receiptEmailSent: boolean | null;
   receiptEmailSentAt: string | null;
 };
@@ -165,6 +167,9 @@ type Statistics = {
 
 type Directory = {
   payments: Payment[];
+  domains: string[];
+  planStats: Data[];
+  domainStats: Data[];
   statistics: Statistics;
   permissions: Permissions;
   total: number;
@@ -563,7 +568,7 @@ function normalizePayment(value: unknown): Payment {
       payment.currency,
     ).toUpperCase(),
     status: normalizeStatus(rawStatus),
-    rawStatus,
+    rawStatus: first(row.rawStatus, rawStatus),
     paymentId,
     orderId,
     receiptId: first(
@@ -607,6 +612,7 @@ function normalizePayment(value: unknown): Payment {
         payment.reconciliationRequired,
     ),
     reconciliationReason: first(
+      Array.isArray(row.reconciliationReasons) ? row.reconciliationReasons.map((item) => text(item)).filter(Boolean).join("; ") : "",
       row.reconciliationReason,
       row.paymentReconciliationReason,
       payment.reconciliationReason,
@@ -651,9 +657,11 @@ function normalizePayment(value: unknown): Payment {
       row.checkoutExpiresAt,
       row.razorpayCheckoutExpiresAt,
       row.paymentExpiresAt,
+      row.expiresAt,
       payment.expiresAt,
     ),
     selectionExpiresAt: date(
+      row.selectionWindowExpiresAt,
       row.planSelectionExpiresAt,
       row.internshipSelectionDeadlineAt,
       student.planSelectionExpiresAt,
@@ -665,13 +673,13 @@ function normalizePayment(value: unknown): Payment {
     ),
     updatedAt: date(row.updatedAt, payment.updatedAt),
     mainAdminApproval: key(
-      row.adminApprovalStatus ?? student.adminApprovalStatus,
+      row.adminApprovalStatus ?? student.adminApprovalStatus ?? (row.mainAdminApproved === true ? "approved" : ""),
     ),
     assessmentStatus: key(
       row.assessmentStatus ?? student.assessmentStatus,
     ),
     assessmentResult: key(
-      row.resultStatus ?? student.resultStatus,
+      row.resultStatus ?? student.resultStatus ?? (row.assessmentPassed === true ? "passed" : ""),
     ),
     applicationStatus: key(
       row.applicationStatus ?? student.applicationStatus,
@@ -689,11 +697,15 @@ function normalizePayment(value: unknown): Payment {
     dashboardLoginEnabled: bool(
       row.dashboardLoginEnabled ?? student.dashboardLoginEnabled,
     ),
+    paymentReviewEligible: row.paymentReviewEligible === true,
+    matchesStudentPayment: row.matchesStudentPayment === true,
+    studentLinked: row.studentLinked === true,
+    studentPaymentStatus: key(row.studentPaymentStatus),
     receiptAvailable: bool(
       row.receiptAvailable ?? payment.receiptAvailable,
     ),
     receiptEmailSent: bool(
-      row.receiptEmailSent ?? payment.receiptEmailSent,
+      row.receiptEmailSent ?? payment.receiptEmailSent ?? (row.receiptEmailStatus === "sent" ? true : null),
     ),
     receiptEmailSentAt: date(
       row.receiptEmailSentAt,
@@ -718,7 +730,7 @@ function normalizeStatistics(value: unknown): Statistics {
     reconciliation: integer(
       data.reconciliationRequired ?? data.requiresReconciliation,
     ),
-    revenue: amount(data.revenue ?? data.totalRevenue),
+    revenue: amount(data.grossRevenue),
     verifiedRevenue: amount(data.verifiedRevenue),
     refundAmount: amount(
       data.refundedAmount ?? data.totalRefundedAmount,
@@ -813,6 +825,9 @@ function parseDirectory(
 
   return {
     payments,
+    domains: Array.isArray(object(data.availableFilters).domains) ? (object(data.availableFilters).domains as unknown[]).map((item) => text(item, 150)).filter(Boolean) : [],
+    planStats: Array.isArray(data.planStats) ? data.planStats.map(object) : [],
+    domainStats: Array.isArray(data.domainStats) ? data.domainStats.map(object) : [],
     total,
     page,
     limit,
@@ -839,7 +854,7 @@ function hasRefund(payment: Payment): boolean {
     ) ||
     (payment.refundAmount ?? 0) > 0 ||
     payment.refundedAt !== null ||
-    !["", "none", "not_refunded"].includes(payment.refundStatus) ||
+    !["", "none", "not_refunded", "not_required"].includes(payment.refundStatus) ||
     !["", "none", "not_disputed"].includes(payment.disputeStatus)
   );
 }
@@ -891,8 +906,8 @@ function getReviewReasons(
   const verified = dateValue(payment.verifiedAt);
 
   if (
-    (completed !== null && completed > now + 300000) ||
-    (verified !== null && verified > now + 300000) ||
+    (completed !== null && now > 0 && completed > now + 300000) ||
+    (verified !== null && now > 0 && verified > now + 300000) ||
     (completed !== null && verified !== null && verified < completed)
   ) {
     reasons.push("Payment timestamps are inconsistent.");
@@ -951,17 +966,7 @@ function verificationStatus(
   }
 
   if (payment.status === "success") {
-    if (
-      payment.verified === true &&
-      payment.planCode !== null &&
-      payment.amount !== null &&
-      payment.currency === "INR" &&
-      payment.completedAt !== null &&
-      payment.verifiedAt !== null &&
-      payment.gatewayPaymentStatus === "captured" &&
-      payment.gatewayOrderStatus === "paid" &&
-      Boolean(payment.verificationSource)
-    ) {
+    if (payment.verified === true && payment.reconciliationRequired === false) {
       return "verified";
     }
 
@@ -1021,20 +1026,6 @@ function canReviewApplications(permissions: Permissions): boolean {
   return (
     permissions.applications === true &&
     permissions.reviewVerifiedPayments === true
-  );
-}
-
-function canAccessReceipt(
-  payment: Payment,
-  permissions: Permissions,
-  now: number,
-): boolean {
-  return (
-    permissions.payments !== false &&
-    permissions.reviewVerifiedPayments !== false &&
-    payment.receiptAvailable === true &&
-    verificationStatus(payment, now) === "verified" &&
-    /^[A-Za-z0-9_-]{1,150}$/.test(payment.studentId)
   );
 }
 
@@ -1250,76 +1241,52 @@ function exportCsv(
   );
 }
 
-async function readPdf(response: Response): Promise<Blob> {
-  const contentType = (response.headers.get("content-type") ?? "")
-    .split(";")[0]
-    .trim()
-    .toLowerCase();
+function canDownloadReceipt(payment: Payment, permissions: Permissions, now: number): boolean {
+  return permissions.payments === true && permissions.reviewVerifiedPayments === true &&
+    payment.studentLinked && payment.matchesStudentPayment && payment.studentPaymentStatus === "paid" &&
+    /^[A-Za-z0-9_-]{3,100}$/.test(payment.studentId) && payment.refundAmount === 0 &&
+    verificationStatus(payment, now) === "verified" && payment.gatewayPaymentStatus === "captured" &&
+    payment.gatewayOrderStatus === "paid";
+}
 
-  if (contentType !== "application/pdf") {
-    throw new Error("The server did not return a PDF receipt.");
-  }
-
-  const contentLength = response.headers.get("content-length");
-
-  if (contentLength !== null) {
-    const size = Number(contentLength);
-
-    if (
-      !Number.isSafeInteger(size) ||
-      size < 5 ||
-      size > MAX_PDF_SIZE
-    ) {
-      throw new Error("Invalid receipt file size.");
-    }
-  }
-
-  if (!response.body) {
-    throw new Error("The receipt response is empty.");
-  }
-
-  const reader = response.body.getReader();
-  const chunks: ArrayBuffer[] = [];
-  let size = 0;
-
-  try {
-    while (true) {
-      const result = await reader.read();
-
-      if (result.done) break;
-
-      size += result.value.byteLength;
-
-      if (size > MAX_PDF_SIZE) {
-        throw new Error("Receipt exceeds the allowed file size.");
+function ReceiptButton({ payment, permissions, now, disabled }: { payment: Payment; permissions: Permissions; now: number; disabled: boolean }) {
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState("");
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => { request.current?.abort(); request.current = null; }, []);
+  const eligible = canDownloadReceipt(payment, permissions, now);
+  async function getReceipt() {
+    if (disabled || !eligible || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setPending(true);
+    setMessage("");
+    const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    try {
+      const response = await fetch(`${API}/${encodeURIComponent(payment.studentId)}/receipt`, {
+        method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
+        headers: { Accept: "application/pdf" }, signal: controller.signal,
+      });
+      if (response.status === 401) {
+        window.location.replace("/login?mode=student-admin&next=%2Fstudent-admin%2Fpayments");
+        return;
       }
-
-      const copy = new Uint8Array(result.value.byteLength);
-
-      copy.set(result.value);
-
-      chunks.push(copy.buffer);
+      if (!response.ok) throw new Error(response.status === 403 ? "Main Admin receipt authorization is required." : response.status === 409 ? "Receipt evidence requires Main Admin review. Refresh the records." : response.status === 429 ? "Request limit reached. Try again later." : "Receipt is unavailable. Refresh and retry.");
+      if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/pdf") throw new Error("Unexpected receipt format.");
+      const blob = await response.blob();
+      if (blob.size < 5 || blob.size > 5 * 1024 * 1024 || await blob.slice(0, 5).text() !== "%PDF-") throw new Error("Invalid receipt document.");
+      if (controller.signal.aborted || request.current !== controller) return;
+      const filename = response.headers.get("content-disposition")?.match(/filename="(CyberNet-Receipt-[A-Za-z0-9_-]+\.pdf)"/i)?.[1];
+      download(blob, filename ?? `CyberNet-Receipt-${payment.studentId}.pdf`);
+      setMessage("Receipt download started.");
+    } catch (error) {
+      if (request.current === controller) setMessage(controller.signal.aborted ? "Receipt request timed out." : error instanceof Error ? error.message : "Receipt download failed.");
+    } finally {
+      window.clearTimeout(timer);
+      if (request.current === controller) { request.current = null; setPending(false); }
     }
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-
-    throw error;
-  } finally {
-    reader.releaseLock();
   }
-
-  const blob = new Blob(chunks, {
-    type: "application/pdf",
-  });
-
-  if (
-    blob.size < 5 ||
-    (await blob.slice(0, 5).text()) !== "%PDF-"
-  ) {
-    throw new Error("Invalid PDF receipt.");
-  }
-
-  return blob;
+  return <div className="space-y-2"><button type="button" className={BUTTON} disabled={disabled || pending || !eligible} onClick={() => void getReceipt()}><ReceiptText size={15} />{pending ? "Preparing receipt…" : "Download PDF receipt"}</button>{!eligible && <p className="text-[11px] text-slate-500">Requires a verified, linked and non-refunded student payment.</p>}{message && <p role="status" className="text-xs text-slate-700">{message}</p>}</div>;
 }
 
 function PaymentDialog({
@@ -1327,17 +1294,13 @@ function PaymentDialog({
   permissions,
   now,
   disabled,
-  receiptBusy,
   onClose,
-  onReceipt,
 }: {
   payment: Payment;
   permissions: Permissions;
   now: number;
   disabled: boolean;
-  receiptBusy: boolean;
   onClose: () => void;
-  onReceipt: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -1451,7 +1414,7 @@ function PaymentDialog({
       title: "Payment receipt",
       fields: [
         ["Receipt reference", payment.receiptId],
-        ["Receipt available", yesNo(payment.receiptAvailable)],
+        ["Receipt request eligible", yesNo(canDownloadReceipt(payment, permissions, now))],
         ["Receipt email sent", yesNo(payment.receiptEmailSent)],
         ["Receipt email date", formatDate(payment.receiptEmailSentAt)],
       ],
@@ -1611,25 +1574,7 @@ function PaymentDialog({
                   <ArrowRight size={15} />
                 </Link>
               )}
-
-              <button
-                type="button"
-                disabled={
-                  disabled ||
-                  receiptBusy ||
-                  !canAccessReceipt(payment, permissions, now)
-                }
-                onClick={onReceipt}
-                className={BUTTON}
-              >
-                {receiptBusy ? (
-                  <RefreshCw size={15} className="animate-spin" />
-                ) : (
-                  <Download size={15} />
-                )}
-
-                Download receipt
-              </button>
+              <ReceiptButton payment={payment} permissions={permissions} now={now} disabled={disabled} />
             </div>
           </section>
         </div>
@@ -1673,15 +1618,11 @@ export default function StudentAdminPaymentsPage() {
     message: string;
   } | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [receiptBusy, setReceiptBusy] = useState<string | null>(null);
   const [now, setNow] = useState(0);
 
   const controllerRef = useRef<AbortController | null>(null);
-  const receiptControllerRef = useRef<AbortController | null>(null);
   const requestSequence = useRef(0);
-  const receiptSequence = useRef(0);
   const blockedRef = useRef(false);
-  const receiptLock = useRef(false);
   const retryAt = useRef(0);
 
   const query = useMemo(() => {
@@ -1692,17 +1633,11 @@ export default function StudentAdminPaymentsPage() {
 
     if (search) params.set("search", search);
     if (serverStatus) params.set("status", serverStatus);
+    if (planFilter !== "all") params.set("planCode", planFilter);
+    if (domainFilter !== "all") params.set("domain", domainFilter);
 
     return params.toString();
-  }, [page, search, serverStatus]);
-
-  const cancelReceipt = useCallback(() => {
-    receiptSequence.current += 1;
-    receiptControllerRef.current?.abort();
-    receiptControllerRef.current = null;
-    receiptLock.current = false;
-    setReceiptBusy(null);
-  }, []);
+  }, [page, search, serverStatus, planFilter, domainFilter]);
 
   const denyAccess = useCallback(
     (message: string, redirect = false) => {
@@ -1712,7 +1647,6 @@ export default function StudentAdminPaymentsPage() {
       controllerRef.current?.abort();
       controllerRef.current = null;
 
-      cancelReceipt();
 
       setSnapshot(null);
       setSelectedId(null);
@@ -1727,7 +1661,7 @@ export default function StudentAdminPaymentsPage() {
         );
       }
     },
-    [query, cancelReceipt],
+    [query],
   );
 
   const loadPayments = useCallback(
@@ -1745,12 +1679,11 @@ export default function StudentAdminPaymentsPage() {
 
       if (
         !force &&
-        (controllerRef.current !== null || receiptLock.current)
+        (controllerRef.current !== null)
       ) {
         return;
       }
 
-      if (force) cancelReceipt();
 
       controllerRef.current?.abort();
 
@@ -1835,7 +1768,7 @@ export default function StudentAdminPaymentsPage() {
 
         const directory = parseDirectory(payload, page);
 
-        if (directory.permissions.payments === false) {
+        if (directory.permissions.payments !== true || directory.permissions.reviewVerifiedPayments !== true) {
           denyAccess("Main Admin has disabled payment access.");
 
           return;
@@ -1893,7 +1826,7 @@ export default function StudentAdminPaymentsPage() {
         }
       }
     },
-    [page, query, denyAccess, cancelReceipt],
+    [page, query, denyAccess],
   );
 
   useEffect(() => {
@@ -1908,10 +1841,9 @@ export default function StudentAdminPaymentsPage() {
       controllerRef.current?.abort();
       controllerRef.current = null;
 
-      receiptSequence.current += 1;
-      receiptControllerRef.current?.abort();
-      receiptControllerRef.current = null;
-      receiptLock.current = false;
+
+
+
     };
   }, [loadPayments]);
 
@@ -1964,7 +1896,7 @@ export default function StudentAdminPaymentsPage() {
 
   const loading = !directory && !currentError && !forbidden;
   const busy = loading || refreshing;
-  const stale = !directory || Boolean(currentError);
+  const stale = !directory || Boolean(currentError) || (snapshot !== null && now - snapshot.receivedAt > REFRESH_INTERVAL * 2);
 
   const permissions = useMemo(
     () => directory?.permissions ?? {},
@@ -1981,9 +1913,9 @@ export default function StudentAdminPaymentsPage() {
   const domains = useMemo(
     () =>
       Array.from(
-        new Set(payments.map((payment) => payment.domain)),
+        new Set([...(directory?.domains ?? []), ...(domainFilter !== "all" ? [domainFilter] : [])]),
       ).sort((a, b) => a.localeCompare(b)),
-    [payments],
+    [directory, domainFilter],
   );
 
   const evaluated = useMemo(
@@ -2042,7 +1974,7 @@ export default function StudentAdminPaymentsPage() {
             approvalOnly &&
             !(
               verification === "verified" &&
-              payment.operationsApproval === "pending"
+              payment.paymentReviewEligible
             )
           ) {
             return false;
@@ -2079,7 +2011,7 @@ export default function StudentAdminPaymentsPage() {
       approval: evaluated.filter(
         (item) =>
           item.verification === "verified" &&
-          item.payment.operationsApproval === "pending",
+          item.payment.paymentReviewEligible,
       ).length,
     }),
     [evaluated],
@@ -2134,6 +2066,7 @@ export default function StudentAdminPaymentsPage() {
       : null);
 
   function resetLocalFilters() {
+    setPage(1);
     setPlanFilter("all");
     setDomainFilter("all");
     setVerificationFilter("all");
@@ -2143,7 +2076,7 @@ export default function StudentAdminPaymentsPage() {
   }
 
   function clearFilters() {
-    cancelReceipt();
+
     setSelectedId(null);
     setSearchInput("");
     setSearch("");
@@ -2157,7 +2090,6 @@ export default function StudentAdminPaymentsPage() {
 
     const next = text(searchInput, 120).replace(/\s+/g, " ");
 
-    cancelReceipt();
     setSelectedId(null);
     resetLocalFilters();
 
@@ -2182,130 +2114,8 @@ export default function StudentAdminPaymentsPage() {
       return;
     }
 
-    cancelReceipt();
     setSelectedId(null);
-    setDomainFilter("all");
     setPage(next);
-  }
-
-  async function requestReceipt(payment: Payment) {
-    if (
-      blockedRef.current ||
-      receiptLock.current ||
-      stale ||
-      busy ||
-      !canAccessReceipt(payment, permissions, now)
-    ) {
-      return;
-    }
-
-    const matching = payments.find(
-      (item) => item.id === payment.id,
-    );
-
-    if (
-      !matching ||
-      !canAccessReceipt(matching, permissions, now)
-    ) {
-      return;
-    }
-
-    receiptLock.current = true;
-
-    const controller = new AbortController();
-    const sequence = ++receiptSequence.current;
-
-    receiptControllerRef.current = controller;
-
-    const isCurrent = () =>
-      sequence === receiptSequence.current &&
-      !blockedRef.current;
-
-    let timedOut = false;
-
-    const timeout = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 30000);
-
-    setReceiptBusy(payment.id);
-    setNotice(null);
-
-    try {
-      const response = await fetch(
-        `${API}/${encodeURIComponent(matching.studentId)}/receipt`,
-        {
-          method: "GET",
-          credentials: "same-origin",
-          cache: "no-store",
-          headers: {
-            Accept: "application/pdf",
-          },
-          signal: controller.signal,
-        },
-      );
-
-      if (!isCurrent()) return;
-
-      if (response.status === 401) {
-        denyAccess("Your administrator session has expired.", true);
-
-        return;
-      }
-
-      if (response.status === 403) {
-        throw new Error("Main Admin receipt authorization is required.");
-      }
-
-      if (response.status === 404) {
-        throw new Error("No authorized receipt was found.");
-      }
-
-      if (response.status === 409 || response.status === 422) {
-        throw new Error("Receipt eligibility could not be verified.");
-      }
-
-      if (!response.ok) {
-        throw new Error(
-          `Receipt request failed (${response.status}).`,
-        );
-      }
-
-      const blob = await readPdf(response);
-
-      if (!isCurrent() || controller.signal.aborted) return;
-
-      download(
-        blob,
-        `CyberNet-Receipt-${matching.studentId}.pdf`,
-      );
-
-      setNotice({
-        type: "success",
-        message: "Authorized receipt downloaded.",
-      });
-    } catch (failure: unknown) {
-      if (!isCurrent()) return;
-
-      if (controller.signal.aborted && !timedOut) return;
-
-      setNotice({
-        type: "error",
-        message: timedOut
-          ? "Receipt request timed out."
-          : failure instanceof Error
-            ? text(failure.message)
-            : "Unable to retrieve the payment receipt.",
-      });
-    } finally {
-      window.clearTimeout(timeout);
-
-      if (isCurrent()) {
-        receiptControllerRef.current = null;
-        receiptLock.current = false;
-        setReceiptBusy(null);
-      }
-    }
   }
 
   function handleExport() {
@@ -2313,7 +2123,7 @@ export default function StudentAdminPaymentsPage() {
       busy ||
       stale ||
       filtered.length === 0 ||
-      permissions.reports === false
+      permissions.reports !== true
     ) {
       return;
     }
@@ -2471,7 +2281,7 @@ export default function StudentAdminPaymentsPage() {
               busy ||
               stale ||
               filtered.length === 0 ||
-              permissions.reports === false
+              permissions.reports !== true
             }
             onClick={handleExport}
             className={PRIMARY}
@@ -2584,7 +2394,7 @@ export default function StudentAdminPaymentsPage() {
 
           <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
             <p className="text-xs font-semibold text-slate-400">
-              Server-reported revenue
+              Recognized gross ledger revenue
             </p>
 
             <p className="mt-3 break-words text-3xl font-bold">
@@ -2626,7 +2436,7 @@ export default function StudentAdminPaymentsPage() {
         </h2>
 
         <p className="mt-1 text-xs text-slate-500">
-          Server-reported statistics. Missing values are not treated as zero.
+          Ledger-only statistics for matching filters excluding payment status. Individual records also require student identity checks.
         </p>
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -2668,8 +2478,8 @@ export default function StudentAdminPaymentsPage() {
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {[
-            ["Reported gross revenue", statistics?.revenue],
-            ["Verified revenue", statistics?.verifiedRevenue],
+            ["Recognized gross revenue", statistics?.revenue],
+            
             ["Refunded amount", statistics?.refundAmount],
             ["Reported net revenue", statistics?.netRevenue],
           ].map(([title, value]) => (
@@ -2700,7 +2510,7 @@ export default function StudentAdminPaymentsPage() {
             </h2>
 
             <p className="mt-1 text-xs text-slate-500">
-              Expected plan catalog and current-page payment statistics.
+              Expected plan catalog and current-page payment statistics. Server plan and domain totals appear below.
             </p>
           </div>
 
@@ -2721,7 +2531,7 @@ export default function StudentAdminPaymentsPage() {
                 type="button"
                 aria-pressed={selected}
                 onClick={() =>
-                  setPlanFilter(selected ? "all" : summary.code)
+                  { setPage(1); setPlanFilter(selected ? "all" : summary.code); }
                 }
                 className={`rounded-2xl border p-5 text-left shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                   selected
@@ -2792,6 +2602,22 @@ export default function StudentAdminPaymentsPage() {
           })}
         </div>
       </section>
+
+      {directory && (
+        <section className={`${PANEL} p-5 space-y-5`}>
+          <h2 className="text-lg font-bold text-slate-950">Server ledger breakdown</h2>
+          <p className="text-xs text-slate-500">Matching filters excluding payment status. Ledger verification does not establish enrollment eligibility.</p>
+          {[{ title: "By plan", rows: directory.planStats, field: "planCode" }, { title: "By domain", rows: directory.domainStats, field: "domain" }].map((group) => (
+            <div key={group.title} className="overflow-x-auto">
+              <h3 className="mb-3 text-sm font-bold">{group.title}</h3>
+              <table className="w-full min-w-[520px] text-left text-xs">
+                <thead className="bg-slate-50"><tr>{["Category", "Transactions", "Verified ledger", "Net recognized revenue"].map((heading) => <th key={heading} scope="col" className="p-3">{heading}</th>)}</tr></thead>
+                <tbody className="divide-y divide-slate-100">{group.rows.map((row, index) => <tr key={`${text(row[group.field])}-${index}`}><td className="p-3 font-semibold">{label(row[group.field])}</td><td className="p-3">{formatNumber(integer(row.total))}</td><td className="p-3">{formatNumber(integer(row.verified))}</td><td className="p-3">{money(amount(row.netRevenue), text(row.currency, 3))}</td></tr>)}</tbody>
+              </table>
+            </div>
+          ))}
+        </section>
+      )}
 
       <section className={`${PANEL} p-5`}>
         <h2 className="text-lg font-bold text-slate-950">
@@ -2979,7 +2805,6 @@ export default function StudentAdminPaymentsPage() {
                     return;
                   }
 
-                  cancelReceipt();
                   setSelectedId(null);
                   resetLocalFilters();
                   setServerStatus(value);
@@ -3006,6 +2831,7 @@ export default function StudentAdminPaymentsPage() {
                   const value = event.target.value;
 
                   if (value === "all") {
+                    setPage(1);
                     setPlanFilter("all");
 
                     return;
@@ -3013,7 +2839,7 @@ export default function StudentAdminPaymentsPage() {
 
                   const code = normalizePlan(value);
 
-                  if (code) setPlanFilter(code);
+                  if (code) { setPage(1); setPlanFilter(code); }
                 }}
                 className={INPUT}
               >
@@ -3035,11 +2861,11 @@ export default function StudentAdminPaymentsPage() {
               <select
                 value={domainFilter}
                 onChange={(event) =>
-                  setDomainFilter(event.target.value)
+                  { setPage(1); setDomainFilter(event.target.value); }
                 }
                 className={INPUT}
               >
-                <option value="all">All loaded domains</option>
+                <option value="all">All domains</option>
 
                 {domains.map((domain) => (
                   <option key={domain} value={domain}>
@@ -3076,8 +2902,7 @@ export default function StudentAdminPaymentsPage() {
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
             <p className="text-[11px] leading-5 text-slate-500">
-              Plan, domain and verification filters apply to the loaded page.
-              Search and server payment status apply to the API query.
+              Plan, domain, search and payment status filter the server directory. Verification and review filters apply to the loaded page.
             </p>
 
             <button
@@ -3264,29 +3089,6 @@ export default function StudentAdminPaymentsPage() {
                             <Eye size={14} />
                             Details
                           </button>
-
-                          <button
-                            type="button"
-                            disabled={
-                              stale ||
-                              busy ||
-                              receiptBusy !== null ||
-                              !canAccessReceipt(payment, permissions, now)
-                            }
-                            onClick={() => void requestReceipt(payment)}
-                            className={PRIMARY}
-                          >
-                            {receiptBusy === payment.id ? (
-                              <RefreshCw
-                                size={14}
-                                className="animate-spin"
-                              />
-                            ) : (
-                              <Download size={14} />
-                            )}
-
-                            PDF
-                          </button>
                         </div>
                       </td>
                     </tr>
@@ -3357,29 +3159,6 @@ export default function StudentAdminPaymentsPage() {
                       <Eye size={15} />
                       Details
                     </button>
-
-                    <button
-                      type="button"
-                      disabled={
-                        stale ||
-                        busy ||
-                        receiptBusy !== null ||
-                        !canAccessReceipt(payment, permissions, now)
-                      }
-                      onClick={() => void requestReceipt(payment)}
-                      className={PRIMARY}
-                    >
-                      {receiptBusy === payment.id ? (
-                        <RefreshCw
-                          size={15}
-                          className="animate-spin"
-                        />
-                      ) : (
-                        <Download size={15} />
-                      )}
-
-                      Receipt
-                    </button>
                   </div>
                 </article>
               ))}
@@ -3444,12 +3223,10 @@ export default function StudentAdminPaymentsPage() {
           permissions={permissions}
           now={now}
           disabled={stale || busy}
-          receiptBusy={receiptBusy !== null}
           onClose={() => {
-            cancelReceipt();
+
             setSelectedId(null);
           }}
-          onReceipt={() => void requestReceipt(selectedPayment)}
         />
       )}
     </main>

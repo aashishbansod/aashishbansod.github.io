@@ -26,7 +26,6 @@ const CONFIG = Object.freeze({
   passingMarks: 36,
   passingPercentage: 40,
   durationMinutes: 90,
-  maxAnswerLength: 10,
 });
 
 type Screen = "loading" | "instructions" | "assessment" | "submitting" | "result" | "error";
@@ -72,6 +71,7 @@ type InternshipFlow = {
   selectionDeadlineAt: string;
   nextStep: string;
   selectionWindowExpired: boolean;
+  plans: { code: string; duration: string; price: number }[];
 };
 
 type AssessmentResult = {
@@ -110,7 +110,7 @@ function asString(value: unknown, fallback = ""): string {
 }
 
 function asNumber(value: unknown, fallback: number): number {
-  const parsed = Number(value);
+  const parsed = value === null || value === undefined || value === "" ? NaN : Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
@@ -335,6 +335,10 @@ function normalizeInternshipFlow(value: unknown): InternshipFlow | null {
     selectionDeadlineAt: asString(raw.selectionDeadlineAt),
     nextStep: asString(raw.nextStep),
     selectionWindowExpired: raw.selectionWindowExpired === true,
+    plans: asArray(raw.plans).map(value => {
+      const plan = asRecord(value);
+      return { code: asString(plan.planCode), duration: asString(plan.duration), price: asNumber(plan.price, -1) };
+    }).filter(plan => ["ONE_MONTH", "THREE_MONTHS", "SIX_MONTHS"].includes(plan.code) && plan.duration && Number.isSafeInteger(plan.price) && plan.price > 0),
   };
 }
 
@@ -381,7 +385,7 @@ function normalizeResult(value: unknown): AssessmentResult {
     status,
     score,
     percentage,
-    passed: !pending && (raw.passed === true || status === "passed"),
+    passed: !pending && (raw.passed === true && status === "passed" && score !== null && Number.isInteger(score) && score >= CONFIG.passingMarks && score <= CONFIG.totalMarks),
     message: asString(
       raw.message,
       pending
@@ -483,7 +487,7 @@ export default function StudentAssessmentPage() {
       method: "GET" | "POST",
       body?: Record<string, unknown>,
     ): Promise<ApiResponse> => {
-      const response = await fetch("/api/student/assessment", {
+      const response = await fetch(method === "GET" ? "/api/student/assessment?scope=selection" : "/api/student/assessment", {
         method,
         credentials: "include",
         cache: "no-store",
@@ -527,12 +531,13 @@ export default function StudentAssessmentPage() {
     const now = Date.now();
     if (now - (eventTimesRef.current[event] ?? 0) < 750) return;
     eventTimesRef.current[event] = now;
-    eventQueueRef.current = eventQueueRef.current.catch(() => undefined).then(async () => {
+    eventQueueRef.current = saveQueueRef.current.catch(() => undefined).then(async () => {
+      if (attemptRef.current?.attemptId !== active.attemptId || submittingRef.current) return;
       try {
         const response = await fetch("/api/student/assessment/attempt", {
           method: "POST", credentials: "include", cache: "no-store",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ attemptId: active.attemptId, event }),
+          body: JSON.stringify({ attemptId: active.attemptId, event, scope: "entry" }),
           signal: AbortSignal.timeout(10000),
           keepalive: true,
         });
@@ -540,12 +545,14 @@ export default function StudentAssessmentPage() {
         setIntegrityError(false);
       } catch { setIntegrityError(true); }
     });
+    saveQueueRef.current = eventQueueRef.current;
   }, []);
 
   useEffect(() => {
     const fullscreen = () => {
       const active = Boolean(document.fullscreenElement) || !document.fullscreenEnabled || !document.documentElement.requestFullscreen;
       setFullscreenActive(active);
+      if (active) setFullscreenWarning("");
       if (screen === "assessment" && !active) reportEvent("fullscreen-exit");
     };
     const visibility = () => {
@@ -654,6 +661,7 @@ export default function StudentAssessmentPage() {
         }
 
         if (
+          existingAttempt.status !== "in-progress" ||
           !existingAttempt.attemptId ||
           !Number.isFinite(Date.parse(existingAttempt.deadline)) ||
           new Set(existingAttempt.questions.map((q) => q.id)).size !== CONFIG.questionCount ||
@@ -722,8 +730,8 @@ export default function StudentAssessmentPage() {
 
       const operation = async () => {
         try {
-          if (attemptRef.current?.attemptId !== activeAttempt.attemptId || submittingRef.current) return;
-          if (serialized === lastSavedRef.current) { setSaveState("saved"); return; }
+          if (attemptRef.current?.attemptId !== activeAttempt.attemptId) return;
+          if (serialized === lastSavedRef.current) { setSaveState(JSON.stringify(answersRef.current) === serialized ? "saved" : "saving"); return; }
           const saved = await requestApi("POST", {
             action: "save",
             attemptId: activeAttempt.attemptId,
@@ -735,6 +743,7 @@ export default function StudentAssessmentPage() {
 
           const finalized = asRecord(saved.data).result;
           if (finalized) {
+            attemptRef.current = null;
             setResult(normalizeResult(finalized));
             setInternshipFlow(extractInternshipFlow(finalized, saved.data));
             setScreen("result");
@@ -781,6 +790,18 @@ export default function StudentAssessmentPage() {
     };
   }, [answers, attempt, screen, saveAnswers, online]);
 
+  useEffect(() => {
+    if (screen !== "assessment" && !(screen === "instructions" && resumeAttempt)) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (JSON.stringify(answersRef.current) !== lastSavedRef.current) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [screen, resumeAttempt]);
+
   const startAssessment = async () => {
     if (busy || submittingRef.current || startLockRef.current || !online) return;
     startLockRef.current = true;
@@ -825,7 +846,7 @@ export default function StudentAssessmentPage() {
         throw new Error("The server did not return a valid assessment attempt.");
       }
 
-      if (!startedAttempt.attemptId) {
+      if (startedAttempt.status !== "in-progress" || !startedAttempt.attemptId) {
         throw new Error("The assessment attempt ID is missing.");
       }
 
@@ -912,7 +933,7 @@ export default function StudentAssessmentPage() {
 
   const submitAssessment = useCallback(
     async (automatic = false) => {
-      if (submittingRef.current) return;
+      if (submittingRef.current || !navigator.onLine) return;
 
       const activeAttempt = attemptRef.current;
 
@@ -939,6 +960,7 @@ export default function StudentAssessmentPage() {
 
         await saveQueueRef.current.catch(() => undefined);
         await eventQueueRef.current.catch(() => undefined);
+        if (attemptRef.current?.attemptId !== activeAttempt.attemptId) return;
 
         const payload = await requestApi("POST", {
           action: "submit",
@@ -947,7 +969,7 @@ export default function StudentAssessmentPage() {
             questionId,
             answer,
           })),
-          autoSubmitted: automatic && getRemainingSeconds(activeAttempt.deadline) === 0,
+          autoSubmitted: automatic,
         });
 
         const root = asRecord(payload);
@@ -967,6 +989,7 @@ export default function StudentAssessmentPage() {
         );
         setInternshipFlow(extractInternshipFlow(resultSource, data, root));
 
+        attemptRef.current = null;
         setScreen("result");
       } catch (cause) {
         submittingRef.current = false;
@@ -975,7 +998,7 @@ export default function StudentAssessmentPage() {
         setError(
           cause instanceof Error
             ? cause.message
-            : "Submission failed. Your attempt is still active.",
+            : "Submission could not be confirmed. Retry or refresh the official result.",
         );
       } finally {
         setBusy(false);
@@ -991,7 +1014,7 @@ export default function StudentAssessmentPage() {
       const remaining = getRemainingSeconds(attempt.deadline);
       setTimeLeft(remaining);
 
-      if (remaining <= 0 && !submittingRef.current && Date.now() >= nextAutoSubmitRef.current) {
+      if (remaining <= 0 && navigator.onLine && !submittingRef.current && Date.now() >= nextAutoSubmitRef.current) {
         nextAutoSubmitRef.current = Date.now() + 10000;
         void submitAssessment(true);
       }
@@ -1061,7 +1084,7 @@ export default function StudentAssessmentPage() {
 
   const continueAfterResult = () => {
     if (!result?.passed || !internshipFlow) return;
-    if (internshipFlow.selectionAllowed && getRemainingSeconds(internshipFlow.selectionDeadlineAt) > 0) router.push("/student/internships");
+    if (internshipFlow.selectionAllowed && !internshipFlow.selectionWindowExpired && getRemainingSeconds(internshipFlow.selectionDeadlineAt) > 0) router.push("/student/internships");
     else if (internshipFlow.nextStep === "payment-required") router.push("/student/internships");
     else if (internshipFlow.nextStep === "operations-approval") router.push("/student/internships");
   };
@@ -1121,6 +1144,7 @@ export default function StudentAssessmentPage() {
               <p className="mt-3 text-sm font-medium text-blue-900">{resumeAttempt ? `Your existing deadline remains unchanged. Time remaining: ${formatTime(timeLeft)}.` : "Your official timer starts when the server creates your attempt."}</p>
             </div>
 
+            {!online && <p role="alert" className="mt-4 text-sm text-red-700">You are offline. Reconnect to continue.</p>}
             {error && (
               <p role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
                 {error}
@@ -1145,6 +1169,7 @@ export default function StudentAssessmentPage() {
                 </>
               )}
             </button>
+            {resumeAttempt && <button type="button" disabled={busy || !online} onClick={() => void loadAssessment()} className="mt-3 w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-semibold text-slate-700">Refresh official attempt</button>}
           </div>
         </section>
       </main>
@@ -1227,10 +1252,11 @@ export default function StudentAssessmentPage() {
             </div>
           </div>
 
-          {result.passed && internshipFlow?.selectionAllowed && selectionSeconds > 0 ? (
+          {result.passed && (internshipFlow?.selectionWindowExpired || (internshipFlow?.selectionDeadlineAt && selectionSeconds === 0)) && <p className="mt-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800">The official selection window has closed. Contact support if you need assistance.</p>}
+          {result.passed && internshipFlow?.selectionAllowed && !internshipFlow.selectionWindowExpired && selectionSeconds > 0 ? (
             <div className="mt-6 space-y-3">
               <p className="text-sm text-slate-600">Select your assigned internship plan within the official 72-hour window. Student Operations review follows verified payment.</p>
-              <div className="grid grid-cols-3 gap-2 text-sm">{[["1 Month", "₹499"], ["3 Months", "₹999"], ["6 Months", "₹1699"]].map(([duration, price]) => <div key={duration} className="rounded-xl border border-slate-200 p-3"><p className="text-xs text-slate-500">{duration}</p><strong>{price}</strong></div>)}</div>
+              <div className="grid grid-cols-3 gap-2 text-sm">{internshipFlow.plans.map(plan => <div key={plan.code} className="rounded-xl border border-slate-200 p-3"><p className="text-xs text-slate-500">{plan.duration}</p><strong>{new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(plan.price)}</strong></div>)}</div>
               <p className="text-sm text-slate-600">Selection closes in <strong className="font-mono text-slate-900">{formatTime(selectionSeconds)}</strong></p>
               <button type="button" onClick={continueAfterResult} className="w-full rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white">Continue to Internship Selection</button>
             </div>
@@ -1239,6 +1265,7 @@ export default function StudentAssessmentPage() {
           ) : (
             <button type="button" onClick={() => void loadAssessment()} className="mt-6 w-full rounded-xl border border-slate-200 px-5 py-3 text-sm font-bold text-slate-700">Refresh result</button>
           )}
+          <button type="button" onClick={() => router.push("/student/assessment/result")} className="mt-3 w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-semibold text-slate-700">View official result</button>
         </section>
       </main>
     );

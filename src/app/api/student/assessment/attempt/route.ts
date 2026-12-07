@@ -1,5 +1,9 @@
 import "server-only";
 
+import { randomUUID } from "node:crypto";
+import { getWeeklyAssessmentAttempt, WeeklyAssessmentServiceError } from "@/services/weekly-assessment.service";
+import { getWeeklyAssessmentAttemptModel, serializeWeeklyAssessmentAttempt } from "@/models/WeeklyAssessmentAttempt";
+import { getWeeklyAssessmentModel, WEEKLY_ASSESSMENT_LIMITS } from "@/models/WeeklyAssessment";
 import { Types } from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
@@ -57,6 +61,8 @@ function json(
       Expires: "0",
       Vary: "Cookie, Origin",
       "X-Content-Type-Options": "nosniff",
+      "X-Request-Id": randomUUID(),
+      Allow: "GET, POST, OPTIONS",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "same-origin",
       "X-Robots-Tag": "noindex, nofollow, noarchive",
@@ -84,7 +90,11 @@ function ok(data: AnyRecord, message = "Success."): NextResponse {
 function sameOrigin(request: NextRequest): boolean {
   const site = request.headers.get("sec-fetch-site")?.toLowerCase();
   if (site && site !== "same-origin") return false;
-  const allowed = new Set(["https://cncareers.me", "https://www.cncareers.me"]);
+  const allowed = new Set<string>();
+  for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
+    if (!value) continue;
+    try { const url = new URL(value); if (url.protocol === "https:" || (process.env.NODE_ENV !== "production" && url.protocol === "http:")) allowed.add(url.origin); } catch { continue; }
+  }
   if (process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) {
     allowed.add(request.nextUrl.origin);
   }
@@ -159,7 +169,7 @@ async function authenticateStudent(
   const credentialsExpiresAt = safeDate(student.credentialsExpiresAt);
   const journeyExpiresAt = safeDate(student.journeyExpiresAt);
 
-  if (student.loginEnabled !== true || student.isActive === false) {
+  if (student.loginEnabled !== true || student.isActive !== true) {
     return {
       valid: false,
       response: fail("Your student account is not enabled.", "STUDENT_LOGIN_DISABLED", 403),
@@ -187,7 +197,7 @@ async function authenticateStudent(
     };
   }
 
-  if (student.accountLocked === true && (!lockedUntil || lockedUntil > now)) {
+  if (student.accountLocked === true || (lockedUntil !== null && lockedUntil > now)) {
     return {
       valid: false,
       response: fail("Your student account is temporarily locked.", "STUDENT_ACCOUNT_LOCKED", 403),
@@ -260,12 +270,72 @@ async function findStudentAttempt(
   return attempt as unknown as AnyRecord | null;
 }
 
+const WEEKLY_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+async function weeklyIdentity(request: NextRequest): Promise<{ id: Types.ObjectId; studentId: string }> {
+  const cookies = request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME);
+  const user = cookies.length === 1 && cookies[0].value ? await verifyAuthToken(cookies[0].value) : null;
+  if (!user || user.role !== "student" || user.sessionType !== "student" || !/^[a-f0-9]{24}$/i.test(user.id)) throw new WeeklyAssessmentServiceError("UNAUTHORIZED", "Student login required.", 401);
+  await connectDB();
+  const student = await StudentModel.findById(user.id).select("studentId isActive accountLocked lockedUntil dashboardLoginEnabled dashboardStatus applicationStatus adminApprovalStatus journeyExpired journeyExpiresAt credentialsExpiresAt internshipStatus studentOpsApprovalStatus").lean().exec() as unknown as AnyRecord | null;
+  if (!student || student.isActive !== true || student.accountLocked === true || student.dashboardLoginEnabled !== true || student.dashboardStatus !== "active" || student.applicationStatus !== "approved" || student.adminApprovalStatus !== "approved" || student.studentOpsApprovalStatus !== "approved" || student.internshipStatus !== "active" || student.journeyExpired === true) throw new WeeklyAssessmentServiceError("ACCESS_DENIED", "Active approved internship access required.", 403);
+  for (const value of [student.journeyExpiresAt, student.credentialsExpiresAt]) {
+    if (value == null) continue;
+    const expiry = safeDate(value);
+    if (!expiry || expiry.getTime() <= Date.now()) throw new WeeklyAssessmentServiceError("ACCESS_EXPIRED", "Student access has expired.", 403);
+  }
+  if (typeof student.studentId !== "string" || !/^[A-Za-z0-9_.:-]{1,150}$/.test(student.studentId)) throw new WeeklyAssessmentServiceError("INVALID_STUDENT", "Student identity unavailable.", 403);
+  return { id: new Types.ObjectId(user.id), studentId: student.studentId };
+}
+
+function weeklyResponse(attempt: ReturnType<typeof serializeWeeklyAssessmentAttempt>, activity?: AnyRecord) {
+  const active = attempt.status === "in-progress" && attempt.remainingSeconds > 0;
+  return { ...attempt, scope: "weekly", active, expired: attempt.status === "expired", resultFinalized: attempt.status === "submitted" || attempt.status === "expired", deadline: attempt.expiresAt, resultEndpoint: active ? null : `/api/student/assessment/result?scope=weekly&attemptId=${encodeURIComponent(cleanText(attempt.attemptId))}`, ...(activity ? { activity } : {}) };
+}
+
+async function weeklyActivity(request: NextRequest, attemptId: string, event: EventType): Promise<NextResponse> {
+  const identity = await weeklyIdentity(request);
+  const current = await getWeeklyAssessmentAttempt(identity.studentId, attemptId);
+  if (current.status !== "in-progress" || current.remainingSeconds <= 0) return fail("This assessment attempt is no longer active.", "ATTEMPT_NOT_ACTIVE", 409);
+  if (event !== "tab-switch" && event !== "fullscreen-exit") return fail("This event is not supported for weekly assessments.", "INVALID_EVENT", 400);
+  const model = await getWeeklyAssessmentAttemptModel();
+  const assessmentModel = await getWeeklyAssessmentModel();
+  for (let retry = 0; retry < 3; retry++) {
+    const attempt = await model.findOne({ studentId: identity.id, attemptId }).select("+answerKey").exec();
+    if (!attempt) return fail("Assessment attempt was not found.", "ATTEMPT_NOT_FOUND", 404);
+    const expiresAt = safeDate(attempt.expiresAt);
+    if (attempt.status !== "in-progress" || !expiresAt || expiresAt.getTime() <= Date.now()) return fail("The assessment is no longer active.", "ATTEMPT_NOT_ACTIVE", 409);
+    if (!await assessmentModel.exists({ _id: attempt.assessmentId, status: "published", isLocked: false })) return fail("Assessment is locked.", "ASSESSMENT_LOCKED", 409);
+    const field = event === "tab-switch" ? "tabSwitches" : "fullscreenExits";
+    const activityCount = Number(attempt[field]) || 0;
+    if (activityCount >= WEEKLY_ASSESSMENT_LIMITS.MAX_VIOLATIONS) return fail("Activity limit reached.", "ACTIVITY_LIMIT_REACHED", 409);
+    attempt.set(field, activityCount + 1);
+    try {
+      await attempt.save();
+      return ok({ attempt: weeklyResponse(serializeWeeklyAssessmentAttempt(attempt), { tabSwitches: attempt.tabSwitches, fullscreenExitCount: attempt.fullscreenExits }) }, "Assessment activity recorded successfully.");
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== "VersionError") throw error;
+    }
+  }
+  return fail("Assessment changed concurrently. Please retry.", "VERSION_CONFLICT", 409);
+}
+
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
+    const site = request.headers.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") return fail("Request origin rejected.", "CROSS_ORIGIN_REQUEST", 403);
+    const params = request.nextUrl.searchParams;
+    if (Array.from(params.keys()).some(key => !["attemptId", "scope"].includes(key)) || params.getAll("attemptId").length !== 1 || params.getAll("scope").length > 1) return fail("Invalid query parameters.", "INVALID_QUERY", 400);
+    const attemptId = validAttemptId(params.get("attemptId"));
+    const scope = params.get("scope") ?? (WEEKLY_ID.test(attemptId) ? "weekly" : "entry");
+    if (scope !== "weekly" && scope !== "entry") return fail("Invalid assessment scope.", "INVALID_SCOPE", 400);
+    if (scope === "weekly") {
+      if (!WEEKLY_ID.test(attemptId)) return fail("Invalid attempt ID.", "ATTEMPT_ID_REQUIRED", 400);
+      const identity = await weeklyIdentity(request);
+      return ok({ attempt: weeklyResponse(await getWeeklyAssessmentAttempt(identity.studentId, attemptId.toLowerCase())) }, "Assessment attempt retrieved successfully.");
+    }
     const auth = await authenticateStudent(request);
     if (!auth.valid) return auth.response;
-
-    const attemptId = validAttemptId(request.nextUrl.searchParams.get("attemptId"));
 
     if (!attemptId) {
       return fail("A valid attemptId query parameter is required.", "ATTEMPT_ID_REQUIRED", 400);
@@ -282,6 +352,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       "Assessment attempt status retrieved successfully.",
     );
   } catch (error) {
+    if (error instanceof WeeklyAssessmentServiceError) return fail(error.message, error.code, error.status);
     console.error("[student/assessment/attempt] GET failed", {
       name: error instanceof Error ? error.name : "UnknownError",
       code: isRecord(error) ? cleanText(error.code, 40) : "",
@@ -302,6 +373,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
 
     const contentLengthHeader = request.headers.get("content-length");
+    if (contentLengthHeader !== null && !/^\d+$/.test(contentLengthHeader)) return fail("Invalid Content-Length header.", "INVALID_CONTENT_LENGTH", 400);
     const declaredLength = contentLengthHeader === null ? null : Number(contentLengthHeader);
     if (declaredLength !== null && (!Number.isSafeInteger(declaredLength) || declaredLength < 0)) {
       return fail("Invalid Content-Length header.", "INVALID_CONTENT_LENGTH", 400);
@@ -310,9 +382,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (declaredLength !== null && declaredLength > MAX_BODY_BYTES) {
       return fail("Request body is too large.", "REQUEST_TOO_LARGE", 413);
     }
-
-    const auth = await authenticateStudent(request);
-    if (!auth.valid) return auth.response;
 
     if (!request.body) return fail("A JSON body is required.", "INVALID_BODY", 400);
     const reader = request.body.getReader();
@@ -343,7 +412,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return fail("Request body must be a JSON object.", "INVALID_BODY", 400);
     }
 
-    const allowedKeys = new Set(["attemptId", "event"]);
+    const allowedKeys = new Set(["attemptId", "event", "scope"]);
     if (Object.keys(body).some((key) => !allowedKeys.has(key))) {
       return fail("The request contains unsupported fields.", "UNSUPPORTED_PAYLOAD", 400);
     }
@@ -359,6 +428,14 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return fail("Event must be tab-switch, fullscreen-exit, copy, paste or shortcut.", "INVALID_EVENT", 400);
     }
 
+    const scope = body.scope ?? (WEEKLY_ID.test(attemptId) ? "weekly" : "entry");
+    if (scope !== "weekly" && scope !== "entry") return fail("Invalid assessment scope.", "INVALID_SCOPE", 400);
+    if (scope === "weekly") {
+      if (!WEEKLY_ID.test(attemptId)) return fail("Invalid attempt ID.", "ATTEMPT_ID_REQUIRED", 400);
+      return await weeklyActivity(request, attemptId.toLowerCase(), event);
+    }
+    const auth = await authenticateStudent(request);
+    if (!auth.valid) return auth.response;
     const Attempt = await getAssessmentAttemptModel();
     const field = EVENT_FIELDS[event];
     const now = new Date();
@@ -414,6 +491,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       "Assessment activity recorded successfully.",
     );
   } catch (error) {
+    if (error instanceof WeeklyAssessmentServiceError) return fail(error.message, error.code, error.status);
     console.error("[student/assessment/attempt] POST failed", {
       name: error instanceof Error ? error.name : "UnknownError",
       code: isRecord(error) ? cleanText(error.code, 40) : "",

@@ -1,5 +1,4 @@
 "use client";
-
 import {
   useCallback,
   useEffect,
@@ -37,14 +36,11 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-
 type RecordData = Record<string, unknown>;
-
 type PlanCode =
   | "ONE_MONTH"
   | "THREE_MONTHS"
   | "SIX_MONTHS";
-
 type Plan = {
   code: PlanCode;
   name: string;
@@ -53,7 +49,6 @@ type Plan = {
   amount: number;
   icon: LucideIcon;
 };
-
 type Student = {
   id: string;
   studentId: string;
@@ -78,9 +73,15 @@ type Student = {
   paymentVerificationSource: string;
   reconciliationRequired: boolean;
   refundAmount: number;
+  refundRecorded: boolean;
+  paymentConsistent: boolean;
+  accessConsistent: boolean;
+  workflowStage: string;
+  endsAt: string | null;
+  remainingDays: number | null;
+  deadlines: RecordData;
   createdAt: string | null;
 };
-
 type Statistics = {
   totalStudents: number | null;
   activeStudents: number | null;
@@ -90,7 +91,6 @@ type Statistics = {
   paidEnrollments: number | null;
   pendingPayments: number | null;
 };
-
 type DashboardData = {
   stats: Statistics;
   students: Student[];
@@ -101,18 +101,15 @@ type DashboardData = {
   policyConflict: boolean;
   catalogStatus: "verified" | "unavailable" | "mismatch";
 };
-
 type Snapshot = {
   key: string;
   data: DashboardData;
   receivedAt: string;
 };
-
 type Failure = {
   key: string;
   message: string;
 };
-
 type Module = {
   title: string;
   description: string;
@@ -121,26 +118,19 @@ type Module = {
   icon: LucideIcon;
   color: string;
 };
-
 const API_URL = "/api/student-admin/dashboard";
-
 const LOGIN_URL =
   "/login?next=%2Fstudent-admin%2Fdashboard";
-
 const PAGE_SIZE = 10;
 const REFRESH_INTERVAL = 30_000;
 const REQUEST_TIMEOUT = 25_000;
 const SEARCH_LIMIT = 120;
-
 const PANEL =
   "rounded-2xl border border-slate-200 bg-white shadow-sm";
-
 const BUTTON =
   "inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-40";
-
 const PRIMARY =
   "inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-40";
-
 const PLANS: readonly Plan[] = [
   {
     code: "ONE_MONTH",
@@ -167,13 +157,11 @@ const PLANS: readonly Plan[] = [
     icon: GraduationCap,
   },
 ];
-
 const FLOW_LIMITS = {
   selectionHours: 72,
   checkoutMinutes: 10,
   credentialsDays: 3,
 } as const;
-
 const EMPTY_STATS: Statistics = {
   totalStudents: null,
   activeStudents: null,
@@ -183,7 +171,6 @@ const EMPTY_STATS: Statistics = {
   paidEnrollments: null,
   pendingPayments: null,
 };
-
 const MODULES: Module[] = [
   {
     title: "Student directory",
@@ -229,7 +216,7 @@ const MODULES: Module[] = [
     title: "Assessments",
     description: "Student evaluations and weekly assessments.",
     href: "/student-admin/assessments",
-    permission: "internships",
+    permission: "manageInternshipAssessments",
     icon: ClipboardCheck,
     color: "bg-orange-50 text-orange-700",
   },
@@ -258,7 +245,6 @@ const MODULES: Module[] = [
     color: "bg-sky-50 text-sky-700",
   },
 ];
-
 const WORKFLOW = [
   {
     title: "Main Admin approval",
@@ -301,16 +287,13 @@ const WORKFLOW = [
     icon: Award,
   },
 ];
-
 const NUMBER_FORMAT = new Intl.NumberFormat("en-IN");
-
 const DATE_FORMAT = new Intl.DateTimeFormat("en-IN", {
   day: "2-digit",
   month: "short",
   year: "numeric",
   timeZone: "Asia/Kolkata",
 });
-
 const TIME_FORMAT = new Intl.DateTimeFormat("en-IN", {
   day: "2-digit",
   month: "short",
@@ -318,7 +301,6 @@ const TIME_FORMAT = new Intl.DateTimeFormat("en-IN", {
   minute: "2-digit",
   timeZone: "Asia/Kolkata",
 });
-
 function isRecord(value: unknown): value is RecordData {
   return (
     typeof value === "object" &&
@@ -326,11 +308,9 @@ function isRecord(value: unknown): value is RecordData {
     !Array.isArray(value)
   );
 }
-
 function record(value: unknown): RecordData {
   return isRecord(value) ? value : {};
 }
-
 function text(
   value: unknown,
   fallback = "",
@@ -339,14 +319,11 @@ function text(
   if (typeof value !== "string") {
     return fallback;
   }
-
   const normalized = value.trim();
-
   return normalized
     ? normalized.slice(0, maxLength)
     : fallback;
 }
-
 function number(value: unknown): number | null {
   if (
     typeof value !== "number" &&
@@ -354,32 +331,26 @@ function number(value: unknown): number | null {
   ) {
     return null;
   }
-
   if (
     typeof value === "string" &&
     !/^\d+(?:\.\d+)?$/.test(value.trim())
   ) {
     return null;
   }
-
   const parsed = Number(value);
-
   return Number.isFinite(parsed) &&
     parsed >= 0 &&
     parsed <= Number.MAX_SAFE_INTEGER
     ? parsed
     : null;
 }
-
 function integer(value: unknown): number | null {
   const parsed = number(value);
-
   return parsed !== null &&
     Number.isSafeInteger(parsed)
     ? parsed
     : null;
 }
-
 function date(value: unknown): string | null {
   if (
     typeof value !== "string" ||
@@ -387,29 +358,23 @@ function date(value: unknown): string | null {
   ) {
     return null;
   }
-
   return new Date(value).toISOString();
 }
-
 function status(value: unknown): string {
   return text(value, "unknown", 80)
     .toLowerCase()
     .replace(/[\s-]+/g, "_");
 }
-
 function currency(value: unknown): string {
   const normalized = text(value, "", 3).toUpperCase();
-
   return /^[A-Z]{3}$/.test(normalized)
     ? normalized
     : "";
 }
-
 function planCode(value: unknown): PlanCode | null {
   const normalized = text(value, "", 80)
     .toUpperCase()
     .replace(/[\s-]+/g, "_");
-
   switch (normalized) {
     case "ONE_MONTH":
     case "ONE_MONTH_PLAN":
@@ -418,7 +383,6 @@ function planCode(value: unknown): PlanCode | null {
     case "1M":
     case "MONTHLY":
       return "ONE_MONTH";
-
     case "THREE_MONTHS":
     case "THREE_MONTH_PLAN":
     case "3_MONTH":
@@ -426,7 +390,6 @@ function planCode(value: unknown): PlanCode | null {
     case "3M":
     case "QUARTERLY":
       return "THREE_MONTHS";
-
     case "SIX_MONTHS":
     case "SIX_MONTH_PLAN":
     case "6_MONTH":
@@ -434,22 +397,18 @@ function planCode(value: unknown): PlanCode | null {
     case "6M":
     case "HALF_YEARLY":
       return "SIX_MONTHS";
-
     default:
       return null;
   }
 }
-
 function getPlan(code: PlanCode | null): Plan | null {
   return PLANS.find((plan) => plan.code === code) ?? null;
 }
-
 function formatNumber(value: number | null): string {
   return value === null
     ? "—"
     : NUMBER_FORMAT.format(value);
 }
-
 function formatMoney(
   amount: number | null,
   code = "INR",
@@ -457,7 +416,6 @@ function formatMoney(
   if (amount === null || !code) {
     return "—";
   }
-
   try {
     return new Intl.NumberFormat("en-IN", {
       style: "currency",
@@ -469,19 +427,16 @@ function formatMoney(
     return `${code} ${formatNumber(amount)}`;
   }
 }
-
 function formatDate(value: string | null): string {
   return value
     ? DATE_FORMAT.format(new Date(value))
     : "—";
 }
-
 function formatTime(value: string | null): string {
   return value
     ? `${TIME_FORMAT.format(new Date(value))} IST`
     : "Not synchronized";
 }
-
 function initials(value: string): string {
   return (
     value
@@ -492,31 +447,25 @@ function initials(value: string): string {
       .join("") || "ST"
   );
 }
-
 function normalizeStudents(value: unknown): Student[] {
   if (!Array.isArray(value)) {
     throw new Error("Student records are unavailable.");
   }
-
   const students = new Map<string, Student>();
-
   for (const item of value) {
     if (!isRecord(item)) {
       throw new Error("Invalid student record received.");
     }
-
     const id = text(
       item.id,
       text(item._id, text(item.studentId)),
       150,
     );
-
     if (!id || students.has(id)) {
       throw new Error(
         "Invalid or duplicate student identity received.",
       );
     }
-
     students.set(id, {
       id,
       studentId: text(item.studentId, "—", 150),
@@ -568,52 +517,47 @@ function normalizeStudents(value: unknown): Student[] {
         number(item.paymentRefundAmount) ??
         number(item.totalRefundedAmount) ??
         0,
+      refundRecorded: item.paymentRefundRecorded === true,
+      paymentConsistent: item.paymentRecordConsistent === true,
+      accessConsistent: item.dashboardAccessConsistent === true,
+      workflowStage: status(item.workflowStage),
+      endsAt: date(item.internshipEndsAt),
+      remainingDays: integer(item.remainingDays),
+      deadlines: record(item.deadlines),
       createdAt: date(item.createdAt),
     });
   }
-
   return Array.from(students.values());
 }
-
 function validateCatalog(
   value: unknown,
 ): DashboardData["catalogStatus"] {
   if (!Array.isArray(value) || value.length === 0) {
     return "unavailable";
   }
-
   if (value.length !== PLANS.length) {
     return "mismatch";
   }
-
   const seen = new Set<PlanCode>();
-
   for (const item of value) {
     if (!isRecord(item)) {
       return "mismatch";
     }
-
     const code = planCode(item.code ?? item.planCode);
     const plan = getPlan(code);
-
     if (!code || !plan || seen.has(code)) {
       return "mismatch";
     }
-
     seen.add(code);
-
     const paise = integer(
       item.amountPaise ?? item.amountInPaise,
     );
-
     const rupees = number(
       item.amountRupees ?? item.amount,
     );
-
     if (paise === null && rupees === null) {
       return "mismatch";
     }
-
     if (
       (paise !== null && paise !== plan.amount * 100) ||
       (rupees !== null && rupees !== plan.amount) ||
@@ -622,44 +566,35 @@ function validateCatalog(
     ) {
       return "mismatch";
     }
-
     const months = integer(item.durationMonths);
-
     if (months !== null && months !== plan.months) {
       return "mismatch";
     }
   }
-
   return seen.size === PLANS.length
     ? "verified"
     : "mismatch";
 }
-
 function normalizeDashboard(value: unknown): DashboardData {
   if (!isRecord(value)) {
     throw new Error("Invalid dashboard response.");
   }
-
   const stats = record(value.stats);
   const legacy = record(value.statistics);
   const pagination = record(value.pagination);
   const workflow = record(value.workflow);
   const limits = record(value.flowLimits);
-
   const students = normalizeStudents(
     value.recentStudents ?? value.students,
   );
-
   const total =
     integer(pagination.total) ??
     integer(value.total) ??
     students.length;
-
   const totalPages =
     integer(pagination.totalPages) ??
     integer(value.totalPages) ??
     Math.ceil(total / PAGE_SIZE);
-
   if (
     total < students.length ||
     (total > 0 && totalPages === 0) ||
@@ -667,31 +602,31 @@ function normalizeDashboard(value: unknown): DashboardData {
   ) {
     throw new Error("Invalid pagination data received.");
   }
-
   const selectionHours = integer(
     limits.planSelectionHours,
   );
-
   const checkoutMinutes = integer(
     limits.checkoutMinutes,
   );
-
   const credentialsDays = integer(
     limits.initialCredentialsDays,
   );
-
   const policyConflict =
-    workflow.dashboardAccessRequiresVerifiedPayment ===
-      false ||
-    workflow.dashboardAccessRequiresOperationsApproval ===
-      false ||
+    workflow.dashboardAccessRequiresMainAdminApproval !== true ||
+    workflow.dashboardAccessRequiresAssessmentPass !== true ||
+    workflow.planSelectionWindowSeconds !== 259200 ||
+    workflow.checkoutSessionSeconds !== 600 ||
+    workflow.initialCredentialValiditySeconds !== 259200 ||
+    workflow.dashboardAccessRequiresVerifiedPayment !==
+      true ||
+    workflow.dashboardAccessRequiresOperationsApproval !==
+      true ||
     (selectionHours !== null &&
       selectionHours !== FLOW_LIMITS.selectionHours) ||
     (checkoutMinutes !== null &&
       checkoutMinutes !== FLOW_LIMITS.checkoutMinutes) ||
     (credentialsDays !== null &&
       credentialsDays !== FLOW_LIMITS.credentialsDays);
-
   return {
     stats: {
       totalStudents:
@@ -731,7 +666,6 @@ function normalizeDashboard(value: unknown): DashboardData {
     ),
   };
 }
-
 function statusColor(value: string): string {
   if (
     [
@@ -747,7 +681,6 @@ function statusColor(value: string): string {
   ) {
     return "border-emerald-200 bg-emerald-50 text-emerald-700";
   }
-
   if (
     [
       "pending",
@@ -760,7 +693,6 @@ function statusColor(value: string): string {
   ) {
     return "border-amber-200 bg-amber-50 text-amber-700";
   }
-
   if (
     [
       "failed",
@@ -775,10 +707,8 @@ function statusColor(value: string): string {
   ) {
     return "border-rose-200 bg-rose-50 text-rose-700";
   }
-
   return "border-slate-200 bg-slate-100 text-slate-600";
 }
-
 function StatusBadge({ value }: { value: string }) {
   return (
     <span
@@ -788,59 +718,31 @@ function StatusBadge({ value }: { value: string }) {
     </span>
   );
 }
-
 function getPaymentLabel(student: Student): string {
-  if (student.reconciliationRequired) {
-    return "reconciliation required";
-  }
-
-  if (
-    student.refundAmount > 0 ||
-    student.paymentStatus === "refunded"
-  ) {
-    return "refund review";
-  }
-
-  if (
-    !["paid", "verified", "captured"].includes(
-      student.paymentStatus,
-    )
-  ) {
-    return student.paymentStatus;
-  }
-
-  return "reported paid";
+  if (student.reconciliationRequired) return "reconciliation required";
+  if (student.refundRecorded || student.refundAmount > 0 || student.paymentStatus === "refunded") return "refund review";
+  if (student.paymentConsistent) return "record verified";
+  if (["paid", "verified", "captured"].includes(student.paymentStatus)) return "verification review";
+  return student.paymentStatus;
 }
-
 function getAccessLabel(student: Student): string {
-  if (!student.dashboardLoginEnabled) {
-    return "disabled";
-  }
-
-  if (
-    student.applicationStatus !== "approved" ||
-    (student.adminApprovalStatus !== "unknown" &&
-      student.adminApprovalStatus !== "approved") ||
-    (student.resultStatus !== "unknown" &&
-      student.resultStatus !== "passed") ||
-    (student.assessmentStatus !== "unknown" &&
-      !["passed", "completed"].includes(
-        student.assessmentStatus,
-      )) ||
-    student.operationsStatus !== "approved" ||
-    !["paid", "verified", "captured"].includes(
-      student.paymentStatus,
-    ) ||
-    student.reconciliationRequired ||
-    student.refundAmount > 0 ||
-    student.dashboardStatus !== "active"
-  ) {
-    return "review required";
-  }
-
+  if (!student.dashboardLoginEnabled) return "disabled";
+  if (student.workflowStage === "completed") return "completed";
+  if (["expired", "completion_review"].includes(student.workflowStage)) return "expired";
+  if (!student.accessConsistent || !student.paymentConsistent || student.refundRecorded || student.reconciliationRequired || student.refundAmount > 0 || student.workflowStage !== "active") return "review required";
   return "reported active";
 }
-
+function EnrollmentTiming({ student }: { student: Student }) {
+  return <div className="mt-2 space-y-1 text-xs text-slate-500">
+    <p className="font-semibold capitalize">{student.workflowStage.replace(/_/g, " ")}</p>
+    {student.endsAt && <p>Ends {formatDate(student.endsAt)} · {formatNumber(student.remainingDays)} days remaining at sync</p>}
+    {[["Plan selection", "planSelection"], ["Checkout", "checkout"], ["Credentials", "initialCredentials"]].map(([label, key]) => {
+      const deadline = record(student.deadlines[key]);
+      const expires = date(deadline.expiresAt);
+      return expires ? <p key={key}>{label}: {status(deadline.status).replace(/_/g, " ")} · {formatTime(expires)}</p> : null;
+    })}
+  </div>;
+}
 function percentage(
   numerator: number | null,
   denominator: number | null,
@@ -853,17 +755,14 @@ function percentage(
   ) {
     return null;
   }
-
   return Math.round((numerator / denominator) * 100);
 }
-
 function permissionDenied(
   permissions: RecordData,
   permission: string,
 ): boolean {
-  return permissions[permission] === false;
+  return permissions[permission] !== true;
 }
-
 function MetricCard({
   title,
   value,
@@ -889,7 +788,6 @@ function MetricCard({
         >
           <Icon size={21} aria-hidden="true" />
         </span>
-
         {disabled ? (
           <LockKeyhole
             size={16}
@@ -902,11 +800,9 @@ function MetricCard({
           />
         )}
       </div>
-
       <p className="mt-5 text-sm font-medium text-slate-500">
         {title}
       </p>
-
       {loading ? (
         <div className="mt-2 h-9 w-20 animate-pulse rounded-lg bg-slate-100" />
       ) : (
@@ -916,7 +812,6 @@ function MetricCard({
       )}
     </>
   );
-
   if (disabled) {
     return (
       <article className={`${PANEL} p-5 opacity-70`}>
@@ -924,7 +819,6 @@ function MetricCard({
       </article>
     );
   }
-
   return (
     <Link
       href={href}
@@ -934,7 +828,6 @@ function MetricCard({
     </Link>
   );
 }
-
 function ProgressCard({
   title,
   numerator,
@@ -945,24 +838,20 @@ function ProgressCard({
   denominator: number | null;
 }) {
   const value = percentage(numerator, denominator);
-
   return (
     <article className={`${PANEL} p-5`}>
       <h3 className="text-sm font-semibold text-slate-700">
         {title}
       </h3>
-
       <div className="mt-4 flex items-end justify-between gap-3">
         <p className="text-3xl font-bold text-slate-950">
           {value === null ? "—" : `${value}%`}
         </p>
-
         <p className="text-xs text-slate-500">
           {formatNumber(numerator)} /{" "}
           {formatNumber(denominator)}
         </p>
       </div>
-
       <div
         role="progressbar"
         aria-label={title}
@@ -979,7 +868,6 @@ function ProgressCard({
     </article>
   );
 }
-
 function StudentIdentity({
   student,
 }: {
@@ -990,20 +878,16 @@ function StudentIdentity({
       <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-sm font-bold text-blue-700">
         {initials(student.fullName)}
       </span>
-
       <div className="min-w-0">
         <p className="break-words text-sm font-semibold text-slate-900">
           {student.fullName}
         </p>
-
         <p className="mt-1 break-all text-xs text-slate-500">
           {student.email}
         </p>
-
         <p className="mt-1 break-all text-[11px] text-slate-500">
           Student: {student.studentId}
         </p>
-
         {student.dashboardStudentId !== "—" && (
           <p className="mt-1 break-all text-[11px] font-semibold text-blue-700">
             Intern: {student.dashboardStudentId}
@@ -1013,7 +897,6 @@ function StudentIdentity({
     </div>
   );
 }
-
 function StudentTable({
   students,
 }: {
@@ -1044,11 +927,9 @@ function StudentTable({
               ))}
             </tr>
           </thead>
-
           <tbody className="divide-y divide-slate-100">
             {students.map((student) => {
               const plan = getPlan(student.planCode);
-
               return (
                 <tr
                   key={student.id}
@@ -1057,27 +938,23 @@ function StudentTable({
                   <td className="max-w-[260px] px-5 py-4">
                     <StudentIdentity student={student} />
                   </td>
-
                   <td className="max-w-[200px] px-5 py-4">
                     <p className="text-sm font-semibold text-slate-800">
                       {plan?.name ?? "Not selected"}
                     </p>
-
                     <p className="mt-1 text-xs text-slate-500">
                       {student.domain}
                     </p>
-
+                    <EnrollmentTiming student={student} />
                     <p className="mt-1 text-xs text-slate-500">
                       {student.durationDays === null
                         ? "Duration unavailable"
                         : `${student.durationDays} days`}
                     </p>
-
                     <p className="mt-1 text-xs text-slate-500">
                       Joined {formatDate(student.createdAt)}
                     </p>
                   </td>
-
                   <td className="px-5 py-4">
                     <StatusBadge
                       value={
@@ -1088,18 +965,15 @@ function StudentTable({
                       }
                     />
                   </td>
-
                   <td className="px-5 py-4">
                     <StatusBadge
                       value={student.resultStatus}
                     />
                   </td>
-
                   <td className="px-5 py-4">
                     <StatusBadge
                       value={getPaymentLabel(student)}
                     />
-
                     <p className="mt-2 text-xs font-semibold text-slate-700">
                       {formatMoney(
                         student.amount,
@@ -1107,13 +981,11 @@ function StudentTable({
                       )}
                     </p>
                   </td>
-
                   <td className="px-5 py-4">
                     <StatusBadge
                       value={student.operationsStatus}
                     />
                   </td>
-
                   <td className="px-5 py-4">
                     <StatusBadge
                       value={getAccessLabel(student)}
@@ -1125,7 +997,6 @@ function StudentTable({
           </tbody>
         </table>
       </div>
-
       <div className="grid gap-3 p-4 sm:grid-cols-2 lg:hidden">
         {students.map((student) => (
           <article
@@ -1133,17 +1004,14 @@ function StudentTable({
             className="rounded-xl border border-slate-200 p-4"
           >
             <StudentIdentity student={student} />
-
             <div className="mt-4 rounded-xl bg-slate-50 p-3">
               <p className="text-sm font-semibold text-slate-900">
                 {getPlan(student.planCode)?.name ??
                   "Not selected"}
               </p>
-
               <p className="mt-1 text-xs text-slate-500">
                 {student.domain}
               </p>
-
               <p className="mt-2 text-sm font-bold text-slate-800">
                 {formatMoney(
                   student.amount,
@@ -1151,8 +1019,8 @@ function StudentTable({
                 )}
               </p>
             </div>
-
-            <dl className="mt-4 grid grid-cols-2 gap-4">
+            <EnrollmentTiming student={student} />
+              <dl className="mt-4 grid grid-cols-2 gap-4">
               {[
                 [
                   "Main Admin",
@@ -1170,7 +1038,6 @@ function StudentTable({
                   <dt className="mb-1.5 text-xs text-slate-500">
                     {label}
                   </dt>
-
                   <dd>
                     <StatusBadge value={value} />
                   </dd>
@@ -1183,72 +1050,61 @@ function StudentTable({
     </>
   );
 }
-
 export default function StudentAdminDashboardPage() {
   const [snapshot, setSnapshot] =
     useState<Snapshot | null>(null);
-
   const [failure, setFailure] =
     useState<Failure | null>(null);
-
   const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
+  const [planFilter, setPlanFilter] = useState("");
+  const [paymentFilter, setPaymentFilter] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [accessDenied, setAccessDenied] = useState(false);
-
   const controllerRef =
     useRef<AbortController | null>(null);
-
   const sequenceRef = useRef(0);
   const blockedRef = useRef(false);
   const retryAfterRef = useRef(0);
-
-  const queryKey = JSON.stringify([page, search]);
-
+  const queryKey = JSON.stringify([page, search, planFilter, paymentFilter]);
   const loadDashboard = useCallback(
     async (force = false) => {
       if (
-        blockedRef.current ||
-        Date.now() < retryAfterRef.current
+        blockedRef.current
       ) {
         return;
       }
-
+      if (Date.now() < retryAfterRef.current) {
+        setFailure({ key: queryKey, message: "Request limit reached. Please wait before refreshing." });
+        return;
+      }
       if (controllerRef.current && !force) {
         return;
       }
-
       controllerRef.current?.abort();
-
       const controller = new AbortController();
       const sequence = ++sequenceRef.current;
-
       controllerRef.current = controller;
-
       let timedOut = false;
-
       const timeout = window.setTimeout(() => {
         timedOut = true;
         controller.abort();
       }, REQUEST_TIMEOUT);
-
       const isCurrent = () =>
         sequence === sequenceRef.current;
-
       setRefreshing(true);
       setFailure(null);
-
       try {
         const params = new URLSearchParams({
           page: String(page),
           limit: String(PAGE_SIZE),
         });
-
+        if (planFilter) params.set("internshipPlanCode", planFilter);
+        if (paymentFilter) params.set("paymentStatus", paymentFilter);
         if (search) {
           params.set("search", search);
         }
-
         const response = await fetch(
           `${API_URL}?${params.toString()}`,
           {
@@ -1261,58 +1117,45 @@ export default function StudentAdminDashboardPage() {
             },
           },
         );
-
         if (!isCurrent() || controller.signal.aborted) {
           return;
         }
-
         if (
           response.status === 401 ||
           response.status === 403
         ) {
           blockedRef.current = true;
-
           setSnapshot(null);
           setAccessDenied(true);
-
           if (response.status === 401) {
             window.location.replace(LOGIN_URL);
           }
-
           return;
         }
-
         if (response.status === 429) {
           const retryAfter = Number(
             response.headers.get("Retry-After"),
           );
-
           const seconds =
             Number.isFinite(retryAfter) &&
             retryAfter > 0
               ? Math.min(retryAfter, 3600)
               : 60;
-
           retryAfterRef.current =
             Date.now() + seconds * 1000;
-
           throw new Error(
             "Request limit reached. Please wait before refreshing.",
           );
         }
-
         if (!response.ok) {
           throw new Error(
             "Unable to synchronize dashboard records.",
           );
         }
-
         const result: unknown = await response.json();
-
         if (!isCurrent() || controller.signal.aborted) {
           return;
         }
-
         if (
           !isRecord(result) ||
           result.success !== true ||
@@ -1322,9 +1165,7 @@ export default function StudentAdminDashboardPage() {
             "The dashboard returned an invalid response.",
           );
         }
-
         const data = normalizeDashboard(result.data);
-
         if (
           data.totalPages > 0 &&
           page > data.totalPages
@@ -1332,12 +1173,10 @@ export default function StudentAdminDashboardPage() {
           setPage(data.totalPages);
           return;
         }
-
         if (data.total === 0 && page > 1) {
           setPage(1);
           return;
         }
-
         setSnapshot({
           key: queryKey,
           data,
@@ -1347,11 +1186,9 @@ export default function StudentAdminDashboardPage() {
         if (!isCurrent()) {
           return;
         }
-
         if (controller.signal.aborted && !timedOut) {
           return;
         }
-
         setFailure({
           key: queryKey,
           message: timedOut
@@ -1368,21 +1205,18 @@ export default function StudentAdminDashboardPage() {
         });
       } finally {
         window.clearTimeout(timeout);
-
         if (isCurrent()) {
           controllerRef.current = null;
           setRefreshing(false);
         }
       }
     },
-    [page, search, queryKey],
+    [page, search, queryKey, planFilter, paymentFilter],
   );
-
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void loadDashboard(true);
     }, 0);
-
     return () => {
       window.clearTimeout(timer);
       sequenceRef.current += 1;
@@ -1390,7 +1224,6 @@ export default function StudentAdminDashboardPage() {
       controllerRef.current = null;
     };
   }, [loadDashboard]);
-
   useEffect(() => {
     const refresh = () => {
       if (
@@ -1400,61 +1233,47 @@ export default function StudentAdminDashboardPage() {
         void loadDashboard();
       }
     };
-
     const timer = window.setInterval(
       refresh,
       REFRESH_INTERVAL,
     );
-
     document.addEventListener(
       "visibilitychange",
       refresh,
     );
-
     window.addEventListener("online", refresh);
-
     return () => {
       window.clearInterval(timer);
-
       document.removeEventListener(
         "visibilitychange",
         refresh,
       );
-
       window.removeEventListener("online", refresh);
     };
   }, [loadDashboard]);
-
   const data =
     snapshot?.key === queryKey ? snapshot.data : null;
-
   const error =
     failure?.key === queryKey ? failure.message : "";
-
   const loading = !data && !error && !accessDenied;
-
   const stats = data?.stats ?? EMPTY_STATS;
   const students = data?.students ?? [];
-  const permissions = data?.permissions ?? {};
+  const permissions = error || data?.policyConflict || data?.catalogStatus !== "verified" ? {} : data.permissions;
   const total = data?.total ?? 0;
   const totalPages = data?.totalPages ?? 0;
-
   const lastUpdated =
     snapshot?.key === queryKey
       ? data?.generatedAt ?? snapshot.receivedAt
       : null;
-
   const paymentTotal =
     stats.paidEnrollments !== null &&
     stats.pendingPayments !== null
       ? stats.paidEnrollments + stats.pendingPayments
       : null;
-
   const inconsistentRecords = students.filter(
     (student) =>
       getAccessLabel(student) === "review required",
   ).length;
-
   const metrics = [
     {
       title: "Total students",
@@ -1465,7 +1284,7 @@ export default function StudentAdminDashboardPage() {
       permission: "students",
     },
     {
-      title: "Active internships",
+      title: "Reported active internships",
       value: stats.activeStudents,
       icon: GraduationCap,
       color: "bg-emerald-50 text-emerald-700",
@@ -1513,32 +1332,26 @@ export default function StudentAdminDashboardPage() {
       permission: "students",
     },
   ];
-
   function submitSearch(
     event: FormEvent<HTMLFormElement>,
   ) {
     event.preventDefault();
-
     const normalized = searchInput
       .trim()
       .replace(/\s+/g, " ")
       .slice(0, SEARCH_LIMIT);
-
     if (normalized === search && page === 1) {
       void loadDashboard(true);
       return;
     }
-
     setPage(1);
     setSearch(normalized);
   }
-
   function clearSearch() {
     setSearchInput("");
     setSearch("");
     setPage(1);
   }
-
   if (accessDenied) {
     return (
       <main className="mx-auto flex min-h-[65vh] max-w-lg items-center justify-center p-6">
@@ -1546,16 +1359,13 @@ export default function StudentAdminDashboardPage() {
           <span className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-rose-50 text-rose-600">
             <LockKeyhole size={28} />
           </span>
-
           <h1 className="mt-5 text-xl font-bold text-slate-950">
             Access restricted
           </h1>
-
           <p className="mt-3 text-sm leading-6 text-slate-500">
             An authorized Student Operations session and
             appropriate Main Admin permissions are required.
           </p>
-
           <Link
             href={LOGIN_URL}
             replace
@@ -1568,7 +1378,6 @@ export default function StudentAdminDashboardPage() {
       </main>
     );
   }
-
   return (
     <main
       aria-busy={loading}
@@ -1583,17 +1392,14 @@ export default function StudentAdminDashboardPage() {
             />
             CyberNet Technology / Student Operations
           </div>
-
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
             Operations Dashboard
           </h1>
-
           <p className="mt-2 text-sm text-slate-500">
             Enrollment, internship delivery and student
             lifecycle management.
           </p>
         </div>
-
         <div className="flex flex-wrap items-center gap-3">
           <span
             role="status"
@@ -1606,14 +1412,12 @@ export default function StudentAdminDashboardPage() {
             }`}
           >
             <span className="h-2 w-2 rounded-full bg-current" />
-
             {error
               ? "Synchronization unavailable"
               : refreshing || loading
                 ? "Synchronizing"
                 : "Connected"}
           </span>
-
           <button
             type="button"
             disabled={refreshing}
@@ -1628,7 +1432,6 @@ export default function StudentAdminDashboardPage() {
           </button>
         </div>
       </header>
-
       {error && (
         <section
           role="alert"
@@ -1639,16 +1442,13 @@ export default function StudentAdminDashboardPage() {
               size={20}
               className="shrink-0 text-amber-700"
             />
-
             <div>
               <p className="text-sm font-bold text-amber-950">
                 Dashboard synchronization failed
               </p>
-
               <p className="mt-1 text-sm text-amber-800">
                 {error}
               </p>
-
               {data && (
                 <p className="mt-1 text-xs text-amber-700">
                   Showing previously synchronized records.
@@ -1657,7 +1457,6 @@ export default function StudentAdminDashboardPage() {
               )}
             </div>
           </div>
-
           <button
             type="button"
             disabled={refreshing}
@@ -1668,19 +1467,16 @@ export default function StudentAdminDashboardPage() {
           </button>
         </section>
       )}
-
       {data?.policyConflict && (
         <section
           role="alert"
           className="flex items-start gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-rose-800"
         >
           <AlertCircle size={20} className="shrink-0" />
-
           <div>
             <p className="text-sm font-bold">
               Internship policy mismatch
             </p>
-
             <p className="mt-1 text-sm leading-6">
               The server configuration differs from the
               required enrollment policy. Review the
@@ -1690,24 +1486,20 @@ export default function StudentAdminDashboardPage() {
           </div>
         </section>
       )}
-
       <section className="relative overflow-hidden rounded-2xl bg-slate-950 p-6 text-white sm:p-8">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute -right-24 -top-32 h-96 w-96 rounded-full bg-blue-600/20 blur-[100px]"
         />
-
         <div className="relative grid gap-7 xl:grid-cols-[1fr_340px] xl:items-center">
           <div>
             <span className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-blue-200">
               <Activity size={15} />
               Student Operations Workspace
             </span>
-
             <h2 className="mt-5 text-2xl font-bold tracking-tight sm:text-3xl">
               Manage the complete internship lifecycle
             </h2>
-
             <p className="mt-3 max-w-2xl text-sm leading-7 text-slate-400">
               Review qualified students, manage verified
               enrollments, coordinate internship learning
@@ -1716,7 +1508,6 @@ export default function StudentAdminDashboardPage() {
               application approval and administrator
               permissions.
             </p>
-
             <div className="mt-6 flex flex-wrap gap-3">
               {!permissionDenied(
                 permissions,
@@ -1731,7 +1522,6 @@ export default function StudentAdminDashboardPage() {
                   <ArrowRight size={15} />
                 </Link>
               )}
-
               {!permissionDenied(
                 permissions,
                 "manageInternshipTasks",
@@ -1746,41 +1536,34 @@ export default function StudentAdminDashboardPage() {
               )}
             </div>
           </div>
-
           <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
             <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
               Enrollment review queue
             </p>
-
             <div className="mt-4 grid grid-cols-2 gap-3">
               <div className="rounded-xl border border-white/10 bg-white/5 p-4">
                 <p className="text-xs text-slate-400">
                   Approvals
                 </p>
-
                 <p className="mt-2 text-3xl font-bold tabular-nums">
                   {formatNumber(
                     stats.pendingOperationsApprovals,
                   )}
                 </p>
               </div>
-
               <div className="rounded-xl border border-white/10 bg-white/5 p-4">
                 <p className="text-xs text-slate-400">
                   Payments
                 </p>
-
                 <p className="mt-2 text-3xl font-bold tabular-nums">
                   {formatNumber(stats.pendingPayments)}
                 </p>
               </div>
             </div>
-
             <div className="mt-4 border-t border-white/10 pt-4">
               <p className="text-xs text-slate-400">
                 Last synchronized
               </p>
-
               <p className="mt-1 text-sm font-medium text-slate-200">
                 {formatTime(lastUpdated)}
               </p>
@@ -1788,12 +1571,10 @@ export default function StudentAdminDashboardPage() {
           </div>
         </div>
       </section>
-
       <section className="space-y-4">
         <h2 className="text-lg font-bold tracking-tight text-slate-950">
           Enrollment overview
         </h2>
-
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {metrics.map((metric) => (
             <MetricCard
@@ -1812,43 +1593,36 @@ export default function StudentAdminDashboardPage() {
           ))}
         </div>
       </section>
-
       <section className="grid gap-4 md:grid-cols-2">
         <ProgressCard
-          title="Active enrollment ratio"
+          title="Reported active enrollment ratio"
           numerator={stats.activeStudents}
           denominator={stats.totalStudents}
         />
-
         <ProgressCard
           title="Reported paid versus pending enrollments"
           numerator={stats.paidEnrollments}
           denominator={paymentTotal}
         />
       </section>
-
       <section className={`${PANEL} p-5 sm:p-6`}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-slate-950">
               Internship enrollment workflow
             </h2>
-
             <p className="mt-1 text-sm text-slate-500">
               Required approval and onboarding sequence.
             </p>
           </div>
-
           <ShieldCheck
             size={24}
             className="text-blue-600"
           />
         </div>
-
         <div className="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {WORKFLOW.map((step, index) => {
             const Icon = step.icon;
-
             return (
               <article
                 key={step.title}
@@ -1858,16 +1632,13 @@ export default function StudentAdminDashboardPage() {
                   <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-700">
                     <Icon size={19} />
                   </span>
-
                   <span className="text-xs font-semibold text-slate-400">
                     STEP {String(index + 1).padStart(2, "0")}
                   </span>
                 </div>
-
                 <h3 className="mt-4 text-sm font-bold text-slate-900">
                   {step.title}
                 </h3>
-
                 <p className="mt-1 text-xs leading-5 text-slate-500">
                   {step.description}
                 </p>
@@ -1875,7 +1646,6 @@ export default function StudentAdminDashboardPage() {
             );
           })}
         </div>
-
         <div className="mt-5 grid gap-3 sm:grid-cols-3">
           {[
             {
@@ -1898,7 +1668,6 @@ export default function StudentAdminDashboardPage() {
               <p className="text-xs font-medium text-slate-500">
                 {item.label}
               </p>
-
               <p className="mt-1 text-xl font-bold text-slate-950">
                 {item.value}
               </p>
@@ -1906,19 +1675,16 @@ export default function StudentAdminDashboardPage() {
           ))}
         </div>
       </section>
-
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-slate-950">
               Internship plans
             </h2>
-
             <p className="mt-1 text-sm text-slate-500">
               Read-only enrollment pricing policy.
             </p>
           </div>
-
           {data?.catalogStatus === "verified" && (
             <span className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-700">
               <CheckCircle2 size={16} />
@@ -1926,7 +1692,6 @@ export default function StudentAdminDashboardPage() {
             </span>
           )}
         </div>
-
         {data?.catalogStatus === "mismatch" && (
           <div
             role="alert"
@@ -1938,18 +1703,15 @@ export default function StudentAdminDashboardPage() {
             prices.
           </div>
         )}
-
         {data?.catalogStatus === "unavailable" && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
             The server catalog is unavailable. Showing
             expected policy values for reference only.
           </div>
         )}
-
         <div className="grid gap-4 md:grid-cols-3">
           {PLANS.map((plan) => {
             const Icon = plan.icon;
-
             return (
               <article
                 key={plan.code}
@@ -1959,25 +1721,20 @@ export default function StudentAdminDashboardPage() {
                   <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-50 text-indigo-700">
                     <Icon size={23} />
                   </span>
-
                   <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-[10px] font-semibold text-slate-600">
                     {plan.code}
                   </span>
                 </div>
-
                 <h3 className="mt-5 text-lg font-bold text-slate-950">
                   {plan.name}
                 </h3>
-
                 <p className="mt-3 text-3xl font-bold tracking-tight text-slate-950">
                   {formatMoney(plan.amount)}
                 </p>
-
                 <div className="mt-4 flex items-center gap-2 border-t border-slate-100 pt-4 text-sm text-slate-600">
                   <CalendarDays size={17} />
                   {plan.days} calendar days
                 </div>
-
                 <p className="mt-3 text-xs leading-5 text-slate-500">
                   Learning access begins after verified
                   enrollment and authorized dashboard
@@ -1988,13 +1745,11 @@ export default function StudentAdminDashboardPage() {
           })}
         </div>
       </section>
-
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-bold text-slate-950">
             Operations management
           </h2>
-
           {!permissionDenied(
             permissions,
             "settings",
@@ -2007,16 +1762,13 @@ export default function StudentAdminDashboardPage() {
             </Link>
           )}
         </div>
-
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {MODULES.map((module) => {
             const Icon = module.icon;
-
             const denied = permissionDenied(
               permissions,
               module.permission,
             );
-
             const content = (
               <>
                 <span
@@ -2024,23 +1776,19 @@ export default function StudentAdminDashboardPage() {
                 >
                   <Icon size={20} />
                 </span>
-
                 <div className="min-w-0 flex-1">
                   <h3 className="text-sm font-bold text-slate-900">
                     {module.title}
                   </h3>
-
                   <p className="mt-1 text-xs leading-5 text-slate-500">
                     {module.description}
                   </p>
-
                   {denied && (
                     <p className="mt-2 text-xs font-semibold text-amber-700">
                       Main Admin permission required
                     </p>
                   )}
                 </div>
-
                 {denied ? (
                   <LockKeyhole
                     size={16}
@@ -2054,7 +1802,6 @@ export default function StudentAdminDashboardPage() {
                 )}
               </>
             );
-
             return denied ? (
               <article
                 key={module.href}
@@ -2074,14 +1821,12 @@ export default function StudentAdminDashboardPage() {
           })}
         </div>
       </section>
-
       <section className={`${PANEL} overflow-hidden`}>
         <div className="flex flex-col justify-between gap-4 border-b border-slate-200 p-5 sm:p-6 xl:flex-row xl:items-center">
           <div>
             <h2 className="text-lg font-bold text-slate-950">
               Student enrollment records
             </h2>
-
             <p
               aria-live="polite"
               className="mt-1 text-sm text-slate-500"
@@ -2090,12 +1835,11 @@ export default function StudentAdminDashboardPage() {
                 ? "Synchronizing records..."
                 : data
                   ? `${formatNumber(total)} ${
-                      search ? "matching" : "available"
+                      search || planFilter || paymentFilter ? "matching" : "available"
                     } records`
                   : "Records unavailable"}
             </p>
           </div>
-
           <form
             role="search"
             onSubmit={submitSearch}
@@ -2106,7 +1850,6 @@ export default function StudentAdminDashboardPage() {
                 size={17}
                 className="shrink-0 text-slate-400"
               />
-
               <input
                 type="search"
                 value={searchInput}
@@ -2125,7 +1868,6 @@ export default function StudentAdminDashboardPage() {
                 aria-label="Search students"
                 className="w-full min-w-0 bg-transparent py-2 text-sm outline-none"
               />
-
               {(searchInput || search) && (
                 <button
                   type="button"
@@ -2137,7 +1879,6 @@ export default function StudentAdminDashboardPage() {
                 </button>
               )}
             </div>
-
             <button
               type="submit"
               disabled={loading}
@@ -2147,14 +1888,22 @@ export default function StudentAdminDashboardPage() {
             </button>
           </form>
         </div>
-
+        <div className="flex flex-wrap gap-3 border-b border-slate-200 p-4">
+          <select aria-label="Internship plan filter" className={BUTTON} value={planFilter} onChange={(event) => { setPage(1); setPlanFilter(event.target.value); }}>
+            <option value="">All plans</option>
+            {PLANS.map((plan) => <option key={plan.code} value={plan.code}>{plan.name}</option>)}
+          </select>
+          <select aria-label="Payment status filter" className={BUTTON} value={paymentFilter} onChange={(event) => { setPage(1); setPaymentFilter(event.target.value); }}>
+            <option value="">All payment statuses</option>
+            {["paid", "pending", "failed", "expired", "refunded"].map((value) => <option key={value} value={value}>{value}</option>)}
+          </select>
+        </div>
         {search && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50 px-5 py-3">
             <p className="break-all text-xs text-slate-600">
               Search results for{" "}
               <strong>{search}</strong>
             </p>
-
             <button
               type="button"
               onClick={clearSearch}
@@ -2164,7 +1913,6 @@ export default function StudentAdminDashboardPage() {
             </button>
           </div>
         )}
-
         {inconsistentRecords > 0 && (
           <div
             role="status"
@@ -2174,20 +1922,17 @@ export default function StudentAdminDashboardPage() {
               size={16}
               className="shrink-0"
             />
-
             {formatNumber(inconsistentRecords)} student
             records on this page require an access-status
             review.
           </div>
         )}
-
         <div className="border-b border-slate-100 px-5 py-3 text-xs leading-5 text-slate-500">
           Payment and dashboard statuses shown here are
           reported enrollment data. Authoritative payment
           verification and access decisions are performed
           by the server.
         </div>
-
         {loading ? (
           <div
             role="status"
@@ -2200,7 +1945,6 @@ export default function StudentAdminDashboardPage() {
                 className="flex animate-pulse items-center gap-4 rounded-xl border border-slate-100 p-4"
               >
                 <div className="h-11 w-11 rounded-xl bg-slate-100" />
-
                 <div className="flex-1 space-y-2">
                   <div className="h-3 w-1/3 rounded bg-slate-100" />
                   <div className="h-3 w-1/2 rounded bg-slate-100" />
@@ -2215,7 +1959,6 @@ export default function StudentAdminDashboardPage() {
             <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
               <Users size={26} />
             </span>
-
             <h3 className="mt-4 text-sm font-bold text-slate-900">
               {!data
                 ? "Student records unavailable"
@@ -2223,7 +1966,6 @@ export default function StudentAdminDashboardPage() {
                   ? "No matching students"
                   : "No enrollment records"}
             </h3>
-
             <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500">
               {!data
                 ? "Refresh the dashboard to retrieve records."
@@ -2231,7 +1973,6 @@ export default function StudentAdminDashboardPage() {
                   ? "Try another student name, email or ID."
                   : "Synchronized student records will appear here when available."}
             </p>
-
             {!data ? (
               <button
                 type="button"
@@ -2263,7 +2004,6 @@ export default function StudentAdminDashboardPage() {
             ) : null}
           </div>
         )}
-
         {data && (
           <div className="flex flex-col justify-between gap-4 border-t border-slate-200 px-5 py-4 sm:flex-row sm:items-center">
             <p className="text-xs text-slate-500">
@@ -2274,7 +2014,6 @@ export default function StudentAdminDashboardPage() {
                     1,
                   )} · ${formatNumber(total)} records`}
             </p>
-
             <nav
               aria-label="Student record pagination"
               className="flex items-center justify-between gap-2"
@@ -2292,13 +2031,11 @@ export default function StudentAdminDashboardPage() {
                 <ChevronLeft size={16} />
                 Previous
               </button>
-
               <span className="min-w-14 text-center text-xs font-semibold text-slate-600">
                 {totalPages > 0
                   ? `${page} / ${totalPages}`
                   : "0 / 0"}
               </span>
-
               <button
                 type="button"
                 disabled={
@@ -2320,10 +2057,8 @@ export default function StudentAdminDashboardPage() {
           </div>
         )}
       </section>
-
       <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 py-5 text-xs text-slate-500">
         <span>CyberNet Technology — Student Operations</span>
-
         <span className="inline-flex items-center gap-2">
           <ShieldCheck size={15} />
           Server-authorized workspace

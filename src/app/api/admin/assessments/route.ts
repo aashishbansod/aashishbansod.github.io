@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
-
 import connectDB from "@/lib/db";
 import AdminModel from "@/models/Admin";
 import Assessment, {
@@ -19,11 +18,9 @@ import {
   verifyAuthToken,
   type AuthUser,
 } from "@/lib/auth";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
 const CONFIG = Object.freeze({
   sections: ["easy", "medium", "hard"] as const,
   questionsPerSection: ASSESSMENT_CONFIG.sections.easy.questionCount,
@@ -35,7 +32,6 @@ const CONFIG = Object.freeze({
   passingPercentage: ASSESSMENT_CONFIG.passingScore,
   passingMarks: ASSESSMENT_CONFIG.passingMarks,
 });
-
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const MAX_PAGE = 10000;
@@ -43,11 +39,9 @@ const MAX_SEARCH_LENGTH = 120;
 const MAX_TITLE_LENGTH = 160;
 const MAX_DOMAIN_LENGTH = 120;
 const MAX_DESCRIPTION_LENGTH = 2000;
-
 type Section = (typeof CONFIG.sections)[number];
 type AssessmentStatus = "draft" | "published" | "archived";
 type AnyRecord = Record<string, unknown>;
-
 type QuestionStats = {
   easy: number;
   medium: number;
@@ -66,7 +60,6 @@ type QuestionStats = {
   activeComplete: boolean;
   readiness: "ready" | "incomplete";
 };
-
 type PublishValidation =
   | { valid: true; stats: QuestionStats }
   | {
@@ -75,7 +68,6 @@ type PublishValidation =
       message: string;
       stats: QuestionStats;
     };
-
 function response(
   data: unknown,
   status = 200,
@@ -95,7 +87,6 @@ function response(
     },
   });
 }
-
 function success(
   data: AnyRecord,
   status = 200,
@@ -108,7 +99,6 @@ function success(
     status,
   );
 }
-
 function failure(
   message: string,
   code: string,
@@ -129,34 +119,28 @@ function failure(
     status,
   );
 }
-
 function str(value: unknown): string {
   if (typeof value === "string") {
     return value.normalize("NFKC").trim();
   }
-
   if (
     typeof value === "number" &&
     Number.isFinite(value)
   ) {
     return String(value);
   }
-
   return "";
 }
-
 function positiveInt(
   value: unknown,
   fallback: number,
 ): number {
   const number =
     typeof value === "number" ? value : Number(value);
-
   return Number.isSafeInteger(number) && number > 0
     ? number
     : fallback;
 }
-
 function validStatus(
   value: unknown,
 ): value is AssessmentStatus {
@@ -166,12 +150,10 @@ function validStatus(
     value === "archived"
   );
 }
-
 function objectId(
   value: unknown,
 ): mongoose.Types.ObjectId | null {
   const valueString = str(value);
-
   return (
     valueString &&
     /^[a-fA-F0-9]{24}$/.test(valueString)
@@ -179,11 +161,9 @@ function objectId(
     ? new mongoose.Types.ObjectId(valueString)
     : null;
 }
-
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
 function isRecord(value: unknown): value is AnyRecord {
   return (
     typeof value === "object" &&
@@ -191,14 +171,11 @@ function isRecord(value: unknown): value is AnyRecord {
     !Array.isArray(value)
   );
 }
-
 function verifyMutationOrigin(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
-
   if (request.headers.get("sec-fetch-site") === "cross-site") return false;
   if (!origin && !referer) return false;
-
   try {
     const expectedOrigin = request.nextUrl.origin;
     if (origin && new URL(origin).origin !== expectedOrigin) return false;
@@ -208,25 +185,18 @@ function verifyMutationOrigin(request: NextRequest): boolean {
     return false;
   }
 }
-
 const MAX_BODY_BYTES = 64 * 1024;
-
 async function getAdmin(
   request: NextRequest,
 ): Promise<AuthUser | null> {
   try {
     const dedicated =
       request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value;
-
     const legacy =
       request.cookies.get(AUTH_COOKIE_NAME)?.value;
-
     const token = dedicated || legacy;
-
     if (!token) return null;
-
     const user = await verifyAuthToken(token);
-
     if (
       !user ||
       user.role !== "admin" ||
@@ -235,14 +205,12 @@ async function getAdmin(
     ) {
       return null;
     }
-
     if (
       dedicated &&
       user.sessionType !== "admin"
     ) {
       return null;
     }
-
     if (
       !dedicated &&
       user.sessionType &&
@@ -250,18 +218,13 @@ async function getAdmin(
     ) {
       return null;
     }
-
     await connectDB();
-
     const adminId = objectId(user.id);
-
     if (!adminId) return null;
-
     const adminRecord = await AdminModel.findById(adminId)
       .select("_id role isActive isEmailVerified designation security permissions")
       .lean()
       .exec();
-
     if (
       !adminRecord ||
       adminRecord.isActive !== true ||
@@ -269,28 +232,22 @@ async function getAdmin(
     ) {
       return null;
     }
-
     const persisted = adminRecord as unknown as AnyRecord;
     const security = isRecord(persisted.security) ? persisted.security : {};
     const permissions = isRecord(persisted.permissions) ? persisted.permissions : {};
-
     if (security.accountLocked === true) return null;
-
     if (security.lockedUntil) {
       const lockedUntil = new Date(String(security.lockedUntil));
       if (!Number.isNaN(lockedUntil.getTime()) && lockedUntil.getTime() > Date.now()) {
         return null;
       }
     }
-
     const normalizeRole = (value: unknown) =>
       str(value).toLowerCase().replace(/[^a-z]/g, "");
-
     const role = normalizeRole(persisted.role);
     const effectiveRole = ({ superadmin: "Super Admin", admin: "Admin", assessmentmanager: "Assessment Manager", hr: "HR", support: "Support" } as Record<string, string>)[role];
     if (!effectiveRole) return null;
     if (role !== "superadmin" && permissions.assessment !== true) return null;
-
     return {
       ...user,
       adminRole: effectiveRole,
@@ -302,12 +259,10 @@ async function getAdmin(
     return null;
   }
 }
-
 async function requireAdmin(
   request: NextRequest,
 ): Promise<AuthUser | NextResponse> {
   const admin = await getAdmin(request);
-
   return (
     admin ??
     failure(
@@ -317,19 +272,15 @@ async function requireAdmin(
     )
   );
 }
-
 function isResponse(
   value: AuthUser | NextResponse,
 ): value is NextResponse {
   return value instanceof NextResponse;
 }
-
-
 function canManageAssessments(admin: AuthUser): boolean {
   const record = admin as unknown as AnyRecord;
   return ["Super Admin", "Admin", "Assessment Manager"].includes(str(record.adminRole));
 }
-
 function requireAssessmentManager(admin: AuthUser): NextResponse | null {
   return canManageAssessments(admin)
     ? null
@@ -339,13 +290,10 @@ function requireAssessmentManager(admin: AuthUser): NextResponse | null {
         403,
       );
 }
-
 function isSuperAdmin(admin: AuthUser): boolean {
   const record = admin as unknown as AnyRecord;
-
   return record.adminRole === "Super Admin";
 }
-
 function productionSections(): IAssessmentSection[] {
   return CONFIG.sections.map((section) => ({
     section,
@@ -359,7 +307,6 @@ function productionSections(): IAssessmentSection[] {
     minimumQuestionBankSize: CONFIG.questionsPerSection,
   })) as IAssessmentSection[];
 }
-
 function productionSelection(): IAssessmentQuestionSelection {
   return {
     enabled: true,
@@ -368,7 +315,6 @@ function productionSelection(): IAssessmentQuestionSelection {
     preventDuplicateQuestions: true,
   };
 }
-
 function productionConfiguration(): AnyRecord {
   return {
     totalDurationMinutes: CONFIG.totalDurationMinutes,
@@ -402,7 +348,6 @@ function productionConfiguration(): AnyRecord {
     })),
   };
 }
-
 function emptyStats(): QuestionStats {
   return {
     easy: 0,
@@ -423,7 +368,6 @@ function emptyStats(): QuestionStats {
     readiness: "incomplete",
   };
 }
-
 function addQuestionCount(
   stats: QuestionStats,
   section: string,
@@ -438,7 +382,6 @@ function addQuestionCount(
     stats.total += count;
   }
 }
-
 function addActiveCount(
   stats: QuestionStats,
   section: string,
@@ -447,18 +390,14 @@ function addActiveCount(
   if (section === "easy") {
     stats.activeEasy += count;
   }
-
   if (section === "medium") {
     stats.activeMedium += count;
   }
-
   if (section === "hard") {
     stats.activeHard += count;
   }
-
   stats.activeTotal += count;
 }
-
 function finalizeStats(
   stats: QuestionStats,
 ): QuestionStats {
@@ -467,7 +406,6 @@ function finalizeStats(
     (section) =>
       stats[section] === CONFIG.questionsPerSection,
   );
-
   stats.activeComplete = CONFIG.sections.every(
     (section) => {
       const activeKey =
@@ -475,20 +413,16 @@ function finalizeStats(
           | "activeEasy"
           | "activeMedium"
           | "activeHard";
-
       return (
         stats[activeKey] === CONFIG.questionsPerSection
       );
     },
   );
-
   stats.readiness = stats.activeComplete
     ? "ready"
     : "incomplete";
-
   return stats;
 }
-
 async function questionStats(
   id: mongoose.Types.ObjectId,
 ): Promise<QuestionStats> {
@@ -518,47 +452,36 @@ async function questionStats(
       },
     },
   ]).exec();
-
   const stats = emptyStats();
-
   for (const row of rows) {
     const section = str(row._id?.section);
     const status = str(row._id?.status);
     const count = Number(row.count) || 0;
-
     if (status === "archived") {
       stats.archived += count;
       continue;
     }
-
     addQuestionCount(stats, section, count);
-
     if (
       status === "published" &&
       row._id.isActive === true
     ) {
       addActiveCount(stats, section, count);
     }
-
     if (status === "draft") {
       stats.draft += count;
     }
   }
-
   return finalizeStats(stats);
 }
-
 async function statsForMany(
   ids: mongoose.Types.ObjectId[],
 ): Promise<Map<string, QuestionStats>> {
   const map = new Map<string, QuestionStats>();
-
   for (const id of ids) {
     map.set(String(id), emptyStats());
   }
-
   if (!ids.length) return map;
-
   const rows = await Question.aggregate<{
     _id: {
       assessmentId: mongoose.Types.ObjectId;
@@ -589,63 +512,49 @@ async function statsForMany(
       },
     },
   ]).exec();
-
   for (const row of rows) {
     const target = map.get(
       String(row._id?.assessmentId ?? ""),
     );
-
     if (!target) continue;
-
     const status = str(row._id?.status);
     const section = str(row._id?.section);
     const count = Number(row.count) || 0;
-
     if (status === "archived") {
       target.archived += count;
       continue;
     }
-
     addQuestionCount(target, section, count);
-
     if (
       status === "published" &&
       row._id.isActive === true
     ) {
       addActiveCount(target, section, count);
     }
-
     if (status === "draft") {
       target.draft += count;
     }
   }
-
   for (const [id, stats] of map.entries()) {
     map.set(id, finalizeStats(stats));
   }
-
   return map;
 }
-
 function serializeAssessment(
   source: AnyRecord,
   stats: QuestionStats = emptyStats(),
 ): AnyRecord {
   const assessment = { ...source };
   delete assessment.adminNotes;
-
   const id =
     assessment._id == null
       ? ""
       : String(assessment._id);
-
   const status: AssessmentStatus =
     validStatus(assessment.status)
       ? assessment.status
       : "draft";
-
   const configuration = productionConfiguration();
-
   return {
     ...assessment,
     _id: id,
@@ -656,7 +565,7 @@ function serializeAssessment(
     domainKey: str(assessment.domainKey),
     description: str(assessment.description),
     status,
-    isActive: assessment.isActive !== false,
+    isActive: status !== "archived" && assessment.isActive === true,
     isSelectable:
       status === "published" &&
       assessment.isSelectable === true && assessment.isActive === true && stats.activeComplete,
@@ -691,7 +600,6 @@ function serializeAssessment(
     },
   };
 }
-
 async function validateForPublish(
   id: mongoose.Types.ObjectId,
 ): Promise<PublishValidation> {
@@ -699,7 +607,6 @@ async function validateForPublish(
     .select("_id domain domainKey status")
     .lean()
     .exec();
-
   if (!assessment) {
     return {
       valid: false,
@@ -708,13 +615,11 @@ async function validateForPublish(
       stats: emptyStats(),
     };
   }
-
   const expectedKey = normalizeAssessmentDomain(
     str(assessment.domainKey) ||
       str(assessment.domain),
   );
-
-  if (!expectedKey) {
+  if (expectedKey.length < 2) {
     return {
       valid: false,
       code: "INVALID_ASSESSMENT_DOMAIN",
@@ -722,7 +627,6 @@ async function validateForPublish(
       stats: emptyStats(),
     };
   }
-
   const candidates = await Question.find({
     assessmentId: id,
     status: "published",
@@ -731,24 +635,23 @@ async function validateForPublish(
     .select(
       "+correctOption assessmentId domain domainKey section difficulty type question options marks negativeMarks",
     )
+    .limit(CONFIG.totalQuestions + 1)
+    .maxTimeMS(10000)
     .lean()
     .exec() as unknown as AnyRecord[];
-
   const stats = emptyStats();
-
+  if (candidates.length > CONFIG.totalQuestions) return { valid: false, code: "INVALID_TOTAL_QUESTION_COUNT", message: "Exactly 90 published active questions are required.", stats: await questionStats(id) };
+  const seenQuestions = new Set<string>();
   let domainMismatch = 0;
   let invalidShape = 0;
   let invalidSection = 0;
-
   for (const question of candidates) {
     const domain = normalizeAssessmentDomain(
       str(question.domain),
     );
-
     const domainKey = normalizeAssessmentDomain(
       str(question.domainKey),
     );
-
     if (
       !domain ||
       domain !== expectedKey ||
@@ -757,10 +660,8 @@ async function validateForPublish(
       domainMismatch++;
       continue;
     }
-
     const section = str(question.section).toLowerCase();
     const difficulty = str(question.difficulty).toLowerCase();
-
     if (
       !CONFIG.sections.includes(section as Section) ||
       section !== difficulty
@@ -768,62 +669,55 @@ async function validateForPublish(
       invalidSection++;
       continue;
     }
-
     if (
       question.type !== "mcq" ||
-      !str(question.question) ||
+      str(question.question).length < 5 ||
+      str(question.question).length > 10000 ||
       Number(question.marks) !== CONFIG.marksPerQuestion ||
       Number(question.negativeMarks) !== 0
     ) {
       invalidShape++;
       continue;
     }
-
     const options = Array.isArray(question.options)
       ? question.options.filter(
           (option: unknown) =>
             isRecord(option),
         )
       : [];
-
     const ids = options.map((option: AnyRecord) =>
       str(option.optionId).toUpperCase(),
     );
-
     const labels = options.map((option: AnyRecord) =>
       str(option.text),
     );
-
     const normalizedLabels = labels.map((label: string) =>
       label.normalize("NFKC").trim().toLocaleLowerCase(),
     );
-
     const correct = str(
       question.correctOption,
     ).toUpperCase();
-
     const expectedIds = ["A", "B", "C", "D"];
-
     if (
       options.length !== 4 ||
       new Set(ids).size !== 4 ||
       expectedIds.some((optionId) =>
         !ids.includes(optionId),
       ) ||
-      labels.some((label: string) => !label) ||
+      labels.some((label: string) => !label || label.length > 1000) ||
       new Set(normalizedLabels).size !== 4 ||
       !expectedIds.includes(correct)
     ) {
       invalidShape++;
       continue;
     }
-
+    const questionKey = str(question.question).replace(/\s+/g, " ").toLowerCase();
+    if (seenQuestions.has(questionKey)) { invalidShape++; continue; }
+    seenQuestions.add(questionKey);
     addQuestionCount(stats, section, 1);
     addActiveCount(stats, section, 1);
   }
-
   finalizeStats(stats);
-
   if (domainMismatch > 0) {
     return {
       valid: false,
@@ -833,7 +727,6 @@ async function validateForPublish(
       stats,
     };
   }
-
   if (invalidSection > 0) {
     return {
       valid: false,
@@ -843,7 +736,6 @@ async function validateForPublish(
       stats,
     };
   }
-
   if (invalidShape > 0) {
     return {
       valid: false,
@@ -853,7 +745,6 @@ async function validateForPublish(
       stats,
     };
   }
-
   for (const section of CONFIG.sections) {
     if (stats[section] !== CONFIG.questionsPerSection) {
       return {
@@ -865,7 +756,6 @@ async function validateForPublish(
       };
     }
   }
-
   if (stats.total !== CONFIG.totalQuestions) {
     return {
       valid: false,
@@ -875,20 +765,17 @@ async function validateForPublish(
       stats,
     };
   }
-
   return {
     valid: true,
     stats,
   };
 }
-
 function handleError(
   error: unknown,
   operation: string,
 ): NextResponse {
   console.error(`[${operation}]`, error instanceof Error ? error.name : "UnknownError");
   if (error instanceof mongoose.Error.DocumentNotFoundError || error instanceof mongoose.Error.VersionError) return failure("Assessment changed. Refresh and try again.", "ASSESSMENT_STATE_CHANGED", 409);
-
   if (
     error instanceof mongoose.Error.ValidationError ||
     error instanceof mongoose.Error.CastError
@@ -899,7 +786,6 @@ function handleError(
       400,
     );
   }
-
   if (
     error &&
     typeof error === "object" &&
@@ -912,14 +798,12 @@ function handleError(
       409,
     );
   }
-
   return failure(
     "The assessment service could not complete the request. Check server database configuration and logs.",
     "ASSESSMENT_SERVICE_ERROR",
     500,
   );
 }
-
 async function readBody(
   request: NextRequest,
 ): Promise<
@@ -927,14 +811,12 @@ async function readBody(
   | { valid: false; response: NextResponse }
 > {
   const contentLength = Number(request.headers.get("content-length") || 0);
-
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
     return {
       valid: false,
       response: failure("Request body exceeds the allowed size.", "REQUEST_BODY_TOO_LARGE", 413),
     };
   }
-
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     return { valid: false, response: failure("Content-Type must be application/json.", "UNSUPPORTED_MEDIA_TYPE", 415) };
   }
@@ -966,16 +848,13 @@ async function readBody(
       response: failure("Unable to read request body.", "INVALID_BODY", 400),
     };
   }
-
   if (new TextEncoder().encode(raw).byteLength > MAX_BODY_BYTES) {
     return {
       valid: false,
       response: failure("Request body exceeds the allowed size.", "REQUEST_BODY_TOO_LARGE", 413),
     };
   }
-
   let body: unknown;
-
   try {
     body = JSON.parse(raw);
   } catch {
@@ -984,37 +863,28 @@ async function readBody(
       response: failure("Request body must contain valid JSON.", "INVALID_JSON", 400),
     };
   }
-
   if (!isRecord(body)) {
     return {
       valid: false,
       response: failure("Request body must be a JSON object.", "INVALID_BODY", 400),
     };
   }
-
   return { valid: true, data: body };
 }
-
 export async function GET(
   request: NextRequest,
 ): Promise<NextResponse> {
   const auth = await requireAdmin(request);
-
   if (isResponse(auth)) return auth;
-
   try {
     await connectDB();
-
     const params = request.nextUrl.searchParams;
-
     const search = str(params.get("search"))
       .replace(/\s+/g, " ")
       .slice(0, MAX_SEARCH_LENGTH);
-
     const statusParam = str(
       params.get("status"),
     ).toLowerCase();
-
     if (
       statusParam &&
       !validStatus(statusParam)
@@ -1025,26 +895,20 @@ export async function GET(
         400,
       );
     }
-
     const page = Math.min(
       positiveInt(params.get("page"), 1),
       MAX_PAGE,
     );
-
     const limit = Math.min(
       positiveInt(params.get("limit"), DEFAULT_LIMIT),
       MAX_LIMIT,
     );
-
     const filter: AnyRecord = {};
-
     if (validStatus(statusParam)) {
       filter.status = statusParam;
     }
-
     if (search) {
       const regex = escapeRegex(search);
-
       filter.$or = [
         {
           title: {
@@ -1066,9 +930,7 @@ export async function GET(
         },
       ];
     }
-
     const skip = Math.min((page - 1) * limit, Number.MAX_SAFE_INTEGER);
-
     const [items, total, published, draft, archived] =
       await Promise.all([
         Assessment.find(filter)
@@ -1077,38 +939,30 @@ export async function GET(
           .limit(limit)
           .lean()
           .exec(),
-
         Assessment.countDocuments(filter).exec(),
-
         Assessment.countDocuments({
           ...filter,
           status: "published",
         }).exec(),
-
         Assessment.countDocuments({
           ...filter,
           status: "draft",
         }).exec(),
-
         Assessment.countDocuments({
           ...filter,
           status: "archived",
         }).exec(),
       ]);
-
     const ids = items.map(
       (item) => item._id as mongoose.Types.ObjectId,
     );
-
     const statsMap = await statsForMany(ids);
-
     const data = items.map((item) =>
       serializeAssessment(
         item as unknown as AnyRecord,
         statsMap.get(String(item._id)) ?? emptyStats(),
       ),
     );
-
     return success({
       message: "Assessments loaded successfully.",
       data,
@@ -1144,34 +998,26 @@ export async function GET(
     );
   }
 }
-
 export async function POST(
   request: NextRequest,
 ): Promise<NextResponse> {
   const auth = await requireAdmin(request);
-
   if (isResponse(auth)) return auth;
-
   const permissionError = requireAssessmentManager(auth);
   if (permissionError) return permissionError;
   if (!verifyMutationOrigin(request)) {
     return failure("Request origin could not be verified.", "INVALID_ORIGIN", 403);
   }
-
   try {
     await connectDB();
-
     const parsed = await readBody(request);
-
     if (!parsed.valid) return parsed.response;
-
     if (typeof parsed.data.title !== "string" || typeof parsed.data.domain !== "string" || (parsed.data.description !== undefined && typeof parsed.data.description !== "string")) {
       return failure("Title, domain and description must be strings.", "INVALID_BODY", 400);
     }
     const title = str(parsed.data.title);
     const domain = str(parsed.data.domain);
     const description = str(parsed.data.description);
-
     if (
       title.length < 3 ||
       title.length > MAX_TITLE_LENGTH
@@ -1182,7 +1028,6 @@ export async function POST(
         400,
       );
     }
-
     if (
       domain.length < 2 ||
       domain.length > MAX_DOMAIN_LENGTH
@@ -1193,7 +1038,6 @@ export async function POST(
         400,
       );
     }
-
     if (description.length > MAX_DESCRIPTION_LENGTH) {
       return failure(
         `Description cannot exceed ${MAX_DESCRIPTION_LENGTH} characters.`,
@@ -1201,17 +1045,14 @@ export async function POST(
         400,
       );
     }
-
     const domainKey = normalizeAssessmentDomain(domain);
-
-    if (!domainKey) {
+    if (domainKey.length < 2) {
       return failure(
         "Assessment domain is invalid.",
         "INVALID_DOMAIN",
         400,
       );
     }
-
     const existing = await Assessment.findOne({
       domainKey,
       status: {
@@ -1221,10 +1062,8 @@ export async function POST(
       .select("_id assessmentId status")
       .lean()
       .exec();
-
     if (existing) {
       const published = existing.status === "published";
-
       return failure(
         published
           ? "A published assessment already exists for this domain. Archive it before creating a replacement."
@@ -1238,9 +1077,9 @@ export async function POST(
         },
       );
     }
-
+    const currentAdmin = await getAdmin(request);
+    if (!currentAdmin || !canManageAssessments(currentAdmin)) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
     const adminId = objectId(auth.id);
-
     const created = await Assessment.create({
       assessmentId: generateAssessmentId(),
       title,
@@ -1258,7 +1097,6 @@ export async function POST(
       version: 1,
       ...(adminId ? { createdBy: adminId } : {}),
     });
-
     return success(
       {
         message:
@@ -1277,34 +1115,25 @@ export async function POST(
     );
   }
 }
-
 export async function PUT(
   request: NextRequest,
 ): Promise<NextResponse> {
   const auth = await requireAdmin(request);
-
   if (isResponse(auth)) return auth;
-
   const permissionError = requireAssessmentManager(auth);
   if (permissionError) return permissionError;
   if (!verifyMutationOrigin(request)) {
     return failure("Request origin could not be verified.", "INVALID_ORIGIN", 403);
   }
-
   try {
     await connectDB();
-
     const parsed = await readBody(request);
-
     if (!parsed.valid) return parsed.response;
-
     const body = parsed.data;
     for (const key of ["title", "domain", "description", "action", "status"]) {
       if (body[key] !== undefined && typeof body[key] !== "string") return failure("Invalid assessment field type.", "INVALID_BODY", 400);
     }
-
     const id = objectId(body.id ?? body._id);
-
     if (!id) {
       return failure(
         "A valid assessment document ID is required.",
@@ -1312,9 +1141,7 @@ export async function PUT(
         400,
       );
     }
-
     const assessment = await Assessment.findById(id).exec();
-
     if (!assessment) {
       return failure(
         "Assessment not found.",
@@ -1322,12 +1149,10 @@ export async function PUT(
         404,
       );
     }
-
+    if (body.version !== undefined && (!Number.isSafeInteger(body.version) || body.version !== assessment.version)) return failure("Assessment version changed. Refresh and try again.", "ASSESSMENT_STATE_CHANGED", 409);
     assessment.$where = { status: assessment.status, updatedAt: assessment.get("updatedAt") };
-
     const action = str(body.action).toLowerCase();
     const requestedStatus = str(body.status).toLowerCase();
-
     const allowedActions = [
       "",
       "publish",
@@ -1335,7 +1160,6 @@ export async function PUT(
       "draft",
       "return_to_draft",
     ];
-
     if (action && !allowedActions.includes(action)) {
       return failure(
         "Unsupported assessment action.",
@@ -1343,8 +1167,8 @@ export async function PUT(
         400,
       );
     }
-
     const actionStatus = action === "publish" ? "published" : action === "archive" ? "archived" : action === "draft" || action === "return_to_draft" ? "draft" : "";
+    if ((actionStatus === "published" || actionStatus === "archived" || requestedStatus === "published" || requestedStatus === "archived") && ["title", "domain", "description"].some(key => body[key] !== undefined)) return failure("Submit metadata changes separately from lifecycle actions.", "INVALID_ASSESSMENT_ACTION", 400);
     if (actionStatus && requestedStatus && actionStatus !== requestedStatus) return failure("Action and status conflict.", "INVALID_ASSESSMENT_ACTION", 400);
     if (requestedStatus && !validStatus(requestedStatus)) {
       return failure(
@@ -1353,7 +1177,6 @@ export async function PUT(
         400,
       );
     }
-
     if (
       assessment.status === "archived" &&
       action !== "archive" &&
@@ -1365,7 +1188,6 @@ export async function PUT(
         409,
       );
     }
-
     if (
       action === "publish" ||
       requestedStatus === "published"
@@ -1377,9 +1199,7 @@ export async function PUT(
           409,
         );
       }
-
       const validation = await validateForPublish(id);
-
       if (!validation.valid) {
         return failure(
           validation.message,
@@ -1390,7 +1210,6 @@ export async function PUT(
           },
         );
       }
-
       const otherPublished = await Assessment.findOne({
         domainKey: assessment.domainKey,
         status: "published",
@@ -1401,7 +1220,6 @@ export async function PUT(
         .select("_id assessmentId")
         .lean()
         .exec();
-
       if (otherPublished) {
         return failure(
           "Another assessment is already published for this domain.",
@@ -1409,9 +1227,7 @@ export async function PUT(
           409,
         );
       }
-
       const previousStatus = assessment.status;
-
       const currentState = await Assessment.findOne({
         _id: id,
         status: { $in: ["draft", "published"] },
@@ -1420,7 +1236,6 @@ export async function PUT(
         .select("_id status domainKey")
         .lean()
         .exec();
-
       if (!currentState) {
         return failure(
           "Assessment state changed while publishing. Refresh and try again.",
@@ -1428,34 +1243,29 @@ export async function PUT(
           409,
         );
       }
-
       assessment.status = "published";
       assessment.isActive = true;
       assessment.isSelectable = true;
       assessment.publishedAt =
         assessment.publishedAt ?? new Date();
-
       const adminId = objectId(auth.id);
-
       if (adminId) {
         assessment.publishedBy = adminId;
       }
-
       assessment.totalDurationMinutes =
         CONFIG.totalDurationMinutes;
-
       assessment.totalQuestions = CONFIG.totalQuestions;
       assessment.passingScore = CONFIG.passingPercentage;
       assessment.sections = productionSections();
       assessment.questionSelection = productionSelection();
-
       try {
+        const currentAdmin = await getAdmin(request);
+        if (!currentAdmin || !canManageAssessments(currentAdmin)) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
         await assessment.save();
       } catch (error) {
         assessment.status = previousStatus;
         throw error;
       }
-
       return success({
         message:
           "Assessment published successfully and is now available for eligible students.",
@@ -1465,7 +1275,6 @@ export async function PUT(
         ),
       });
     }
-
     if (
       action === "archive" ||
       requestedStatus === "archived"
@@ -1477,13 +1286,10 @@ export async function PUT(
           409,
         );
       }
-
       assessment.status = "archived";
       assessment.isActive = false;
       assessment.isSelectable = false;
-
       await assessment.save();
-
       return success({
         message: "Assessment archived successfully.",
         data: serializeAssessment(
@@ -1492,7 +1298,6 @@ export async function PUT(
         ),
       });
     }
-
     if (
       action === "draft" ||
       action === "return_to_draft" ||
@@ -1505,7 +1310,6 @@ export async function PUT(
           409,
         );
       }
-
       if (assessment.status === "published") {
         const Attempt = await getAssessmentAttemptModel();
         if (await Attempt.exists({ assessmentId: { $in: [String(id), str(assessment.assessmentId)] } })) {
@@ -1518,7 +1322,6 @@ export async function PUT(
             403,
           );
         }
-
         if (body.confirmUnpublish !== true) {
           return failure(
             "Unpublishing immediately removes this assessment from student selection. Confirm by sending confirmUnpublish: true.",
@@ -1530,14 +1333,12 @@ export async function PUT(
           );
         }
       }
-
       assessment.status = "draft";
       assessment.isActive = true;
       assessment.isSelectable = false;
       assessment.set("publishedAt", undefined);
       assessment.set("publishedBy", undefined);
     }
-
     if (
       assessment.status === "published" &&
       (
@@ -1552,10 +1353,8 @@ export async function PUT(
         409,
       );
     }
-
     if (body.title !== undefined) {
       const title = str(body.title);
-
       if (
         title.length < 3 ||
         title.length > MAX_TITLE_LENGTH
@@ -1566,13 +1365,10 @@ export async function PUT(
           400,
         );
       }
-
       assessment.title = title;
     }
-
     if (body.description !== undefined) {
       const description = str(body.description);
-
       if (description.length > MAX_DESCRIPTION_LENGTH) {
         return failure(
           `Description cannot exceed ${MAX_DESCRIPTION_LENGTH} characters.`,
@@ -1580,13 +1376,10 @@ export async function PUT(
           400,
         );
       }
-
       assessment.description = description;
     }
-
-    if (body.domain !== undefined) {
+    if (body.domain !== undefined && str(body.domain) !== assessment.domain) {
       const domain = str(body.domain);
-
       if (
         domain.length < 2 ||
         domain.length > MAX_DOMAIN_LENGTH
@@ -1597,17 +1390,14 @@ export async function PUT(
           400,
         );
       }
-
       const domainKey = normalizeAssessmentDomain(domain);
-
-      if (!domainKey) {
+      if (domainKey.length < 2) {
         return failure(
           "Assessment domain is invalid.",
           "INVALID_DOMAIN",
           400,
         );
       }
-
       const conflict = await Assessment.findOne({
         domainKey,
         status: {
@@ -1620,7 +1410,6 @@ export async function PUT(
         .select("_id")
         .lean()
         .exec();
-
       if (conflict) {
         return failure(
           "Another draft or published assessment already exists for this domain.",
@@ -1628,13 +1417,11 @@ export async function PUT(
           409,
         );
       }
-
       const Attempt = await getAssessmentAttemptModel();
       if (await Attempt.exists({ assessmentId: { $in: [String(id), str(assessment.assessmentId)] } })) return failure("Assessment domain is locked by attempt history.", "ASSESSMENT_HAS_ATTEMPTS", 409);
       const questionCount = await Question.countDocuments({
         assessmentId: id,
       }).exec();
-
       if (questionCount > 0) {
         return failure(
           "Changing the domain requires an empty question bank. Archive or remove existing questions first.",
@@ -1642,21 +1429,16 @@ export async function PUT(
           409,
         );
       }
-
       assessment.domain = domain;
       assessment.domainKey = domainKey;
     }
-
     assessment.totalDurationMinutes =
       CONFIG.totalDurationMinutes;
-
     assessment.totalQuestions = CONFIG.totalQuestions;
     assessment.passingScore = CONFIG.passingPercentage;
     assessment.sections = productionSections();
     assessment.questionSelection = productionSelection();
-
     await assessment.save();
-
     return success({
       message: "Assessment updated successfully.",
       data: serializeAssessment(
@@ -1671,37 +1453,31 @@ export async function PUT(
     );
   }
 }
-
 export async function PATCH(
   request: NextRequest,
 ): Promise<NextResponse> {
   return PUT(request);
 }
-
 export async function DELETE(
   request: NextRequest,
 ): Promise<NextResponse> {
   const auth = await requireAdmin(request);
-
   if (isResponse(auth)) return auth;
-
   if (!isSuperAdmin(auth)) return failure("Only Super Admin can manage assessment retention.", "FORBIDDEN", 403);
   if (!verifyMutationOrigin(request)) return failure("Request origin could not be verified.", "INVALID_ORIGIN", 403);
   return failure("Permanent deletion is disabled to preserve assessment history. Archive the assessment instead.", "ASSESSMENT_DELETE_NOT_ALLOWED", 409);
 }
-
 export async function OPTIONS(): Promise<NextResponse> {
   return new NextResponse(null, {
     status: 204,
     headers: {
-      Allow: "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
+      Allow: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
     },
   });
 }
-
 export async function HEAD(): Promise<NextResponse> {
   return new NextResponse(null, {
     status: 405,

@@ -49,6 +49,7 @@ const PaymentsModule = dynamic(() => import("../payments/page"), { ssr: false })
 const CertificatesModule = dynamic(() => import("../certificates/page"), { ssr: false });
 const QuestionsModule = dynamic(() => import("../questions/page"), { ssr: false });
 const AnalyticsModule = dynamic(() => import("../analytics/page"), { ssr: false });
+const StudentAdminModule = dynamic(() => import("../student-admin/page"), { ssr: false });
 const SettingsModule = dynamic(() => import("../settings/page"), { ssr: false });
 
 const DASHBOARD_API = "/api/admin/dashboard";
@@ -65,13 +66,15 @@ type ModuleKey =
   | "certificates"
   | "questions"
   | "analytics"
-  | "settings";
+  | "settings"
+  | "student-admin";
 
 type Admin = {
   fullName?: string;
   email?: string;
   role?: string;
   designation?: string;
+  capabilities?: { manageStudentAdmins: boolean };
 };
 
 type DatabaseUsage = {
@@ -136,6 +139,7 @@ type ApiResponse = {
   stats?: Partial<Stats>;
   database?: Partial<DatabaseUsage>;
   planFlow?: unknown;
+  capabilities?: { manageStudentAdmins: boolean };
   meta?: { authenticated?: boolean; generatedAt?: string; paymentMetricsBasis?: string; retryMetricsBasis?: string };
 };
 
@@ -155,6 +159,7 @@ const NAV: NavItem[] = [
   { key: "certificates", label: "Certificates", icon: Award },
   { key: "questions", label: "Questions", icon: GraduationCap },
   { key: "analytics", label: "Analytics", icon: BarChart3 },
+  { key: "student-admin", label: "Student Admin Access", icon: ShieldCheck },
   { key: "settings", label: "Settings", icon: Settings },
 ];
 
@@ -168,6 +173,7 @@ const MODULES: Record<Exclude<ModuleKey, "dashboard">, ComponentType> = {
   questions: QuestionsModule,
   analytics: AnalyticsModule,
   settings: SettingsModule,
+  "student-admin": StudentAdminModule,
 };
 
 const EMPTY_STATS: Stats = {
@@ -368,19 +374,22 @@ export default function AdminDashboardPage() {
   const [authorized, setAuthorized] = useState(false);
   const [lastUpdated, setLastUpdated] = useState("");
   const [clock, setClock] = useState(() => new Date());
+  const logoutLock = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const requestSequence = useRef(0);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
 
   const openModule = useCallback((module: ModuleKey) => {
+    if (module === "student-admin" && admin.capabilities?.manageStudentAdmins !== true) return;
     setActiveModule(module);
     setSidebarOpen(false);
     setSearch("");
-    window.scrollTo({ top: 0, behavior: "instant" });
-  }, []);
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }, [admin.capabilities?.manageStudentAdmins]);
 
   const loadDashboard = useCallback(async (initial = false) => {
+    if (logoutLock.current) return;
     if (abortRef.current && !abortRef.current.signal.aborted) return;
     const controller = new AbortController();
     abortRef.current = controller;
@@ -426,11 +435,20 @@ export default function AdminDashboardPage() {
       if (data.meta?.authenticated !== true || !data.admin || typeof data.admin.role !== "string" || !data.stats || !data.database) throw new Error("Invalid dashboard response.");
       if (data.meta.paymentMetricsBasis !== "stored-ledger-evidence" || data.meta.retryMetricsBasis !== "student-snapshot" || typeof data.meta.generatedAt !== "string" || !Number.isFinite(Date.parse(data.meta.generatedAt))) throw new Error("Invalid dashboard metrics contract.");
       const flow = parsePlanFlow(data.planFlow);
+      if (typeof data.database.connected !== "boolean" || typeof data.database.metricsAvailable !== "boolean" || typeof data.database.databaseName !== "string" || typeof data.database.refreshedAt !== "string" || !Number.isFinite(Date.parse(data.database.refreshedAt))) throw new Error("Invalid database metrics.");
+      for (const key of ["dataSizeBytes", "storageSizeBytes", "indexSizeBytes", "totalSizeBytes", "collections", "objects"] as const) {
+        const value = data.database[key];
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("Invalid database statistics.");
+      }
       for (const key of Object.keys(EMPTY_STATS) as (keyof Stats)[]) {
         const value = data.stats[key];
         if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || (key !== "revenue" && !Number.isSafeInteger(value))) throw new Error("Invalid dashboard statistics.");
       }
-      setAdmin(data.admin);
+      const role = data.admin.role;
+      if (!["super_admin", "admin", "hr"].includes(role.trim().toLowerCase().replace(/[\s-]+/g, "_"))) throw new Error("Invalid admin role.");
+      const manageStudentAdmins = role === "Super Admin" && data.capabilities?.manageStudentAdmins === true && data.admin.capabilities?.manageStudentAdmins === true;
+      setAdmin({ ...data.admin, capabilities: { manageStudentAdmins } });
+      if (!manageStudentAdmins) setActiveModule(current => current === "student-admin" ? "dashboard" : current);
       setPlanFlow(flow);
       setAuthorized(true);
       if (data.stats && typeof data.stats === "object") {
@@ -464,6 +482,8 @@ export default function AdminDashboardPage() {
       if (sequence !== requestSequence.current) return;
       setDatabase(EMPTY_DB);
       setOnline(false);
+      setAdmin(current => ({ ...current, capabilities: { manageStudentAdmins: false } }));
+      setActiveModule(current => current === "student-admin" ? "dashboard" : current);
       setError(controller.signal.aborted ? "Dashboard request timed out. Displayed counts may be stale. Please retry." : "Dashboard synchronization failed. Displayed counts may be stale. Please retry.");
     } finally {
       window.clearTimeout(timeout);
@@ -520,7 +540,8 @@ export default function AdminDashboardPage() {
   }, []);
 
   const logout = useCallback(async () => {
-    if (loggingOut) return;
+    if (logoutLock.current) return;
+    logoutLock.current = true;
     setLoggingOut(true);
     try {
       const response = await fetch(LOGOUT_API, {
@@ -536,19 +557,22 @@ export default function AdminDashboardPage() {
       window.location.replace("/admin/login");
     } catch {
       setError("Sign out failed. Please retry.");
+      logoutLock.current = false;
       setLoggingOut(false);
     }
-  }, [loggingOut, invalidateRequests]);
+  }, [invalidateRequests]);
+
+  const visibleNav = useMemo(() => NAV.filter(item => item.key !== "student-admin" || admin.capabilities?.manageStudentAdmins === true), [admin.capabilities?.manageStudentAdmins]);
 
   const searchResults = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return [];
-    return NAV.filter((item) => item.label.toLowerCase().includes(query));
-  }, [search]);
+    return visibleNav.filter((item) => item.label.toLowerCase().includes(query));
+  }, [search, visibleNav]);
 
   const adminName = admin.fullName?.trim() || "CyberNet Admin";
   const adminRole = admin.role || admin.designation || "Administrator";
-  const ActiveModule = activeModule === "dashboard" || loggingOut ? null : MODULES[activeModule];
+  const ActiveModule = activeModule === "dashboard" || loggingOut || (activeModule === "student-admin" && admin.capabilities?.manageStudentAdmins !== true) ? null : MODULES[activeModule];
   const activeRate = stats.students > 0
     ? Math.min(100, Math.round((stats.activeStudents / stats.students) * 100))
     : 0;
@@ -613,7 +637,7 @@ export default function AdminDashboardPage() {
             </p>
           )}
           <nav className="space-y-1.5" aria-label="Admin sections">
-            {NAV.map((item) => {
+            {visibleNav.map((item) => {
               const Icon = item.icon;
               const active = activeModule === item.key;
               return (
@@ -911,6 +935,7 @@ export default function AdminDashboardPage() {
                       {error ? "DATA STALE" : hasPendingWork ? "ACTION REQUIRED" : "ALL CLEAR"}
                     </span>
                   </div>
+                  {admin.capabilities?.manageStudentAdmins === true && <button type="button" onClick={() => openModule("student-admin")} className="mt-4 flex w-full items-center gap-3 rounded-xl border border-blue-200 bg-blue-50 p-4 text-left text-sm font-bold text-blue-800"><ShieldCheck className="h-5 w-5 shrink-0" /> Manage Student Admin approvals and permissions <ArrowRight className="ml-auto h-4 w-4" /></button>}
                   <div className="mt-5 grid gap-3 sm:grid-cols-2">
                     <QueueItem label="Pending applications" value={stats.pendingApplications} description="Applications awaiting review" icon={FileCheck2} onClick={() => openModule("applications")} tone="blue" />
                     <QueueItem label="Pending assessments" value={stats.assessmentPending} description="Assessment reviews pending" icon={ClipboardCheck} onClick={() => openModule("assessments")} tone="violet" />

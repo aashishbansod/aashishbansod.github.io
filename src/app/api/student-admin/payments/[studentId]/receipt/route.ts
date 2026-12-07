@@ -1,708 +1,134 @@
-
 import { randomUUID } from "node:crypto";
 import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
-
 import connectDB from "@/lib/db";
-import {
-  verifyAuthToken,
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-} from "@/lib/auth";
-
 import Student from "@/models/Student";
-import Payment from "@/models/Payment";
+import Payment, { hasVerifiedPaymentEvidence, normalizePaymentPlanCode, type IPayment } from "@/models/Payment";
+import PaymentReceipt, { buildPaymentReceipt, type IPaymentReceipt } from "@/models/PaymentReceipt";
+import { requireStudentAdminPermissions, isStudentAdminAuthError, createStudentAdminAuthErrorResponse } from "@/lib/student-admin-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const MAX_STUDENT_ID_LENGTH = 100;
+const permissions = ["payments", "reviewVerifiedPayments"] as const;
+const timeout = 10000;
+type Context = { params: Promise<{ studentId: string }> };
 
-type AnyRecord = Record<string, unknown>;
-
-type RouteContext = {
-  params: Promise<{
-    studentId: string;
-  }>;
-};
-
-function cleanString(
-  value: unknown,
-  maximum = 200,
-): string {
-  if (typeof value !== "string") return "";
-
-  return value
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .trim()
-    .slice(0, maximum);
+class ReceiptError extends Error {
+  constructor(public status: number, public code: string, message: string) { super(message); }
 }
 
-function requestIdFor(
-  request: NextRequest,
-): string {
-  const supplied = cleanString(
-    request.headers.get("x-request-id"),
-    100,
-  );
-
-  return supplied &&
-    /^[a-zA-Z0-9._:-]{8,100}$/.test(supplied)
-    ? supplied
-    : randomUUID();
+function headers(id: string) {
+  return new Headers({ "Cache-Control": "private, no-store, max-age=0", Pragma: "no-cache", Expires: "0", Vary: "Cookie", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow, noarchive", "X-Request-Id": id });
 }
 
-function secureHeaders(
-  requestId: string,
-): Headers {
-  const headers = new Headers();
-
-  headers.set(
-    "Cache-Control",
-    "private, no-store, no-cache, must-revalidate",
-  );
-
-  headers.set("Pragma", "no-cache");
-  headers.set("Expires", "0");
-  headers.set("Vary", "Cookie");
-  headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("X-Frame-Options", "DENY");
-
-  headers.set(
-    "Referrer-Policy",
-    "strict-origin-when-cross-origin",
-  );
-
-  headers.set(
-    "X-Robots-Tag",
-    "noindex, nofollow, noarchive",
-  );
-
-  headers.set("X-Request-Id", requestId);
-
-  return headers;
+function fail(id: string, status: number, code: string, message: string) {
+  return NextResponse.json({ success: false, code, message, requestId: id }, { status, headers: headers(id) });
 }
 
-function failure(
-  requestId: string,
-  status: number,
-  code: string,
-  message: string,
-): NextResponse {
-  return NextResponse.json(
-    {
-      success: false,
-      code,
-      message,
-      requestId,
-    },
-    {
-      status,
-      headers: secureHeaders(requestId),
-    },
-  );
-}
+function str(value: unknown): string { return typeof value === "string" ? value.trim() : ""; }
+function date(value: Date): string { return new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(value) + " IST"; }
+function ascii(value: string): string { return value.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[^\x20-\x7e]/g, "?"); }
+function literal(value: string): string { return ascii(value).replace(/[\\()]/g, "\\$&"); }
 
-async function authenticate(
-  request: NextRequest,
-  requestId: string,
-): Promise<
-  | {
-      success: true;
-      adminId: string;
-    }
-  | {
-      success: false;
-      response: NextResponse;
-    }
-> {
-  const token = request.cookies
-    .get(STUDENT_ADMIN_AUTH_COOKIE_NAME)
-    ?.value
-    ?.trim();
-
-  if (!token) {
-    return {
-      success: false,
-      response: failure(
-        requestId,
-        401,
-        "UNAUTHORIZED",
-        "Student Operations Admin login is required.",
-      ),
-    };
-  }
-
-  try {
-    const user = await verifyAuthToken(token);
-
-    if (
-      !user ||
-      user.role !== "admin" ||
-      user.adminRole !== "Student Operations Admin" ||
-      user.sessionType !== "student-admin"
-    ) {
-      return {
-        success: false,
-        response: failure(
-          requestId,
-          403,
-          "FORBIDDEN",
-          "Only Student Operations Admin can access payment receipts.",
-        ),
-      };
-    }
-
-    const adminId = cleanString(user.id, 150);
-
-    if (!adminId) {
-      return {
-        success: false,
-        response: failure(
-          requestId,
-          401,
-          "INVALID_ADMIN_ID",
-          "Administrator identity is invalid.",
-        ),
-      };
-    }
-
-    return {
-      success: true,
-      adminId,
-    };
-  } catch (error) {
-    console.error(
-      "[STUDENT_ADMIN_RECEIPT_AUTH]",
-      {
-        requestId,
-        error,
-      },
-    );
-
-    return {
-      success: false,
-      response: failure(
-        requestId,
-        401,
-        "INVALID_SESSION",
-        "Your administrator session is invalid or expired.",
-      ),
-    };
-  }
-}
-
-function formatDate(
-  value: unknown,
-): string {
-  if (!value) return "Not available";
-
-  const date = new Date(
-    value as string | number | Date,
-  );
-
-  if (Number.isNaN(date.getTime())) {
-    return "Not available";
-  }
-
-  return new Intl.DateTimeFormat("en-IN", {
-    day: "2-digit",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
-    timeZone: "Asia/Kolkata",
-  }).format(date);
-}
-
-function formatAmount(
-  amount: number,
-  currency: string,
-): string {
-  const formatted = new Intl.NumberFormat(
-    "en-IN",
-    {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    },
-  ).format(amount);
-
-  return `${currency} ${formatted}`;
-}
-
-function pdfSafeText(
-  value: unknown,
-): string {
-  return String(value ?? "")
-    .normalize("NFKD")
-    .replace(/[^\x20-\x7E]/g, "")
-    .replace(/\\/g, "\\\\")
-    .replace(/\(/g, "\\(")
-    .replace(/\)/g, "\\)")
-    .replace(/[\r\n]/g, " ")
-    .slice(0, 180);
-}
-
-function createPdf(
-  lines: string[],
-): Buffer {
-  const commands: string[] = [
-    "BT",
-    "/F1 19 Tf",
-    "50 790 Td",
-    `(${pdfSafeText("CYBERNET TECHNOLOGY")}) Tj`,
-    "ET",
-    "BT",
-    "/F1 14 Tf",
-    "50 755 Td",
-    "(PAYMENT RECEIPT) Tj",
-    "ET",
-  ];
-
+function createPdf(receipt: IPaymentReceipt): Buffer {
+  const commands: string[] = ["0.08 0.15 0.26 rg 0 742 595 100 re f"];
+  const text = (value: string, x: number, y: number, size = 10, bold = false, color = "0.12 0.18 0.25") => commands.push(`${color} rg BT /${bold ? "F2" : "F1"} ${size} Tf 1 0 0 1 ${x} ${y} Tm (${literal(value)}) Tj ET`);
+  text("CYBERNET TECHNOLOGY", 42, 799, 21, true, "1 1 1");
+  text("VERIFIED PAYMENT RECEIPT", 42, 767, 13, true, "1 1 1");
   let y = 715;
-
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
-
-    if (line === "") {
-      y -= 9;
-      continue;
-    }
-
-    if (line.startsWith("SECTION:")) {
-      y -= 5;
-
-      commands.push(
-        "BT",
-        "/F1 11 Tf",
-        `50 ${y} Td`,
-        `(${pdfSafeText(line.slice(8))}) Tj`,
-        "ET",
-      );
-
-      y -= 23;
-      continue;
-    }
-
-    commands.push(
-      "BT",
-      "/F1 10 Tf",
-      `50 ${y} Td`,
-      `(${pdfSafeText(line)}) Tj`,
-      "ET",
-    );
-
-    y -= 19;
-  }
-
-  commands.push(
-    "BT",
-    "/F1 8 Tf",
-    "50 55 Td",
-    "(Computer generated receipt. No physical signature required.) Tj",
-    "ET",
-  );
-
+  const field = (label: string, value: string) => {
+    text(label, 42, y, 9, true);
+    y -= 15;
+    const safe = ascii(value);
+    for (let i = 0; i < Math.max(1, safe.length); i += 76) { text(safe.slice(i, i + 76), 42, y); y -= 13; }
+    y -= 8;
+  };
+  field("Receipt reference", receipt.receiptNumber);
+  field("Issued on", date(receipt.issuedAt));
+  field("Student", receipt.studentName);
+  field("Student ID", receipt.studentId);
+  field("Application ID", receipt.applicationId);
+  field("Email", receipt.email);
+  field("Internship", receipt.internship);
+  field("Plan", `${receipt.planName} / ${receipt.planDurationDays} days`);
+  field("Amount paid", `INR ${(receipt.amountInPaise / 100).toFixed(2)}`);
+  field("Razorpay payment ID", receipt.paymentId);
+  field("Razorpay order ID", receipt.orderId);
+  field("Captured on", date(receipt.paidAt));
+  if (y < 72) throw new ReceiptError(409, "RECEIPT_LAYOUT_LIMIT", "Receipt details exceed the supported layout.");
+  text("Payment confirmation is not internship approval.", 42, 52, 9);
+  text("Computer generated receipt. No physical signature required.", 42, 36, 8);
   const stream = commands.join("\n");
-
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-
-    `<< /Length ${Buffer.byteLength(stream, "ascii")} >>\nstream\n${stream}\nendstream`,
-
-    "<< /Title (CyberNet Payment Receipt) /Producer (CyberNet Technology) >>",
-  ];
-
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>", `<< /Length ${Buffer.byteLength(stream, "ascii")} >>\nstream\n${stream}\nendstream`];
   let pdf = "%PDF-1.4\n";
-
-  const offsets: number[] = [0];
-
-  for (let index = 0; index < objects.length; index++) {
-    offsets.push(
-      Buffer.byteLength(pdf, "ascii"),
-    );
-
-    pdf += `${index + 1} 0 obj\n${objects[index]}\nendobj\n`;
-  }
-
-  const xrefOffset = Buffer.byteLength(
-    pdf,
-    "ascii",
-  );
-
-  pdf += `xref\n0 ${objects.length + 1}\n`;
-  pdf += "0000000000 65535 f \n";
-
-  for (let index = 1; index < offsets.length; index++) {
-    pdf += `${String(offsets[index]).padStart(10, "0")} 00000 n \n`;
-  }
-
-  pdf +=
-    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Info 6 0 R >>\n`;
-
-  pdf += `startxref\n${xrefOffset}\n%%EOF`;
-
+  const offsets = [0];
+  objects.forEach((object, i) => { offsets.push(Buffer.byteLength(pdf, "ascii")); pdf += `${i + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = Buffer.byteLength(pdf, "ascii");
+  pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(pdf, "ascii");
 }
 
-function getSafeFilename(
-  studentId: string,
-): string {
-  const safeId = studentId
-    .replace(/[^a-zA-Z0-9_-]/g, "")
-    .slice(0, 60);
-
-  return `CyberNet-Payment-Receipt-${safeId || "student"}.pdf`;
+function eligible(payment: IPayment): boolean {
+  return hasVerifiedPaymentEvidence(payment) && payment.totalRefundedAmount === 0 && payment.totalRefundedAmountInPaise === 0 && !payment.refundId && !payment.refundedAt && ["", "none", "not_required"].includes(str(payment.refundStatus).toLowerCase()) && payment.adminReviewStatus !== "pending";
 }
 
-export async function GET(
-  request: NextRequest,
-  context: RouteContext,
-): Promise<NextResponse> {
-  const requestId = requestIdFor(request);
-
+export async function GET(request: NextRequest, context: Context): Promise<NextResponse> {
+  const id = randomUUID();
   try {
-    const authentication = await authenticate(
-      request,
-      requestId,
-    );
-
-    if (!authentication.success) {
-      return authentication.response;
-    }
-
-    const params = await context.params;
-
-    const requestedStudentId = cleanString(
-      params.studentId,
-      MAX_STUDENT_ID_LENGTH,
-    );
-
-    if (
-      !requestedStudentId ||
-      requestedStudentId.length < 3
-    ) {
-      return failure(
-        requestId,
-        400,
-        "INVALID_STUDENT_ID",
-        "A valid student ID is required.",
-      );
-    }
-
+    if (request.headers.get("sec-fetch-site") === "cross-site") return fail(id, 403, "CROSS_SITE_REQUEST_DENIED", "Cross-site access is not permitted.");
+    const admin = await requireStudentAdminPermissions(request, permissions);
+    const { studentId } = await context.params;
+    if (!/^[A-Za-z0-9_-]{3,100}$/.test(studentId)) return fail(id, 400, "INVALID_STUDENT_ID", "A valid student ID is required.");
     await connectDB();
-
-    const studentConditions: AnyRecord[] = [
-      {
-        studentId: requestedStudentId,
-      },
-    ];
-
-    if (
-      mongoose.isValidObjectId(requestedStudentId)
-    ) {
-      studentConditions.push({
-        _id: new mongoose.Types.ObjectId(
-          requestedStudentId,
-        ),
-      });
+    const conditions = [{ studentId }, ...(/^[a-fA-F0-9]{24}$/.test(studentId) ? [{ _id: new mongoose.Types.ObjectId(studentId) }] : [])];
+    const students = await Student.find({ $or: conditions }).select("studentId applicationId email internshipPlan internshipPlanCode paymentStatus paymentAmount paymentCurrency razorpayOrderId razorpayPaymentId").limit(2).maxTimeMS(timeout).lean().exec();
+    if (students.length !== 1) return fail(id, students.length ? 409 : 404, "STUDENT_LOOKUP_FAILED", "A unique student record is required.");
+    const student = students[0] as unknown as Record<string, unknown>;
+    const sid = str(student.studentId);
+    const orderId = str(student.razorpayOrderId);
+    const paymentId = str(student.razorpayPaymentId);
+    if (!sid || !/^order_[A-Za-z0-9]{1,80}$/.test(orderId) || !/^pay_[A-Za-z0-9]{1,80}$/.test(paymentId) || student.paymentStatus !== "paid") return fail(id, 409, "PAYMENT_NOT_VERIFIED", "A verified student payment is required.");
+    const filter = { studentId: sid, orderId, paymentId, status: "success" as const, archivedAt: null };
+    const payments = await Payment.find(filter).limit(2).maxTimeMS(timeout).lean().exec();
+    if (payments.length !== 1) return fail(id, 409, "PAYMENT_LEDGER_MISMATCH", "A unique verified ledger entry is required.");
+    const payment: IPayment = payments[0];
+    if (!eligible(payment) || !str(student.applicationId) || str(student.applicationId) !== payment.applicationId || str(student.email).toLowerCase() !== payment.email.toLowerCase() || student.paymentAmount !== payment.amount || student.paymentCurrency !== "INR" || normalizePaymentPlanCode(student.internshipPlanCode || student.internshipPlan) !== payment.planCode) return fail(id, 409, "PAYMENT_REVIEW_REQUIRED", "Payment evidence requires Main Admin review.");
+    const expected = buildPaymentReceipt(payment);
+    let receipt = await PaymentReceipt.findOne({ paymentId }).maxTimeMS(timeout).lean().exec();
+    if (!receipt) {
+      try { await PaymentReceipt.create(expected); }
+      catch (error) { if (!(error && typeof error === "object" && "code" in error && error.code === 11000)) throw error; }
+      receipt = await PaymentReceipt.findOne({ paymentId }).maxTimeMS(timeout).lean().exec();
     }
-
-    const student = await Student.findOne({
-      $or: studentConditions,
-    })
-      .select(
-        [
-          "_id",
-          "studentId",
-          "fullName",
-          "email",
-          "internshipTrack",
-          "internshipPlan",
-          "paymentStatus",
-          "paymentAmount",
-          "paymentCurrency",
-          "paymentCompletedAt",
-          "razorpayOrderId",
-          "razorpayPaymentId",
-          "studentOpsApprovalStatus",
-        ].join(" "),
-      )
-      .lean()
-      .exec();
-
-    if (!student) {
-      return failure(
-        requestId,
-        404,
-        "STUDENT_NOT_FOUND",
-        "Student record was not found.",
-      );
-    }
-
-    const studentId = cleanString(
-      student.studentId,
-      80,
-    );
-
-    const razorpayOrderId = cleanString(
-      student.razorpayOrderId,
-      120,
-    );
-
-    const razorpayPaymentId = cleanString(
-      student.razorpayPaymentId,
-      120,
-    );
-
-    if (
-      cleanString(student.paymentStatus, 30).toLowerCase() !==
-      "paid"
-    ) {
-      return failure(
-        requestId,
-        409,
-        "PAYMENT_NOT_VERIFIED",
-        "A verified successful payment is required to generate this receipt.",
-      );
-    }
-
-    if (
-      !studentId ||
-      !razorpayOrderId ||
-      !razorpayPaymentId
-    ) {
-      return failure(
-        requestId,
-        409,
-        "PAYMENT_IDENTIFIERS_MISSING",
-        "Verified Razorpay payment identifiers are missing from the student record.",
-      );
-    }
-
-    const payment = await Payment.findOne({
-      studentId,
-      orderId: razorpayOrderId,
-      paymentId: razorpayPaymentId,
-      status: "success",
-      archivedAt: null,
-    })
-      .select(
-        [
-          "_id",
-          "studentName",
-          "studentId",
-          "email",
-          "internship",
-          "amount",
-          "status",
-          "method",
-          "paymentId",
-          "orderId",
-          "createdAt",
-          "updatedAt",
-          "archivedAt",
-        ].join(" "),
-      )
-      .lean()
-      .exec();
-
-    if (!payment) {
-      return failure(
-        requestId,
-        404,
-        "VERIFIED_PAYMENT_NOT_FOUND",
-        "A matching successful payment ledger record could not be found.",
-      );
-    }
-
-    const studentAmount = Number(
-      student.paymentAmount,
-    );
-
-    const ledgerAmount = Number(
-      payment.amount,
-    );
-
-    if (
-      !Number.isFinite(studentAmount) ||
-      !Number.isFinite(ledgerAmount) ||
-      studentAmount <= 0 ||
-      ledgerAmount <= 0 ||
-      Math.round(studentAmount * 100) !==
-        Math.round(ledgerAmount * 100)
-    ) {
-      return failure(
-        requestId,
-        409,
-        "PAYMENT_AMOUNT_MISMATCH",
-        "Student payment amount does not match the verified payment ledger.",
-      );
-    }
-
-    const studentEmail = cleanString(
-      student.email,
-      254,
-    ).toLowerCase();
-
-    const paymentEmail = cleanString(
-      payment.email,
-      254,
-    ).toLowerCase();
-
-    if (
-      !studentEmail ||
-      !paymentEmail ||
-      studentEmail !== paymentEmail
-    ) {
-      return failure(
-        requestId,
-        409,
-        "PAYMENT_OWNERSHIP_MISMATCH",
-        "Student identity does not match the payment ledger.",
-      );
-    }
-
-    const studentName =
-      cleanString(student.fullName, 120) ||
-      cleanString(payment.studentName, 120) ||
-      "Student";
-
-    const internship =
-      cleanString(student.internshipTrack, 150) ||
-      cleanString(payment.internship, 150) ||
-      "Internship";
-
-    const internshipPlan =
-      cleanString(student.internshipPlan, 50) ||
-      "Not specified";
-
-    const currency =
-      cleanString(student.paymentCurrency, 3)
-        .toUpperCase() || "INR";
-
-    const amount = formatAmount(
-      ledgerAmount,
-      currency,
-    );
-
-    const paymentDate = formatDate(
-      student.paymentCompletedAt ||
-        payment.createdAt,
-    );
-
-    const receiptNumber = cleanString(
-      payment.paymentId,
-      100,
-    );
-
-    const lines = [
-      "SECTION:RECEIPT INFORMATION",
-      `Receipt Reference: ${receiptNumber}`,
-      `Generated On: ${formatDate(new Date())}`,
-      "",
-      "SECTION:STUDENT INFORMATION",
-      `Student Name: ${studentName}`,
-      `Student ID: ${studentId}`,
-      `Email Address: ${studentEmail}`,
-      "",
-      "SECTION:INTERNSHIP INFORMATION",
-      `Internship Domain: ${internship}`,
-      `Internship Duration: ${internshipPlan}`,
-      "",
-      "SECTION:PAYMENT INFORMATION",
-      `Transaction Amount: ${amount}`,
-      `Payment Status: SUCCESSFUL`,
-      `Payment Method: ${cleanString(payment.method, 80) || "Razorpay"}`,
-      `Razorpay Payment ID: ${receiptNumber}`,
-      `Razorpay Order ID: ${razorpayOrderId}`,
-      `Payment Date: ${paymentDate}`,
-      "",
-      "SECTION:VERIFICATION",
-      "Transaction matched against the CyberNet payment ledger.",
-      "Payment verification and internship approval are separate processes.",
-      `Student Operations Status: ${cleanString(student.studentOpsApprovalStatus, 30) || "pending"}`,
-      "",
-      "Thank you for choosing CyberNet Technology.",
-      "This receipt confirms the recorded payment transaction.",
-    ];
-
-    const pdf = createPdf(lines);
-
-    const filename = getSafeFilename(
-      studentId,
-    );
-
-    const headers = secureHeaders(
-      requestId,
-    );
-
-    headers.set(
-      "Content-Type",
-      "application/pdf",
-    );
-
-    headers.set(
-      "Content-Disposition",
-      `attachment; filename="${filename}"`,
-    );
-
-    headers.set(
-      "Content-Length",
-      String(pdf.length),
-    );
-
-    headers.set(
-      "Content-Transfer-Encoding",
-      "binary",
-    );
-
-    return new NextResponse(
-      new Uint8Array(pdf),
-      {
-        status: 200,
-        headers,
-      },
-    );
+    if (!receipt || receipt.receiptNumber !== expected.receiptNumber || receipt.studentId !== expected.studentId || receipt.applicationId !== expected.applicationId || receipt.orderId !== expected.orderId || receipt.email !== expected.email || receipt.planCode !== expected.planCode || receipt.planName !== expected.planName || receipt.planDurationDays !== expected.planDurationDays || receipt.amount !== expected.amount || receipt.amountInPaise !== expected.amountInPaise || receipt.currency !== expected.currency || receipt.internshipId !== expected.internshipId || receipt.paidAt.getTime() !== expected.paidAt.getTime()) return fail(id, 409, "RECEIPT_REVIEW_REQUIRED", "Receipt evidence requires Main Admin review.");
+    const latest = await Payment.findOne(filter).maxTimeMS(timeout).lean().exec();
+    if (!latest || !eligible(latest) || latest.updatedAt.getTime() !== payment.updatedAt.getTime()) return fail(id, 409, "PAYMENT_CHANGED", "Payment changed. Please retry.");
+    await requireStudentAdminPermissions(request, permissions);
+    const pdf = createPdf(receipt);
+    const responseHeaders = headers(id);
+    responseHeaders.set("Content-Type", "application/pdf");
+    responseHeaders.set("Content-Disposition", `attachment; filename="CyberNet-Receipt-${receipt.receiptNumber}.pdf"`);
+    responseHeaders.set("Content-Length", String(pdf.length));
+    console.info("PAYMENT_RECEIPT_DOWNLOAD", { requestId: id, adminId: admin.id, receiptNumber: receipt.receiptNumber });
+    return new NextResponse(new Uint8Array(pdf), { status: 200, headers: responseHeaders });
   } catch (error) {
-    console.error(
-      "[GET /api/student-admin/payments/[studentId]/receipt]",
-      {
-        requestId,
-        adminId: "authenticated",
-        error,
-      },
-    );
-
-    return failure(
-      requestId,
-      500,
-      "RECEIPT_GENERATION_FAILED",
-      "Unable to generate the payment receipt. Please try again.",
-    );
+    if (isStudentAdminAuthError(error)) {
+      const response = createStudentAdminAuthErrorResponse(error, id);
+      headers(id).forEach((value, key) => response.headers.set(key, value));
+      return response;
+    }
+    if (error instanceof ReceiptError) return fail(id, error.status, error.code, error.message);
+    console.error("PAYMENT_RECEIPT_FAILED", { requestId: id, errorName: error instanceof Error ? error.name : "Unknown" });
+    return fail(id, 500, "RECEIPT_GENERATION_FAILED", "Unable to generate payment receipt.");
   }
 }
 
-export async function OPTIONS(
-  request: NextRequest,
-): Promise<NextResponse> {
-  const requestId = requestIdFor(request);
-
-  return new NextResponse(null, {
-    status: 204,
-    headers: {
-      ...Object.fromEntries(
-        secureHeaders(requestId).entries(),
-      ),
-      Allow: "GET, OPTIONS",
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
-    },
-  });
+export function OPTIONS(): NextResponse {
+  const responseHeaders = headers(randomUUID());
+  responseHeaders.set("Allow", "GET, OPTIONS");
+  return new NextResponse(null, { status: 204, headers: responseHeaders });
 }

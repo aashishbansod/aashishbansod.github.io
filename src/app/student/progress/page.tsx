@@ -1,83 +1,80 @@
 "use client";
 
 import Link from "next/link";
+import { useEffect, useState, type ReactNode } from "react";
+import { ArrowLeft, RefreshCw, ShieldCheck, CalendarDays, BookOpen, Award, AlertCircle } from "lucide-react";
 
+type Row = Record<string, unknown>;
+const plans = { ONE_MONTH: { name: "1 Month", days: 30 }, THREE_MONTHS: { name: "3 Months", days: 90 }, SIX_MONTHS: { name: "6 Months", days: 180 } } as const;
+type PlanCode = keyof typeof plans;
+const panel = "rounded-2xl border border-slate-800 bg-slate-900 p-5 sm:p-6";
+const button = "inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 px-4 py-2.5 text-sm font-medium hover:bg-slate-800 focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-50";
+function obj(value: unknown): Row { if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid progress response."); return value as Row; }
+function text(value: unknown): string { return typeof value === "string" ? value : ""; }
+function count(value: unknown, max = Number.MAX_SAFE_INTEGER): number { if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > max) throw new Error("Invalid progress count."); return value; }
+function percent(value: unknown): number { if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) throw new Error("Invalid progress percentage."); return value; }
+function date(value: unknown): string { const d = new Date(text(value)); if (!Number.isFinite(d.getTime())) throw new Error("Invalid progress date."); return new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(d) + " IST"; }
+function flag(value: unknown): boolean { if (typeof value !== "boolean") throw new Error("Invalid verification status."); return value; }
+function array(value: unknown): unknown[] { if (!Array.isArray(value)) throw new Error("Invalid progress records."); return value; }
+function label(value: string): string { return value.toLowerCase().replace(/[_-]+/g, " "); }
+function parse(raw: unknown, generatedAt: unknown) {
+  const d = obj(raw), t = obj(d.tasks), w = obj(d.weeklyAssessments), p = obj(d.progress);
+  const code = text(d.planCode);
+  if (!Object.prototype.hasOwnProperty.call(plans, code)) throw new Error("Unsupported internship plan.");
+  const plan = plans[code as PlanCode], days = count(d.durationDays, 180);
+  const currentDay = count(d.currentDay, days), elapsed = count(d.elapsedDays, days), remaining = count(d.remainingDays, days);
+  if (days !== plan.days || currentDay < 1 || currentDay !== Math.min(days, elapsed + 1) || !text(d.internId) || !text(d.domain) || t.internId !== d.internId || t.planCode !== code || t.durationDays !== days || d.readOnly !== true) throw new Error("Enrollment verification mismatch.");
+  const start = date(d.internshipStartedAt), end = date(d.internshipEndsAt);
+  if (Date.parse(text(d.internshipEndsAt)) - Date.parse(text(d.internshipStartedAt)) !== days * 86400000) throw new Error("Invalid internship duration.");
+  const taskPercent = percent(p.taskCompletionPercentage), weeklyPercent = p.weeklyAssessmentPercentage === null ? null : percent(p.weeklyAssessmentPercentage);
+  if (taskPercent !== percent(t.taskCompletionPercentage) || weeklyPercent !== w.percentage) throw new Error("Inconsistent progress totals.");
+  const assigned = count(t.totalTasksAssigned), approved = count(t.totalTasksApproved, assigned), submitted = count(t.totalTasksSubmitted, assigned), required = count(t.totalRequiredTasks, assigned), approvedRequired = count(t.totalApprovedRequiredTasks, required);
+  const completedDays = count(t.totalCompletedTaskDays, days), curriculumDays = count(t.publishedCurriculumDays, days);
+  const missing = array(t.missingCurriculumDays).map(v => count(v, days));
+  const records = array(w.records).map(value => { const r = obj(value); const verified = flag(r.verified), passed = flag(r.passed), total = count(r.totalMarks), marks = r.obtainedMarks === null ? null : count(r.obtainedMarks, total); if (!text(r.assessmentId) || (verified && marks === null) || (!verified && (marks !== null || passed))) throw new Error("Invalid assessment evidence."); return { id: text(r.assessmentId), title: text(r.title), week: count(r.weekNumber), start: date(r.startAt), due: date(r.dueAt), status: text(r.status), verified, passed, total, marks }; });
+  const scheduled = count(w.scheduledAssessments), verified = count(w.verifiedAssessments, scheduled), passed = count(w.passedAssessments, verified);
+  if (records.length !== scheduled || records.filter(r => r.verified).length !== verified || records.filter(r => r.passed).length !== passed) throw new Error("Inconsistent assessment totals.");
+  const blockers = Array.from(new Set(array(p.blockers).map(v => { if (typeof v !== "string") throw new Error("Invalid verification blocker."); return v; })));
+  return { plan, days, currentDay, elapsed, remaining, start, end, internId: text(d.internId), domain: text(d.domain), status: text(d.internshipStatus), generatedAt: date(generatedAt), taskPercent, weeklyPercent, assigned, approved, submitted, required, approvedRequired, completedDays, curriculumDays, missing, pending: count(t.totalTasksPendingReview, assigned), rejected: count(t.totalTasksRejected, assigned), revision: count(t.totalTasksRevisionRequired, assigned), points: count(t.totalPointsEarned), availablePoints: count(t.totalPointsAvailable), records, scheduled, verified, passed, maximumWeeks: count(w.maximumWeekNumber, 26), marks: count(w.obtainedMarks), totalMarks: count(w.totalMarks), progressVerified: flag(p.progressVerified), tasksCompleted: flag(p.tasksCompleted), durationCompleted: flag(p.durationCompleted), completionEligible: flag(p.completionEligible), certificateEligible: flag(p.certificateEligible), policyVerified: flag(w.completionPolicyVerified), blockers };
+}
+type Progress = ReturnType<typeof parse>;
+function Metric({ title, value, note }: { title: string; value: ReactNode; note?: string }) { return <article className={panel}><p className="text-sm text-slate-400">{title}</p><p className="mt-3 text-3xl font-bold tabular-nums">{value}</p>{note && <p className="mt-2 text-xs text-slate-400">{note}</p>}</article>; }
+function Bar({ title, value }: { title: string; value: number | null }) { return <div><div className="mb-2 flex justify-between gap-3 text-sm"><span>{title}</span><strong>{value === null ? "Not evaluated" : `${value.toFixed(1)}%`}</strong></div>{value !== null && <div role="progressbar" aria-label={title} aria-valuenow={value} aria-valuemin={0} aria-valuemax={100} className="h-2.5 overflow-hidden rounded-full bg-slate-800"><div className="h-full rounded-full bg-blue-500 transition-all" style={{ width: `${value}%` }}/></div>}</div>; }
 export default function StudentProgressPage() {
-  const progress = 0;
-
-  return (
-    <main className="min-h-screen bg-slate-950 text-white">
-      <div className="mx-auto max-w-7xl px-6 py-10">
-        <div className="mb-8 flex items-center justify-between">
-          <div>
-            <p className="text-sm text-blue-400">Student Portal</p>
-
-            <h1 className="mt-1 text-3xl font-bold">
-              My Progress
-            </h1>
-
-            <p className="mt-2 text-sm text-slate-400">
-              Track your internship and learning progress.
-            </p>
-          </div>
-
-          <Link
-            href="/student/dashboard"
-            className="rounded-xl border border-slate-700 px-4 py-2 text-sm hover:bg-slate-800"
-          >
-            ← Dashboard
-          </Link>
-        </div>
-
-        <div className="grid gap-6 md:grid-cols-3">
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6">
-            <p className="text-sm text-slate-400">Overall Progress</p>
-
-            <p className="mt-2 text-4xl font-bold">
-              {progress}%
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6">
-            <p className="text-sm text-slate-400">Tasks Completed</p>
-
-            <p className="mt-2 text-4xl font-bold">
-              0
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6">
-            <p className="text-sm text-slate-400">Assessments</p>
-
-            <p className="mt-2 text-4xl font-bold">
-              0
-            </p>
-          </div>
-        </div>
-
-        <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900 p-6">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="font-semibold">
-              Program Progress
-            </h2>
-
-            <span className="text-sm text-slate-400">
-              {progress}%
-            </span>
-          </div>
-
-          <div className="h-3 overflow-hidden rounded-full bg-slate-800">
-            <div
-              className="h-full rounded-full bg-blue-600 transition-all"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-
-          <p className="mt-4 text-sm text-slate-400">
-            Start your assigned tasks to increase your progress.
-          </p>
-        </section>
-      </div>
-    </main>
-  );
+  const [data, setData] = useState<Progress | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [requestId, setRequestId] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [denied, setDenied] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController(); let active = true;
+    async function load() {
+      setLoading(true); setData(null); setError(""); setRequestId(""); setDenied(false);
+      try {
+        const response = await fetch("/api/student/progress", { credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" }, signal: controller.signal });
+        const body = obj(await response.json().catch(() => null));
+        if (!active) return;
+        setRequestId(text(body.requestId));
+        if (!response.ok || body.success !== true) { setDenied(response.status === 401 || response.status === 403); throw new Error(text(body.message) || `Progress unavailable (${response.status}).`); }
+        const result = parse(body.data, body.generatedAt);
+        if (active) setData(result);
+      } catch (cause) { if (active && !controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Unable to load progress."); }
+      finally { if (active) setLoading(false); }
+    }
+    void load(); return () => { active = false; controller.abort(); };
+  }, [revision]);
+  return <main className="min-h-screen bg-slate-950 text-white"><div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
+    <header className="rounded-3xl border border-blue-900 bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 p-6 sm:p-9"><div className="flex flex-wrap items-center justify-between gap-3"><Link href="/student/dashboard" className={button}><ArrowLeft size={16}/> Dashboard</Link><button type="button" disabled={loading} onClick={() => setRevision(v => v + 1)} className={button}><RefreshCw size={16} className={loading ? "animate-spin" : ""}/> Refresh</button></div><p className="mt-7 text-xs font-semibold uppercase tracking-widest text-blue-300">CyberNet Careers · Student Portal</p><h1 className="mt-2 text-3xl font-bold sm:text-4xl">My internship progress</h1><p className="mt-3 text-sm text-slate-300">Track reviewed daily tasks, weekly assessment results and internship milestones.</p>{data && <div className="mt-5 flex flex-wrap gap-2 text-sm"><span className="rounded-lg bg-blue-500/20 px-3 py-2">{data.plan.name} · {data.days} days</span><span className="rounded-lg bg-blue-500/20 px-3 py-2">{data.domain}</span><span className="rounded-lg bg-emerald-500/15 px-3 py-2 text-emerald-200"><ShieldCheck size={16} className="mr-1 inline"/> Enrollment verified</span></div>}</header>
+    {loading && <section role="status" className={`${panel} py-16 text-center`}><RefreshCw className="mx-auto mb-3 animate-spin text-blue-400"/>Loading verified progress…</section>}
+    {!loading && error && <section role="alert" className={panel}><AlertCircle className="mb-3 text-amber-400"/><h2 className="font-semibold">{denied ? "Progress access unavailable" : "Unable to load progress"}</h2><p className="mt-2 break-words text-sm text-slate-300">{error}</p>{requestId && <p className="mt-2 text-xs text-slate-400">Reference: {requestId}</p>}<button type="button" onClick={() => setRevision(v => v + 1)} className={`${button} mt-4`}>Try again</button></section>}
+    {!loading && data && <>
+      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"><Metric title="Daily task completion" value={`${data.taskPercent.toFixed(1)}%`} note="Based on required reviewed tasks and training days"/><Metric title="Approved required tasks" value={`${data.approvedRequired}/${data.required}`}/><Metric title="Verified weekly results" value={`${data.verified}/${data.scheduled}`} note={`${data.passed} passed`}/><Metric title="Remaining training days" value={data.remaining} note={`Day ${data.currentDay} of ${data.days}`}/></section>
+      <section className="grid gap-5 lg:grid-cols-2"><article className={panel}><h2 className="flex items-center gap-2 text-lg font-semibold"><CalendarDays size={20} className="text-blue-400"/> Internship timeline</h2><dl className="mt-4 grid gap-3 text-sm"><div><dt className="text-slate-400">Intern ID</dt><dd className="break-all">{data.internId}</dd></div><div><dt className="text-slate-400">Started</dt><dd>{data.start}</dd></div><div><dt className="text-slate-400">Scheduled end</dt><dd>{data.end}</dd></div><div><dt className="text-slate-400">Internship status</dt><dd className="capitalize">{label(data.status)}</dd></div></dl><div className="mt-5"><Bar title="Time elapsed (not completion)" value={data.elapsed / data.days * 100}/></div></article><article className={panel}><h2 className="text-lg font-semibold">Learning performance</h2><div className="mt-5 space-y-5"><Bar title="Required task completion" value={data.taskPercent}/><Bar title="Weekly assessment score" value={data.weeklyPercent}/><Bar title="Required curriculum days published" value={data.curriculumDays / data.days * 100}/></div><p className="mt-5 text-xs leading-5 text-slate-400">Assessment score includes verified results only. Overall completion is not calculated from an assumed weighting.</p></article></section>
+      <section className={panel}><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="flex items-center gap-2 text-lg font-semibold"><BookOpen size={20} className="text-blue-400"/> Daily tasks</h2><Link href="/student/tasks" className={button}>Open tasks</Link></div><dl className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">{[["Published tasks",data.assigned],["Submitted",data.submitted],["Approved",data.approved],["Pending review",data.pending],["Rejected",data.rejected],["Revision required",data.revision],["Completed training days",`${data.completedDays}/${data.days}`],["Points earned",`${data.points}/${data.availablePoints}`]].map(([name,value]) => <div key={name} className="rounded-xl bg-slate-950 p-4"><dt className="text-xs text-slate-400">{name}</dt><dd className="mt-2 text-xl font-semibold">{value}</dd></div>)}</dl>{data.missing.length > 0 && <details className="mt-5 rounded-xl border border-slate-700 p-4 text-sm"><summary className="cursor-pointer">{data.missing.length} days awaiting required curriculum</summary><p className="mt-3 break-words text-slate-400">Days: {data.missing.join(", ")}</p></details>}</section>
+      <section className={panel}><h2 className="text-lg font-semibold">Weekly assessments</h2><p className="mt-2 text-sm text-slate-400">{data.scheduled} scheduled · up to {data.maximumWeeks} learning weeks · {data.marks}/{data.totalMarks} verified marks</p>{data.records.length ? <div className="mt-5 overflow-x-auto"><table className="w-full min-w-[640px] text-left text-sm"><thead className="border-b border-slate-700 text-slate-400"><tr>{["Week / Assessment","Schedule (IST)","Result","Marks"].map(h => <th key={h} scope="col" className="p-3">{h}</th>)}</tr></thead><tbody className="divide-y divide-slate-800">{data.records.map(r => <tr key={r.id}><td className="p-3"><p className="font-medium">Week {r.week}</p><p className="text-xs text-slate-400">{r.title}</p></td><td className="p-3 text-xs text-slate-300">{r.start}<br/>{r.due}</td><td className={`p-3 capitalize ${r.verified && r.passed ? "text-emerald-300" : "text-slate-300"}`}>{label(r.status)}</td><td className="p-3">{r.verified ? `${r.marks}/${r.total}` : "—"}</td></tr>)}</tbody></table></div> : <p className="mt-5 rounded-xl bg-slate-950 p-5 text-sm text-slate-400">No weekly assessments are scheduled within your enrollment period.</p>}</section>
+      <section className={panel}><h2 className="flex items-center gap-2 text-lg font-semibold"><Award size={20} className="text-blue-400"/> Completion and certificate</h2><dl className="mt-5 grid gap-3 sm:grid-cols-2">{[["Progress evidence",data.progressVerified ? "Verified" : "Verification required"],["Required tasks",data.tasksCompleted ? "Completed" : "Incomplete"],["Training duration",data.durationCompleted ? "Completed" : "In progress"],["Assessment completion policy",data.policyVerified ? "Verified" : "Awaiting Main Admin verification"],["Internship completion eligibility",data.completionEligible ? "Eligible" : "Not confirmed"],["Certificate eligibility",data.certificateEligible ? "Eligible" : "Not confirmed"]].map(([name,value]) => <div key={name} className="rounded-xl bg-slate-950 p-4"><dt className="text-xs text-slate-400">{name}</dt><dd className="mt-2 text-sm font-medium">{value}</dd></div>)}</dl>{data.blockers.length > 0 && <div className="mt-5 rounded-xl border border-amber-900 bg-amber-950/30 p-4"><h3 className="text-sm font-semibold text-amber-200">Outstanding verification requirements</h3><ul className="mt-2 list-disc space-y-1 pl-5 text-sm capitalize text-amber-100/80">{data.blockers.map(b => <li key={b}>{label(b)}</li>)}</ul></div>}<p className="mt-4 text-xs leading-5 text-slate-400">This dashboard is read-only. Progress does not automatically complete an internship or issue a certificate. Main Admin verification remains required.</p></section>
+      <footer className="text-xs text-slate-400">Last verified snapshot: {data.generatedAt}</footer>
+    </>}
+  </div></main>;
 }

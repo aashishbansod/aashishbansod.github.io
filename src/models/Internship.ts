@@ -4,35 +4,6 @@ import mongoose, {
   type Model,
 } from "mongoose";
 
-/**
- * ============================================================
- * CYBERNET CAREERS
- * INTERNSHIP MODEL
- * ============================================================
- *
- * ONE MongoDB document = ONE internship plan.
- *
- * Admin creates ONE internship program.
- * The API can automatically create:
- *
- *   1 Month  -> ₹499
- *   3 Months -> ₹999
- *   6 Months -> ₹1699
- *
- * IMPORTANT:
- * Pricing is controlled by the planCode.
- * The browser/API cannot override the trusted plan price.
- *
- * Payment:
- *   price        -> INR amount
- *   priceInPaise -> Razorpay/payment gateway amount
- * ============================================================
- */
-
-/* ============================================================
-   CONSTANTS
-   ============================================================ */
-
 export const INTERNSHIP_STATUSES = [
   "active",
   "inactive",
@@ -58,10 +29,6 @@ export const INTERNSHIP_MODES = [
   "On-site",
 ] as const;
 
-/* ============================================================
-   TYPES
-   ============================================================ */
-
 export type InternshipStatus =
   (typeof INTERNSHIP_STATUSES)[number];
 
@@ -74,25 +41,12 @@ export type InternshipDuration =
 export type InternshipMode =
   (typeof INTERNSHIP_MODES)[number];
 
-/* ============================================================
-   PLAN CONFIGURATION
-   ============================================================ */
-
-/**
- * CENTRAL PLAN CONFIGURATION
- *
- * This is the single source of truth for automatic plans.
- *
- * 1 Month  = ₹499
- * 3 Months = ₹999
- * 6 Months = ₹1699
- */
-
 export const INTERNSHIP_PLAN_CONFIG = {
   ONE_MONTH: {
     planCode: "ONE_MONTH",
     duration: "1 Month",
     durationMonths: 1,
+    durationDays: 30,
     price: 499,
     priceInPaise: 49900,
     sortOrder: 1,
@@ -102,6 +56,7 @@ export const INTERNSHIP_PLAN_CONFIG = {
     planCode: "THREE_MONTHS",
     duration: "3 Months",
     durationMonths: 3,
+    durationDays: 90,
     price: 999,
     priceInPaise: 99900,
     sortOrder: 2,
@@ -111,109 +66,75 @@ export const INTERNSHIP_PLAN_CONFIG = {
     planCode: "SIX_MONTHS",
     duration: "6 Months",
     durationMonths: 6,
+    durationDays: 180,
     price: 1699,
     priceInPaise: 169900,
     sortOrder: 3,
   },
 } as const;
 
-/**
- * Price lookup by plan code.
- */
 export const INTERNSHIP_PLAN_PRICES: Record<
   InternshipPlanCode,
   number
 > = {
-  ONE_MONTH: 499,
-  THREE_MONTHS: 999,
-  SIX_MONTHS: 1699,
+  ONE_MONTH: INTERNSHIP_PLAN_CONFIG.ONE_MONTH.price,
+  THREE_MONTHS: INTERNSHIP_PLAN_CONFIG.THREE_MONTHS.price,
+  SIX_MONTHS: INTERNSHIP_PLAN_CONFIG.SIX_MONTHS.price,
 };
 
-/**
- * Duration lookup by plan code.
- */
 export const INTERNSHIP_PLAN_DURATIONS: Record<
   InternshipPlanCode,
   InternshipDuration
 > = {
-  ONE_MONTH: "1 Month",
-  THREE_MONTHS: "3 Months",
-  SIX_MONTHS: "6 Months",
+  ONE_MONTH: INTERNSHIP_PLAN_CONFIG.ONE_MONTH.duration,
+  THREE_MONTHS: INTERNSHIP_PLAN_CONFIG.THREE_MONTHS.duration,
+  SIX_MONTHS: INTERNSHIP_PLAN_CONFIG.SIX_MONTHS.duration,
 };
 
-/**
- * Duration months lookup.
- */
 export const INTERNSHIP_PLAN_MONTHS: Record<
   InternshipPlanCode,
   1 | 3 | 6
 > = {
-  ONE_MONTH: 1,
-  THREE_MONTHS: 3,
-  SIX_MONTHS: 6,
+  ONE_MONTH: INTERNSHIP_PLAN_CONFIG.ONE_MONTH.durationMonths,
+  THREE_MONTHS: INTERNSHIP_PLAN_CONFIG.THREE_MONTHS.durationMonths,
+  SIX_MONTHS: INTERNSHIP_PLAN_CONFIG.SIX_MONTHS.durationMonths,
 };
 
-/**
- * Sort order lookup.
- */
 export const INTERNSHIP_PLAN_SORT_ORDER: Record<
   InternshipPlanCode,
   1 | 2 | 3
 > = {
-  ONE_MONTH: 1,
-  THREE_MONTHS: 2,
-  SIX_MONTHS: 3,
+  ONE_MONTH: INTERNSHIP_PLAN_CONFIG.ONE_MONTH.sortOrder,
+  THREE_MONTHS: INTERNSHIP_PLAN_CONFIG.THREE_MONTHS.sortOrder,
+  SIX_MONTHS: INTERNSHIP_PLAN_CONFIG.SIX_MONTHS.sortOrder,
 };
 
-/* ============================================================
-   HELPER FUNCTIONS
-   ============================================================ */
-
-/**
- * Returns the trusted price for a plan.
- */
 export function getInternshipPlanPrice(
   planCode: InternshipPlanCode,
 ): number {
   return INTERNSHIP_PLAN_PRICES[planCode];
 }
 
-/**
- * Returns the trusted price in paise.
- */
 export function getInternshipPlanPriceInPaise(
   planCode: InternshipPlanCode,
 ): number {
   return INTERNSHIP_PLAN_PRICES[planCode] * 100;
 }
 
-/**
- * Returns duration for a plan.
- */
 export function getInternshipPlanDuration(
   planCode: InternshipPlanCode,
 ): InternshipDuration {
   return INTERNSHIP_PLAN_DURATIONS[planCode];
 }
 
-/**
- * Returns duration months.
- */
 export function getInternshipPlanMonths(
   planCode: InternshipPlanCode,
 ): 1 | 3 | 6 {
   return INTERNSHIP_PLAN_MONTHS[planCode];
 }
 
-/* ============================================================
-   SCHEMA
-   ============================================================ */
-
 const InternshipSchema = new Schema(
   {
-    /* ========================================================
-       IDENTIFICATION
-       ======================================================== */
 
     internshipId: {
       type: String,
@@ -232,9 +153,6 @@ const InternshipSchema = new Schema(
       maxlength: 200,
     },
 
-    /**
-     * Legacy/UI compatibility.
-     */
     name: {
       type: String,
       trim: true,
@@ -248,10 +166,6 @@ const InternshipSchema = new Schema(
       default: "",
       maxlength: 5000,
     },
-
-    /* ========================================================
-       DOMAIN
-       ======================================================== */
 
     domain: {
       type: String,
@@ -280,10 +194,6 @@ const InternshipSchema = new Schema(
       default: true,
     },
 
-    /* ========================================================
-       PLAN
-       ======================================================== */
-
     planCode: {
       type: String,
       enum: INTERNSHIP_PLAN_CODES,
@@ -305,6 +215,12 @@ const InternshipSchema = new Schema(
       index: true,
     },
 
+    durationDays: {
+      type: Number,
+      enum: [30, 90, 180],
+      required: true,
+    },
+
     sortOrder: {
       type: Number,
       default: 1,
@@ -312,17 +228,6 @@ const InternshipSchema = new Schema(
       max: 100,
     },
 
-    /* ========================================================
-       PRICING
-       ======================================================== */
-
-    /**
-     * Trusted INR price.
-     *
-     * IMPORTANT:
-     * pre("validate") automatically replaces this value
-     * according to planCode.
-     */
     price: {
       type: Number,
       required: true,
@@ -331,14 +236,6 @@ const InternshipSchema = new Schema(
       max: 100000000,
     },
 
-    /**
-     * Trusted payment amount in paise.
-     *
-     * Example:
-     * ₹499  -> 49900
-     * ₹999  -> 99900
-     * ₹1699 -> 169900
-     */
     priceInPaise: {
       type: Number,
       required: true,
@@ -363,10 +260,6 @@ const InternshipSchema = new Schema(
       maxlength: 200,
     },
 
-    /* ========================================================
-       DELIVERY
-       ======================================================== */
-
     mode: {
       type: String,
       enum: INTERNSHIP_MODES,
@@ -380,10 +273,6 @@ const InternshipSchema = new Schema(
       default: "",
       maxlength: 200,
     },
-
-    /* ========================================================
-       CONTENT
-       ======================================================== */
 
     skills: {
       type: [String],
@@ -412,50 +301,34 @@ const InternshipSchema = new Schema(
       maxlength: 3000,
     },
 
-    /* ========================================================
-       CAPACITY / COUNTERS
-       ======================================================== */
-
-    /**
-     * 0 = unlimited.
-     */
     maxStudents: {
       type: Number,
+      validate: Number.isSafeInteger,
       default: 0,
       min: 0,
       max: 100000000,
     },
 
-    /**
-     * Backend-controlled confirmed enrolments.
-     */
     enrolledStudents: {
       type: Number,
+      validate: Number.isSafeInteger,
       default: 0,
       min: 0,
     },
 
-    /**
-     * Compatibility counter.
-     */
     applications: {
       type: Number,
+      validate: Number.isSafeInteger,
       default: 0,
       min: 0,
     },
 
-    /**
-     * Compatibility counter.
-     */
     applicants: {
       type: Number,
+      validate: Number.isSafeInteger,
       default: 0,
       min: 0,
     },
-
-    /* ========================================================
-       AVAILABILITY
-       ======================================================== */
 
     status: {
       type: String,
@@ -477,10 +350,6 @@ const InternshipSchema = new Schema(
       index: true,
     },
 
-    /* ========================================================
-       DATES
-       ======================================================== */
-
     startDate: {
       type: Date,
       default: null,
@@ -492,10 +361,6 @@ const InternshipSchema = new Schema(
       default: null,
       index: true,
     },
-
-    /* ========================================================
-       CERTIFICATE / METADATA
-       ======================================================== */
 
     certificateEligible: {
       type: Boolean,
@@ -512,10 +377,6 @@ const InternshipSchema = new Schema(
       type: [String],
       default: [],
     },
-
-    /* ========================================================
-       ADMIN
-       ======================================================== */
 
     createdBy: {
       type: Schema.Types.ObjectId,
@@ -545,23 +406,7 @@ const InternshipSchema = new Schema(
   },
 );
 
-/* ============================================================
-   PRE-VALIDATE
-   ============================================================ */
-
-/**
- * IMPORTANT:
- *
- * This is async middleware.
- * We intentionally DO NOT use next().
- *
- * This avoids the previous Mongoose/TypeScript callback
- * typing problem.
- */
 InternshipSchema.pre("validate", async function () {
-  /* ----------------------------------------------------------
-     BASIC NORMALIZATION
-     ---------------------------------------------------------- */
 
   if (!this.name && this.title) {
     this.name = this.title;
@@ -570,10 +415,6 @@ InternshipSchema.pre("validate", async function () {
   if (!this.assessmentDomain && this.domain) {
     this.assessmentDomain = this.domain;
   }
-
-  /* ----------------------------------------------------------
-     PLAN NORMALIZATION
-     ---------------------------------------------------------- */
 
   const planCode =
     this.planCode as InternshipPlanCode;
@@ -588,23 +429,14 @@ InternshipSchema.pre("validate", async function () {
     const plan =
       INTERNSHIP_PLAN_CONFIG[planCode];
 
-    /**
-     * Always derive these fields from planCode.
-     */
     this.duration = plan.duration;
+    this.durationDays = plan.durationDays;
     this.durationMonths =
       plan.durationMonths;
 
     this.sortOrder =
       plan.sortOrder;
 
-    /**
-     * CRITICAL:
-     *
-     * The price sent from frontend/API is NOT trusted.
-     *
-     * The plan determines the price.
-     */
     this.price = plan.price;
 
     this.priceInPaise =
@@ -612,10 +444,6 @@ InternshipSchema.pre("validate", async function () {
 
     this.currency = "INR";
   }
-
-  /* ----------------------------------------------------------
-     MONEY SAFETY
-     * ---------------------------------------------------------- */
 
   if (
     typeof this.price === "number" &&
@@ -631,49 +459,13 @@ InternshipSchema.pre("validate", async function () {
     );
   }
 
-  /* ----------------------------------------------------------
-     NUMERIC NORMALIZATION
-     ---------------------------------------------------------- */
 
-  if (
-    typeof this.maxStudents === "number"
-  ) {
-    this.maxStudents = Math.max(
-      0,
-      Math.floor(this.maxStudents),
-    );
-  }
 
-  if (
-    typeof this.enrolledStudents === "number"
-  ) {
-    this.enrolledStudents = Math.max(
-      0,
-      Math.floor(this.enrolledStudents),
-    );
-  }
 
-  if (
-    typeof this.applications === "number"
-  ) {
-    this.applications = Math.max(
-      0,
-      Math.floor(this.applications),
-    );
-  }
 
-  if (
-    typeof this.applicants === "number"
-  ) {
-    this.applicants = Math.max(
-      0,
-      Math.floor(this.applicants),
-    );
-  }
 
-  /* ----------------------------------------------------------
-     AVAILABILITY SAFETY
-     ---------------------------------------------------------- */
+
+
 
   if (
     this.status !== "active" ||
@@ -681,10 +473,6 @@ InternshipSchema.pre("validate", async function () {
   ) {
     this.isSelectable = false;
   }
-
-  /* ----------------------------------------------------------
-     DATE VALIDATION
-     ---------------------------------------------------------- */
 
   if (
     this.startDate &&
@@ -697,10 +485,6 @@ InternshipSchema.pre("validate", async function () {
     );
   }
 
-  /* ----------------------------------------------------------
-     CAPACITY VALIDATION
-     ---------------------------------------------------------- */
-
   if (
     this.maxStudents > 0 &&
     this.enrolledStudents >
@@ -710,10 +494,6 @@ InternshipSchema.pre("validate", async function () {
       "Enrolled students cannot exceed maxStudents.",
     );
   }
-
-  /* ----------------------------------------------------------
-     PRICE VALIDATION
-     ---------------------------------------------------------- */
 
   if (
     !Number.isFinite(this.price) ||
@@ -733,10 +513,6 @@ InternshipSchema.pre("validate", async function () {
     );
   }
 
-  /* ----------------------------------------------------------
-     PRICE CONSISTENCY
-     ---------------------------------------------------------- */
-
   const expectedPriceInPaise =
     Math.round(this.price * 100);
 
@@ -749,23 +525,61 @@ InternshipSchema.pre("validate", async function () {
   }
 });
 
-/* ============================================================
-   INDEXES
-   ============================================================ */
+const trustedPlanFields = new Set([
+  "planCode", "duration", "durationMonths", "durationDays",
+  "sortOrder", "price", "priceInPaise", "currency",
+]);
 
-/**
- * One plan per domain.
- *
- * Example:
- *
- * Java + ONE_MONTH
- * Java + THREE_MONTHS
- * Java + SIX_MONTHS
- *
- * All three are allowed.
- *
- * Duplicate same plans are prevented.
- */
+function normalizePlanUpdate(update: Record<string, unknown>, upsert: boolean) {
+  const set = (update.$set ?? {}) as Record<string, unknown>;
+  const insert = (update.$setOnInsert ?? {}) as Record<string, unknown>;
+  const direct = Object.fromEntries(Object.entries(update).filter(([key]) => !key.startsWith("$")));
+  const values = { ...insert, ...direct, ...set };
+  for (const [operator, payload] of Object.entries(update)) {
+    if (!operator.startsWith("$") || operator === "$set" || operator === "$setOnInsert") continue;
+    if (!payload || typeof payload !== "object") throw new Error("Invalid internship update.");
+    for (const [key, value] of Object.entries(payload)) {
+      if (trustedPlanFields.has(key.split(".")[0]) || (operator === "$rename" && typeof value === "string" && trustedPlanFields.has(value.split(".")[0]))) {
+        throw new Error("Trusted internship plan fields cannot be modified by this operator.");
+      }
+    }
+  }
+  const changesPlan = Object.keys(values).some(key => trustedPlanFields.has(key.split(".")[0]));
+  if (changesPlan || upsert) {
+    const code = values.planCode;
+    if (typeof code !== "string" || !Object.prototype.hasOwnProperty.call(INTERNSHIP_PLAN_CONFIG, code)) {
+      throw new Error("A valid planCode is required for internship plan updates.");
+    }
+    const plan = INTERNSHIP_PLAN_CONFIG[code as InternshipPlanCode];
+    for (const key of trustedPlanFields) {
+      delete update[key];
+      delete set[key];
+      delete insert[key];
+    }
+    Object.assign(set, plan, { currency: "INR" });
+  }
+  for (const key of Object.keys(direct)) {
+    if (!trustedPlanFields.has(key)) set[key] = direct[key];
+    delete update[key];
+  }
+  if (set.status !== undefined && set.status !== "active" || set.isPublic === false) set.isSelectable = false;
+  if (Object.keys(set).length) update.$set = set;
+  if (Object.keys(insert).length) update.$setOnInsert = insert;
+  else delete update.$setOnInsert;
+  return update;
+}
+
+InternshipSchema.pre(["updateOne", "updateMany", "findOneAndUpdate"], function () {
+  const update = this.getUpdate();
+  if (!update || Array.isArray(update)) throw new Error("Pipeline internship updates are not supported.");
+  this.setUpdate(normalizePlanUpdate(update as Record<string, unknown>, this.getOptions().upsert === true));
+  this.setOptions({ runValidators: true });
+});
+
+InternshipSchema.pre(["replaceOne", "findOneAndReplace"], function () {
+  throw new Error("Use validated internship document updates instead of replacement operations.");
+});
+
 InternshipSchema.index(
   {
     domain: 1,
@@ -777,9 +591,6 @@ InternshipSchema.index(
   },
 );
 
-/**
- * Student-facing lookup.
- */
 InternshipSchema.index({
   domain: 1,
   status: 1,
@@ -787,34 +598,22 @@ InternshipSchema.index({
   isSelectable: 1,
 });
 
-/**
- * Domain + duration.
- */
 InternshipSchema.index({
   domain: 1,
   duration: 1,
 });
 
-/**
- * Assessment lookup.
- */
 InternshipSchema.index({
   assessmentDomain: 1,
   status: 1,
 });
 
-/**
- * Student plan ordering.
- */
 InternshipSchema.index({
   domain: 1,
   sortOrder: 1,
   status: 1,
 });
 
-/**
- * Active/public/selectable lookup.
- */
 InternshipSchema.index({
   status: 1,
   isPublic: 1,
@@ -822,42 +621,27 @@ InternshipSchema.index({
   createdAt: -1,
 });
 
-/**
- * Featured internships.
- */
 InternshipSchema.index({
   featured: 1,
   status: 1,
   isPublic: 1,
 });
 
-/**
- * Date availability.
- */
 InternshipSchema.index({
   startDate: 1,
   endDate: 1,
   status: 1,
 });
 
-/**
- * Admin-created records.
- */
 InternshipSchema.index({
   createdBy: 1,
   createdAt: -1,
 });
 
-/**
- * Latest records.
- */
 InternshipSchema.index({
   createdAt: -1,
 });
 
-/**
- * Admin search.
- */
 InternshipSchema.index({
   title: "text",
   name: "text",
@@ -868,18 +652,10 @@ InternshipSchema.index({
   eligibility: "text",
 });
 
-/* ============================================================
-   MODEL TYPE
-   ============================================================ */
-
 export type InternshipDocument =
   InferSchemaType<
     typeof InternshipSchema
   >;
-
-/* ============================================================
-   MODEL
-   ============================================================ */
 
 const InternshipModel: Model<InternshipDocument> =
   (mongoose.models.Internship as

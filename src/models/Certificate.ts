@@ -1,3 +1,5 @@
+import "server-only";
+
 import {
   Schema,
   type Connection,
@@ -619,6 +621,7 @@ const certificateAuditSchema = new Schema(
     reason: optionalText(1000),
 
     metadata: {
+      select: false,
       type: Schema.Types.Mixed,
       default: undefined,
       validate: validateMetadata,
@@ -729,6 +732,9 @@ const certificateEligibilitySchema = new Schema(
 
     totalPassedWeeklyAssessments: integerField(),
 
+    codingCompleted: { type: Boolean, default: false },
+    totalRequiredCodingQuestions: integerField(),
+    totalAcceptedCodingQuestions: integerField(),
     projectRequired: {
       type: Boolean,
       default: true,
@@ -804,6 +810,9 @@ export interface CertificateEligibilityEvidence {
   weeklyAssessmentsCompleted?: boolean;
   totalRequiredWeeklyAssessments?: number;
   totalPassedWeeklyAssessments?: number;
+  codingCompleted?: boolean;
+  totalRequiredCodingQuestions?: number;
+  totalAcceptedCodingQuestions?: number;
   projectRequired?: boolean;
   projectApproved?: boolean;
   projectAssignmentId?: string;
@@ -912,6 +921,10 @@ export function evaluateCertificateEligibility(
     reasons.push("WEEKLY_ASSESSMENTS_INCOMPLETE");
   }
 
+  if (evidence.codingCompleted !== true || !isNonNegativeInteger(evidence.totalRequiredCodingQuestions) || Number(evidence.totalRequiredCodingQuestions) <= 0 || evidence.totalRequiredCodingQuestions !== evidence.totalAcceptedCodingQuestions) {
+    reasons.push("CODING_COMPLETION_EVIDENCE_REQUIRED");
+  }
+
   if (
     evidence.projectRequired !== false &&
     (
@@ -941,7 +954,10 @@ export function evaluateCertificateEligibility(
     );
   }
 
-  if ((evidence.evidenceVersion ?? 1) >= 3) {
+  {
+    if (evidence.evidenceVersion !== 3) {
+      reasons.push("CURRENT_EVIDENCE_VERSION_REQUIRED");
+    }
     if (evidence.overallProgressPercentage !== 100) {
       reasons.push("OVERALL_PROGRESS_NOT_COMPLETED");
     }
@@ -1459,6 +1475,7 @@ const certificateSchema = new Schema(
 
     pdfUrl: {
       ...optionalText(2048),
+      select: false,
       validate: isOptionalUrl,
     },
 
@@ -1679,6 +1696,7 @@ const certificateSchema = new Schema(
     },
 
     auditTrail: {
+      select: false,
       type: [certificateAuditSchema],
       default: [],
       validate: {
@@ -1691,6 +1709,7 @@ const certificateSchema = new Schema(
     },
 
     metadata: {
+      select: false,
       type: Schema.Types.Mixed,
       default: undefined,
       validate: validateMetadata,
@@ -2254,16 +2273,15 @@ certificateSchema.pre("validate", function () {
   }
 
   const requiresEligibilityEvidence =
-    this.eligibilityPolicyVersion >= 2 &&
-    (
-      this.status === "issued" ||
-      (
-        this.eligibilityPolicyVersion === 3 &&
-        this.eligibilityApprovalStatus === "approved"
-      )
-    );
+    this.status === "issued" ||
+    this.eligibilityApprovalStatus === "approved" ||
+    this.dashboardCertificateUnlocked ||
+    this.studentDownloadEnabled;
 
   if (requiresEligibilityEvidence) {
+    if (this.overallProgressPercentage !== 100 || this.eligibilityEvidence?.overallProgressPercentage !== 100) {
+      this.invalidate("overallProgressPercentage", "Verified 100% progress is mandatory.");
+    }
     if (!plan) {
       this.invalidate(
         "internshipPlanCode",
@@ -2407,6 +2425,9 @@ certificateSchema.pre("validate", function () {
   }
 
   if (this.eligibilityPolicyVersion !== 3) {
+    if (requiresEligibilityEvidence || this.formStatus !== "locked") {
+      this.invalidate("eligibilityPolicyVersion", "Legacy certificates require verified migration before access.");
+    }
     return;
   }
 
@@ -2443,9 +2464,7 @@ certificateSchema.pre("validate", function () {
 
     if (
       !this.eligibilityApprovedBy ||
-      !isAuthorizedAdminRole(
-        this.eligibilityApprovedByRole,
-      ) ||
+      !["Main Admin", "Super Admin"].includes(this.eligibilityApprovedByRole) ||
       !isPastDate(this.eligibilityApprovedAt, now)
     ) {
       this.invalidate(
@@ -3080,11 +3099,10 @@ certificateSchema.pre("validate", function () {
 });
 
 certificateSchema.pre("save", async function () {
+  if (!this.$isValid("eligibilityEvidence")) throw new Error("Invalid certificate evidence.");
+  await this.validate();
   if (this.isNew) {
-    if (
-      this.eligibilityPolicyVersion !== 3 &&
-      this.source === "student-operations"
-    ) {
+    if (this.eligibilityPolicyVersion !== 3) {
       throw new Error(
         "New Student Operations certificates require policy version 3.",
       );
@@ -3361,6 +3379,10 @@ certificateSchema.pre("findOneAndDelete", function () {
   );
 });
 
+certificateSchema.pre("bulkWrite", function () {
+  throw new Error("Bulk certificate mutations are disabled.");
+});
+
 export type CertificateDocument =
   InferSchemaType<typeof certificateSchema>;
 
@@ -3399,11 +3421,11 @@ export function getEffectiveCertificateStatus(
   }
 
   if (
-    certificate.eligibilityPolicyVersion === 3 &&
+    (certificate.eligibilityPolicyVersion !== 3 ||
     (
       certificate.workflowStatus !== "issued" ||
       certificate.pdfStatus !== "verified"
-    )
+    ))
   ) {
     return "pending";
   }
@@ -3441,6 +3463,10 @@ export interface CertificateDashboardAccessRecord
   extends CertificateVerificationRecord {
   mainStudentId?: string;
   dashboardStudentId?: string;
+  eligibilityEvidence?: CertificateEligibilityEvidence | null;
+  eligibilityApprovedByRole?: string;
+  eligibilityApprovedBy?: string;
+  eligibilityApprovedAt?: Date | null;
   eligibilityApprovalStatus?: string;
   overallProgressPercentage?: number;
   dashboardCertificateUnlocked?: boolean;
@@ -3465,16 +3491,58 @@ export function canAccessCertificateDashboard(
     certificate.eligibilityApprovalStatus ===
       "approved" &&
     certificate.overallProgressPercentage === 100 &&
+    evaluateCertificateEligibility(certificate.eligibilityEvidence, now).eligible &&
+    ["Main Admin", "Super Admin"].includes(certificate.eligibilityApprovedByRole ?? "") &&
+    isNonEmptyText(certificate.eligibilityApprovedBy) &&
+    isPastDate(certificate.eligibilityApprovedAt, now) &&
+    isValidDate(certificate.dashboardCertificateUnlockedAt) &&
+    certificate.dashboardCertificateUnlockedAt >= certificate.eligibilityApprovedAt &&
     certificate.dashboardCertificateUnlocked === true &&
     isPastDate(
       certificate.dashboardCertificateUnlockedAt,
       now,
     ) &&
-    certificate.workflowStatus !==
-      "eligibility-rejected" &&
+    ["eligibility-approved", "form-submitted", "form-under-review", "correction-required", "form-verified", "awaiting-pdf", "pdf-verified", "issued"].includes(certificate.workflowStatus ?? "") &&
     !["revoked", "expired"].includes(
       getEffectiveCertificateStatus(certificate, now),
     )
+  );
+}
+
+export interface CertificateLiveProgress {
+  studentId: string;
+  internId: string;
+  planCode: CertificatePlanCode;
+  durationDays: number;
+  overallProgressPercentage: number;
+  progressVerified: boolean;
+  completionEligible: boolean;
+  certificateEligible: boolean;
+  durationCompleted: boolean;
+  blockers: readonly string[];
+}
+
+export function canAccessCertificateWithLiveProgress(
+  certificate: CertificateDashboardAccessRecord & { internshipPlanCode?: string; internshipDurationDays?: number },
+  authenticatedMainStudentId: string,
+  progress: CertificateLiveProgress | null | undefined,
+  now = new Date(),
+): boolean {
+  const plan = getCertificatePlan(certificate.internshipPlanCode);
+  return Boolean(
+    plan && progress &&
+    progress.studentId === authenticatedMainStudentId &&
+    progress.internId === certificate.dashboardStudentId &&
+    progress.planCode === plan.code &&
+    progress.durationDays === plan.durationDays &&
+    certificate.internshipDurationDays === plan.durationDays &&
+    progress.overallProgressPercentage === 100 &&
+    progress.progressVerified === true &&
+    progress.completionEligible === true &&
+    progress.certificateEligible === true &&
+    progress.durationCompleted === true &&
+    Array.isArray(progress.blockers) && progress.blockers.length === 0 &&
+    canAccessCertificateDashboard(certificate, authenticatedMainStudentId, now)
   );
 }
 
@@ -3530,7 +3598,7 @@ export function canDownloadCertificate(
 }
 
 export interface CertificateEmailDeliveryRecord
-  extends CertificateVerificationRecord {
+  extends CertificateDashboardAccessRecord {
   email?: string;
   emailRecipient?: string;
   emailStatus?: string;
@@ -3549,6 +3617,7 @@ export function canSendCertificateEmail(
 ): boolean {
   if (
     !isCertificateValid(certificate, now) ||
+    !canAccessCertificateDashboard(certificate, certificate.mainStudentId ?? "", now) ||
     certificate.eligibilityPolicyVersion !== 3 ||
     certificate.formStatus !== "verified" ||
     certificate.pdfStatus !== "verified" ||
@@ -3983,6 +4052,9 @@ export function serializeStudentCertificate(
 
 export const CERTIFICATE_VALIDATION_SELECT = [
   "+verificationToken",
+  "+pdfUrl",
+  "+auditTrail",
+  "+metadata",
   "+pdfStorageKey",
   "+pdfSha256",
   "+eligibilityEvidence",

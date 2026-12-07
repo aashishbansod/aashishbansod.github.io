@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 
 import {
   Schema,
@@ -47,6 +48,12 @@ export type CodingQuestionStatus =
 
 export type CodingLanguage =
   (typeof CODING_LANGUAGES)[number];
+
+export const CODING_PLAN_DURATIONS = { ONE_MONTH: 30, THREE_MONTHS: 90, SIX_MONTHS: 180 } as const;
+export type CodingPlanCode = keyof typeof CODING_PLAN_DURATIONS;
+export function getCodingPlanCode(durationDays: number): CodingPlanCode | null {
+  return durationDays === 30 ? "ONE_MONTH" : durationDays === 90 ? "THREE_MONTHS" : durationDays === 180 ? "SIX_MONTHS" : null;
+}
 
 const COLLECTION_NAME = "coding_questions";
 
@@ -116,7 +123,8 @@ const codingQuestionSchema = new Schema(
       trim: true,
       uppercase: true,
       maxlength: [80, "Question code cannot exceed 80 characters."],
-      default: "",
+      default: () => `CN-CODE-${randomUUID().toUpperCase()}`,
+      immutable: true,
     },
 
     title: {
@@ -173,14 +181,19 @@ const codingQuestionSchema = new Schema(
       default: "JavaScript",
     },
 
+    planCode: {
+      type: String,
+      enum: Object.keys(CODING_PLAN_DURATIONS),
+    },
+
     durationDays: {
       type: Number,
       required: [true, "Program duration is required."],
       min: [1, "Program duration must be at least 1 day."],
       max: [365, "Program duration cannot exceed 365 days."],
       validate: {
-        validator: Number.isInteger,
-        message: "Program duration must be a whole number.",
+        validator: (value: number) => getCodingPlanCode(value) !== null,
+        message: "Program duration must be 30, 90 or 180 days.",
       },
     },
 
@@ -188,7 +201,7 @@ const codingQuestionSchema = new Schema(
       type: Number,
       required: [true, "Question day number is required."],
       min: [1, "Question day must be at least 1."],
-      max: [365, "Question day cannot exceed 365."],
+      max: [180, "Question day cannot exceed 180."],
       validate: {
         validator: Number.isInteger,
         message: "Question day must be a whole number.",
@@ -306,6 +319,7 @@ const codingQuestionSchema = new Schema(
     testCases: {
       type: [testCaseSchema],
       default: [],
+      select: false,
       validate: {
         validator: (value: unknown[]) =>
           Array.isArray(value) && value.length <= MAX_TEST_CASES,
@@ -416,7 +430,7 @@ const codingQuestionSchema = new Schema(
     timestamps: true,
     collection: COLLECTION_NAME,
     strict: "throw",
-    versionKey: false,
+    versionKey: "__v",
     minimize: true,
     optimisticConcurrency: true,
     autoIndex: process.env.NODE_ENV !== "production",
@@ -508,6 +522,37 @@ codingQuestionSchema.index(
 codingQuestionSchema.pre(
   "validate",
   function validateCodingQuestion() {
+    const plan = getCodingPlanCode(this.durationDays);
+    if (!plan || (this.planCode && this.planCode !== plan)) {
+      this.invalidate("planCode", "Plan and duration must match.");
+    } else {
+      this.planCode = plan;
+    }
+    if (!this.questionCode) this.invalidate("questionCode", "Question code is required.");
+    if (!this.allowResubmission && this.maxAttempts !== 1) this.maxAttempts = 1;
+    if (this.maxAttempts === 0) this.maxAttempts = 10;
+    if (this.isNew || this.isModified("testCases") || this.isModified("status")) {
+      const cases = this.testCases;
+      if (!Array.isArray(cases)) {
+        this.invalidate("testCases", "Test cases must be loaded before publication or modification.");
+      } else {
+        const inputs = new Set<string>();
+        let bytes = 0;
+        let points = 0;
+        for (const item of cases) {
+          bytes += Buffer.byteLength(item.input ?? "", "utf8") + Buffer.byteLength(item.expectedOutput ?? "", "utf8") + Buffer.byteLength(item.explanation ?? "", "utf8");
+          if (inputs.has(item.input)) this.invalidate("testCases", "Duplicate test case input.");
+          inputs.add(item.input);
+          if (!Number.isInteger(item.points)) this.invalidate("testCases", "Test case points must be integers.");
+          points += item.points;
+        }
+        if (bytes > 2_000_000) this.invalidate("testCases", "Test case payload is too large.");
+        if (this.status === "published" && (!cases.length || !cases.some(item => item.isHidden) || points !== this.points)) {
+          this.invalidate("testCases", "Publication requires hidden tests and test points matching question points.");
+        }
+      }
+    }
+    if (this.publishedAt && (!Number.isFinite(this.publishedAt.getTime()) || this.publishedAt.getTime() > Date.now())) this.invalidate("publishedAt", "Invalid publication date.");
     if (typeof this.title === "string") {
       this.title = this.title.replace(/\s+/g, " ").trim();
     }
@@ -575,6 +620,13 @@ codingQuestionSchema.pre(
     }
   },
 );
+
+codingQuestionSchema.set("toJSON", {
+  transform(_doc, ret) {
+    Reflect.deleteProperty(ret, "testCases");
+    return ret;
+  },
+});
 
 export type CodingQuestionDocument = InferSchemaType<
   typeof codingQuestionSchema

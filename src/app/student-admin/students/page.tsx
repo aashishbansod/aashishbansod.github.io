@@ -24,8 +24,6 @@ import {
   CreditCard,
   Download,
   Eye,
-  FileText,
-  GraduationCap,
   LockKeyhole,
   RefreshCw,
   Search,
@@ -543,15 +541,6 @@ function dateValue(
   return parsed === null
     ? undefined
     : new Date(parsed).toISOString();
-}
-
-function isPastDate(
-  value: unknown,
-  now: number,
-): boolean {
-  const parsed = timestamp(value);
-
-  return parsed !== null && parsed <= now;
 }
 
 function formatCount(
@@ -1459,11 +1448,8 @@ function getAccessState(
     !isAssessmentPassed(student) ||
     !isOperationsApproved(student) ||
     !hasValidPlan(student) ||
-    ![
-      "reported-paid",
-      "evidence-reported",
-    ].includes(payment) ||
-    student.dashboardCredentialsGenerated === false
+    payment !== "evidence-reported" ||
+    student.dashboardCredentialsGenerated !== true
   ) {
     return "review-required";
   }
@@ -1473,14 +1459,7 @@ function getAccessState(
     now,
   );
 
-  if (
-    student.internshipStartedAt &&
-    student.internshipEndsAt &&
-    (
-      !period.valid ||
-      period.status === "Upcoming"
-    )
-  ) {
+  if (!period.valid || period.status === "Upcoming") {
     return "review-required";
   }
 
@@ -2175,7 +2154,7 @@ function PermissionLink({
   children: ReactNode;
   primary?: boolean;
 }) {
-  if (permissions[permission] === false) {
+  if (permissions[permission] !== true) {
     return (
       <span
         className={`${BUTTON} cursor-not-allowed opacity-60`}
@@ -2422,1201 +2401,80 @@ function AccessBadge({
   );
 }
 
-function InternshipPeriod({
-  student,
-  now,
-}: {
-  student: Student;
-  now: number;
-}) {
-  const period = getInternshipPeriod(
-    student,
-    now,
-  );
-
-  const plan = resolvePlan(student);
-
-  return (
-    <Section
-      title="Internship period"
-      icon={<CalendarDays size={18} />}
-    >
-      <div className="mb-4 rounded-2xl bg-slate-950 p-5 text-white">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-widest text-blue-300">
-              Recorded internship plan
-            </p>
-
-            <h4 className="mt-2 text-xl font-bold">
-              {plan?.label ??
-                safeText(
-                  student.internshipPlan,
-                  "Not selected",
-                )}
-            </h4>
-
-            <p className="mt-2 text-xs text-slate-300">
-              {safeText(
-                student.internshipTrack,
-                "Track not assigned",
-              )}
-            </p>
-          </div>
-
-          <span className="rounded-lg border border-white/10 bg-white/10 px-3 py-1.5 text-xs font-semibold">
-            {period.status}
-          </span>
-        </div>
-
-        {plan && (
-          <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <div className="rounded-xl bg-white/10 p-3">
-              <p className="text-[10px] text-slate-400">
-                Reference price
-              </p>
-
-              <p className="mt-1 text-lg font-bold">
-                {money(plan.amount)}
-              </p>
-            </div>
-
-            <div className="rounded-xl bg-white/10 p-3">
-              <p className="text-[10px] text-slate-400">
-                Plan duration
-              </p>
-
-              <p className="mt-1 text-lg font-bold">
-                {plan.days} days
-              </p>
-            </div>
-
-            <div className="rounded-xl bg-white/10 p-3">
-              <p className="text-[10px] text-slate-400">
-                Remaining days
-              </p>
-
-              <p className="mt-1 text-lg font-bold">
-                {formatCount(
-                  period.remainingDays,
-                )}
-              </p>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <dl className="grid gap-3 sm:grid-cols-2">
-        <Detail label="Internship start">
-          {dateTime(
-            student.internshipStartedAt,
-          )}
-        </Detail>
-
-        <Detail label="Internship end">
-          {dateTime(
-            student.internshipEndsAt,
-          )}
-        </Detail>
-
-        <Detail label="Recorded duration">
-          {student.internshipDurationDays ===
-          undefined
-            ? "Not available"
-            : `${student.internshipDurationDays} days`}
-        </Detail>
-
-        <Detail label="Current internship day">
-          {period.currentDay === undefined
-            ? "Not available"
-            : period.currentDay === 0
-              ? "Not started"
-              : `Day ${period.currentDay}`}
-        </Detail>
-
-        <Detail label="Internship status">
-          <Status
-            value={
-              student.internshipStatus
-            }
-          />
-        </Detail>
-
-        <Detail label="Completion date">
-          {dateTime(
-            student.internshipCompletedAt,
-          )}
-        </Detail>
-      </dl>
-
-      <div className="mt-5">
-        <Progress
-          label="Calendar duration elapsed"
-          value={period.progress}
-        />
-
-        <p className="mt-2 text-[11px] leading-5 text-slate-500">
-          Calendar progress is calculated from
-          recorded start and end dates. Learning
-          completion is tracked separately.
-        </p>
-      </div>
-
-      {!period.valid &&
-        (
-          student.internshipStartedAt ||
-          student.internshipEndsAt
-        ) && (
-          <div
-            role="status"
-            className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800"
-          >
-            Internship dates are incomplete or
-            do not match the selected plan.
-            The server record requires review.
-          </div>
-        )}
-    </Section>
-  );
-}
-
-function StudentProfile({
-  student,
-  permissions,
-  receivedAt,
-  stale,
-  onClose,
-}: {
+function StudentProfile({ student, permissions, receivedAt, stale, onClose }: {
   student: Student;
   permissions: Record<string, boolean>;
   receivedAt: number;
   stale: boolean;
   onClose: () => void;
 }) {
-  const dialogRef =
-    useRef<HTMLDialogElement>(null);
-
-  const [now, setNow] =
-    useState(receivedAt);
-
-  const workflow = getWorkflow(
-    student,
-    now,
-  );
-
-  const issues = getEnrollmentIssues(
-    student,
-    now,
-  );
-
-  const payment = getPaymentState(
-    student,
-    now,
-  );
-
-  const completedStages = workflow.filter(
-    (stage) =>
-      stage.state === "complete",
-  ).length;
-
-  const unconfirmedStages = workflow.filter(
-    (stage) =>
-      stage.state === "unconfirmed",
-  ).length;
-
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [now, setNow] = useState(receivedAt);
+  const plan = resolvePlan(student);
+  const payment = getPaymentState(student, now);
+  const issues = getEnrollmentIssues(student, now);
+  const period = getInternshipPeriod(student, now);
+  const workflow = getWorkflow(student, now);
   useEffect(() => {
     const dialog = dialogRef.current;
-
-    if (!dialog) {
-      return;
-    }
-
-    const previousFocus =
-      document.activeElement;
-
-    if (!dialog.open) {
-      dialog.showModal();
-    }
-
-    const timer = window.setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-
+    if (!dialog) return;
+    const previousFocus = document.activeElement;
+    if (!dialog.open) dialog.showModal();
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => {
       window.clearInterval(timer);
-
-      if (dialog.open) {
-        dialog.close();
-      }
-
-      if (
-        previousFocus instanceof HTMLElement &&
-        previousFocus.isConnected
-      ) {
-        previousFocus.focus();
-      }
+      if (dialog.open) dialog.close();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
     };
   }, []);
-
   return (
-    <dialog
-      ref={dialogRef}
-      aria-labelledby="student-profile-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (
-          event.target === event.currentTarget
-        ) {
-          onClose();
-        }
-      }}
-      className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-4xl overflow-hidden border-0 bg-slate-50 p-0 text-slate-800 shadow-2xl backdrop:bg-slate-950/50 backdrop:backdrop-blur-sm"
-    >
+    <dialog ref={dialogRef} aria-labelledby="student-profile-title" onCancel={(event) => { event.preventDefault(); onClose(); }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-2xl overflow-hidden border-0 bg-slate-50 p-0 text-slate-800 shadow-2xl backdrop:bg-slate-950/50">
       <div className="flex h-full flex-col">
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-4">
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-widest text-blue-600">
-              Student Operations
-            </p>
-
-            <h2
-              id="student-profile-title"
-              className="mt-1 text-lg font-bold text-slate-950"
-            >
-              Student enrollment profile
-            </h2>
-          </div>
-
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close student profile"
-            className={BUTTON}
-          >
-            <X size={18} />
-          </button>
+        <header className="flex items-center justify-between border-b border-slate-200 bg-white p-5">
+          <div><p className="text-xs font-semibold text-blue-600">Student Operations</p><h2 id="student-profile-title" className="text-xl font-bold">Student verification</h2></div>
+          <button type="button" autoFocus onClick={onClose} aria-label="Close profile" className={BUTTON}><X size={18} /></button>
         </header>
-
-        <div className="flex-1 space-y-5 overflow-y-auto p-4 sm:p-6">
-          {stale && (
-            <div
-              role="alert"
-              className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-5 text-amber-800"
-            >
-              This record may be outdated.
-              Refresh the directory before
-              reviewing enrollment or access.
-            </div>
-          )}
-
+        <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
+          {stale && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-sm text-amber-800">Record may be outdated. Refresh before reviewing.</p>}
           <section className={`${PANEL} p-5`}>
-            <div className="flex items-start gap-4">
-              <Avatar
-                name={student.fullName}
-                large
-              />
-
-              <div className="min-w-0 flex-1">
-                <h3 className="break-words text-xl font-bold text-slate-950">
-                  {safeText(
-                    student.fullName,
-                    "Student",
-                  )}
-                </h3>
-
-                <p className="mt-1 break-all text-sm text-slate-500">
-                  {safeText(student.email)}
-                </p>
-
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <Status
-                    value={
-                      student.studentOpsStatus
-                    }
-                  />
-
-                  <PaymentBadge
-                    student={student}
-                    now={now}
-                  />
-
-                  <AccessBadge
-                    student={student}
-                    now={now}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <dl className="mt-5 grid gap-3 sm:grid-cols-3">
-              <Detail label="Student ID">
-                {safeText(
-                  student.studentId,
-                )}
-              </Detail>
-
-              <Detail label="Application ID">
-                {safeText(
-                  student.applicationId,
-                )}
-              </Detail>
-
-              <Detail label="Permanent Intern ID">
-                <span className="text-blue-700">
-                  {safeText(
-                    student.dashboardStudentId,
-                    "Not assigned",
-                  )}
-                </span>
-              </Detail>
-            </dl>
+            <div className="flex items-center gap-4"><Avatar name={student.fullName} large /><div className="min-w-0"><h3 className="break-words text-lg font-bold">{safeText(student.fullName)}</h3><p className="break-all text-sm text-slate-500">{safeText(student.email)}</p><p className="mt-1 text-xs text-slate-600">{safeText(student.phone)}</p></div></div>
+            <dl className="mt-4 grid gap-3 sm:grid-cols-3"><Detail label="Student ID">{safeText(student.studentId)}</Detail><Detail label="Application ID">{safeText(student.applicationId)}</Detail><Detail label="Intern ID">{safeText(student.dashboardStudentId, "Not assigned")}</Detail></dl>
           </section>
-
-          <Section
-            title="Enrollment workflow"
-            icon={<Activity size={18} />}
-          >
-            <div className="mb-5">
-              <Progress
-                label={`${completedStages} of ${workflow.length} stages reported complete`}
-                value={
-                  (completedStages /
-                    workflow.length) *
-                  100
-                }
-              />
-
-              {unconfirmedStages > 0 && (
-                <p className="mt-2 text-xs leading-5 text-slate-500">
-                  {unconfirmedStages} stage(s)
-                  require authoritative server
-                  confirmation.
-                </p>
-              )}
-            </div>
-
-            <div className="space-y-1">
-              {workflow.map(
-                (stage, index) => (
-                  <div
-                    key={stage.title}
-                    className="flex items-start gap-3 rounded-xl p-3 hover:bg-slate-50"
-                  >
-                    <span
-                      className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl border ${
-                        TONES[
-                          stage.state ===
-                          "complete"
-                            ? "success"
-                            : stage.state ===
-                                "blocked"
-                              ? "danger"
-                              : "neutral"
-                        ]
-                      }`}
-                    >
-                      {stage.state ===
-                      "complete" ? (
-                        <CheckCircle2
-                          size={17}
-                        />
-                      ) : stage.state ===
-                        "blocked" ? (
-                        <CircleAlert
-                          size={17}
-                        />
-                      ) : (
-                        <span className="text-xs font-bold">
-                          {index + 1}
-                        </span>
-                      )}
-                    </span>
-
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-bold text-slate-900">
-                        {stage.title}
-                      </p>
-
-                      <p className="mt-1 break-words text-[11px] leading-5 text-slate-500">
-                        {stage.description}
-                      </p>
-                    </div>
-
-                    <Status
-                      value={stage.state}
-                    />
-                  </div>
-                ),
-              )}
-            </div>
-          </Section>
-
-          {issues.length > 0 && (
-            <section className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
-              <div className="flex items-center gap-2 text-amber-900">
-                <CircleAlert size={18} />
-
-                <h3 className="text-sm font-bold">
-                  Enrollment review notes
-                </h3>
-              </div>
-
-              <ul className="mt-3 space-y-2">
-                {issues.map((issue) => (
-                  <li
-                    key={issue}
-                    className="flex items-start gap-2 text-xs leading-5 text-amber-800"
-                  >
-                    <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
-
-                    {issue}
-                  </li>
-                ))}
-              </ul>
-
-              <p className="mt-3 text-[11px] leading-5 text-amber-800">
-                Missing directory fields do not
-                necessarily indicate a failed
-                enrollment. Review the authoritative
-                application and payment records.
-              </p>
-            </section>
-          )}
-
-          <Section
-            title="Main Admin record"
-            icon={<ShieldCheck size={18} />}
-          >
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <Detail label="Application status">
-                <Status
-                  value={
-                    student.applicationStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Main Admin approval">
-                <Status
-                  value={
-                    student.adminApprovalStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Approved by">
-                {safeText(
-                  student.adminApprovedBy,
-                )}
-              </Detail>
-
-              <Detail label="Approved at">
-                {dateTime(
-                  student.adminApprovedAt,
-                )}
-              </Detail>
-
-              <Detail label="Email verification">
-                {student.emailVerified ===
-                  true ||
-                student.isEmailVerified ===
-                  true
-                  ? "Reported verified"
-                  : student.emailVerified ===
-                        false ||
-                      student.isEmailVerified ===
-                        false
-                    ? "Not verified"
-                    : "Not available"}
-              </Detail>
-
-              <Detail label="Phone">
-                {safeText(student.phone)}
-              </Detail>
-
-              <Detail label="Assessment status">
-                <Status
-                  value={
-                    student.assessmentStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Assessment result">
-                <Status
-                  value={
-                    student.resultStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Assessment score">
-                {percentageValue(
-                  student.assessmentScore,
-                ) === undefined
-                  ? "—"
-                  : `${student.assessmentScore}%`}
-              </Detail>
-
-              <Detail label="Passing score">
-                {percentageValue(
-                  student.assessmentPassingScore,
-                ) === undefined
-                  ? "—"
-                  : `${student.assessmentPassingScore}%`}
-              </Detail>
-
-              <Detail label="Result declared">
-                {dateTime(
-                  student.resultDeclaredAt,
-                )}
-              </Detail>
-
-              <Detail label="Registered at">
-                {dateTime(student.createdAt)}
-              </Detail>
+          <Section title="Eligibility verification" icon={<ShieldCheck size={18} />}>
+            <dl className="grid grid-cols-2 gap-3">
+              <Detail label="Main Admin approval"><Status value={isMainAdminApproved(student) ? "Approved" : "Not confirmed"} /></Detail>
+              <Detail label="Email verification"><Status value={student.emailVerified === false || student.isEmailVerified === false ? "Not verified" : student.emailVerified === true || student.isEmailVerified === true ? "Reported verified" : "Not confirmed"} /></Detail>
+              <Detail label="Assessment"><Status value={isAssessmentPassed(student) ? "Passed" : "Not confirmed"} /></Detail>
+              <Detail label="Assessment score">{percentageValue(student.assessmentScore) === undefined ? "—" : `${student.assessmentScore}%`}</Detail>
             </dl>
           </Section>
-
-          <InternshipPeriod
-            student={student}
-            now={now}
-          />
-
-          <Section
-            title="Payment and verification"
-            icon={<CreditCard size={18} />}
-          >
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <Detail label="Recorded amount">
-                {money(
-                  student.paymentAmount,
-                  student.paymentCurrency,
-                )}
-              </Detail>
-
-              <Detail label="Recorded payment status">
-                <Status
-                  value={
-                    student.paymentStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Payment review state">
-                <PaymentBadge
-                  student={student}
-                  now={now}
-                />
-              </Detail>
-
-              <Detail label="Verification source">
-                {safeText(
-                  student.paymentVerificationSource,
-                )}
-              </Detail>
-
-              <Detail label="Razorpay order ID">
-                {safeText(
-                  student.razorpayOrderId,
-                )}
-              </Detail>
-
-              <Detail label="Razorpay payment ID">
-                {safeText(
-                  student.razorpayPaymentId,
-                )}
-              </Detail>
-
-              <Detail label="Payment completed">
-                {dateTime(
-                  student.paymentCompletedAt,
-                )}
-              </Detail>
-
-              <Detail label="Verification recorded">
-                {dateTime(
-                  student.paymentVerifiedAt,
-                )}
-              </Detail>
-
-              <Detail label="Gateway order status">
-                <Status
-                  value={
-                    student.paymentGatewayOrderStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Gateway payment status">
-                <Status
-                  value={
-                    student.paymentGatewayPaymentStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Payment attempt reference">
-                {safeText(
-                  student.paymentAttemptGroupId,
-                )}
-              </Detail>
-
-              <Detail label="Refund amount">
-                {money(
-                  student.paymentRefundAmount ??
-                    student.totalRefundedAmount,
-                  student.paymentCurrency,
-                )}
-              </Detail>
-
-              <Detail label="Receipt email">
-                {student.receiptEmailSent ===
-                true
-                  ? "Sent"
-                  : student.receiptEmailSent ===
-                      false
-                    ? "Not sent"
-                    : "Not available"}
-              </Detail>
-
-              <Detail label="Receipt sent at">
-                {dateTime(
-                  student.receiptEmailSentAt,
-                )}
-              </Detail>
+          <Section title="Internship plan" icon={<CalendarDays size={18} />}>
+            <dl className="grid grid-cols-2 gap-3">
+              <Detail label="Track">{safeText(student.internshipTrack)}</Detail><Detail label="Selected plan">{plan ? `${plan.label} · ${plan.days} days` : "Not confirmed"}</Detail>
+              <Detail label="Expected fee">{plan ? money(plan.amount) : "—"}</Detail><Detail label="Plan validation"><Status value={hasValidPlan(student) ? "Complete" : "Review required"} /></Detail>
+              <Detail label="Start date">{dateOnly(student.internshipStartedAt)}</Detail><Detail label="End date">{dateOnly(student.internshipEndsAt)}</Detail>
+              <Detail label="Remaining days">{formatCount(period.remainingDays)}</Detail><Detail label="Internship status"><Status value={student.internshipStatus} /></Detail>
             </dl>
-
-            {(requiresReconciliation(student) ||
-              payment ===
-                "reconciliation") && (
-              <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs leading-5 text-rose-800">
-                {safeText(
-                  student.paymentReconciliationReason,
-                  "Payment details require reconciliation.",
-                )}
-              </div>
-            )}
-
-            <p className="mt-4 rounded-xl bg-slate-50 p-3 text-[11px] leading-5 text-slate-600">
-              Directory payment metadata is not
-              independent payment verification.
-              Final authorization requires the
-              server-side payment ledger and
-              applicable approval checks.
-            </p>
-
-            <div className="mt-4 flex flex-wrap gap-2">
-              <PermissionLink
-                href="/student-admin/payments"
-                permission="payments"
-                permissions={permissions}
-              >
-                Payment records
-              </PermissionLink>
-
-              <PermissionLink
-                href="/student-admin/applications"
-                permission="applications"
-                permissions={permissions}
-                primary
-              >
-                Review enrollment
-              </PermissionLink>
-            </div>
+            {!hasValidPlan(student) && <div className="mt-3"><Deadline title="Plan selection deadline" description={`${FLOW_LIMITS.selectionHours}-hour selection window`} value={student.internshipSelectionDeadlineAt} now={now} /></div>}
           </Section>
-
-          <Section
-            title="Enrollment deadlines"
-            icon={<Clock3 size={18} />}
-          >
-            <div className="space-y-3">
-              <Deadline
-                title="Plan selection deadline"
-                description={`${FLOW_LIMITS.selectionHours}-hour internship selection window.`}
-                value={
-                  student.internshipSelectionDeadlineAt
-                }
-                now={now}
-                completed={
-                  payment ===
-                    "evidence-reported" ||
-                  payment ===
-                    "reported-paid"
-                }
-              />
-
-              <Deadline
-                title="Razorpay checkout"
-                description={`${FLOW_LIMITS.checkoutMinutes}-minute payment checkout window.`}
-                value={
-                  student.razorpayCheckoutExpiresAt
-                }
-                now={now}
-                completed={
-                  payment ===
-                    "evidence-reported" ||
-                  payment ===
-                    "reported-paid"
-                }
-              />
-
-              <Deadline
-                title="Initial portal credentials"
-                description={`${FLOW_LIMITS.credentialsDays}-day temporary initial login credential validity.`}
-                value={
-                  student.initialCredentialsExpiresAt
-                }
-                now={now}
-                completed={
-                  student.mustChangePassword ===
-                  false
-                }
-              />
-
-              <Deadline
-                title="Dashboard credentials"
-                description="Temporary dashboard credential expiry reported by the server."
-                value={
-                  student.dashboardCredentialsExpiresAt
-                }
-                now={now}
-                completed={
-                  student.dashboardMustChangePassword ===
-                    false &&
-                  isPastDate(
-                    student.dashboardPasswordChangedAt,
-                    now,
-                  )
-                }
-              />
-            </div>
+          <Section title="Payment verification" icon={<CreditCard size={18} />}>
+            <dl className="grid grid-cols-2 gap-3"><Detail label="Recorded amount">{money(student.paymentAmount, student.paymentCurrency)}</Detail><Detail label="Payment review"><PaymentBadge student={student} now={now} /></Detail><Detail label="Payment reference">{safeText(student.razorpayPaymentId)}</Detail><Detail label="Verified at">{dateTime(student.paymentVerifiedAt)}</Detail></dl>
+            {payment === "reconciliation" && <p className="mt-3 text-xs text-rose-700">{safeText(student.paymentReconciliationReason, "Payment requires reconciliation.")}</p>}
+            {payment === "pending" && <div className="mt-3"><Deadline title="Checkout expiry" description={`${FLOW_LIMITS.checkoutMinutes}-minute checkout window`} value={student.razorpayCheckoutExpiresAt} now={now} /></div>}
+            <p className="mt-3 text-xs text-slate-500">Payment metadata is not independent gateway verification.</p>
           </Section>
-
-          <Section
-            title="Student Operations approval"
-            icon={<BadgeCheck size={18} />}
-          >
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <Detail label="Operations approval">
-                <Status
-                  value={
-                    student.studentOpsApprovalStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Operations lifecycle">
-                <Status
-                  value={
-                    student.studentOpsStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Reviewed by">
-                {safeText(
-                  student.studentOpsApprovedBy,
-                )}
-              </Detail>
-
-              <Detail label="Approved at">
-                {dateTime(
-                  student.studentOpsApprovedAt,
-                )}
-              </Detail>
-
-              <Detail label="Reviewed at">
-                {dateTime(
-                  student.studentOpsReviewedAt,
-                )}
-              </Detail>
-
-              <Detail label="Synchronization status">
-                <Status
-                  value={
-                    student.operationsSyncStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Last synchronization">
-                {dateTime(
-                  student.operationsLastSyncedAt,
-                )}
-              </Detail>
-
-              <Detail label="Rejection reason">
-                {safeText(
-                  student.studentOpsRejectionReason,
-                )}
-              </Detail>
-            </dl>
+          <Section title="Enrollment and dashboard" icon={<BadgeCheck size={18} />}>
+            <dl className="grid grid-cols-2 gap-3"><Detail label="Operations approval"><Status value={student.studentOpsApprovalStatus} /></Detail><Detail label="Dashboard access"><AccessBadge student={student} now={now} /></Detail><Detail label="Credentials">{student.dashboardCredentialsGenerated === true ? "Generated" : student.dashboardCredentialsGenerated === false ? "Pending" : "Not confirmed"}</Detail><Detail label="Credential email">{student.dashboardCredentialsEmailSent === true ? "Sent" : student.dashboardCredentialsEmailSent === false ? "Not sent" : "Not confirmed"}</Detail></dl>
+            {student.studentOpsRejectionReason && <p className="mt-3 text-xs text-rose-700">{student.studentOpsRejectionReason}</p>}
           </Section>
-
-          <Section
-            title="Dashboard access and credentials"
-            icon={<LockKeyhole size={18} />}
-          >
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <Detail label="Permanent Intern ID">
-                {safeText(
-                  student.dashboardStudentId,
-                  "Not assigned",
-                )}
-              </Detail>
-
-              <Detail label="Dashboard state">
-                <Status
-                  value={
-                    student.dashboardStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Reported access">
-                <AccessBadge
-                  student={student}
-                  now={now}
-                />
-              </Detail>
-
-              <Detail label="Server login flag">
-                {student.dashboardLoginEnabled ===
-                true
-                  ? "Enabled"
-                  : student.dashboardLoginEnabled ===
-                      false
-                    ? "Disabled"
-                    : "Not available"}
-              </Detail>
-
-              <Detail label="Credentials generated">
-                {student.dashboardCredentialsGenerated ===
-                true
-                  ? "Yes"
-                  : student.dashboardCredentialsGenerated ===
-                      false
-                    ? "No"
-                    : "Not available"}
-              </Detail>
-
-              <Detail label="Credentials email">
-                {student.dashboardCredentialsEmailSent ===
-                true
-                  ? "Sent"
-                  : student.dashboardCredentialsEmailSent ===
-                      false
-                    ? "Not sent"
-                    : "Not available"}
-              </Detail>
-
-              <Detail label="Credentials generated at">
-                {dateTime(
-                  student.dashboardCredentialsGeneratedAt,
-                )}
-              </Detail>
-
-              <Detail label="Credentials emailed at">
-                {dateTime(
-                  student.dashboardCredentialsEmailSentAt,
-                )}
-              </Detail>
-
-              <Detail label="Password change required">
-                {student.dashboardMustChangePassword ===
-                true
-                  ? "Yes"
-                  : student.dashboardMustChangePassword ===
-                      false
-                    ? "No"
-                    : "Not available"}
-              </Detail>
-
-              <Detail label="Password changed at">
-                {dateTime(
-                  student.dashboardPasswordChangedAt,
-                )}
-              </Detail>
-
-              <Detail label="Account lock">
-                {student.dashboardAccountLocked ===
-                undefined
-                  ? "Not available"
-                  : isAccountLocked(
-                        student,
-                        now,
-                      )
-                    ? "Locked"
-                    : "No current lock reported"}
-              </Detail>
-
-              <Detail label="Login attempts">
-                {formatCount(
-                  student.dashboardLoginAttempts,
-                )}
-              </Detail>
-
-              <Detail label="Dashboard activated">
-                {dateTime(
-                  student.dashboardActivatedAt,
-                )}
-              </Detail>
-
-              <Detail label="Last dashboard login">
-                {dateTime(
-                  student.dashboardLastLoginAt,
-                )}
-              </Detail>
-
-              <Detail label="Dashboard deactivated">
-                {dateTime(
-                  student.dashboardDeactivatedAt,
-                )}
-              </Detail>
-
-              <Detail label="Deactivation reason">
-                {safeText(
-                  student.dashboardDeactivationReason,
-                )}
-              </Detail>
-            </dl>
-
-            <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50 p-4">
-              <div className="flex items-start gap-2">
-                <ShieldCheck
-                  size={17}
-                  className="shrink-0 text-blue-700"
-                />
-
-                <div>
-                  <p className="text-xs font-bold text-blue-900">
-                    Server-managed access
-                  </p>
-
-                  <p className="mt-1 text-xs leading-5 text-blue-800">
-                    Approval, credential generation,
-                    activation, suspension and
-                    reactivation must use authorized
-                    server operations. This directory
-                    does not directly modify access
-                    or expose passwords.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-4 flex flex-wrap gap-2">
-              <PermissionLink
-                href="/student-admin/applications"
-                permission="applications"
-                permissions={permissions}
-                primary
-              >
-                Enrollment review
-              </PermissionLink>
-
-              <PermissionLink
-                href="/student-admin/internships"
-                permission="internships"
-                permissions={permissions}
-              >
-                Internship management
-              </PermissionLink>
-            </div>
-          </Section>
-
-          <Section
-            title="Learning and internship progress"
-            icon={<GraduationCap size={18} />}
-          >
-            <div className="space-y-5">
-              <Progress
-                label="Task completion"
-                value={
-                  student.taskCompletionPercentage
-                }
-              />
-
-              <Progress
-                label="Learning progress"
-                value={
-                  student.learningProgressPercentage
-                }
-              />
-
-              <Progress
-                label="Attendance"
-                value={
-                  student.attendancePercentage
-                }
-              />
-
-              <Progress
-                label="Project completion"
-                value={
-                  student.projectCompletionPercentage
-                }
-              />
-            </div>
-
-            <dl className="mt-5 grid gap-3 sm:grid-cols-3">
-              <Detail label="Assigned tasks">
-                {formatCount(
-                  student.totalTasksAssigned,
-                )}
-              </Detail>
-
-              <Detail label="Submitted tasks">
-                {formatCount(
-                  student.totalTasksSubmitted,
-                )}
-              </Detail>
-
-              <Detail label="Approved tasks">
-                {formatCount(
-                  student.totalTasksApproved,
-                )}
-              </Detail>
-
-              <Detail label="Current learning day">
-                {formatCount(
-                  student.currentLearningDay,
-                )}
-              </Detail>
-
-              <Detail label="Completed learning days">
-                {formatCount(
-                  student.completedLearningDays,
-                )}
-              </Detail>
-
-              <Detail label="Learning status">
-                <Status
-                  value={
-                    student.learningStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Weekly assessment">
-                <Status
-                  value={
-                    student.weeklyAssessmentStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Saturday assessment">
-                <Status
-                  value={
-                    student.saturdayAssessmentStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Project status">
-                <Status
-                  value={
-                    student.projectStatus
-                  }
-                />
-              </Detail>
-            </dl>
-
-            <div className="mt-4 flex flex-wrap gap-2">
-              <PermissionLink
-                href="/student-admin/tasks"
-                permission="manageInternshipTasks"
-                permissions={permissions}
-                primary
-              >
-                Manage tasks
-              </PermissionLink>
-
-              <PermissionLink
-                href="/student-admin/assessments"
-                permission="internships"
-                permissions={permissions}
-              >
-                Assessments
-              </PermissionLink>
-
-              <PermissionLink
-                href="/student-admin/projects"
-                permission="manageInternshipProjects"
-                permissions={permissions}
-              >
-                Project review
-              </PermissionLink>
-            </div>
-          </Section>
-
-          <Section
-            title="Internship certification"
-            icon={<FileText size={18} />}
-          >
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <Detail label="Certificate status">
-                <Status
-                  value={
-                    student.certificateStatus
-                  }
-                />
-              </Detail>
-
-              <Detail label="Certificate ID">
-                {safeText(
-                  student.certificateId,
-                  "Not assigned",
-                )}
-              </Detail>
-
-              <Detail label="Certificate generated">
-                {dateTime(
-                  student.certificateGeneratedAt,
-                )}
-              </Detail>
-
-              <Detail label="Last record update">
-                {dateTime(
-                  student.updatedAt,
-                )}
-              </Detail>
-            </dl>
-
-            <div className="mt-4">
-              <PermissionLink
-                href="/student-admin/certificates"
-                permission="certificates"
-                permissions={permissions}
-              >
-                Manage certificates
-              </PermissionLink>
-            </div>
+          <Section title="Verification checklist" icon={<Activity size={18} />}>
+            <Progress label="Reported completed stages" value={workflow.filter((stage) => stage.state === "complete").length / workflow.length * 100} />
+            {issues.length ? <ul className="mt-3 list-disc space-y-1 pl-5 text-xs leading-5 text-amber-800">{issues.map((issue) => <li key={issue}>{issue}</li>)}</ul> : <p className="mt-3 text-xs text-slate-600">No directory inconsistencies detected. Server authorization remains required.</p>}
           </Section>
         </div>
-
-        <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-200 bg-white p-4">
-          <span className="inline-flex items-center gap-2 text-[11px] font-medium text-slate-500">
-            <ShieldCheck
-              size={15}
-              className="text-blue-600"
-            />
-
-            Server-managed enrollment
-          </span>
-
-          <button
-            type="button"
-            onClick={onClose}
-            className={BUTTON}
-          >
-            Close profile
-          </button>
+        <footer className="flex flex-wrap justify-end gap-2 border-t border-slate-200 bg-white p-4">
+          {!stale && <><PermissionLink href="/student-admin/payments" permission="payments" permissions={permissions}>Payment records</PermissionLink><PermissionLink href="/student-admin/applications" permission="applications" permissions={permissions} primary>Review enrollment</PermissionLink></>}
+          <button type="button" onClick={onClose} className={BUTTON}>Close</button>
         </footer>
       </div>
     </dialog>
@@ -4593,7 +3451,7 @@ export default function StudentAdminStudentsPage() {
       stale ||
       busy ||
       forbidden ||
-      !students.length
+      !students.length || permissions.reports !== true
     ) {
       return;
     }
@@ -4719,7 +3577,7 @@ export default function StudentAdminStudentsPage() {
             disabled={
               busy ||
               stale ||
-              !students.length
+              !students.length || permissions.reports !== true
             }
             className={PRIMARY_BUTTON}
           >
@@ -4806,8 +3664,8 @@ export default function StudentAdminStudentsPage() {
             </p>
 
             <div className="mt-5 flex flex-wrap gap-2">
-              {permissions.applications !==
-                false && (
+              {permissions.applications ===
+                true && (
                 <Link
                   href="/student-admin/applications"
                   className={PRIMARY_BUTTON}
@@ -4820,8 +3678,8 @@ export default function StudentAdminStudentsPage() {
                 </Link>
               )}
 
-              {permissions.internships !==
-                false && (
+              {permissions.internships ===
+                true && (
                 <Link
                   href="/student-admin/internships"
                   className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/10"

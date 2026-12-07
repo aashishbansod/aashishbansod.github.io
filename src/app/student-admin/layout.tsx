@@ -32,6 +32,7 @@ import {
   Loader2,
   LockKeyhole,
   LogOut,
+  Mail,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -68,7 +69,18 @@ type Permission =
   | "manageInternshipTasks"
   | "manageInternshipProjects"
   | "reviewCertificates"
-  | "viewAuditHistory";
+  | "viewAuditHistory"
+  | "manageInternshipAssessments"
+  | "evaluateInternshipAssessments"
+  | "manageInternshipCoding"
+  | "evaluateInternshipCoding"
+  | "evaluateInternshipTasks"
+  | "evaluateInternshipProjects"
+  | "manageInternshipPlacement"
+  | "issueInternshipCertificates"
+  | "revokeInternshipCertificates"
+  | "manageEmailCenter"
+  | "sendInternshipInvitations";
 
 type PermissionMap = Partial<
   Record<Permission, boolean>
@@ -160,28 +172,18 @@ const PERMISSIONS: readonly Permission[] = [
   "manageInternshipProjects",
   "reviewCertificates",
   "viewAuditHistory",
+  "manageInternshipAssessments",
+  "evaluateInternshipAssessments",
+  "manageInternshipCoding",
+  "evaluateInternshipCoding",
+  "evaluateInternshipTasks",
+  "evaluateInternshipProjects",
+  "manageInternshipPlacement",
+  "issueInternshipCertificates",
+  "revokeInternshipCertificates",
+  "manageEmailCenter",
+  "sendInternshipInvitations",
 ];
-
-const INTERNSHIP_PLANS = [
-  {
-    code: "ONE_MONTH",
-    name: "1 Month",
-    durationDays: 30,
-    amount: 499,
-  },
-  {
-    code: "THREE_MONTHS",
-    name: "3 Months",
-    durationDays: 90,
-    amount: 999,
-  },
-  {
-    code: "SIX_MONTHS",
-    name: "6 Months",
-    durationDays: 180,
-    amount: 1699,
-  },
-] as const;
 
 const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
   {
@@ -225,10 +227,18 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Registration",
         href: "/student-admin/register",
         icon: UserPlus,
-        description: "Student invitations and onboarding",
+        description: "Student registration and onboarding",
         keywords:
-          "registration invitations email application onboarding",
+          "registration application onboarding",
         permissions: ["students"],
+      },
+      {
+        label: "Email Center",
+        href: "/student-admin/invitations",
+        icon: Mail,
+        description: "Internship invitations and email delivery tracking",
+        keywords: "email invitations campaigns bulk recipients delivery",
+        permissions: ["manageEmailCenter"],
       },
       {
         label: "Internships",
@@ -639,14 +649,14 @@ function canAccessNavigation(
 
   if (
     !dashboardOnly &&
-    viewer.mainAdminApproved === false
+    viewer.mainAdminApproved !== true
   ) {
     return false;
   }
 
   return item.permissions.every(
     (permission) =>
-      viewer.permissions[permission] !== false,
+      viewer.permissions[permission] === true,
   );
 }
 
@@ -663,19 +673,6 @@ function formatClock(): string {
       hour12: true,
     },
   ).format(new Date());
-}
-
-function formatCurrency(
-  amount: number,
-): string {
-  return new Intl.NumberFormat(
-    "en-IN",
-    {
-      style: "currency",
-      currency: "INR",
-      maximumFractionDigits: 0,
-    },
-  ).format(amount);
 }
 
 function getSessionLabel(
@@ -1055,17 +1052,12 @@ export default function StudentAdminLayout({
   const workspaceAvailable =
     Boolean(viewer) &&
     (
-      sessionVerified ||
-      sessionRecovering
+      sessionVerified
     ) &&
     !loggingOut;
 
   const routeAllowed =
-    !currentItem ||
-    canAccessNavigation(
-      viewer,
-      currentItem,
-    );
+    currentItem ? canAccessNavigation(viewer, currentItem) : pathname === "/student-admin" && viewer?.permissions.dashboard === true;
 
   const availableGroups =
     useMemo(
@@ -1241,6 +1233,7 @@ export default function StudentAdminLayout({
             SESSION_GRACE_MS;
 
         if (withinGrace) {
+          closeNavigation();
           updateSession({
             ...previous,
             state: "degraded",
@@ -1256,6 +1249,7 @@ export default function StudentAdminLayout({
         );
       },
       [
+        closeNavigation,
         invalidateSession,
         updateSession,
       ],
@@ -1474,7 +1468,7 @@ export default function StudentAdminLayout({
 
           if (
             authenticatedViewer.permissions
-              .dashboard === false
+              .dashboard !== true
           ) {
             invalidateSession(
               "restricted",
@@ -2896,8 +2890,8 @@ export default function StudentAdminLayout({
                   </div>
 
                   {workspaceAvailable &&
-                    viewer?.mainAdminApproved !== false &&
-                    viewer?.permissions.settings !== false && (
+                    viewer?.mainAdminApproved === true &&
+                    viewer?.permissions.settings === true && (
                       <Link
                         href="/student-admin/settings"
                         prefetch={false}
@@ -3023,7 +3017,7 @@ export default function StudentAdminLayout({
                 </p>
 
                 <p className="mt-1 text-[10px]">
-                  Workspace actions are paused
+                  Workspace access is paused
                   until session verification is
                   restored.
                 </p>
@@ -3155,7 +3149,7 @@ export default function StudentAdminLayout({
             </div>
           ) : (
             <WorkspaceGate
-              state={session.state}
+              state={sessionRecovering ? "unavailable" : session.state}
               message={session.message}
               loginPath={loginPath}
               checking={checking}
@@ -3173,24 +3167,10 @@ export default function StudentAdminLayout({
               CyberNet Careers
             </span>
 
-            {workspaceAvailable && (
-              <div className="hidden flex-wrap items-center gap-3 lg:flex">
-                {INTERNSHIP_PLANS.map(
-                  (plan) => (
-                    <span
-                      key={plan.code}
-                      title={`${plan.durationDays} days internship plan`}
-                      className="font-medium text-slate-500"
-                    >
-                      {plan.name}
-                      {" · "}
-                      {formatCurrency(
-                        plan.amount,
-                      )}
-                    </span>
-                  ),
-                )}
-              </div>
+            {workspaceAvailable && viewer?.mainAdminApproved === true && viewer.permissions.internships === true && (
+              <Link href="/student-admin/internships" prefetch={false} className="font-medium text-blue-600 hover:underline">
+                Internship plans & enrollment
+              </Link>
             )}
 
             <span className="flex items-center gap-1.5">

@@ -230,7 +230,6 @@ export interface IPaymentAttempt {
   updatedAt: Date;
 }
 export type PaymentCheckoutClosure = "" | "cancelled" | "expired" | "failed" | "superseded";
-
 export interface IPayment {
   checkoutRevision?: number;
   checkoutClosedAt?: Date | null;
@@ -595,11 +594,11 @@ paymentAttemptSchema.pre(
     }
     if (
       this.status === "captured" &&
-      !isValidDate(this.capturedAt)
+      this.capturedAt != null && !isValidDate(this.capturedAt)
     ) {
       this.invalidate(
         "capturedAt",
-        "Captured payment attempts require a capture timestamp.",
+        "Invalid capture timestamp.",
       );
     }
     if (
@@ -1133,6 +1132,15 @@ paymentSchema.pre(
       this.reconciliationReason = "Capture occurred after checkout expiry; Main Admin reconciliation is required.";
       this.adminReviewStatus = "pending";
     }
+    if (this.status === "success" && this.verificationSource !== "legacy") {
+      const capture = capturedAttempts.find(attempt => attempt.paymentId === this.paymentId);
+      if (!capture || !isValidDate(capture.capturedAt) || !isValidDate(this.gatewayPaymentCapturedAt) || capture.capturedAt.getTime() !== this.gatewayPaymentCapturedAt.getTime() || !isValidDate(this.gatewayOrderCreatedAt) || !isValidDate(this.verifiedAt) || capture.capturedAt.getTime() < this.gatewayOrderCreatedAt.getTime() || capture.capturedAt.getTime() > this.verifiedAt.getTime()) {
+        this.reconciliationRequired = true;
+        this.reconciliationStatus = "pending";
+        this.reconciliationReason = "Incomplete or inconsistent gateway capture evidence requires Main Admin reconciliation.";
+        this.adminReviewStatus = "pending";
+      }
+    }
     if (this.status === "success" && refundedPaise > 0) {
       this.reconciliationRequired = true;
       this.reconciliationStatus = "pending";
@@ -1479,7 +1487,7 @@ paymentSchema.pre(
           "Completed reconciliation requires administrator details.",
         );
       }
-      if (this.verificationSource === "admin_reconciliation" && this.adminReviewStatus === "approved" && !this.checkoutClosure && capturedAttempts.length <= 1 && refundedPaise === 0) {
+      if (this.verificationSource === "admin_reconciliation" && this.adminReviewStatus === "approved" && !this.checkoutClosure && capturedAttempts.length <= 1 && refundedPaise === 0 && isValidDate(this.gatewayPaymentCapturedAt) && capturedAttempts.some(attempt => attempt.paymentId === this.paymentId && isValidDate(attempt.capturedAt) && attempt.capturedAt.getTime() === this.gatewayPaymentCapturedAt!.getTime())) {
         this.reconciliationRequired = false;
       }
     }
@@ -1546,17 +1554,13 @@ paymentSchema.pre(
 paymentSchema.pre(
   "replaceOne",
   function () {
-    this.setOptions({
-      runValidators: true,
-    });
+    throw new Error("Payment ledger replacement is not permitted.");
   },
 );
 paymentSchema.pre(
   "findOneAndReplace",
   function () {
-    this.setOptions({
-      runValidators: true,
-    });
+    throw new Error("Payment ledger replacement is not permitted.");
   },
 );
 export function isPaymentCheckoutExpired(
@@ -1650,7 +1654,9 @@ export function hasVerifiedPaymentEvidence(
     ["pending", "processing", "failed"].includes(payment.reconciliationStatus || "not_required") ||
     (payment.totalRefundedAmount ?? 0) !== 0 ||
     (payment.totalRefundedAmountInPaise ?? 0) !== 0 ||
-    !payment.studentId || !payment.applicationId || !payment.email || !payment.internship ||
+    !payment.studentId || !payment.applicationId || !EMAIL_PATTERN.test(payment.email || "") || !payment.internship ||
+    !/^[a-f0-9]{24}$/.test(payment.internshipId || "") || !payment.attemptGroupId ||
+    payment.planName !== plan.name || !isValidDate(payment.gatewayPaymentCapturedAt) ||
     !isValidDate(payment.selectionWindowExpiresAt) ||
     !isValidDate(payment.checkoutExpiresAt) ||
     !isValidDate(payment.gatewayOrderCreatedAt) ||
@@ -1664,7 +1670,7 @@ export function hasVerifiedPaymentEvidence(
     return false;
   }
   const matchingCapture = payment.paymentAttempts?.find(attempt => attempt.paymentId === payment.paymentId && attempt.status === "captured");
-  if (!matchingCapture || matchingCapture.amount !== plan.amount || matchingCapture.amountInPaise !== plan.amountInPaise || matchingCapture.currency !== "INR" || !isValidDate(matchingCapture.capturedAt) || matchingCapture.capturedAt.getTime() > payment.verifiedAt.getTime() || matchingCapture.capturedAt.getTime() < payment.gatewayOrderCreatedAt.getTime() || payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured") {
+  if (!matchingCapture || matchingCapture.amount !== plan.amount || matchingCapture.amountInPaise !== plan.amountInPaise || matchingCapture.currency !== "INR" || !isValidDate(matchingCapture.capturedAt) || matchingCapture.capturedAt.getTime() !== payment.gatewayPaymentCapturedAt!.getTime() || matchingCapture.capturedAt.getTime() > payment.verifiedAt.getTime() || matchingCapture.capturedAt.getTime() < payment.gatewayOrderCreatedAt.getTime() || payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured") {
     return false;
   }
   if (
@@ -1673,6 +1679,8 @@ export function hasVerifiedPaymentEvidence(
   ) {
     return (
       payment.adminReviewStatus === "approved" &&
+      payment.reconciliationStatus === "completed" &&
+      isValidDate(payment.reconciledAt) && Boolean(payment.reconciledBy) &&
       Boolean(payment.adminReviewedBy) &&
       Boolean(payment.adminReviewReason) &&
       isValidDate(payment.adminReviewedAt)
@@ -1718,7 +1726,6 @@ export function hasClosedUnpaidCheckoutEvidence(payment: IPayment, now = new Dat
     (payment.paymentAttempts || []).every(attempt => attempt.status === "failed") &&
     (payment.totalRefundedAmountInPaise ?? 0) === 0;
 }
-
 export function canAdminReviewPayment(
   payment: IPayment,
 ): boolean {

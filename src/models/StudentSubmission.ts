@@ -1120,6 +1120,10 @@ studentSubmissionSchema.pre(
     if (
       !validDate(this.unlockAt) ||
       !validDate(this.dueAt) ||
+      !validDate(this.taskPublishedAt) ||
+      this.unlockAt.getTime() < this.internshipStartedAt.getTime() ||
+      this.unlockAt.getTime() < this.taskPublishedAt.getTime() ||
+      (this.dueAt.getTime() <= this.unlockAt.getTime() && !this.allowLateSubmission) ||
       this.unlockAt.getTime() >=
         this.internshipEndsAt.getTime() ||
       this.dueAt.getTime() >
@@ -1170,6 +1174,11 @@ studentSubmissionSchema.pre(
       );
     }
 
+    const rubric = this.evaluationRubric;
+    if (rubric.length > 20 || new Set(rubric.map(item => item.criterion)).size !== rubric.length ||
+        (rubric.length > 0 && rubric.reduce((sum, item) => sum + item.maximumPoints, 0) !== this.maximumPoints)) {
+      this.invalidate("evaluationRubric", "Invalid task rubric snapshot.");
+    }
     const keys = new Set<string>();
 
     let previousTime = 0;
@@ -1265,6 +1274,20 @@ studentSubmissionSchema.pre(
         );
       }
 
+      const { text, links, repositoryUrl } = attempt.content;
+      const contentValid = this.submissionType === "text" ? text.length >= 10 && !links.length && !repositoryUrl
+        : this.submissionType === "link" ? links.length > 0 && !text && !repositoryUrl
+        : this.submissionType === "repository" ? Boolean(repositoryUrl) && !text && !links.length
+        : this.submissionType === "mixed" && Boolean(text || links.length || repositoryUrl);
+      if (!contentValid || !/^[A-Za-z0-9_-]{16,128}$/.test(attempt.idempotencyKey)) {
+        this.invalidate("attempts", "Invalid submission content or request identifier.");
+      }
+      if (index > 0) {
+        const prior = this.attempts[index - 1];
+        if (!prior.review || prior.review.reviewedAt.getTime() > previousTime || prior.content.contentHash === attempt.content.contentHash) {
+          this.invalidate("attempts", "Invalid resubmission history.");
+        }
+      }
       if (attempt.review) {
         const review =
           attempt.review;
@@ -1287,6 +1310,11 @@ studentSubmissionSchema.pre(
           );
         }
 
+        if (review.feedback.trim().length < 5 || review.rubricScores.length !== rubric.length ||
+            review.rubricScores.some((item, position) => item.criterion !== rubric[position]?.criterion || item.maximumPoints !== rubric[position]?.maximumPoints || !validInteger(item.awardedPoints, 0, item.maximumPoints)) ||
+            (rubric.length > 0 && review.rubricScores.reduce((sum, item) => sum + item.awardedPoints, 0) !== review.score)) {
+          this.invalidate("attempts", "Invalid review rubric evidence.");
+        }
         if (
           review.decision ===
             "approved" &&
@@ -1379,6 +1407,7 @@ studentSubmissionSchema.pre(
           this.status ||
         latest.review.score !==
           this.awardedPoints ||
+        latest.review.feedback !== this.feedback ||
         latest.review.reviewedBy !==
           this.reviewedBy ||
         latest.review.reviewedByRole !==
@@ -1431,6 +1460,8 @@ studentSubmissionSchema.pre(
         ) ||
         this.approvedBy !==
           this.reviewedBy ||
+        !validDate(this.reviewedAt) ||
+        this.approvedAt.getTime() !== this.reviewedAt.getTime() ||
         !validInteger(
           this.awardedPoints,
           this.passingPoints,
@@ -1464,9 +1495,14 @@ studentSubmissionSchema.pre(
   },
 );
 
+const authorizedSubmissionSaves = new WeakSet<object>();
+
 studentSubmissionSchema.pre(
   "save",
   function () {
+    if (!authorizedSubmissionSaves.has(this)) {
+      rejectDirectMutation();
+    }
     if (
       this.isNew &&
       this.status !== "submitted"
@@ -2004,7 +2040,12 @@ async function saveSubmission(
   submission: StudentSubmissionDocument,
 ): Promise<StudentSubmissionDocument> {
   try {
-    return await submission.save();
+    authorizedSubmissionSaves.add(submission);
+    try {
+      return await submission.save({ validateBeforeSave: true });
+    } finally {
+      authorizedSubmissionSaves.delete(submission);
+    }
   } catch (error) {
     if (
       error instanceof
@@ -2229,12 +2270,14 @@ export async function submitStudentTask(
     }
   }
 
-  const submissionTime =
-    new Date();
-
+  const freshTask = await taskModel.findOne({ _id: task._id, status: "published", __v: task.get("__v") }).maxTimeMS(8000).exec();
+  if (!freshTask) {
+    throw new StudentSubmissionModelError("TASK_VERSION_CHANGED", "Task policy changed. Refresh before submitting.", 409);
+  }
+  const submissionTime = new Date();
   const currentAccess =
     evaluateStudentTaskAccess(
-      task,
+      freshTask,
       enrollment,
       submissionTime,
     );
@@ -2272,7 +2315,9 @@ export async function submitStudentTask(
   if (existing) {
     if (
       existing.taskVersion !==
-      taskVersion
+      taskVersion || String(existing.taskObjectId) !== String(task._id) ||
+      existing.unlockAt.getTime() !== new Date(currentAccess.unlockAt).getTime() ||
+      existing.dueAt.getTime() !== new Date(currentAccess.dueAt).getTime()
     ) {
       throw new StudentSubmissionModelError(
         "TASK_VERSION_CHANGED",
@@ -2400,9 +2445,20 @@ export async function submitStudentTask(
       },
     );
 
-    return saveSubmission(
-      existing,
-    );
+    try {
+      return await saveSubmission(existing);
+    } catch (error) {
+      if (error instanceof StudentSubmissionModelError && error.code === "SUBMISSION_VERSION_CONFLICT") {
+        const concurrent = await model.findOne(ownershipFilter).select(STUDENT_SUBMISSION_MUTATION_SELECT).maxTimeMS(8000).exec();
+        if (concurrent) {
+          assertSubmissionOwnership(concurrent, enrollment);
+          const match = concurrent.attempts.find(attempt => attempt.idempotencyKey === idempotencyKey);
+          if (match?.content.contentHash === content.contentHash) return concurrent;
+          if (match) throw new StudentSubmissionModelError("IDEMPOTENCY_CONFLICT", "Request identifier was already used with different content.", 409);
+        }
+      }
+      throw error;
+    }
   }
 
   const submission = new model({
@@ -2847,7 +2903,7 @@ export async function reviewStudentSubmission(
   const previousStatus =
     submission.status;
 
-  const now =
+  let now =
     new Date();
 
   if (
@@ -2978,6 +3034,7 @@ export async function reviewStudentSubmission(
     );
   }
 
+  now = new Date();
   const review =
     normalizeReviewScores(
       submission,
@@ -3983,7 +4040,7 @@ export async function calculateStudentTaskProgress(
     taskModel
       .find(taskFilter)
       .select(
-        "taskId dayNumber requiredForCompletion submissionRequired reviewRequired maximumPoints passingPoints",
+        "taskId dayNumber requiredForCompletion submissionRequired reviewRequired maximumPoints passingPoints __v",
       )
       .limit(
         enrollment.durationDays *
@@ -3997,7 +4054,7 @@ export async function calculateStudentTaskProgress(
     submissionModel
       .find(submissionFilter)
       .select(
-        "taskId taskObjectId taskVersion status awardedPoints maximumPoints passingPoints completionEligible requiredForCompletion approvedAt approvedBy attemptCount",
+        "taskId taskObjectId taskVersion status awardedPoints maximumPoints passingPoints completionEligible requiredForCompletion approvedAt approvedBy attemptCount reviewedAt reviewedBy reviewedByRole lastSubmittedAt",
       )
       .limit(
         enrollment.durationDays *
@@ -4176,9 +4233,13 @@ export async function calculateStudentTaskProgress(
       ) &&
       submission.approvedAt.getTime() <=
         now.getTime() &&
-      Boolean(
-        submission.approvedBy,
-      ) &&
+      Boolean(submission.approvedBy) &&
+      submission.approvedBy === submission.reviewedBy &&
+      validDate(submission.reviewedAt) &&
+      validDate(submission.lastSubmittedAt) &&
+      submission.reviewedAt.getTime() === submission.approvedAt.getTime() &&
+      submission.reviewedAt.getTime() >= submission.lastSubmittedAt.getTime() &&
+      (submission.reviewedByRole === "Main Admin" || submission.reviewedByRole === "Student Operations Admin") &&
       validInteger(
         submission.awardedPoints,
         task.passingPoints,

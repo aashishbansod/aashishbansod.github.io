@@ -12,7 +12,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const API_VERSION = "13.0.0";
+const API_VERSION = "14.0.0";
 const REFRESH_INTERVAL_MS = 30_000;
 const QUERY_TIMEOUT_MS = 8_000;
 const RECENT_ACTIVITY_MS = 5 * 60 * 1000;
@@ -30,6 +30,7 @@ type AdminDto = {
   role: string;
   designation: string;
   department: string;
+  capabilities: { manageStudentAdmins: boolean };
 };
 
 type DatabaseUsage = {
@@ -161,6 +162,7 @@ function isDatabaseUnavailable(error: unknown): boolean {
 }
 
 async function authenticateAdmin(request: NextRequest) {
+  if (request.headers.get("sec-fetch-site") === "cross-site") return null;
   const authorization = request.headers.get("authorization") ?? "";
   const bearer = /^Bearer\s+(\S+)$/i.exec(authorization)?.[1] ?? "";
   const token = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value?.trim() ||
@@ -187,6 +189,7 @@ async function loadAdmin(userId: string, expectedRole: string): Promise<AdminDto
     role: admin.role,
     designation: textOf(admin.designation),
     department: textOf(admin.department),
+    capabilities: { manageStudentAdmins: admin.role === "Super Admin" },
   };
 }
 
@@ -288,7 +291,10 @@ async function getPaymentStats(db: Db): Promise<PaymentStats> {
       { $eq: ["$gatewayOrderStatus", "paid"] },
       { $eq: [{ $type: "$verifiedAt" }, "date"] },
       { $lte: ["$verifiedAt", "$$NOW"] },
+      { $eq: [{ $type: "$paymentId" }, "string"] },
       { $ne: [{ $ifNull: ["$paymentId", ""] }, ""] },
+      { $eq: [{ $type: "$orderId" }, "string"] },
+      { $ne: [{ $ifNull: ["$orderId", ""] }, ""] },
       { $ne: ["$reconciliationRequired", true] },
       { $eq: [{ $ifNull: ["$checkoutClosure", ""] }, ""] },
       { $eq: [{ $ifNull: ["$checkoutClosedAt", null] }, null] },
@@ -336,6 +342,10 @@ async function getPlanFlow(db: Db, now: Date) {
     { $gt: ["$internshipEndsAt", now] },
     { $gt: ["$dashboardCredentialsExpiresAt", now] },
     { $ne: ["$isActive", false] },
+    { $ne: ["$journeyExpired", true] },
+    { $eq: [{ $type: "$internshipEndsAt" }, "date"] },
+    { $eq: [{ $type: "$dashboardCredentialsExpiresAt" }, "date"] },
+    { $or: [{ $in: [{ $type: "$journeyExpiresAt" }, ["missing", "null"]] }, { $and: [{ $eq: [{ $type: "$journeyExpiresAt" }, "date"] }, { $gt: ["$journeyExpiresAt", now] }] }] },
   ] };
   const count = (condition: Document) => ({ $sum: { $cond: [condition, 1, 0] } });
   const rows = await db.collection<Document>("students").aggregate<{
@@ -371,8 +381,9 @@ async function getPlanFlow(db: Db, now: Date) {
     { $lookup: {
       from: "payments", localField: "razorpayOrderId", foreignField: "orderId",
       let: { sid: "$studentId", aid: "$applicationId", iid: "$internshipId", pid: "$razorpayPaymentId", plan: "$plan", amount: "$paymentAmount" },
-      pipeline: [{ $match: { status: "success", archivedAt: null, currency: "INR", gatewayPaymentStatus: "captured", gatewayOrderStatus: "paid", reconciliationRequired: { $ne: true }, checkoutClosure: { $in: [null, ""] }, checkoutClosedAt: null, totalRefundedAmountInPaise: { $in: [null, 0] }, verifiedAt: { $type: "date", $lte: now }, $expr: { $and: [
+      pipeline: [{ $match: { status: "success", archivedAt: null, currency: "INR", gatewayPaymentStatus: "captured", gatewayOrderStatus: "paid", reconciliationRequired: { $ne: true }, checkoutClosure: { $in: [null, ""] }, checkoutClosedAt: null, totalRefundedAmountInPaise: { $in: [null, 0] }, totalRefundedAmount: { $in: [null, 0] }, verificationSource: { $in: ["razorpay_checkout", "razorpay_webhook", "admin_reconciliation"] }, verifiedAt: { $type: "date", $lte: now }, $expr: { $and: [
         { $eq: ["$studentId", "$$sid"] }, { $eq: ["$applicationId", "$$aid"] }, { $eq: ["$internshipId", "$$iid"] }, { $eq: ["$paymentId", "$$pid"] }, { $eq: ["$planCode", "$$plan"] }, { $eq: ["$amount", "$$amount"] },
+        { $or: plans.map(plan => ({ $and: [{ $eq: ["$planCode", plan.code] }, { $eq: ["$amount", plan.amount] }, { $eq: ["$planDurationDays", plan.days] }] })) },
       ] } } }, { $project: { _id: 1 } }, { $limit: 2 }], as: "verifiedLedger",
     } },
     { $set: { verifiedPaid: { $and: [
@@ -406,6 +417,7 @@ async function getPlanFlow(db: Db, now: Date) {
         { $eq: ["$resultStatus", "passed"] },
         { $eq: ["$internshipApplicationAllowed", true] },
         { $ne: ["$internshipSelectionWindowExpired", true] },
+        { $ne: ["$journeyExpired", true] },
         { $not: [{ $in: ["$paymentStatus", ["paid", "refunded"]] }] },
         { $eq: [{ $type: "$internshipSelectionWindowStartedAt" }, "date"] },
         { $lte: ["$internshipSelectionWindowStartedAt", now] },
@@ -539,7 +551,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
     const payload = await authenticateAdmin(request);
     if (!payload) return fail("Admin authentication required.", 401, "UNAUTHORIZED");
-    if (payload.sessionType !== "admin" || !payload.permissions.dashboard || !ALLOWED_ADMIN_ROLES.has(normalize(payload.adminRole))) return fail("Main Admin dashboard permission required.", 403, "ADMIN_FORBIDDEN");
+    if (payload.sessionType !== "admin" || payload.permissions?.dashboard !== true || !ALLOWED_ADMIN_ROLES.has(normalize(payload.adminRole))) return fail("Main Admin dashboard permission required.", 403, "ADMIN_FORBIDDEN");
 
     await connectDB();
 
@@ -590,6 +602,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       success: true,
       message: "Main Admin dashboard analytics loaded successfully.",
       admin,
+      capabilities: admin.capabilities,
       stats,
       planFlow,
       database,
@@ -621,7 +634,7 @@ export async function HEAD(request: NextRequest): Promise<NextResponse> {
   try {
     const payload = await authenticateAdmin(request);
     if (!payload) return new NextResponse(null, { status: 401, headers: jsonResponse(null).headers });
-    if (payload.sessionType !== "admin" || !payload.permissions.dashboard || !ALLOWED_ADMIN_ROLES.has(normalize(payload.adminRole))) return new NextResponse(null, { status: 403, headers: jsonResponse(null).headers });
+    if (payload.sessionType !== "admin" || payload.permissions?.dashboard !== true || !ALLOWED_ADMIN_ROLES.has(normalize(payload.adminRole))) return new NextResponse(null, { status: 403, headers: jsonResponse(null).headers });
     await connectDB();
     const admin = await loadAdmin(payload.id, payload.adminRole);
     return new NextResponse(null, { status: admin ? 200 : 403, headers: jsonResponse(null).headers });

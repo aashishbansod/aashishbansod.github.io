@@ -12,9 +12,15 @@ import {
   type AuthenticatedStudentAdmin,
 } from "@/lib/student-admin-auth";
 
-import type {
-  StudentAdminPermission,
+import {
+  getStudentAdminModel,
+  isStudentAdminSessionValid,
+  hasStudentAdminMainApproval,
+  hasStudentAdminPermission,
+  type StudentAdminPermission,
 } from "@/models/StudentAdmin";
+import { STUDENT_ADMIN_AUTH_COOKIE_NAME, verifyAccessToken } from "@/lib/auth";
+import { STUDENT_INTERNSHIP_PLANS, STUDENT_FLOW_LIMITS } from "@/models/Student";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -66,53 +72,27 @@ const PERMISSION_KEYS = [
   "viewAuditHistory",
 ] as const satisfies readonly StudentAdminPermission[];
 
-const INTERNSHIP_PLANS = Object.freeze([
-  Object.freeze({
-    code: "ONE_MONTH",
-    planCode: "ONE_MONTH",
-    name: "1 Month Internship",
-    durationMonths: 1,
-    durationDays: 30,
-    amount: 499,
-    price: 499,
-    amountInPaise: 49900,
-    priceInPaise: 49900,
-    currency: "INR",
-  }),
-  Object.freeze({
-    code: "THREE_MONTHS",
-    planCode: "THREE_MONTHS",
-    name: "3 Months Internship",
-    durationMonths: 3,
-    durationDays: 90,
-    amount: 999,
-    price: 999,
-    amountInPaise: 99900,
-    priceInPaise: 99900,
-    currency: "INR",
-  }),
-  Object.freeze({
-    code: "SIX_MONTHS",
-    planCode: "SIX_MONTHS",
-    name: "6 Months Internship",
-    durationMonths: 6,
-    durationDays: 180,
-    amount: 1699,
-    price: 1699,
-    amountInPaise: 169900,
-    priceInPaise: 169900,
-    currency: "INR",
-  }),
-] as const);
+const INTERNSHIP_PLANS = Object.freeze(Object.values(STUDENT_INTERNSHIP_PLANS).map(plan => Object.freeze({
+  code: plan.code,
+  planCode: plan.code,
+  name: `${plan.name} Internship`,
+  durationMonths: plan.months,
+  durationDays: plan.days,
+  amount: plan.amount,
+  price: plan.amount,
+  amountInPaise: plan.amountInPaise,
+  priceInPaise: plan.amountInPaise,
+  currency: "INR",
+})));
 
 const FLOW_LIMITS = Object.freeze({
-  planSelectionHours: 72,
-  planSelectionSeconds: 259200,
-  checkoutMinutes: 10,
-  checkoutSeconds: 600,
-  initialCredentialsDays: 3,
-  initialCredentialsHours: 72,
-  initialCredentialsSeconds: 259200,
+  planSelectionHours: STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS / 3600000,
+  planSelectionSeconds: STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS / 1000,
+  checkoutMinutes: STUDENT_FLOW_LIMITS.PAYMENT_CHECKOUT_MS / 60000,
+  checkoutSeconds: STUDENT_FLOW_LIMITS.PAYMENT_CHECKOUT_MS / 1000,
+  initialCredentialsDays: STUDENT_FLOW_LIMITS.INITIAL_CREDENTIALS_MS / 86400000,
+  initialCredentialsHours: STUDENT_FLOW_LIMITS.INITIAL_CREDENTIALS_MS / 3600000,
+  initialCredentialsSeconds: STUDENT_FLOW_LIMITS.INITIAL_CREDENTIALS_MS / 1000,
 });
 
 const SESSION_POLICY = Object.freeze({
@@ -343,7 +323,7 @@ function getTrustedOrigins(
   request: NextRequest,
 ): Set<string> {
   const origins =
-    new Set<string>();
+    new Set<string>(["https://cncareers.me", "https://www.cncareers.me"]);
 
   const configuredOrigins = [
     process.env.APP_URL,
@@ -598,23 +578,34 @@ function assertAuthenticatedAdministrator(
   }
 }
 
-function getEffectivePermissions(
-  administrator: AuthenticatedStudentAdmin,
-): PermissionMap {
-  const entries =
-    PERMISSION_KEYS.map(
-      (permission) => [
-        permission,
-        hasAuthenticatedStudentAdminPermission(
-          administrator,
-          permission,
-        ),
-      ] as const,
-    );
-
-  return Object.fromEntries(
-    entries,
-  ) as PermissionMap;
+async function verifyCurrentAdministrator(request: NextRequest, administrator: AuthenticatedStudentAdmin) {
+  const cookies = request.cookies.getAll(STUDENT_ADMIN_AUTH_COOKIE_NAME);
+  const token = cookies.length === 1 ? cookies[0].value : "";
+  const payload = token && token.length <= 8192 ? verifyAccessToken(token) : null;
+  if (!payload || payload.role !== "admin" || payload.adminRole !== ADMIN_ROLE ||
+      payload.sessionType !== SESSION_TYPE || payload.sub !== administrator.id ||
+      !/^[a-f0-9]{24}$/i.test(payload.sub) || payload.sessionVersion !== administrator.sessionVersion ||
+      payload.permissionsVersion !== administrator.permissionsVersion ||
+      !Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp) ||
+      payload.exp * 1000 <= Date.now()) {
+    throw new StudentAdminAuthError("INVALID_SESSION", "A valid dedicated portal session is required.", 401);
+  }
+  const model = await getStudentAdminModel();
+  const record = await model.findById(payload.sub).maxTimeMS(8000).lean().exec();
+  if (!record || record.permissionsVersion !== administrator.permissionsVersion ||
+      !isStudentAdminSessionValid(record, administrator.sessionVersion, new Date(payload.iat * 1000)) ||
+      record.adminId !== administrator.adminId ||
+      payload.identifier.trim().toLowerCase() !== administrator.identifier.trim().toLowerCase()) {
+    throw new StudentAdminAuthError("INVALID_SESSION", "Your session is no longer valid.", 401);
+  }
+  const mainAdminApproved = hasStudentAdminMainApproval(record);
+  if (mainAdminApproved !== administrator.mainAdminApproved || record.mainAdminApprovalStatus !== administrator.mainAdminApprovalStatus) {
+    throw new StudentAdminAuthError("INVALID_SESSION", "Your authorization has changed. Please sign in again.", 401);
+  }
+  const permissions = Object.fromEntries(PERMISSION_KEYS.map(permission => [permission,
+    hasStudentAdminPermission(record, permission) && hasAuthenticatedStudentAdminPermission(administrator, permission),
+  ])) as PermissionMap;
+  return permissions;
 }
 
 function hasPermissions(
@@ -1093,6 +1084,7 @@ function getSessionInformation(
 function createSessionPayload(
   administrator: AuthenticatedStudentAdmin,
   requestId: string,
+  permissions: PermissionMap,
 ) {
   const now = Date.now();
 
@@ -1104,10 +1096,6 @@ function createSessionPayload(
   const mainAdminApproved =
     administrator.mainAdminApproved === true;
 
-  const permissions =
-    getEffectivePermissions(
-      administrator,
-    );
 
   const dashboardAllowed =
     permissions.dashboard === true;
@@ -1457,10 +1445,12 @@ export async function GET(
         },
       );
 
+    const permissions = await verifyCurrentAdministrator(request, administrator);
     const payload =
       createSessionPayload(
         administrator,
         requestId,
+        permissions,
       );
 
     if (
@@ -1517,12 +1507,11 @@ export async function HEAD(
       Date.now(),
     );
 
-    if (
-      !hasAuthenticatedStudentAdminPermission(
-        administrator,
-        "dashboard",
-      )
-    ) {
+    const permissions = await verifyCurrentAdministrator(request, administrator);
+    if (administrator.expiresAt.getTime() <= Date.now()) {
+      throw new StudentAdminAuthError("SESSION_EXPIRED", "Your session has expired. Please sign in again.", 401);
+    }
+    if (!permissions.dashboard) {
       throw new StudentAdminAuthError(
         "PERMISSION_DENIED",
         "Main Admin has restricted dashboard access.",

@@ -1286,7 +1286,7 @@ function assertSameOrigin(
   if (
     !origin ||
     origin === "null" ||
-    fetchSite === "cross-site"
+    (fetchSite !== null && fetchSite !== "same-origin")
   ) {
     throw new RouteError(
       "A valid same-origin request is required.",
@@ -1336,15 +1336,6 @@ function assertSameOrigin(
       "127.0.0.1",
       "[::1]",
     ].includes(requestUrl.hostname)
-  ) {
-    allowedOrigins.add(
-      requestUrl.origin,
-    );
-  }
-
-  if (
-    allowedOrigins.size === 0 &&
-    requestUrl.protocol === "https:"
   ) {
     allowedOrigins.add(
       requestUrl.origin,
@@ -1502,7 +1493,7 @@ async function authenticate(
       request,
       [
         "internships",
-        "manageInternshipTasks",
+        "manageInternshipAssessments",
         "settings",
       ],
     );
@@ -1512,7 +1503,7 @@ async function authenticate(
     request,
     [
       "internships",
-      "manageInternshipTasks",
+      "manageInternshipAssessments",
     ],
   );
 }
@@ -2109,7 +2100,7 @@ function getCapabilities() {
     supportsMcqAssessments: true,
     mcqSupported: true,
     mcqCreation: true,
-    supportsTaskAssessments: true,
+    supportsTaskAssessments: false,
     legacyTaskReadSupported: true,
     legacyTaskCreationSupported: false,
     domainWiseAssessments: true,
@@ -2223,7 +2214,7 @@ function serializeConfiguration(
     administrator.effectivePermissions
       .internships === true &&
     administrator.effectivePermissions
-      .manageInternshipTasks === true;
+      .manageInternshipAssessments === true;
 
   const canManageConfiguration =
     canManage &&
@@ -2253,9 +2244,9 @@ function serializeConfiguration(
     configKey: CONFIG_KEY,
     schemaVersion: SCHEMA_VERSION,
     configurationVersion:
-      record?.version ?? 1,
+      record?.version ?? 0,
     version:
-      record?.version ?? 1,
+      record?.version ?? 0,
     exists:
       record !== null,
     isPersisted:
@@ -2516,10 +2507,9 @@ export async function GET(
     randomUUID();
 
   try {
-    const administrator =
-      await authenticate(
-        request,
-      );
+    await authenticate(
+      request,
+    );
 
     const [
       domains,
@@ -2543,7 +2533,7 @@ export async function GET(
       serializeConfiguration(
         record,
         domains,
-        administrator,
+        await authenticate(request),
       );
 
     return configurationResponse(
@@ -2611,8 +2601,10 @@ export async function PUT(
         .lean()
         .exec();
 
-    const currentVersion =
-      current?.version ?? 0;
+    const currentVersion = current?.version ?? 0;
+    if (current && (!Number.isSafeInteger(currentVersion) || currentVersion < 1 || currentVersion >= Number.MAX_SAFE_INTEGER)) {
+      throw new RouteError("Stored configuration version requires administrative review.", 409, "INVALID_STORED_CONFIGURATION");
+    }
 
     if (
       current &&
@@ -2628,8 +2620,7 @@ export async function PUT(
 
     if (
       !current &&
-      expectedVersion !== 0 &&
-      expectedVersion !== 1
+      expectedVersion !== 0
     ) {
       throw new RouteError(
         "The initial configuration version is invalid.",
@@ -2766,6 +2757,12 @@ export async function PUT(
             domains,
           );
 
+    const latestDomains = await getActiveDomains();
+    const domainSignature = (items: DomainRecord[]) => JSON.stringify(items.map(({ key, eligiblePlanCodes }) => [key, eligiblePlanCodes]));
+    if (domainSignature(domains) !== domainSignature(latestDomains)) {
+      throw new RouteError("Main Admin internship catalog changed. Refresh before saving.", 409, "DOMAIN_CATALOG_CHANGED");
+    }
+
     const nextVersion =
       currentVersion + 1;
 
@@ -2790,9 +2787,15 @@ export async function PUT(
 
     await validationDocument.validate();
 
+    const confirmedAdministrator = await authenticate(request, true);
+    if (getAdminIdentifier(confirmedAdministrator) !== administratorId) {
+      throw new RouteError("Administrator session changed. Sign in again.", 403, "SESSION_CHANGED");
+    }
+
     let saved: ConfigurationRecord | null;
 
     if (!current) {
+      await Configuration.collection.createIndex({ configKey: 1 }, { unique: true });
       const created =
         await Configuration.create({
           configKey: CONFIG_KEY,
@@ -2837,7 +2840,7 @@ export async function PUT(
       serializeConfiguration(
         saved,
         domains,
-        administrator,
+        confirmedAdministrator,
       );
 
     return configurationResponse(

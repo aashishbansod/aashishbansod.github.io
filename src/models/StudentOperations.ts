@@ -230,6 +230,12 @@ function isSupportedPasswordHash(
   );
 }
 
+function isStudentOperationsCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return isValidDate(date) && date.toISOString().slice(0, 10) === value;
+}
+
 const nullableDate = {
   type: Date,
   default: null,
@@ -447,6 +453,25 @@ const StudentOperationsSchema = new Schema(
     ),
 
     internshipTrack: optionalText(150),
+
+    internshipId: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: "",
+      match: /^(?:[a-f0-9]{24})?$/,
+    },
+
+    checkoutRevision: nonNegativeNumber,
+
+    checkoutLifecycleStatus: {
+      type: String,
+      enum: ["none", "created", "pending", "cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"],
+      default: "none",
+    },
+
+    checkoutClosedAt: nullableDate,
+    checkoutCloseReason: optionalText(120),
 
     internshipPlan: {
       type: String,
@@ -880,7 +905,7 @@ const StudentOperationsSchema = new Schema(
           Array.isArray(values) &&
           values.length <= 181 &&
           new Set(values).size === values.length &&
-          values.every((value) => /^\d{4}-\d{2}-\d{2}$/.test(value)),
+          values.every(isStudentOperationsCalendarDate),
         message: "Invalid daily attendance records.",
       },
     },
@@ -1052,13 +1077,16 @@ export function hasStudentOperationsValidPlan(
   return (
     isValidDate(now) &&
     hasText(record.internshipTrack) &&
+    typeof record.internshipId === "string" && /^[a-f0-9]{24}$/.test(record.internshipId) &&
+    isHistoricalDate(record.resultDeclaredAt, now) &&
     normalizeStudentOperationsInternshipPlanCode(record.internshipPlan) === code &&
     isHistoricalDate(record.internshipSelectionAt, now) &&
     isHistoricalDate(record.internshipSelectionWindowStartedAt, now) &&
     isValidDate(record.internshipSelectionDeadlineAt) &&
+    record.internshipSelectionWindowStartedAt.getTime() === record.resultDeclaredAt.getTime() &&
     record.internshipSelectionWindowStartedAt.getTime() <= record.internshipSelectionAt.getTime() &&
     record.internshipSelectionAt.getTime() < record.internshipSelectionDeadlineAt.getTime() &&
-    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() <= STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS &&
+    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() === STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS &&
     record.internshipDurationMonths ===
       plan.durationMonths &&
     record.internshipDurationDays ===
@@ -1104,6 +1132,11 @@ export function hasStudentOperationsVerifiedPayment(
         : "",
     ) ||
     record.paymentReconciliationRequired === true ||
+    new Set<string>(["cancelled", "expired", "failed", "superseded", "reconciliation-required"]).has(
+      typeof record.checkoutLifecycleStatus === "string"
+        ? record.checkoutLifecycleStatus
+        : "none",
+    ) ||
     (record.paymentRefundAmount != null &&
       (typeof record.paymentRefundAmount !== "number" ||
         !Number.isFinite(record.paymentRefundAmount) ||
@@ -1225,7 +1258,14 @@ export function canStudentOperationsSelectPlan(
     ) &&
     record.paymentStatus !== "paid" &&
     record.paymentStatus !== "refunded" &&
-    record.paymentStatus !== "pending" &&
+    !hasText(record.paymentAttemptGroupId) &&
+    !isValidDate(record.paymentCompletedAt) &&
+    !isValidDate(record.paymentVerifiedAt) &&
+    !["created", "pending", "verified", "reconciliation-required"].includes(
+      typeof record.checkoutLifecycleStatus === "string"
+        ? record.checkoutLifecycleStatus
+        : "none",
+    ) &&
     record.paymentReconciliationRequired !== true &&
     !hasText(record.razorpayPaymentId) &&
     !hasText(record.razorpayOrderId) &&
@@ -1294,8 +1334,10 @@ export function canStudentOperationsUseCheckout(
       now,
     ) &&
     hasStudentOperationsPassedAssessment(record) &&
-    hasStudentOperationsValidPlan(record) &&
+    hasStudentOperationsValidPlan(record, now) &&
     record.paymentStatus === "pending" &&
+    (typeof record.checkoutLifecycleStatus !== "string" || !["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(record.checkoutLifecycleStatus)) &&
+    !hasText(record.razorpayPaymentId) &&
     record.paymentReconciliationRequired !== true &&
     typeof record.razorpayOrderId === "string" &&
     /^order_[A-Za-z0-9]+$/.test(record.razorpayOrderId) &&
@@ -1324,7 +1366,7 @@ export function canStudentOperationsApprove(
       now,
     ) &&
     hasStudentOperationsPassedAssessment(record) &&
-    hasStudentOperationsValidPlan(record) &&
+    hasStudentOperationsValidPlan(record, now) &&
     hasStudentOperationsVerifiedPayment(
       record,
       now,
@@ -1364,13 +1406,14 @@ export function canStudentOperationsGenerateCredentials(
       now,
     ) &&
     hasStudentOperationsPassedAssessment(record) &&
-    hasStudentOperationsValidPlan(record) &&
+    hasStudentOperationsValidPlan(record, now) &&
     hasStudentOperationsVerifiedPayment(
       record,
       now,
     ) &&
     hasStudentOperationsApproval(record, now) &&
     record.operationsStatus === "approved" &&
+    record.studentOpsStatus === "approved" &&
     record.dashboardCredentialsGenerated !== true &&
     !record.dashboardDeactivatedAt &&
     record.syncStatus === "synced"
@@ -1451,6 +1494,7 @@ export function isStudentOperationsAccountLocked(
   record: StudentOperationsAccessRecord,
   now = new Date(),
 ): boolean {
+  if (!isValidDate(now)) return true;
   if (record.dashboardAccountLocked !== true) {
     return false;
   }
@@ -1471,6 +1515,7 @@ export function isStudentOperationsInitialCredentialsExpired(
   record: StudentOperationsAccessRecord,
   now = new Date(),
 ): boolean {
+  if (!isValidDate(now)) return true;
   if (
     record.dashboardCredentialsGenerated !== true
   ) {
@@ -1522,7 +1567,7 @@ export function isStudentOperationsDashboardEligible(
       now,
     ) ||
     !hasStudentOperationsPassedAssessment(record) ||
-    !hasStudentOperationsValidPlan(record) ||
+    !hasStudentOperationsValidPlan(record, now) ||
     !hasStudentOperationsVerifiedPayment(
       record,
       now,
@@ -1602,7 +1647,7 @@ export function getStudentOperationsDashboardAccessBlockers(
   if (!isValidDate(now)) return ["INVALID_EVALUATION_DATE"];
   if (!hasStudentOperationsMainAdminApproval(record, now)) blockers.push("MAIN_ADMIN_APPROVAL_REQUIRED");
   if (!hasStudentOperationsPassedAssessment(record)) blockers.push("ASSESSMENT_NOT_VERIFIED");
-  if (!hasStudentOperationsValidPlan(record)) blockers.push("INVALID_INTERNSHIP_PLAN");
+  if (!hasStudentOperationsValidPlan(record, now)) blockers.push("INVALID_INTERNSHIP_PLAN");
   if (!hasStudentOperationsVerifiedPayment(record, now)) blockers.push("PAYMENT_EVIDENCE_INVALID");
   if (!hasStudentOperationsApproval(record, now)) blockers.push("OPERATIONS_APPROVAL_REQUIRED");
   if (record.dashboardCredentialsGenerated !== true || !hasText(record.dashboardStudentId) ||
@@ -1634,6 +1679,7 @@ export function canStudentOperationsAccessDashboard(
       now,
     ) &&
     record.dashboardLoginEnabled === true &&
+    isHistoricalDate(record.dashboardLoginEnabledAt, now) &&
     record.dashboardStatus === "active" &&
     record.operationsStatus === "active" &&
     record.studentOpsStatus === "active"
@@ -1693,17 +1739,66 @@ export function isStudentOperationsSessionValid(
   return true;
 }
 
+export interface StudentOperationsLiveProgressEvidence {
+  studentId: string;
+  internId: string;
+  planCode: InternshipPlanCode;
+  durationDays: number;
+  overallProgressPercentage: number;
+  progressVerified: boolean;
+  completionEligible: boolean;
+  certificateEligible: boolean;
+  durationCompleted: boolean;
+  blockers: readonly string[];
+}
+
+export function hasStudentOperationsVerifiedCompletion(
+  record: StudentOperationsAccessRecord,
+  progress: StudentOperationsLiveProgressEvidence | null | undefined,
+  now = new Date(),
+): boolean {
+  const plan = getStudentOperationsInternshipPlan(record.internshipPlanCode);
+  const start = record.internshipStartedAt;
+  const end = record.internshipEndsAt;
+  const completed = record.internshipCompletedAt;
+  return Boolean(
+    plan && progress &&
+    hasText(record.mainStudentId) && hasText(record.dashboardStudentId) &&
+    progress.studentId === record.mainStudentId &&
+    progress.internId === record.dashboardStudentId &&
+    progress.planCode === record.internshipPlanCode &&
+    progress.durationDays === plan.durationDays &&
+    progress.overallProgressPercentage === 100 &&
+    progress.progressVerified === true && progress.completionEligible === true &&
+    progress.certificateEligible === true && progress.durationCompleted === true &&
+    Array.isArray(progress.blockers) && progress.blockers.length === 0 &&
+    hasStudentOperationsMainAdminApproval(record, now) &&
+    hasStudentOperationsPassedAssessment(record) &&
+    hasStudentOperationsVerifiedPayment(record, now) &&
+    hasStudentOperationsApproval(record, now) &&
+    record.syncStatus === "synced" &&
+    isHistoricalDate(record.lastSyncedAt, now) &&
+    isHistoricalDate(start, now) && isHistoricalDate(end, now) &&
+    end.getTime() - start.getTime() === plan.durationDays * DAY_MS &&
+    isHistoricalDate(completed, now) && completed.getTime() >= end.getTime() &&
+    record.operationsStatus === "completed" && record.studentOpsStatus === "completed" &&
+    record.learningStatus === "completed"
+  );
+}
+
 export function canStudentOperationsGenerateCertificate(
   record: StudentOperationsAccessRecord,
   now = new Date(),
+  progress?: StudentOperationsLiveProgressEvidence | null,
 ): boolean {
   return (
+    hasStudentOperationsVerifiedCompletion(record, progress, now) &&
     hasStudentOperationsMainAdminApproval(
       record,
       now,
     ) &&
     hasStudentOperationsPassedAssessment(record) &&
-    hasStudentOperationsValidPlan(record) &&
+    hasStudentOperationsValidPlan(record, now) &&
     hasStudentOperationsVerifiedPayment(
       record,
       now,
@@ -1712,6 +1807,7 @@ export function canStudentOperationsGenerateCertificate(
     record.operationsStatus === "completed" &&
     record.studentOpsStatus === "completed" &&
     record.learningStatus === "completed" &&
+    isHistoricalDate(record.internshipEndsAt, now) &&
     record.certificateStatus === "eligible" &&
     (
       record.projectStatus === "approved" ||
@@ -1951,7 +2047,8 @@ StudentOperationsSchema.pre(
     }
 
     if (
-      this.paymentStatus === "pending"
+      this.paymentStatus === "pending" &&
+      (hasText(this.razorpayOrderId) || hasText(this.paymentAttemptGroupId) || isValidDate(this.razorpayCheckoutCreatedAt) || isValidDate(this.razorpayCheckoutExpiresAt))
     ) {
       if (
         !hasText(this.razorpayOrderId) ||
@@ -2024,14 +2121,8 @@ StudentOperationsSchema.pre(
 
     if (
       this.paymentStatus === "paid" &&
-      (
-        this.isNew ||
-        this.isModified("paymentStatus") ||
-        this.isModified("paymentVerifiedAt") ||
-        this.isModified("razorpayPaymentId") ||
-        this.isModified("paymentAmount") ||
-        this.isModified("paymentVerificationSource")
-      ) &&
+      this.paymentReconciliationRequired !== true &&
+      (this.paymentRefundAmount ?? 0) === 0 &&
       !hasStudentOperationsVerifiedPayment(
         this,
         now,
@@ -2451,6 +2542,15 @@ StudentOperationsSchema.pre(
 
     if ((this.resultStatus === "passed" || this.assessmentStatus === "passed") && !hasStudentOperationsPassedAssessment(this)) {
       this.invalidate("assessmentScore", "A passed assessment requires an official score of 36 to 90 marks.");
+    }
+
+    if ((this.operationsStatus === "pending-review" || this.studentOpsStatus === "pending-review") &&
+        (!hasStudentOperationsMainAdminApproval(this, now) || !hasStudentOperationsPassedAssessment(this) || !hasStudentOperationsVerifiedPayment(this, now))) {
+      this.invalidate("operationsStatus", "Operations review requires verified enrollment evidence.");
+    }
+
+    if (Number(this.attendanceDaysPresent ?? 0) + Number(this.attendanceDaysAbsent ?? 0) > Number(this.internshipDurationDays ?? 0)) {
+      this.invalidate("attendanceDaysPresent", "Attendance cannot exceed the internship duration.");
     }
 
     const accessRevoked =
@@ -2880,18 +2980,14 @@ StudentOperationsSchema.pre(
 StudentOperationsSchema.pre(
   "replaceOne",
   function () {
-    this.setOptions({
-      runValidators: true,
-    });
+    throw new Error("Student Operations replacement writes are not supported.");
   },
 );
 
 StudentOperationsSchema.pre(
   "findOneAndReplace",
   function () {
-    this.setOptions({
-      runValidators: true,
-    });
+    throw new Error("Student Operations replacement writes are not supported.");
   },
 );
 
@@ -3330,6 +3426,16 @@ export async function recordStudentOperationsLoginAttendance(
 
     const date = getStudentOperationsAttendanceDate(now);
     const dates = record.attendanceLoginDates ?? [];
+    const start = record.internshipStartedAt;
+    const end = record.internshipEndsAt;
+    if (!isValidDate(start) || !isValidDate(end) ||
+        dates.length !== record.attendanceDaysPresent ||
+        new Set(dates).size !== dates.length ||
+        dates.some((entry) => !isStudentOperationsCalendarDate(entry) ||
+          entry < getStudentOperationsAttendanceDate(start) ||
+          entry > getStudentOperationsAttendanceDate(new Date(end.getTime() - 1)) || entry > date)) {
+      throw new StudentOperationsModelError("ATTENDANCE_RECONCILIATION_REQUIRED", "Attendance evidence requires reconciliation.", 409);
+    }
 
     if (
       dates.includes(date) && record.lastAttendanceDate === date
@@ -3461,5 +3567,10 @@ export function canStudentOperationsAccessTrainingModule(
   if (!canStudentOperationsAccessLearning(record, now)) return false;
   return module !== "placement" || record.placementStatus === "eligible" || record.placementStatus === "in-progress" || record.placementStatus === "placed";
 }
+
+StudentOperationsSchema.index(
+  { internshipId: 1, operationsStatus: 1, createdAt: -1 },
+  { name: "student_operations_program_status" },
+);
 
 export default getStudentOperationsModel;

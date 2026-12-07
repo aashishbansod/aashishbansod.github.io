@@ -2,7 +2,7 @@ import "server-only";
 
 import InternshipModel from "@/models/Internship";
 import StudentModel from "@/models/Student";
-import Payment, { hasVerifiedPaymentEvidence, hasClosedUnpaidCheckoutEvidence } from "@/models/Payment";
+import Payment, { PAYMENT_PLAN_CONFIG, hasVerifiedPaymentEvidence, hasClosedUnpaidCheckoutEvidence } from "@/models/Payment";
 import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
 import connectDB from "@/lib/db";
@@ -372,6 +372,7 @@ const STUDENT_PROJECTION = [
   "accountLocked",
   "loginEnabled",
   "paymentReconciliationRequired",
+  "operationsSyncStatus",
   "paymentGatewayPaymentStatus",
   "assessmentDomain",
   "selectedInternshipDomain",
@@ -833,6 +834,11 @@ function createPlanDetails(
 
   if (
     !servicePlan ||
+    !Number.isSafeInteger(config.amountInPaise) ||
+    config.amountInPaise <= 0 ||
+    config.amount * 100 !== config.amountInPaise ||
+    PAYMENT_PLAN_CONFIG[code].amountInPaise !== config.amountInPaise ||
+    PAYMENT_PLAN_CONFIG[code].durationDays !== config.durationDays ||
     numberValue(
       servicePlan.amount,
       -1,
@@ -1179,7 +1185,7 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   const declared = safeDate(record.resultDeclaredAt);
   const deadline = safeDate(record.internshipSelectionDeadlineAt);
   const started = safeDate(record.internshipSelectionWindowStartedAt);
-  const officialEvidence = Boolean(attempt && officialDeclared && officialDeadline &&
+  const officialEvidence = Boolean(attempt && attempt.passed === true && officialDeclared && officialDeadline &&
     validPastDate(attempt.submittedAt, now) && Array.isArray(attempt.mcqAnswers) &&
     attempt.mcqAnswers.length <= ASSESSMENT_CONSTANTS.TOTAL_MARKS &&
     attempt.mcqAnswers.every(answer => Number.isInteger(answer.marksAwarded) && answer.marksAwarded >= 0 && answer.marksAwarded <= 1) &&
@@ -1200,13 +1206,13 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   for (const payment of payments) {
     const row = asRecord(payment.toObject());
     const state = normalizeStatus(row.status);
-    const conflict = row.reconciliationRequired === true || ["pending", "processing", "failed"].includes(normalizeStatus(row.reconciliationStatus));
+    const conflict = row.reconciliationRequired === true || ["pending", "rejected"].includes(normalizeStatus(row.adminReviewStatus)) || ["pending", "processing", "failed"].includes(normalizeStatus(row.reconciliationStatus));
     if (conflict) { blocked = true; continue; }
     const owned = String(row.studentId) === String(record.studentId) && Boolean(record.applicationId) && String(row.applicationId) === String(record.applicationId) && normalizeEmail(row.email) === normalizeEmail(record.email) && Boolean(normalizeEmail(record.email));
     if (!owned) { blocked = true; continue; }
     if (hasClosedUnpaidCheckoutEvidence(payment, now) && row.orderId !== order) continue;
-    if (row.internshipId !== record.internshipId || !/^[a-f0-9]{24}$/.test(String(record.internshipId || ""))) { blocked = true; continue; }
-    if (plan && order && paymentId && row.orderId === order && row.paymentId === paymentId && state === "success" && !row.archivedAt && (!row.applicationId || String(row.applicationId) === String(record.applicationId)) && normalizeEmail(row.email) === normalizeEmail(record.email) && normalizeEmail(record.email) && normalizeInternshipPlanCode(row.planCode) === plan.planCode && numberValue(row.planDurationDays, -1) === plan.durationDays && numberValue(row.amount, -1) === plan.amount && row.currency === plan.currency && numberValue(row.totalRefundedAmount, 0) === 0 && numberValue(row.totalRefundedAmountInPaise, 0) === 0 && validPastDate(row.verifiedAt, now) && hasVerifiedPaymentEvidence(payment)) { verifiedCount++; continue; }
+    if (String(row.internshipId) !== String(record.internshipId) || !/^[a-f0-9]{24}$/.test(String(record.internshipId || ""))) { blocked = true; continue; }
+    if (plan && order && paymentId && row.orderId === order && row.paymentId === paymentId && state === "success" && !row.archivedAt && (!row.applicationId || String(row.applicationId) === String(record.applicationId)) && normalizeEmail(row.email) === normalizeEmail(record.email) && normalizeEmail(record.email) && normalizeInternshipPlanCode(row.planCode) === plan.planCode && numberValue(row.planDurationDays, -1) === plan.durationDays && numberValue(row.amount, -1) === plan.amount && numberValue(row.amountInPaise, -1) === plan.amountInPaise && row.currency === plan.currency && numberValue(row.totalRefundedAmount, 0) === 0 && numberValue(row.totalRefundedAmountInPaise, 0) === 0 && validPastDate(row.verifiedAt, now) && hasVerifiedPaymentEvidence(payment)) { verifiedCount++; continue; }
     if (order && row.orderId === order && state === "pending" && !row.paymentId && !row.archivedAt) { pendingCount++; continue; }
     blocked = true;
   }
@@ -1274,6 +1280,8 @@ function hasVerifiedStudentPayment(
 ): boolean {
   if (
     (record as VerifiedRecord)[verifiedLedger] !== true ||
+    normalizeStatus(record.operationsSyncStatus) !== "synced" ||
+    record.paymentReconciliationRequired === true ||
     !isApplicationApproved(record) ||
     !isAssessmentPassed(record) ||
     normalizeStatus(
@@ -1698,6 +1706,8 @@ function getInternshipPeriod(
     startedAt &&
     endsAt &&
     plan &&
+    validPastDate(record.paymentCompletedAt, now) &&
+    startedAt.getTime() >= (safeDate(record.paymentCompletedAt)?.getTime() ?? Infinity) &&
     endsAt.getTime() -
       startedAt.getTime() ===
       plan.durationDays * DAY_MS,

@@ -10,6 +10,8 @@ import mongoose, {
 
 import { randomUUID } from "node:crypto";
 
+const authorizedTaskSaves = new WeakSet<object>();
+
 export const STUDENT_TASK_PLAN_CONFIG = {
   ONE_MONTH: {
     code: "ONE_MONTH",
@@ -773,6 +775,8 @@ export const studentTaskSchema =
     },
   );
 
+studentTaskSchema.set("toJSON", { transform(_document, value) { delete (value as Record<string, unknown>).auditHistory; return value; } });
+
 studentTaskSchema.index(
   {
     domainKey: 1,
@@ -994,6 +998,28 @@ studentTaskSchema.pre(
       }
     }
 
+    const objectives = this.learningObjectives.map(value => value.normalize("NFKC").trim().toLowerCase());
+    if (new Set(objectives).size !== objectives.length) {
+      this.invalidate("learningObjectives", "Duplicate learning objectives are not allowed.");
+    }
+    const resourceUrls = this.resources.map(resource => resource.url);
+    if (new Set(resourceUrls).size !== resourceUrls.length) {
+      this.invalidate("resources", "Duplicate resource URLs are not allowed.");
+    }
+    const criteria = this.evaluationRubric.map(item => item.criterion.normalize("NFKC").trim().toLowerCase());
+    if (new Set(criteria).size !== criteria.length) {
+      this.invalidate("evaluationRubric", "Duplicate rubric criteria are not allowed.");
+    }
+    if (this.archivedAt && (!validDate(this.archivedAt) || this.archivedAt.getTime() > Date.now())) {
+      this.invalidate("archivedAt", "Invalid archive timestamp.");
+    }
+    if (this.status !== "archived" && (this.archivedAt || this.archivedBy || this.archiveReason)) {
+      this.invalidate("status", "Archive evidence requires archived status.");
+    }
+    if (this.status !== "published" && (this.publishedAt || this.publishedBy || this.publishedByRole)) {
+      this.invalidate("status", "Publication evidence requires published status.");
+    }
+
     if (this.status === "published") {
       if (
         !this.publishedBy ||
@@ -1055,6 +1081,9 @@ studentTaskSchema.pre(
 studentTaskSchema.pre(
   "save",
   function () {
+    if (!authorizedTaskSaves.has(this)) {
+      throw new StudentTaskModelError("DIRECT_TASK_SAVE_FORBIDDEN", "Use authorized task operations.", 405);
+    }
     if (
       this.isNew &&
       this.status !== "draft"
@@ -1309,6 +1338,7 @@ export const STUDENT_TASK_STUDENT_SELECT =
     "description",
     "instructions",
     "domain",
+    "domainKey",
     "planCode",
     "durationDays",
     "dayNumber",
@@ -1344,7 +1374,9 @@ export function assertStudentTaskActor(
     !actor ||
     actor.authenticated !== true ||
     actor.active !== true ||
-    !cleanString(actor.id, 128)
+    typeof actor.id !== "string" ||
+    actor.id !== cleanString(actor.id, 128) ||
+    !actor.id
   ) {
     throw new StudentTaskModelError(
       "ADMIN_AUTHENTICATION_REQUIRED",
@@ -1570,7 +1602,8 @@ async function saveStudentTask(
   task: StudentTaskDocument,
 ): Promise<StudentTaskDocument> {
   try {
-    return await task.save();
+    authorizedTaskSaves.add(task);
+    return await task.save({ validateBeforeSave: true });
   } catch (error) {
     if (
       error instanceof
@@ -1597,6 +1630,8 @@ async function saveStudentTask(
     }
 
     throw error;
+  } finally {
+    authorizedTaskSaves.delete(task);
   }
 }
 
@@ -1933,12 +1968,14 @@ export function getStudentTaskCurrentDay(
   enrollment: StudentTaskEnrollment,
   now = new Date(),
 ): number | null {
+  if (!enrollment) return null;
   const plan = getStudentTaskPlan(
     enrollment.planCode,
   );
 
   if (
     !plan ||
+    enrollment.planCode !== plan.code ||
     !validDate(now) ||
     !validDate(
       enrollment.internshipStartedAt,
@@ -2100,6 +2137,7 @@ export function evaluateStudentTaskAccess(
   }
 
   if (
+    !task ||
     task.status !== "published" ||
     !validDate(task.publishedAt) ||
     task.publishedAt.getTime() >
@@ -2188,11 +2226,11 @@ export function evaluateStudentTaskAccess(
   const canSubmit =
     active &&
     unlocked &&
-    task.submissionRequired &&
+    task.submissionRequired === true &&
     task.submissionType !== "none" &&
     (
       !overdue ||
-      task.allowLateSubmission
+      task.allowLateSubmission === true
     );
 
   return {

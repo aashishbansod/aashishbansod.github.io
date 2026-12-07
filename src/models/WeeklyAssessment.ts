@@ -530,7 +530,7 @@ const WeeklyAssessmentSchema = new Schema(
     assessmentType: {
       type: String,
       enum: WEEKLY_ASSESSMENT_TYPES,
-      default: "task",
+      default: "mcq",
       required: true,
     },
     title: {
@@ -1336,6 +1336,25 @@ WeeklyAssessmentSchema.pre(
 
     const now = new Date();
 
+    if (this.assessmentType === "mcq") {
+      if (this.isNew && !["draft", "published"].includes(this.status)) {
+        this.invalidate("status", "New examinations must be draft or published.");
+      }
+      if ((this.isNew || this.isModified("status")) && this.status === "published" &&
+          validDate(this.startAt) && this.startAt.getTime() <= now.getTime()) {
+        this.invalidate("startAt", "Examinations must be published before their scheduled start.");
+      }
+      if (!this.eligiblePlanCodes?.length) {
+        this.invalidate("eligiblePlanCodes", "At least one eligible plan is required.");
+      }
+      for (const path of ["publishedAt", "lockedAt", "archivedAt"] as const) {
+        const timestamp = this[path];
+        if (timestamp != null && (!validDate(timestamp) || timestamp.getTime() > now.getTime())) {
+          this.invalidate(path, "Lifecycle timestamp is invalid.");
+        }
+      }
+    }
+
     this.isLocked = this.status !== "published";
 
     if (this.status === "published") {
@@ -1484,6 +1503,10 @@ WeeklyAssessmentSchema.pre(
       );
     }
 
+    if (previous.assessmentType !== this.assessmentType) {
+      throw new Error("Assessment type cannot be changed after creation.");
+    }
+
     if (previous.assessmentType !== "mcq") {
       return;
     }
@@ -1538,6 +1561,8 @@ WeeklyAssessmentSchema.pre(
       "createdByAdminId",
       "publishedAt",
       "publishedByAdminId",
+      "schemaVersion",
+      "metadata",
     ];
 
     if (
@@ -1569,143 +1594,21 @@ WeeklyAssessmentSchema.pre(
   },
 );
 
-WeeklyAssessmentSchema.pre(
-  "findOneAndUpdate",
-  async function protectAssessmentQueryUpdate() {
-    const existing = await this.model
-      .findOne(this.getFilter())
-      .select("assessmentType")
-      .lean()
-      .exec();
+WeeklyAssessmentSchema.pre("findOneAndUpdate", function () {
+  throw new Error("Assessment updates require validated document saves.");
+});
 
-    if (existing?.assessmentType === "mcq") {
-      throw new Error(
-        "MCQ assessments must be updated through validated document saves.",
-      );
-    }
+WeeklyAssessmentSchema.pre("updateOne", { query: true, document: false }, function () {
+  throw new Error("Assessment updates require validated document saves.");
+});
 
-    const update = this.getUpdate();
+WeeklyAssessmentSchema.pre("updateMany", function () {
+  throw new Error("Bulk assessment updates are not allowed.");
+});
 
-    if (
-      Array.isArray(update) ||
-      (isRecord(update) &&
-        (
-          update.assessmentType === "mcq" ||
-          (
-            isRecord(update.$set) &&
-            update.$set.assessmentType === "mcq"
-          ) ||
-          (
-            isRecord(update.$setOnInsert) &&
-            update.$setOnInsert.assessmentType === "mcq"
-          )
-        ))
-    ) {
-      throw new Error(
-        "MCQ assessment creation requires document validation.",
-      );
-    }
-
-    this.setOptions({
-      runValidators: true,
-      upsert: false,
-    });
-
-    this.setQuery({
-      $and: [
-        this.getFilter(),
-        {
-          assessmentType: {
-            $ne: "mcq",
-          },
-        },
-      ],
-    });
-  },
-);
-
-WeeklyAssessmentSchema.pre(
-  "updateOne",
-  { query: true, document: false },
-  function protectSingleAssessmentUpdate() {
-    const update = this.getUpdate();
-
-    if (
-      Array.isArray(update) ||
-      (
-        isRecord(update) &&
-        (
-          update.assessmentType === "mcq" ||
-          (
-            isRecord(update.$set) &&
-            update.$set.assessmentType === "mcq"
-          )
-        )
-      )
-    ) {
-      throw new Error(
-        "MCQ assessments require validated document saves.",
-      );
-    }
-
-    this.setOptions({
-      runValidators: true,
-      upsert: false,
-    });
-
-    this.setQuery({
-      $and: [
-        this.getFilter(),
-        {
-          assessmentType: {
-            $ne: "mcq",
-          },
-        },
-      ],
-    });
-  },
-);
-
-WeeklyAssessmentSchema.pre(
-  "updateMany",
-  function protectBulkAssessmentUpdate() {
-    const update = this.getUpdate();
-
-    if (
-      Array.isArray(update) ||
-      (
-        isRecord(update) &&
-        (
-          update.assessmentType === "mcq" ||
-          (
-            isRecord(update.$set) &&
-            update.$set.assessmentType === "mcq"
-          )
-        )
-      )
-    ) {
-      throw new Error(
-        "Bulk MCQ assessment updates are not allowed.",
-      );
-    }
-
-    this.setOptions({
-      runValidators: true,
-      upsert: false,
-    });
-
-    this.setQuery({
-      $and: [
-        this.getFilter(),
-        {
-          assessmentType: {
-            $ne: "mcq",
-          },
-        },
-      ],
-    });
-  },
-);
+WeeklyAssessmentSchema.pre("insertMany", function () {
+  throw new Error("Assessment creation requires validated document saves.");
+});
 
 WeeklyAssessmentSchema.pre(
   "replaceOne",
@@ -1835,6 +1738,16 @@ export function getWeeklyAssessmentAvailability(
     assessment.startAt.getTime() >=
       assessment.dueAt.getTime()
   ) {
+    return "invalid";
+  }
+
+  if (assessment.assessmentType === "mcq" && (
+    assessment.isLocked !== false ||
+    assessment.durationMinutes !== WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES ||
+    !isWeeklyAssessmentSaturday(assessment.startAt) ||
+    getLocalDateKey(assessment.startAt) !== getLocalDateKey(assessment.dueAt) ||
+    assessment.dueAt.getTime() - assessment.startAt.getTime() < WEEKLY_ASSESSMENT_LIMITS.DURATION_MS
+  )) {
     return "invalid";
   }
 
@@ -2078,7 +1991,7 @@ export function getWeeklyAssessmentEligibility(
     );
   }
 
-  if (student.completedAttempt === true) {
+  if (student.completedAttempt !== false) {
     return eligibilityFailure(
       "ATTEMPT_ALREADY_COMPLETED",
       "The permitted examination attempt has already been completed.",
@@ -2350,7 +2263,7 @@ export function serializeWeeklyAssessmentForStudent(
   value: unknown,
   now: Date = new Date(),
 ) {
-  if (!isRecord(value)) {
+  if (!isRecord(value) || !validDate(now)) {
     return null;
   }
 
@@ -2395,6 +2308,8 @@ export function serializeWeeklyAssessmentForStudent(
       },
       now,
     );
+
+  if (availability === "invalid") return null;
 
   return {
     id: String(value._id ?? value.id ?? ""),

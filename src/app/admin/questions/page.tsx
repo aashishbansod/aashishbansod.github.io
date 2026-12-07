@@ -214,7 +214,7 @@ function normalizeQuestion(value: unknown): Question | null {
     marks: typeof value.marks === "number" ? value.marks : 1,
     negativeMarks: typeof value.negativeMarks === "number" ? value.negativeMarks : 0,
     status,
-    isActive: value.isActive === true || rawStatus === "active" || rawStatus === "published",
+    isActive: status === "active",
     order: typeof value.order === "number" ? value.order : undefined,
     createdAt: typeof value.createdAt === "string" ? value.createdAt : undefined,
     updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : undefined,
@@ -282,6 +282,9 @@ export default function AdminQuestionsPage() {
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
   const [form, setForm] = useState<QuestionForm>(emptyForm());
   const [bankLoaded, setBankLoaded] = useState(false);
+  const [bankAssessmentId, setBankAssessmentId] = useState("");
+  const [canManage, setCanManage] = useState(false);
+  const [showAnswers, setShowAnswers] = useState(false);
   const mutationLock = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const assessmentRequestRef = useRef(0);
@@ -292,7 +295,7 @@ export default function AdminQuestionsPage() {
     [assessments, selectedAssessmentId],
   );
 
-  const locked = isAssessmentLocked(selectedAssessment) || !bankLoaded || loadingAssessments || loadingQuestions || refreshing || questions.some((question) => !question.correctOption);
+  const locked = isAssessmentLocked(selectedAssessment) || !bankLoaded || loadingAssessments || loadingQuestions || refreshing || bankAssessmentId !== selectedAssessmentId || !canManage;
 
   const sectionCounts = useMemo(() => {
     const result: Record<Difficulty, { total: number; active: number; draft: number; inactive: number }> = {
@@ -316,7 +319,7 @@ export default function AdminQuestionsPage() {
     (section) => sectionCounts[section].total === SECTION_LIMIT &&
       sectionCounts[section].active === SECTION_LIMIT,
   );
-  const assessmentReady = bankLoaded && totalReady && completeActiveCount === TOTAL_QUESTIONS;
+  const assessmentReady = bankLoaded && canManage && totalReady && completeActiveCount === TOTAL_QUESTIONS;
 
   const filteredQuestions = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -377,6 +380,9 @@ export default function AdminQuestionsPage() {
   const loadQuestions = useCallback(async (assessmentId: string, silent = false) => {
     const requestId = ++questionRequestRef.current;
     setBankLoaded(false);
+    setCanManage(false);
+    setBankAssessmentId("");
+    setShowAnswers(false);
     if (!assessmentId) {
       setQuestions([]);
       setLoadingQuestions(false);
@@ -396,10 +402,13 @@ export default function AdminQuestionsPage() {
         sortDirection: "asc",
       });
       const all: unknown[] = [];
+      let permitted = true;
       for (let page = 1; page <= 100; page++) {
         params.set("page", String(page));
         const payload = await requestJson(`${API_URL}?${params.toString()}`);
         if (requestId !== questionRequestRef.current) return;
+        if (!isRecord(payload) || !isRecord(payload.permissions) || payload.permissions.read !== true) throw new Error("Question bank access could not be verified.");
+        permitted = permitted && payload.permissions.manage === true && payload.permissions.viewAnswerKey === true;
         all.push(...readArray(payload, "questions"));
         if (!isRecord(payload) || !isRecord(payload.pagination) || payload.pagination.hasNextPage !== true) break;
         if (page === 100) throw new Error("Question bank exceeds supported capacity.");
@@ -407,9 +416,9 @@ export default function AdminQuestionsPage() {
       const rows = all
         .map(normalizeQuestion)
         .filter((item): item is Question => item !== null)
-        .filter((item) => !item.assessmentId || item.assessmentId === assessmentId);
+        .filter((item) => item.assessmentId === assessmentId);
       if (rows.length !== all.length || new Set(rows.map((row) => row._id)).size !== rows.length) throw new Error("Invalid question bank response.");
-      if (requestId === questionRequestRef.current) { setQuestions(rows); setBankLoaded(true); }
+      if (requestId === questionRequestRef.current) { setQuestions(rows); setCanManage(permitted); setBankAssessmentId(assessmentId); setBankLoaded(true); }
     } catch (error) {
       if (requestId === questionRequestRef.current ) {
         setQuestions([]);
@@ -500,12 +509,12 @@ export default function AdminQuestionsPage() {
   }, []);
 
   const validateForm = useCallback((): string | null => {
-    if (form.question.trim().length < 5) return "Question must contain at least 5 characters.";
-    if (form.question.trim().length > 10000) return "Question is too long.";
+    if (form.question.normalize("NFKC").trim().length < 5) return "Question must contain at least 5 characters.";
+    if (form.question.normalize("NFKC").trim().length > 10000) return "Question is too long.";
     if (form.options.length !== 4 || form.options.some((option) => !option.text.trim())) {
       return "Fill all four answer options.";
     }
-    if (form.options.some((option) => option.text.trim().length > 1000)) {
+    if (form.options.some((option) => option.text.normalize("NFKC").trim().length > 1000)) {
       return "Each option must be 1000 characters or fewer.";
     }
     const uniqueOptions = new Set(form.options.map((option) => option.text.normalize("NFKC").trim().toLowerCase()));
@@ -535,6 +544,11 @@ export default function AdminQuestionsPage() {
       return;
     }
 
+    const normalized = form.question.normalize("NFKC").trim().toLowerCase();
+    if (questions.some((item) => item._id !== editingQuestion?._id && item.status !== "inactive" && item.question.normalize("NFKC").trim().toLowerCase() === normalized)) {
+      setNotice({ type: "error", message: "This question already exists in the assessment." });
+      return;
+    }
     mutationLock.current = true;
     setSaving(true);
     setNotice(null);
@@ -588,6 +602,7 @@ export default function AdminQuestionsPage() {
     editingQuestion,
     sectionCounts,
     form,
+    questions,
     loadQuestions,
   ]);
 
@@ -632,12 +647,12 @@ export default function AdminQuestionsPage() {
     setEditingQuestion(null);
     setForm({
       section: question.section,
-      question: `${question.question} (Copy)`,
+      question: "",
       options: question.options.map((option) => ({ ...option })),
       correctOption: question.correctOption,
       status: "draft",
     });
-    setNotice({ type: "info", message: "Review the copied question and save it as a new draft." });
+    setNotice({ type: "info", message: "Enter a distinct question using the copied options as a starting point." });
     setModalOpen(true);
   }, [locked, sectionCounts]);
 
@@ -689,7 +704,11 @@ export default function AdminQuestionsPage() {
   }, [modalOpen, saving, closeModal]);
 
   const changeAssessment = (value: string) => {
+    ++questionRequestRef.current;
     setBankLoaded(false);
+    setCanManage(false);
+    setBankAssessmentId("");
+    setShowAnswers(false);
     setQuestions([]);
     setSelectedAssessmentId(value);
     setSearch("");
@@ -712,6 +731,7 @@ export default function AdminQuestionsPage() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {canManage && bankLoaded && <button type="button" onClick={() => setShowAnswers((current) => !current)} className="h-11 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold">{showAnswers ? "Hide answer keys" : "Reveal answer keys"}</button>}
             <button
               type="button"
               onClick={() => void refreshAll()}
@@ -760,9 +780,9 @@ export default function AdminQuestionsPage() {
         <section className="rounded-3xl bg-slate-900 p-6 text-white">
           <h2 className="text-lg font-bold">Eligibility assessment policy</h2>
           <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            {[["90 MCQs", "90 minutes · coding disabled"], ["36 / 90", "40% passing threshold"], ["72 hours", "Plan selection after official pass"], ["Dashboard access", "Verified payment and Operations approval"]].map(([title, detail]) => <div key={title} className="rounded-xl bg-white/10 p-4"><p className="font-bold">{title}</p><p className="mt-1 text-xs text-slate-300">{detail}</p></div>)}
+            {[["90 MCQs", "90 minutes · no negative marking"], ["36 / 90", "40% passing threshold"], ["72 hours", "Plan selection after official pass"], ["Dashboard access", "Verified payment and Operations approval"]].map(([title, detail]) => <div key={title} className="rounded-xl bg-white/10 p-4"><p className="font-bold">{title}</p><p className="mt-1 text-xs text-slate-300">{detail}</p></div>)}
           </div>
-          <p className="mt-3 text-xs text-slate-300">Question management does not change student eligibility, pricing or payment status.</p>
+          <p className="mt-3 text-xs text-slate-300">Official pass unlocks selection of 1, 3 or 6-month internship plans. Question management does not change student eligibility, pricing or payment status.</p>
         </section>
         <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
           <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_auto] xl:items-center">
@@ -826,7 +846,7 @@ export default function AdminQuestionsPage() {
               <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0" />
               <div>
                 <p className="text-sm font-semibold">Assessment is locked</p>
-                <p className="mt-1 text-xs leading-5">Editing requires a loaded draft and authorized answer-key access. The server also protects assessments with historical attempts.</p>
+                <p className="mt-1 text-xs leading-5">Editing requires a loaded draft and verified Main Admin management permission. The server also protects assessments with historical attempts.</p>
               </div>
             </div>
           )}
@@ -849,6 +869,45 @@ export default function AdminQuestionsPage() {
                 Required structure: 30 Easy + 30 Medium + 30 Hard. Each MCQ carries 1 mark. All 90 questions must be complete and active before publication. Final readiness is validated by the server.
               </p>
             </div>
+          </div>
+        </section>
+
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+          <div className="flex flex-col gap-4 xl:flex-row xl:items-center">
+            <div className="flex-1">
+              <p className="text-sm font-semibold">Question library tools</p>
+              <p className="mt-1 text-xs text-slate-500">Find questions across all difficulty levels and filter by status.</p>
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <div className="relative min-w-0 sm:w-72">
+                <Search className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  ref={searchRef}
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search question or ID…"
+                  aria-label="Search questions"
+                  className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-4 text-sm outline-none transition focus:border-blue-500 focus:bg-white focus:ring-4 focus:ring-blue-500/10"
+                />
+              </div>
+              <div className="relative sm:w-44">
+                <select
+                  value={statusFilter}
+                  onChange={(event) => setStatusFilter(event.target.value as "all" | QuestionStatus)}
+                  className="h-11 w-full appearance-none rounded-xl border border-slate-200 bg-white px-3 pr-9 text-xs font-bold outline-none focus:border-blue-500"
+                >
+                  <option value="all">All statuses</option>
+                  <option value="draft">Draft</option>
+                  <option value="active">Active</option>
+                  <option value="inactive">Inactive</option>
+                </select>
+                <Filter className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              </div>
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            <span>{filteredQuestions.length} matching questions across all sections</span>
+            <span>Tip: press <kbd className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-xs">/</kbd> to search</span>
           </div>
         </section>
 
@@ -912,6 +971,7 @@ export default function AdminQuestionsPage() {
                       <QuestionItem
                         key={question._id}
                         question={question}
+                        showAnswers={showAnswers && canManage}
                         index={index + 1}
                         locked={locked || saving || !!statusUpdatingId}
                         savingStatus={statusUpdatingId === question._id}
@@ -927,44 +987,7 @@ export default function AdminQuestionsPage() {
           })}
         </section>
 
-        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-          <div className="flex flex-col gap-4 xl:flex-row xl:items-center">
-            <div className="flex-1">
-              <p className="text-sm font-semibold">Question library tools</p>
-              <p className="mt-1 text-xs text-slate-500">Find questions across all difficulty levels and filter by status.</p>
-            </div>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <div className="relative min-w-0 sm:w-72">
-                <Search className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                <input
-                  ref={searchRef}
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search question or ID…"
-                  aria-label="Search questions"
-                  className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-4 text-sm outline-none transition focus:border-blue-500 focus:bg-white focus:ring-4 focus:ring-blue-500/10"
-                />
-              </div>
-              <div className="relative sm:w-44">
-                <select
-                  value={statusFilter}
-                  onChange={(event) => setStatusFilter(event.target.value as "all" | QuestionStatus)}
-                  className="h-11 w-full appearance-none rounded-xl border border-slate-200 bg-white px-3 pr-9 text-xs font-bold outline-none focus:border-blue-500"
-                >
-                  <option value="all">All statuses</option>
-                  <option value="draft">Draft</option>
-                  <option value="active">Active</option>
-                  <option value="inactive">Inactive</option>
-                </select>
-                <Filter className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              </div>
-            </div>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            <span>{filteredQuestions.length} matching questions across all sections</span>
-            <span>Tip: press <kbd className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-xs">/</kbd> to search</span>
-          </div>
-        </section>
+
       </div>
 
       {modalOpen && (
@@ -972,6 +995,7 @@ export default function AdminQuestionsPage() {
           form={form}
           editing={Boolean(editingQuestion)}
           saving={saving}
+          error={notice?.type === "error" ? notice.message : undefined}
           onClose={closeModal}
           onSubmit={saveQuestion}
           onField={updateField}
@@ -993,6 +1017,7 @@ function Metric({ label, value }: { label: string; value: string }) {
 
 function QuestionItem({
   question,
+  showAnswers,
   index,
   locked,
   savingStatus,
@@ -1001,6 +1026,7 @@ function QuestionItem({
   onStatus,
 }: {
   question: Question;
+  showAnswers: boolean;
   index: number;
   locked: boolean;
   savingStatus: boolean;
@@ -1033,14 +1059,14 @@ function QuestionItem({
               <div
                 key={option.optionId}
                 className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${
-                  option.optionId === question.correctOption
+                  showAnswers && option.optionId === question.correctOption
                     ? "border-emerald-200 bg-emerald-50 text-emerald-800"
                     : "border-slate-100 bg-slate-50 text-slate-600"
                 }`}
               >
                 <span className="font-black">{option.optionId}.</span>
                 <span className="min-w-0 flex-1 break-words">{option.text || "Empty option"}</span>
-                {option.optionId === question.correctOption && <Check className="h-3.5 w-3.5 shrink-0" />}
+                {showAnswers && option.optionId === question.correctOption && <Check className="h-3.5 w-3.5 shrink-0" />}
               </div>
             ))}
           </div>
@@ -1099,6 +1125,7 @@ function QuestionEditor({
   form,
   editing,
   saving,
+  error,
   onClose,
   onSubmit,
   onField,
@@ -1107,12 +1134,21 @@ function QuestionEditor({
   form: QuestionForm;
   editing: boolean;
   saving: boolean;
+  error?: string;
   onClose: () => void;
   onSubmit: (event?: FormEvent<HTMLFormElement>) => void;
   onField: <K extends keyof QuestionForm>(key: K, value: QuestionForm[K]) => void;
   onOption: (optionId: OptionId, text: string) => void;
 }) {
   const sectionMeta = SECTION_META[form.section];
+  const dialogRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    dialogRef.current?.focus();
+    return () => { document.body.style.overflow = overflow; previous?.focus(); };
+  }, []);
 
   return (
     <div
@@ -1125,7 +1161,18 @@ function QuestionEditor({
       }}
     >
       <form
+        ref={dialogRef}
+        tabIndex={-1}
         onSubmit={onSubmit}
+        onKeyDown={(event) => {
+          if (event.key !== "Tab") return;
+          const elements = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])"));
+          const first = elements[0];
+          const last = elements[elements.length - 1];
+          if (!first || !last) { event.preventDefault(); return; }
+          if (event.shiftKey && (document.activeElement === first || document.activeElement === event.currentTarget)) { event.preventDefault(); last.focus(); }
+          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+        }}
         className="flex max-h-[94vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
       >
         <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-5 py-4 sm:px-6">
@@ -1150,6 +1197,8 @@ function QuestionEditor({
         </div>
 
         <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5 sm:px-6">
+          {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+          <fieldset disabled={saving} className="space-y-6">
           <div className="grid gap-3 sm:grid-cols-3">
             {SECTION_ORDER.map((section) => {
               const meta = SECTION_META[section];
@@ -1221,11 +1270,13 @@ function QuestionEditor({
                       value={option.text}
                       maxLength={1000}
                       onChange={(event) => onOption(option.optionId, event.target.value)}
+                      aria-label={`Option ${option.optionId}`}
                       placeholder={`Enter option ${option.optionId}`}
                       className="h-11 min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 text-base outline-none focus:border-blue-500"
                     />
                     <button
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => onField("correctOption", option.optionId)}
                       className={`inline-flex h-10 shrink-0 items-center gap-2 rounded-xl border px-3 text-sm font-semibold transition ${
                         selected ? "border-emerald-500 bg-emerald-500 text-white" : "border-slate-200 bg-white text-slate-500 hover:border-emerald-300 hover:text-emerald-700"
@@ -1272,6 +1323,7 @@ function QuestionEditor({
           <div className="rounded-xl border border-blue-100 bg-blue-50 p-3 text-xs leading-5 text-blue-800">
             This question will be saved under <strong>{sectionMeta.title}</strong>. The server validates the assessment, section limit, four options and correct answer before storing it.
           </div>
+          </fieldset>
         </div>
 
         <div className="flex shrink-0 flex-col-reverse gap-2 border-t border-slate-100 bg-slate-50 px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">

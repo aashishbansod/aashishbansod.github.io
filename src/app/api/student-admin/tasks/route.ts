@@ -1,25 +1,20 @@
 import "server-only";
-
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { randomUUID } from "node:crypto";
-
 import connectDB from "@/lib/db";
 import { connectStudentDB } from "@/lib/db";
-
 import Student from "@/models/Student";
 import Internship from "@/models/Internship";
 import Payment, {
   hasVerifiedPaymentEvidence,
 } from "@/models/Payment";
-
 import {
   requireStudentAdminPermissions,
   assertStudentAdminRequestOrigin,
   isStudentAdminAuthError,
   createStudentAdminAuthErrorResponse,
 } from "@/lib/student-admin-auth";
-
 import {
   STUDENT_TASK_PLAN_CONFIG,
   STUDENT_TASK_PLAN_CODES,
@@ -41,7 +36,6 @@ import {
   type UpdateStudentTaskInput,
   type StudentTaskDocument,
 } from "@/models/StudentTask";
-
 import {
   STUDENT_SUBMISSION_STATUSES,
   STUDENT_SUBMISSION_REVIEW_ACTIONS,
@@ -55,30 +49,25 @@ import {
   type ReviewStudentSubmissionInput,
   type StudentSubmissionStatus,
 } from "@/models/StudentSubmission";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
 const TIME_ZONE = "Asia/Kolkata";
-
 const MAX_BODY_BYTES = 131072;
 const MAX_PAGE = 10000;
 const MAX_LIMIT = 50;
 const QUERY_TIMEOUT = 8000;
 const DAY_MS = 86400000;
-
 const REQUIRED_PERMISSIONS = [
   "internships",
   "manageInternshipTasks",
 ] as const;
-
+const REVIEW_PERMISSIONS = ["internships", "manageInternshipTasks", "evaluateInternshipTasks"] as const;
 const PUBLICATION_PERMISSIONS = [
   "internships",
   "manageInternshipTasks",
   "settings",
 ] as const;
-
 const EDITABLE_FIELDS = [
   "title",
   "description",
@@ -102,7 +91,6 @@ const EDITABLE_FIELDS = [
   "allowLateSubmission",
   "submissionWindowDays",
 ] as const;
-
 const CREATE_FIELDS = [
   ...EDITABLE_FIELDS,
   "domain",
@@ -110,17 +98,13 @@ const CREATE_FIELDS = [
   "dayNumber",
   "sequence",
 ] as const;
-
 type JsonRecord = Record<string, unknown>;
-
 type Administrator = Awaited<
   ReturnType<typeof requireStudentAdminPermissions>
 >;
-
 type StudentConnection = NonNullable<
   Parameters<typeof getStudentTaskModel>[0]
 >;
-
 class RouteError extends Error {
   constructor(
     readonly code: string,
@@ -131,7 +115,6 @@ class RouteError extends Error {
     this.name = "RouteError";
   }
 }
-
 function fail(
   code: string,
   message: string,
@@ -139,7 +122,6 @@ function fail(
 ): never {
   throw new RouteError(code, message, statusCode);
 }
-
 function headers(requestId: string): HeadersInit {
   return {
     "Cache-Control":
@@ -151,7 +133,6 @@ function headers(requestId: string): HeadersInit {
     "X-Request-Id": requestId,
   };
 }
-
 function success(
   requestId: string,
   data: unknown,
@@ -170,7 +151,6 @@ function success(
     },
   );
 }
-
 function failure(
   requestId: string,
   code: string,
@@ -195,7 +175,6 @@ function failure(
     },
   );
 }
-
 function handleError(
   error: unknown,
   requestId: string,
@@ -206,7 +185,6 @@ function handleError(
       requestId,
     );
   }
-
   if (
     error instanceof RouteError ||
     error instanceof StudentTaskModelError ||
@@ -219,7 +197,6 @@ function handleError(
       error.statusCode,
     );
   }
-
   if (
     error instanceof mongoose.Error.ValidationError ||
     error instanceof mongoose.Error.CastError ||
@@ -232,7 +209,6 @@ function handleError(
       400,
     );
   }
-
   if (error instanceof mongoose.Error.VersionError) {
     return failure(
       requestId,
@@ -241,7 +217,6 @@ function handleError(
       409,
     );
   }
-
   if (
     error &&
     typeof error === "object" &&
@@ -255,7 +230,6 @@ function handleError(
       409,
     );
   }
-
   console.error(
     "[student-admin/tasks]",
     requestId,
@@ -263,7 +237,6 @@ function handleError(
       ? error.name
       : "UnknownError",
   );
-
   return failure(
     requestId,
     "TASK_SERVICE_UNAVAILABLE",
@@ -271,7 +244,6 @@ function handleError(
     503,
   );
 }
-
 function record(value: unknown): JsonRecord {
   if (
     !value ||
@@ -283,16 +255,13 @@ function record(value: unknown): JsonRecord {
       "A valid JSON object is required.",
     );
   }
-
   return value as JsonRecord;
 }
-
 function allowedFields(
   value: JsonRecord,
   fields: readonly string[],
 ) {
   const allowed = new Set(fields);
-
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       fail(
@@ -302,7 +271,6 @@ function allowedFields(
     }
   }
 }
-
 function stringValue(
   value: unknown,
   field: string,
@@ -315,9 +283,7 @@ function stringValue(
       `${field} must be a string.`,
     );
   }
-
   const result = value.normalize("NFKC").trim();
-
   if (
     result.length < min ||
     result.length > max ||
@@ -330,10 +296,8 @@ function stringValue(
       `${field} contains invalid content or length.`,
     );
   }
-
   return result;
 }
-
 function integer(
   value: unknown,
   field: string,
@@ -351,10 +315,8 @@ function integer(
       `${field} must be an integer between ${min} and ${max}.`,
     );
   }
-
   return value;
 }
-
 function enumValue<T extends string>(
   value: unknown,
   values: readonly T[],
@@ -369,10 +331,8 @@ function enumValue<T extends string>(
       `Invalid ${field}.`,
     );
   }
-
   return value as T;
 }
-
 function dateValue(
   value: unknown,
   field: string,
@@ -383,7 +343,6 @@ function dateValue(
       : typeof value === "string"
         ? new Date(value)
         : null;
-
   if (!date || !Number.isFinite(date.getTime())) {
     fail(
       "INVALID_ENROLLMENT_DATE",
@@ -391,10 +350,8 @@ function dateValue(
       409,
     );
   }
-
   return date;
 }
-
 function queryInteger(
   params: URLSearchParams,
   field: string,
@@ -402,18 +359,15 @@ function queryInteger(
   maximum: number,
 ) {
   const raw = params.get(field);
-
   if (raw === null) {
     return fallback;
   }
-
   if (!/^[1-9]\d*$/.test(raw)) {
     fail(
       "INVALID_QUERY",
       `Invalid ${field}.`,
     );
   }
-
   return integer(
     Number(raw),
     field,
@@ -421,14 +375,12 @@ function queryInteger(
     maximum,
   );
 }
-
 function queryString(
   params: URLSearchParams,
   field: string,
   max: number,
 ) {
   const value = params.get(field);
-
   if (
     value === null ||
     value === "" ||
@@ -436,23 +388,16 @@ function queryString(
   ) {
     return undefined;
   }
-
   return stringValue(value, field, max);
 }
-
 function escapeRegex(value: string) {
-  return value.replace(
-    /[.*+?^${}()|[\]\\]/g,
-    "\\$&",
-  );
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
 async function readBody(
   request: NextRequest,
 ): Promise<JsonRecord> {
   const contentType =
     request.headers.get("content-type") ?? "";
-
   if (
     contentType.split(";")[0].trim().toLowerCase() !==
     "application/json"
@@ -463,10 +408,8 @@ async function readBody(
       415,
     );
   }
-
   const declaredLength =
     request.headers.get("content-length");
-
   if (
     declaredLength &&
     (
@@ -480,55 +423,42 @@ async function readBody(
       413,
     );
   }
-
   if (!request.body) {
     fail(
       "BODY_REQUIRED",
       "Request body is required.",
     );
   }
-
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
-
   let total = 0;
-
   try {
     while (true) {
       const { done, value } =
         await reader.read();
-
       if (done) {
         break;
       }
-
       total += value.byteLength;
-
       if (total > MAX_BODY_BYTES) {
         await reader.cancel();
-
         fail(
           "BODY_TOO_LARGE",
           "Request body exceeds the permitted size.",
           413,
         );
       }
-
       chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
-
   const bytes = new Uint8Array(total);
-
   let offset = 0;
-
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-
   try {
     return record(
       JSON.parse(
@@ -541,26 +471,24 @@ async function readBody(
     if (error instanceof RouteError) {
       throw error;
     }
-
     fail(
       "INVALID_JSON",
       "Request body contains invalid JSON.",
     );
   }
 }
-
 async function authorize(
   request: NextRequest,
   publication = false,
+  review = false,
 ) {
   const administrator =
     await requireStudentAdminPermissions(
       request,
       publication
         ? PUBLICATION_PERMISSIONS
-        : REQUIRED_PERMISSIONS,
+        : review ? REVIEW_PERMISSIONS : REQUIRED_PERMISSIONS,
     );
-
   if (administrator.mainAdminApproved !== true) {
     fail(
       "MAIN_ADMIN_APPROVAL_REQUIRED",
@@ -568,20 +496,18 @@ async function authorize(
       403,
     );
   }
-
   return administrator;
 }
-
 function buildActor(
   administrator: Administrator,
-): StudentTaskActor {
+): StudentTaskActor & { canReview: boolean } {
   const permissions =
     administrator.effectivePermissions;
-
   return {
     id: String(administrator.adminId),
     role: "Student Operations Admin",
     authenticated: true,
+    canReview: permissions.evaluateInternshipTasks === true,
     active: true,
     mainAdminApproved:
       administrator.mainAdminApproved === true,
@@ -595,12 +521,9 @@ function buildActor(
     },
   };
 }
-
 async function database() {
   await connectDB();
-
   const connection = await connectStudentDB();
-
   if (
     !connection ||
     connection.readyState !== 1
@@ -611,20 +534,16 @@ async function database() {
       503,
     );
   }
-
   return connection;
 }
-
-function capabilities(actor: StudentTaskActor) {
+function capabilities(actor: StudentTaskActor & { canReview?: boolean }) {
   const manage =
     actor.mainAdminApproved &&
     actor.permissions.internships === true &&
     actor.permissions.manageInternshipTasks === true;
-
   const publish =
     manage &&
     actor.permissions.settings === true;
-
   return {
     createTask: manage,
     updateTask: manage,
@@ -632,11 +551,11 @@ function capabilities(actor: StudentTaskActor) {
     publishTask: publish,
     archiveTask: publish,
     deleteTask: false,
-    submissionReview: manage,
-    reviewSubmissions: manage,
-    approveSubmission: manage,
-    rejectSubmission: manage,
-    requestRevision: manage,
+    submissionReview: manage && actor.canReview === true,
+    reviewSubmissions: manage && actor.canReview === true,
+    approveSubmission: manage && actor.canReview === true,
+    rejectSubmission: manage && actor.canReview === true,
+    requestRevision: manage && actor.canReview === true,
     planBasedTasks: true,
     dailyTaskScheduling: true,
     curriculumCoverage: true,
@@ -648,14 +567,12 @@ function capabilities(actor: StudentTaskActor) {
     automaticCertificateApproval: false,
   };
 }
-
 function serializeTask(
   task: StudentTaskDocument,
   actor: StudentTaskActor,
 ) {
   const canPublish =
     actor.permissions.settings === true;
-
   return {
     id: task.taskId,
     taskId: task.taskId,
@@ -704,7 +621,6 @@ function serializeTask(
     },
   };
 }
-
 async function loadActiveDomains() {
   const rows = await Internship.find({
     status: "active",
@@ -719,7 +635,6 @@ async function loadActiveDomains() {
     .maxTimeMS(QUERY_TIMEOUT)
     .lean()
     .exec();
-
   if (rows.length > 5000) {
     fail(
       "CATALOG_LIMIT_EXCEEDED",
@@ -727,7 +642,6 @@ async function loadActiveDomains() {
       503,
     );
   }
-
   const domains = new Map<
     string,
     {
@@ -735,14 +649,11 @@ async function loadActiveDomains() {
       planCodes: StudentTaskPlanCode[];
     }
   >();
-
   for (const item of rows) {
     const row = item as unknown as JsonRecord;
-
     const plan = getStudentTaskPlan(
       row.planCode,
     );
-
     if (
       !plan ||
       typeof row.domain !== "string" ||
@@ -754,46 +665,36 @@ async function loadActiveDomains() {
     ) {
       continue;
     }
-
     const domain = row.domain.trim();
-
     const key =
       normalizeStudentTaskDomain(domain);
-
     if (!key) {
       continue;
     }
-
     const existing = domains.get(key) ?? {
       domain,
       planCodes: [],
     };
-
     if (!existing.planCodes.includes(plan.code)) {
       existing.planCodes.push(plan.code);
     }
-
     domains.set(key, existing);
   }
-
   return [...domains.values()].sort(
     (a, b) => a.domain.localeCompare(b.domain),
   );
 }
-
 async function assertActiveDomain(
   domain: string,
   planCode: StudentTaskPlanCode,
 ) {
   const domains = await loadActiveDomains();
-
   const matching = domains.find(
     (entry) =>
       normalizeStudentTaskDomain(entry.domain) ===
         normalizeStudentTaskDomain(domain) &&
       entry.planCodes.includes(planCode),
   );
-
   if (!matching) {
     fail(
       "INACTIVE_INTERNSHIP_PLAN",
@@ -801,10 +702,8 @@ async function assertActiveDomain(
       409,
     );
   }
-
   return matching.domain;
 }
-
 function validateTaskFields(
   input: JsonRecord,
   creation: boolean,
@@ -813,7 +712,6 @@ function validateTaskFields(
     input,
     creation ? CREATE_FIELDS : EDITABLE_FIELDS,
   );
-
   const textFields = {
     title: 250,
     description: 20000,
@@ -821,7 +719,6 @@ function validateTaskFields(
     topic: 250,
     expectedOutcome: 10000,
   };
-
   for (const [key, max] of Object.entries(
     textFields,
   )) {
@@ -833,7 +730,6 @@ function validateTaskFields(
       );
     }
   }
-
   if (creation) {
     for (const field of [
       "title",
@@ -852,7 +748,6 @@ function validateTaskFields(
       }
     }
   }
-
   if (input.taskType !== undefined) {
     enumValue(
       input.taskType,
@@ -860,7 +755,6 @@ function validateTaskFields(
       "taskType",
     );
   }
-
   if (input.difficulty !== undefined) {
     enumValue(
       input.difficulty,
@@ -868,7 +762,6 @@ function validateTaskFields(
       "difficulty",
     );
   }
-
   const booleanFields = [
     "submissionRequired",
     "reviewRequired",
@@ -876,7 +769,6 @@ function validateTaskFields(
     "allowResubmission",
     "allowLateSubmission",
   ];
-
   for (const field of booleanFields) {
     if (
       input[field] !== undefined &&
@@ -888,7 +780,6 @@ function validateTaskFields(
       );
     }
   }
-
   const numberFields = [
     ["estimatedMinutes", 1, 1440],
     ["maximumPoints", 1, 1000],
@@ -896,7 +787,6 @@ function validateTaskFields(
     ["maximumAttempts", 1, 10],
     ["submissionWindowDays", 1, 180],
   ] as const;
-
   for (const [field, min, max] of numberFields) {
     if (input[field] !== undefined) {
       integer(
@@ -907,7 +797,6 @@ function validateTaskFields(
       );
     }
   }
-
   if (input.submissionType !== undefined) {
     enumValue(
       input.submissionType,
@@ -921,7 +810,6 @@ function validateTaskFields(
       "submissionType",
     );
   }
-
   if (input.learningObjectives !== undefined) {
     if (
       !Array.isArray(input.learningObjectives) ||
@@ -932,7 +820,6 @@ function validateTaskFields(
         "Learning objectives must be a bounded array.",
       );
     }
-
     input.learningObjectives =
       input.learningObjectives.map(
         (value) =>
@@ -943,7 +830,6 @@ function validateTaskFields(
           ),
       );
   }
-
   if (input.resources !== undefined) {
     if (
       !Array.isArray(input.resources) ||
@@ -954,11 +840,9 @@ function validateTaskFields(
         "Resources must be a bounded array.",
       );
     }
-
     input.resources = input.resources.map(
       (value) => {
         const resource = record(value);
-
         allowedFields(resource, [
           "title",
           "type",
@@ -966,15 +850,12 @@ function validateTaskFields(
           "description",
           "order",
         ]);
-
         const url = stringValue(
           resource.url,
           "resource.url",
           2048,
         );
-
         let parsed: URL;
-
         try {
           parsed = new URL(url);
         } catch {
@@ -983,7 +864,6 @@ function validateTaskFields(
             "Resource URL is invalid.",
           );
         }
-
         if (
           parsed.protocol !== "https:" ||
           parsed.username ||
@@ -994,7 +874,6 @@ function validateTaskFields(
             "Resources must use HTTPS URLs.",
           );
         }
-
         return {
           title: stringValue(
             resource.title,
@@ -1038,7 +917,6 @@ function validateTaskFields(
       },
     );
   }
-
   if (input.evaluationRubric !== undefined) {
     if (
       !Array.isArray(input.evaluationRubric) ||
@@ -1049,36 +927,28 @@ function validateTaskFields(
         "Evaluation rubric must be a bounded array.",
       );
     }
-
     const criteria = new Set<string>();
-
     input.evaluationRubric =
       input.evaluationRubric.map((value) => {
         const criterion = record(value);
-
         allowedFields(criterion, [
           "criterion",
           "description",
           "maximumPoints",
         ]);
-
         const name = stringValue(
           criterion.criterion,
           "criterion",
           200,
         );
-
         const key = name.toLowerCase();
-
         if (criteria.has(key)) {
           fail(
             "DUPLICATE_RUBRIC_CRITERION",
             "Rubric criteria must be unique.",
           );
         }
-
         criteria.add(key);
-
         return {
           criterion: name,
           description: stringValue(
@@ -1095,22 +965,19 @@ function validateTaskFields(
         };
       });
   }
-
   return input;
 }
-
 async function loadEnrollment(
   studentId: string,
   internId: string,
 ): Promise<StudentTaskEnrollment> {
-  if (!mongoose.isValidObjectId(studentId)) {
+  if (!/^[a-fA-F0-9]{24}$/.test(studentId)) {
     fail(
       "INVALID_STUDENT_REFERENCE",
       "Student identity requires reconciliation.",
       409,
     );
   }
-
   const document = await Student.findById(
     studentId,
   )
@@ -1145,7 +1012,6 @@ async function loadEnrollment(
     .maxTimeMS(QUERY_TIMEOUT)
     .lean()
     .exec();
-
   if (!document) {
     fail(
       "STUDENT_NOT_FOUND",
@@ -1153,14 +1019,11 @@ async function loadEnrollment(
       404,
     );
   }
-
   const student =
     document as unknown as JsonRecord;
-
   const permanentId =
     student.dashboardStudentId ??
     student.internId;
-
   if (permanentId !== internId) {
     fail(
       "INTERN_ID_MISMATCH",
@@ -1168,11 +1031,9 @@ async function loadEnrollment(
       409,
     );
   }
-
   const plan = getStudentTaskPlan(
     student.internshipPlanCode,
   );
-
   if (
     !plan ||
     student.internshipDurationDays !==
@@ -1184,17 +1045,14 @@ async function loadEnrollment(
       409,
     );
   }
-
   const startedAt = dateValue(
     student.internshipStartedAt,
     "internshipStartedAt",
   );
-
   const endsAt = dateValue(
     student.internshipEndsAt,
     "internshipEndsAt",
   );
-
   if (
     endsAt.getTime() - startedAt.getTime() !==
     plan.durationDays * DAY_MS
@@ -1205,12 +1063,11 @@ async function loadEnrollment(
       409,
     );
   }
-
   if (
     student.applicationStatus !== "approved" ||
     student.adminApprovalStatus !== "approved" ||
     (
-      student.assessmentStatus !== "passed" &&
+      student.assessmentStatus !== "passed" ||
       student.resultStatus !== "passed"
     ) ||
     student.studentOpsApprovalStatus !== "approved" ||
@@ -1222,19 +1079,16 @@ async function loadEnrollment(
       403,
     );
   }
-
   const orderId = stringValue(
     student.razorpayOrderId,
     "paymentOrderId",
     128,
   );
-
   const paymentId = stringValue(
     student.razorpayPaymentId,
     "paymentId",
     128,
   );
-
   const payments = await Payment.find({
     orderId,
     paymentId,
@@ -1242,7 +1096,6 @@ async function loadEnrollment(
     .limit(2)
     .maxTimeMS(QUERY_TIMEOUT)
     .exec();
-
   if (payments.length !== 1) {
     fail(
       "PAYMENT_RECONCILIATION_REQUIRED",
@@ -1250,14 +1103,10 @@ async function loadEnrollment(
       409,
     );
   }
-
   const payment = payments[0];
-
   const paymentData =
     payment.toObject() as unknown as JsonRecord;
-
   const owner = String(payment.studentId);
-
   if (
     (
       owner !== studentId &&
@@ -1270,6 +1119,7 @@ async function loadEnrollment(
       String(paymentData.applicationId) !==
         String(student.applicationId)
     ) ||
+    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.selectedInternshipDomain ?? student.internshipDomain, "internshipDomain", 160)) ||
     payment.planCode !== plan.code ||
     payment.planDurationDays !== plan.durationDays ||
     payment.amount !== plan.amount ||
@@ -1296,7 +1146,6 @@ async function loadEnrollment(
       409,
     );
   }
-
   return {
     studentId,
     internId,
@@ -1327,14 +1176,12 @@ async function loadEnrollment(
     studentOperationsApproved: true,
   };
 }
-
 async function taskStatistics(
   connection: StudentConnection,
   domain?: string,
   planCode?: StudentTaskPlanCode,
 ) {
   const model = getStudentTaskModel(connection);
-
   const match = {
     ...(domain
       ? {
@@ -1344,7 +1191,6 @@ async function taskStatistics(
       : {}),
     ...(planCode ? { planCode } : {}),
   };
-
   const rows = await model
     .aggregate<{
       _id: string;
@@ -1362,11 +1208,9 @@ async function taskStatistics(
       maxTimeMS: QUERY_TIMEOUT,
     })
     .exec();
-
   const count = (status: string) =>
     rows.find((row) => row._id === status)
       ?.total ?? 0;
-
   return {
     totalTasks: rows.reduce(
       (sum, row) => sum + row.total,
@@ -1377,13 +1221,11 @@ async function taskStatistics(
     archivedTasks: count("archived"),
   };
 }
-
 async function curriculumStatistics(
   connection: StudentConnection,
   domain?: string,
 ) {
   const model = getStudentTaskModel(connection);
-
   const rows = await model
     .aggregate<{
       _id: {
@@ -1436,7 +1278,6 @@ async function curriculumStatistics(
       maxTimeMS: QUERY_TIMEOUT,
     })
     .exec();
-
   if (rows.length > 5000) {
     fail(
       "CURRICULUM_LIMIT_EXCEEDED",
@@ -1444,16 +1285,13 @@ async function curriculumStatistics(
       503,
     );
   }
-
   return rows.flatMap((row) => {
     const plan = getStudentTaskPlan(
       row._id.planCode,
     );
-
     if (!plan) {
       return [];
     }
-
     const days = new Set(
       row.days.filter(
         (day) =>
@@ -1462,12 +1300,10 @@ async function curriculumStatistics(
           day <= plan.durationDays,
       ),
     );
-
     const missingDays = Array.from(
       { length: plan.durationDays },
       (_, index) => index + 1,
     ).filter((day) => !days.has(day));
-
     return [
       {
         domain: row._id.domain,
@@ -1487,7 +1323,6 @@ async function curriculumStatistics(
     ];
   });
 }
-
 function pagination(
   page: number,
   limit: number,
@@ -1502,8 +1337,7 @@ function pagination(
     hasPreviousPage: page > 1,
   };
 }
-
-function metadata(actor: StudentTaskActor) {
+function metadata(actor: StudentTaskActor & { canReview?: boolean }) {
   return {
     permissions: actor.permissions,
     capabilities: capabilities(actor),
@@ -1515,21 +1349,16 @@ function metadata(actor: StudentTaskActor) {
       actor.mainAdminApproved,
   };
 }
-
 export async function GET(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     const administrator =
       await authorize(request);
-
     const actor = buildActor(administrator);
-
     const params =
       request.nextUrl.searchParams;
-
     const supported = new Set([
       "view",
       "section",
@@ -1549,7 +1378,6 @@ export async function GET(
       "submissionStatus",
       "internId",
     ]);
-
     for (const key of params.keys()) {
       if (
         !supported.has(key) ||
@@ -1561,7 +1389,6 @@ export async function GET(
         );
       }
     }
-
     const view = enumValue(
       params.get("view") ??
         params.get("section") ??
@@ -1576,37 +1403,31 @@ export async function GET(
       ] as const,
       "view",
     );
-
     const page = queryInteger(
       params,
       "page",
       1,
       MAX_PAGE,
     );
-
     const limit = queryInteger(
       params,
       "limit",
       20,
       MAX_LIMIT,
     );
-
     const search = queryString(
       params,
       "search",
       120,
     );
-
     const domain =
       queryString(params, "domain", 160) ??
       queryString(params, "track", 160);
-
     const rawPlan = queryString(
       params,
       "planCode",
       30,
     );
-
     let planCode = rawPlan
       ? enumValue(
           rawPlan,
@@ -1614,13 +1435,11 @@ export async function GET(
           "planCode",
         )
       : undefined;
-
     const rawDuration = queryString(
       params,
       "durationDays",
       3,
     );
-
     if (rawDuration) {
       const matching = Object.values(
         STUDENT_TASK_PLAN_CONFIG,
@@ -1628,7 +1447,6 @@ export async function GET(
         (plan) =>
           String(plan.durationDays) === rawDuration,
       );
-
       if (
         !matching ||
         (
@@ -1641,19 +1459,15 @@ export async function GET(
           "Plan and duration must match.",
         );
       }
-
       planCode = matching.code;
     }
-
     const connection = await database();
-
     if (view === "domains") {
       return success(requestId, {
         domains: await loadActiveDomains(),
         ...metadata(actor),
       });
     }
-
     if (view === "curriculum") {
       return success(requestId, {
         curriculum: await curriculumStatistics(
@@ -1664,26 +1478,23 @@ export async function GET(
         ...metadata(actor),
       });
     }
-
     const submissionId = queryString(
       params,
       "submissionId",
       100,
     );
-
     if (submissionId) {
+      await authorize(request, false, true);
       const submission =
         await getAdminStudentSubmissionById(
           connection,
           actor,
           submissionId,
         );
-
       const {
         auditHistory,
         ...safeSubmission
       } = submission;
-
       return success(requestId, {
         submission: safeSubmission,
         ...(
@@ -1695,8 +1506,8 @@ export async function GET(
         ...metadata(actor),
       });
     }
-
     if (view === "submissions") {
+      await authorize(request, false, true);
       const rawStatus =
         queryString(
           params,
@@ -1708,7 +1519,6 @@ export async function GET(
           "status",
           40,
         );
-
       const status = rawStatus
         ? enumValue(
             rawStatus,
@@ -1716,14 +1526,12 @@ export async function GET(
             "submissionStatus",
           )
         : undefined;
-
       if (search) {
         fail(
           "UNSUPPORTED_SUBMISSION_SEARCH",
           "Use the Intern ID or task ID filter for submission searches.",
         );
       }
-
       const [result, statistics] =
         await Promise.all([
           listAdminStudentSubmissions(
@@ -1759,7 +1567,6 @@ export async function GET(
             },
           ),
         ]);
-
       return success(requestId, {
         ...result,
         records: result.submissions,
@@ -1773,13 +1580,11 @@ export async function GET(
         ...metadata(actor),
       });
     }
-
     const rawStatus = queryString(
       params,
       "status",
       40,
     );
-
     const status = rawStatus
       ? enumValue(
           rawStatus,
@@ -1787,13 +1592,11 @@ export async function GET(
           "status",
         )
       : undefined;
-
     const rawDifficulty = queryString(
       params,
       "difficulty",
       30,
     );
-
     const difficulty = rawDifficulty
       ? enumValue(
           rawDifficulty,
@@ -1801,13 +1604,11 @@ export async function GET(
           "difficulty",
         )
       : undefined;
-
     const rawTaskType = queryString(
       params,
       "taskType",
       30,
     );
-
     const taskType = rawTaskType
       ? enumValue(
           rawTaskType,
@@ -1815,7 +1616,6 @@ export async function GET(
           "taskType",
         )
       : undefined;
-
     const dayNumber = params.has("dayNumber")
       ? queryInteger(
           params,
@@ -1827,13 +1627,11 @@ export async function GET(
             : 180,
         )
       : undefined;
-
     const taskId = queryString(
       params,
       "taskId",
       100,
     );
-
     const filter = {
       ...(domain
         ? {
@@ -1878,10 +1676,8 @@ export async function GET(
           }
         : {}),
     };
-
     const model =
       getStudentTaskModel(connection);
-
     const [
       records,
       total,
@@ -1903,18 +1699,15 @@ export async function GET(
         .limit(limit)
         .maxTimeMS(QUERY_TIMEOUT)
         .exec(),
-
       model
         .countDocuments(filter)
         .maxTimeMS(QUERY_TIMEOUT)
         .exec(),
-
       taskStatistics(
         connection,
         domain,
         planCode,
       ),
-
       getStudentSubmissionStatistics(
         connection,
         actor,
@@ -1923,19 +1716,15 @@ export async function GET(
           planCode,
         },
       ),
-
       loadActiveDomains(),
-
       curriculumStatistics(
         connection,
         domain,
       ),
     ]);
-
     const tasks = records.map(
       (task) => serializeTask(task, actor),
     );
-
     return success(requestId, {
       tasks,
       records: tasks,
@@ -1974,26 +1763,23 @@ export async function GET(
     );
   }
 }
-
 async function createTask(
   connection: StudentConnection,
   actor: StudentTaskActor,
   value: unknown,
+  request: NextRequest,
 ) {
   const input = validateTaskFields(
     record(value),
     true,
   );
-
   const planCode = enumValue(
     input.planCode,
     STUDENT_TASK_PLAN_CODES,
     "planCode",
   );
-
   const plan =
     STUDENT_TASK_PLAN_CONFIG[planCode];
-
   const domain = await assertActiveDomain(
     stringValue(
       input.domain,
@@ -2002,14 +1788,12 @@ async function createTask(
     ),
     planCode,
   );
-
   const dayNumber = integer(
     input.dayNumber,
     "dayNumber",
     1,
     plan.durationDays,
   );
-
   const sequence =
     input.sequence === undefined
       ? 1
@@ -2019,10 +1803,9 @@ async function createTask(
           1,
           20,
         );
-
   const task = await createStudentTask(
     connection,
-    actor,
+    buildActor(await authorize(request)),
     {
       ...input,
       domain,
@@ -2031,26 +1814,21 @@ async function createTask(
       sequence,
     } as CreateStudentTaskInput,
   );
-
   return serializeTask(
     task,
     actor,
   );
 }
-
 async function mutate(
   request: NextRequest,
   requestId: string,
   method: "POST" | "PATCH" | "PUT" | "DELETE",
 ) {
   await authorize(request);
-
   assertStudentAdminRequestOrigin(
     request,
   );
-
   const body = await readBody(request);
-
   const action = enumValue(
     body.action ??
       (
@@ -2067,7 +1845,6 @@ async function mutate(
     ] as const,
     "action",
   );
-
   if (
     method === "DELETE" &&
     action !== "archive-task"
@@ -2078,7 +1855,6 @@ async function mutate(
       405,
     );
   }
-
   if (
     action === "create-task" &&
     method !== "POST"
@@ -2089,34 +1865,29 @@ async function mutate(
       405,
     );
   }
-
   const publication =
     action === "publish-task" ||
     action === "archive-task";
-
   const administrator = await authorize(
     request,
     publication,
+    action === "review-submission",
   );
-
   const actor = buildActor(
     administrator,
   );
-
   const connection = await database();
-
   if (action === "create-task") {
     allowedFields(body, [
       "action",
       "task",
     ]);
-
     const task = await createTask(
       connection,
       actor,
       body.task,
+      request,
     );
-
     return success(
       requestId,
       {
@@ -2128,7 +1899,6 @@ async function mutate(
       201,
     );
   }
-
   if (action === "review-submission") {
     allowedFields(body, [
       "action",
@@ -2139,32 +1909,27 @@ async function mutate(
       "score",
       "rubricScores",
     ]);
-
     const submissionId = stringValue(
       body.submissionId,
       "submissionId",
       100,
     );
-
     const expectedVersion = integer(
       body.expectedVersion,
       "expectedVersion",
       0,
       Number.MAX_SAFE_INTEGER,
     );
-
     const reviewAction = enumValue(
       body.reviewAction,
       STUDENT_SUBMISSION_REVIEW_ACTIONS,
       "reviewAction",
     );
-
     const input: ReviewStudentSubmissionInput = {
       submissionId,
       expectedVersion,
       action: reviewAction,
     };
-
     if (body.feedback !== undefined) {
       input.feedback = stringValue(
         body.feedback,
@@ -2173,7 +1938,6 @@ async function mutate(
         0,
       );
     }
-
     if (body.score !== undefined) {
       input.score = integer(
         body.score,
@@ -2182,7 +1946,6 @@ async function mutate(
         1000,
       );
     }
-
     if (body.rubricScores !== undefined) {
       if (
         !Array.isArray(body.rubricScores) ||
@@ -2193,18 +1956,15 @@ async function mutate(
           "Invalid rubric scores.",
         );
       }
-
       input.rubricScores =
         body.rubricScores.map(
           (value) => {
             const item = record(value);
-
             allowedFields(item, [
               "criterion",
               "awardedPoints",
               "feedback",
             ]);
-
             return {
               criterion: stringValue(
                 item.criterion,
@@ -2231,10 +1991,8 @@ async function mutate(
           },
         );
     }
-
     const model =
       getStudentSubmissionModel(connection);
-
     const existing = await model
       .findOne({ submissionId })
       .select(
@@ -2242,7 +2000,6 @@ async function mutate(
       )
       .maxTimeMS(QUERY_TIMEOUT)
       .exec();
-
     if (!existing) {
       fail(
         "SUBMISSION_NOT_FOUND",
@@ -2250,7 +2007,6 @@ async function mutate(
         404,
       );
     }
-
     if (
       Number(existing.get("__v")) !==
       expectedVersion
@@ -2261,19 +2017,15 @@ async function mutate(
         409,
       );
     }
-
     const enrollment = await loadEnrollment(
       existing.studentId,
       existing.internId,
     );
-
     const refreshedAdministrator =
-      await authorize(request);
-
+      await authorize(request, false, true);
     const refreshedActor = buildActor(
       refreshedAdministrator,
     );
-
     const submission =
       await reviewStudentSubmission(
         connection,
@@ -2281,7 +2033,6 @@ async function mutate(
         enrollment,
         input,
       );
-
     return success(requestId, {
       submission:
         serializeAdminStudentSubmission(
@@ -2297,20 +2048,17 @@ async function mutate(
       ...metadata(refreshedActor),
     });
   }
-
   const taskId = stringValue(
     body.taskId,
     "taskId",
     100,
   );
-
   const expectedVersion = integer(
     body.expectedVersion,
     "expectedVersion",
     0,
     Number.MAX_SAFE_INTEGER,
   );
-
   if (action === "update-task") {
     allowedFields(body, [
       "action",
@@ -2318,27 +2066,23 @@ async function mutate(
       "expectedVersion",
       "task",
     ]);
-
     const input = validateTaskFields(
       record(body.task),
       false,
     );
-
     if (Object.keys(input).length === 0) {
       fail(
         "EMPTY_TASK_UPDATE",
         "At least one editable field is required.",
       );
     }
-
     const task = await updateStudentTask(
       connection,
-      actor,
+      buildActor(await authorize(request)),
       taskId,
       expectedVersion,
       input as UpdateStudentTaskInput,
     );
-
     return success(requestId, {
       task: serializeTask(task, actor),
       message:
@@ -2346,22 +2090,18 @@ async function mutate(
       ...metadata(actor),
     });
   }
-
   if (action === "publish-task") {
     allowedFields(body, [
       "action",
       "taskId",
       "expectedVersion",
     ]);
-
     const model =
       getStudentTaskModel(connection);
-
     const existing = await model
       .findOne({ taskId })
       .maxTimeMS(QUERY_TIMEOUT)
       .exec();
-
     if (!existing) {
       fail(
         "TASK_NOT_FOUND",
@@ -2369,18 +2109,15 @@ async function mutate(
         404,
       );
     }
-
     const planCode = enumValue(
       existing.planCode,
       STUDENT_TASK_PLAN_CODES,
       "planCode",
     );
-
     await assertActiveDomain(
       existing.domain,
       planCode,
     );
-
     if (
       existing.submissionType === "file"
     ) {
@@ -2390,7 +2127,6 @@ async function mutate(
         409,
       );
     }
-
     if (
       existing.requiredForCompletion &&
       (
@@ -2404,21 +2140,17 @@ async function mutate(
         409,
       );
     }
-
     const refreshedAdministrator =
       await authorize(request, true);
-
     const refreshedActor = buildActor(
       refreshedAdministrator,
     );
-
     const task = await publishStudentTask(
       connection,
       refreshedActor,
       taskId,
       expectedVersion,
     );
-
     return success(requestId, {
       task: serializeTask(
         task,
@@ -2429,7 +2161,6 @@ async function mutate(
       ...metadata(refreshedActor),
     });
   }
-
   if (action === "archive-task") {
     allowedFields(body, [
       "action",
@@ -2437,22 +2168,19 @@ async function mutate(
       "expectedVersion",
       "reason",
     ]);
-
     const reason = stringValue(
       body.reason,
       "reason",
       1000,
       5,
     );
-
     const task = await archiveStudentTask(
       connection,
-      actor,
+      buildActor(await authorize(request, true)),
       taskId,
       expectedVersion,
       reason,
     );
-
     return success(requestId, {
       task: serializeTask(task, actor),
       message:
@@ -2460,18 +2188,15 @@ async function mutate(
       ...metadata(actor),
     });
   }
-
   return fail(
     "UNSUPPORTED_ACTION",
     "Unsupported task action.",
   );
 }
-
 export async function POST(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     return await mutate(
       request,
@@ -2485,12 +2210,10 @@ export async function POST(
     );
   }
 }
-
 export async function PATCH(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     return await mutate(
       request,
@@ -2504,12 +2227,10 @@ export async function PATCH(
     );
   }
 }
-
 export async function PUT(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     return await mutate(
       request,
@@ -2523,12 +2244,10 @@ export async function PUT(
     );
   }
 }
-
 export async function DELETE(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     return await mutate(
       request,
@@ -2542,7 +2261,6 @@ export async function DELETE(
     );
   }
 }
-
 export async function OPTIONS() {
   return new NextResponse(null, {
     status: 204,

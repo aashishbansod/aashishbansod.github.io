@@ -13,16 +13,9 @@ import Internship, {
   INTERNSHIP_PLAN_CONFIG,
 } from "@/models/Internship";
 
-import {
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  verifyAccessToken,
-} from "@/lib/auth";
-
-import {
-  getStudentAdminModel,
-  requireStudentAdminSessionPermission,
-  type StudentAdminSessionContext,
-} from "@/models/StudentAdmin";
+import { requireStudentAdminPermissions, isStudentAdminAuthError } from "@/lib/student-admin-auth";
+import { requireStudentAdminSessionPermission, type StudentAdminSessionContext } from "@/models/StudentAdmin";
+import { PAYMENT_PLAN_CONFIG } from "@/models/Payment";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -79,8 +72,6 @@ const MAX_SEARCH_LENGTH = 120;
 const MAX_DOMAIN_LENGTH = 150;
 
 const MAX_BODY_BYTES = 64 * 1024;
-
-const MAX_TOKEN_LENGTH = 8192;
 
 const QUERY_TIMEOUT = 15000;
 
@@ -899,6 +890,10 @@ function getCatalogPlan(
     configured.planCode !== code ||
     configured.durationMonths !==
       expected.durationMonths ||
+    configured.durationDays !== expected.durationDays ||
+    PAYMENT_PLAN_CONFIG[code]?.durationDays !== expected.durationDays ||
+    PAYMENT_PLAN_CONFIG[code]?.amount !== expected.price ||
+    PAYMENT_PLAN_CONFIG[code]?.amountInPaise !== expected.priceInPaise ||
     configured.price !== expected.price ||
     configured.priceInPaise !==
       expected.priceInPaise ||
@@ -1042,9 +1037,8 @@ function isStoredPlanConsistent(
     source.price === plan.price &&
     source.priceInPaise === plan.priceInPaise &&
     source.currency === plan.currency &&
+    source.sortOrder === plan.sortOrder &&
     (
-      source.durationDays === undefined ||
-      source.durationDays === null ||
       source.durationDays === plan.durationDays
     )
   );
@@ -1160,7 +1154,11 @@ function serialize(
     windowValid &&
     windowStarted &&
     !windowEnded &&
-    !capacityReached;
+    !capacityReached &&
+    capacity !== null &&
+    (capacity === 0 || enrolled !== null) &&
+    (raw.startDate == null || start !== null) &&
+    (raw.endDate == null || end !== null);
 
   const reviewIndicators: string[] = [];
 
@@ -1236,9 +1234,9 @@ function serialize(
       domain,
     ),
     assessmentRequired:
-      raw.assessmentRequired !== false,
+      raw.assessmentRequired === true,
     applicationRequired:
-      raw.applicationRequired !== false,
+      raw.applicationRequired === true,
     planCode:
       plan?.planCode ??
       text(raw.planCode),
@@ -1405,6 +1403,9 @@ function handleError(
   requestId: string,
   operation: string,
 ): NextResponse {
+  if (isStudentAdminAuthError(error)) {
+    return failure(requestId, error.message, error.code, error.statusCode);
+  }
   if (error instanceof ApiError) {
     return failure(
       requestId,
@@ -1726,165 +1727,14 @@ async function readBody(
   return parsed;
 }
 
-async function authenticate(
-  request: NextRequest,
-): Promise<Administrator> {
-  const cookies = request.cookies.getAll(
-    STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  );
-
-  if (
-    cookies.length !== 1 ||
-    !cookies[0].value ||
-    cookies[0].value.length >
-      MAX_TOKEN_LENGTH ||
-    /[\u0000-\u0020\u007f]/.test(
-      cookies[0].value,
-    )
-  ) {
-    throw new ApiError(
-      "Student Operations Admin authentication is required.",
-      "AUTHENTICATION_REQUIRED",
-      401,
-    );
+async function authenticate(request: NextRequest): Promise<Administrator> {
+  const administrator = await requireStudentAdminPermissions(request, ["internships"]);
+  const id = objectIdString(administrator.id);
+  if (!id || !administrator.adminId || administrator.mainAdminApproved !== true) {
+    throw new ApiError("Main Admin approval and a valid administrator identity are required.", "MAIN_ADMIN_PERMISSION_REQUIRED", 403);
   }
-
-  let payload: Data;
-
-  try {
-    const verified =
-      await verifyAccessToken(
-        cookies[0].value,
-      );
-
-    if (!isRecord(verified)) {
-      throw new Error("Invalid session");
-    }
-
-    payload = verified;
-  } catch {
-    throw new ApiError(
-      "Your administrator session is invalid or expired.",
-      "INVALID_SESSION",
-      401,
-    );
-  }
-
-  if (
-    payload.role !== "admin" ||
-    payload.adminRole !==
-      "Student Operations Admin" ||
-    payload.sessionType !==
-      "student-admin"
-  ) {
-    throw new ApiError(
-      "This session cannot access Student Operations.",
-      "INVALID_ADMINISTRATOR_ROLE",
-      403,
-    );
-  }
-
-  const identity = firstText(
-    payload.userId,
-    payload.id,
-    payload.sub,
-  );
-
-  const sessionVersion =
-    integerOrNull(
-      payload.sessionVersion,
-    );
-
-  const permissionsVersion =
-    integerOrNull(
-      payload.permissionsVersion,
-    );
-
-  const issuedAt =
-    integerOrNull(payload.iat);
-
-  if (
-    !identity ||
-    identity.length > 150 ||
-    sessionVersion === null ||
-    permissionsVersion === null ||
-    permissionsVersion < 1 ||
-    issuedAt === null ||
-    issuedAt < 1 ||
-    issuedAt * 1000 >
-      Date.now() + 30000
-  ) {
-    throw new ApiError(
-      "Administrator session validation failed.",
-      "INVALID_ADMIN_SESSION",
-      401,
-    );
-  }
-
   await connectDB();
-
-  const StudentAdmin =
-    await getStudentAdminModel();
-
-  const administrator =
-    await StudentAdmin.findOne(
-      /^[a-fA-F0-9]{24}$/.test(identity)
-        ? { _id: identity }
-        : {
-            adminId:
-              identity.toUpperCase(),
-          },
-    )
-      .select("_id adminId")
-      .maxTimeMS(QUERY_TIMEOUT)
-      .lean()
-      .exec();
-
-  if (!administrator) {
-    throw new ApiError(
-      "The administrator account could not be verified.",
-      "ADMINISTRATOR_NOT_FOUND",
-      401,
-    );
-  }
-
-  const source = record(
-    administrator,
-  );
-
-  const id = objectIdString(
-    source._id,
-  );
-
-  const adminId = text(
-    source.adminId,
-    "",
-    150,
-  ).toUpperCase();
-
-  if (!id || !adminId) {
-    throw new ApiError(
-      "Invalid administrator identity.",
-      "INVALID_ADMINISTRATOR_ID",
-      401,
-    );
-  }
-
-  const session: StudentAdminSessionContext = {
-    sessionVersion,
-    permissionsVersion,
-    issuedAt: new Date(
-      issuedAt * 1000,
-    ),
-  };
-
-  return {
-    id,
-    adminId,
-    objectId:
-      new mongoose.Types.ObjectId(id),
-    session,
-  };
+  return { id, adminId: administrator.adminId, objectId: new mongoose.Types.ObjectId(id), session: administrator.session };
 }
 
 async function requirePermission(
@@ -1999,6 +1849,9 @@ async function getCapabilities(
     canCloseInternships:
       canManageCatalog,
     canDeleteHistory: false,
+    canActivateStudentEnrollment: false,
+    canModifyStudentPayment: false,
+    catalogActivationOnly: true,
     canChangePlanPricing: false,
     canChangeExistingPlanIdentity: false,
     canBypassMainAdminApproval: false,
@@ -2176,6 +2029,7 @@ async function findInternship(
     await Internship.find(
       identifierFilter(id),
     )
+      .setOptions({ strictQuery: false })
       .select(PROJECTION)
       .limit(2)
       .maxTimeMS(QUERY_TIMEOUT)
@@ -2242,6 +2096,7 @@ function getPlanFields(
     planCode: plan.planCode,
     duration: plan.duration,
     durationMonths: plan.durationMonths,
+    durationDays: plan.durationDays,
     sortOrder: plan.sortOrder,
     price: plan.price,
     priceInPaise: plan.priceInPaise,
@@ -2481,8 +2336,8 @@ function buildVersionFilter(
       updatedAt ??
       { $in: [null] },
     status: existing.status,
-    domain: existing.domain,
-    planCode: existing.planCode,
+    domain: existing.domain ?? null,
+    planCode: existing.planCode ?? null,
     enrolledStudents:
       existing.enrolledStudents ??
       null,
@@ -2506,7 +2361,7 @@ function buildUpdateData(
   const plan =
     resolveStoredPlan(existing);
 
-  if (!plan) {
+  if (!plan || !isStoredPlanConsistent(existing, plan)) {
     throw new ApiError(
       "The existing internship plan requires Main Admin reconciliation.",
       "PLAN_RECONCILIATION_REQUIRED",
@@ -2827,6 +2682,7 @@ function buildUpdateData(
     now,
   );
 
+  if (nextStatus !== "active") update.featured = false;
   update.status = nextStatus;
 
   update.isPublic = nextPublic;
@@ -2837,11 +2693,6 @@ function buildUpdateData(
   update.applicationRequired = true;
 
   update.assessmentRequired = true;
-
-  Object.assign(
-    update,
-    getPlanFields(plan),
-  );
 
   update.updatedBy =
     administrator.objectId;
@@ -3800,6 +3651,7 @@ export async function POST(
         );
       }
 
+      await requireWriteAccess(administrator);
       const created =
         await Internship.create(
           createData[0],
@@ -3834,6 +3686,7 @@ export async function POST(
               }
             }
 
+            await requireWriteAccess(administrator);
             const created =
               await Internship.create(
                 createData,
@@ -4001,6 +3854,7 @@ async function updateInternship(
           new: true,
           runValidators: true,
           context: "query",
+          strictQuery: false,
         },
       )
         .select(PROJECTION)
@@ -4139,6 +3993,7 @@ export async function DELETE(
           new: true,
           runValidators: true,
           context: "query",
+          strictQuery: false,
         },
       )
         .select(PROJECTION)

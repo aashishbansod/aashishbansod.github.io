@@ -1,85 +1,54 @@
 "use client";
 
 import Link from "next/link";
+import { useEffect, useState, type ReactNode } from "react";
+import { ArrowLeft, ArrowRight, BookOpen, CalendarDays, CheckCircle2, Clock3, RefreshCw, ShieldCheck, AlertCircle, Layers3 } from "lucide-react";
 
-type Task = {
-  id: string;
-  title: string;
-  description: string;
-  status: "Pending" | "In Progress" | "Completed";
-};
-
-const tasks: Task[] = [];
-
+type RecordData = Record<string, unknown>;
+type PlanCode = "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS";
+type Task = { id: string; title: string; description: string; dayNumber: number; difficulty: string; topic: string; estimatedMinutes: number; maximumPoints: number; submissionRequired: boolean; access: { unlocked: boolean; canSubmit: boolean; overdue: boolean; dueAt: string; unlockAt: string } };
+type Submission = { taskId: string; taskTitle: string; status: string; feedback: string; awardedPoints: number | null; maximumPoints: number; remainingAttempts: number; canResubmit: boolean };
+type Workspace = { internId: string; domain: string; planCode: PlanCode; durationDays: number; currentDay: number; internshipEndsAt: string; internshipStatus: string; tasks: Task[]; submissions: Submission[]; total: number; totalPages: number; progress: RecordData; page: number };
+const plans = { ONE_MONTH: { name: "1 Month", days: 30 }, THREE_MONTHS: { name: "3 Months", days: 90 }, SIX_MONTHS: { name: "6 Months", days: 180 } } as const;
+const panel = "rounded-2xl border border-slate-800 bg-slate-900 p-5 sm:p-6";
+const control = "rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-slate-200 outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-40";
+function object(value: unknown): RecordData { if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid server response. Please refresh."); return value as RecordData; }
+function str(value: unknown): string { return typeof value === "string" ? value : ""; }
+function num(value: unknown): number { return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0; }
+function date(value: string): string { const parsed = new Date(value); return Number.isFinite(parsed.getTime()) ? new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(parsed) + " IST" : "Unavailable"; }
+function rows(value: unknown): RecordData[] { if (!Array.isArray(value)) throw new Error("Invalid records returned by server."); return value.map(object); }
+function submission(value: RecordData): Submission { return { taskId: str(value.taskId), taskTitle: str(value.taskTitle), status: str(value.status), feedback: str(value.feedback), awardedPoints: typeof value.awardedPoints === "number" ? num(value.awardedPoints) : null, maximumPoints: num(value.maximumPoints), remainingAttempts: num(value.remainingAttempts), canResubmit: value.canResubmit === true }; }
+function task(value: RecordData, plan: PlanCode): Task { const access = object(value.access); const id = str(value.taskId); const day = num(value.dayNumber); if (!/^[A-Za-z0-9_-]{1,100}$/.test(id) || value.planCode !== plan || value.durationDays !== plans[plan].days || !Number.isInteger(day) || day < 1 || day > plans[plan].days) throw new Error("Task enrollment mismatch. Please contact support."); return { id, title: str(value.title), description: str(value.description), dayNumber: day, difficulty: str(value.difficulty), topic: str(value.topic), estimatedMinutes: num(value.estimatedMinutes), maximumPoints: num(value.maximumPoints), submissionRequired: value.submissionRequired === true, access: { unlocked: access.unlocked === true, canSubmit: access.canSubmit === true, overdue: access.overdue === true, dueAt: str(access.dueAt), unlockAt: str(access.unlockAt) } }; }
+class ApiError extends Error { constructor(message: string, public status: number) { super(message); } }
+async function request(params: URLSearchParams, signal: AbortSignal): Promise<RecordData> { const response = await fetch(`/api/student/tasks?${params}`, { credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" }, signal }); const raw: unknown = await response.json().catch(() => null); const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as RecordData : {}; if (!response.ok || body.success !== true) throw new ApiError(str(body.message) || `Unable to load tasks (${response.status}).`, response.status); return object(body.data); }
+function status(task: Task, record?: Submission): string { if (!task.access.unlocked) return "Locked"; if (record) return ({ submitted: "Submitted", "under-review": "Under review", approved: "Approved", rejected: "Rejected", "revision-required": "Revision required" } as Record<string, string>)[record.status] || "Review status unavailable"; if (!task.submissionRequired) return "Learning activity"; if (task.access.overdue) return task.access.canSubmit ? "Late submission allowed" : "Deadline passed"; return task.access.canSubmit ? "Available" : "Read only"; }
+function Metric({ label, value, children }: { label: string; value: ReactNode; children?: ReactNode }) { return <div className={panel}><p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{label}</p><p className="mt-3 text-3xl font-bold text-white">{value}</p>{children && <div className="mt-2 text-xs text-slate-400">{children}</div>}</div>; }
 export default function StudentTasksPage() {
-  return (
-    <main className="min-h-screen bg-slate-950 text-white">
-      <div className="mx-auto max-w-7xl px-6 py-10">
-        <div className="mb-8 flex items-center justify-between">
-          <div>
-            <p className="text-sm text-blue-400">Student Portal</p>
-
-            <h1 className="mt-1 text-3xl font-bold">
-              My Tasks
-            </h1>
-
-            <p className="mt-2 text-sm text-slate-400">
-              Complete your assigned internship tasks.
-            </p>
-          </div>
-
-          <Link
-            href="/student/dashboard"
-            className="rounded-xl border border-slate-700 px-4 py-2 text-sm hover:bg-slate-800"
-          >
-            ← Dashboard
-          </Link>
-        </div>
-
-        {tasks.length === 0 ? (
-          <section className="rounded-2xl border border-slate-800 bg-slate-900 p-10 text-center">
-            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-blue-500/10 text-3xl">
-              📋
-            </div>
-
-            <h2 className="mt-5 text-xl font-semibold">
-              No tasks assigned
-            </h2>
-
-            <p className="mx-auto mt-2 max-w-md text-sm text-slate-400">
-              When an administrator assigns you a task, it will appear here.
-            </p>
-          </section>
-        ) : (
-          <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
-            {tasks.map((task) => (
-              <Link
-                key={task.id}
-                href={`/student/tasks/${task.id}`}
-                className="rounded-2xl border border-slate-800 bg-slate-900 p-6 transition hover:border-blue-500"
-              >
-                <div className="flex items-start justify-between gap-4">
-                  <h2 className="font-semibold">
-                    {task.title}
-                  </h2>
-
-                  <span className="rounded-full bg-slate-800 px-3 py-1 text-xs">
-                    {task.status}
-                  </span>
-                </div>
-
-                <p className="mt-3 text-sm leading-6 text-slate-400">
-                  {task.description}
-                </p>
-
-                <p className="mt-5 text-sm font-medium text-blue-400">
-                  Open Task →
-                </p>
-              </Link>
-            ))}
-          </div>
-        )}
-      </div>
-    </main>
-  );
+  const [page, setPage] = useState(1);
+  const [day, setDay] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [error, setError] = useState("");
+  const [denied, setDenied] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [now, setNow] = useState(0);
+  useEffect(() => { const tick = () => setNow(Date.now()); tick(); const timer = window.setInterval(tick, 1000); return () => window.clearInterval(timer); }, []);
+  useEffect(() => { const controller = new AbortController(); let active = true; async function load() { setLoading(true); setError(""); setDenied(false); setWorkspace(null); try { const params = new URLSearchParams({ view: "overview", page: String(page), limit: "12" }); if (day) params.set("dayNumber", day); const data = await request(params, controller.signal); const code = str(data.planCode); if (!Object.prototype.hasOwnProperty.call(plans, code)) throw new Error("Your internship plan could not be verified."); const plan = code as PlanCode; const currentDay = num(data.currentDay); if (data.durationDays !== plans[plan].days || !Number.isInteger(currentDay) || currentDay < 1 || currentDay > plans[plan].days || !str(data.internId) || !str(data.domain)) throw new Error("Invalid internship enrollment information."); const tasks = rows(data.tasks).map(item => task(item, plan)); const submissions = await Promise.all(tasks.map(async item => { const result = await request(new URLSearchParams({ view: "submissions", taskId: item.id, page: "1", limit: "1" }), controller.signal); if (result.internId !== data.internId || result.planCode !== plan) throw new Error("Enrollment changed. Refresh your workspace."); return rows(result.submissions).map(submission).filter(record => record.taskId === item.id); })); if (!active) return; setWorkspace({ internId: str(data.internId), domain: str(data.domain), planCode: plan, durationDays: plans[plan].days, currentDay, internshipEndsAt: str(data.internshipEndsAt), internshipStatus: str(data.internshipStatus), tasks, submissions: submissions.flat(), total: num(data.total), totalPages: num(data.totalPages), progress: object(data.progress), page }); } catch (cause) { if (!active || controller.signal.aborted) return; controller.abort(); setDenied(cause instanceof ApiError && [401, 403].includes(cause.status)); setError(cause instanceof Error ? cause.message : "Unable to load your tasks."); } finally { if (active) setLoading(false); } } void load(); return () => { active = false; controller.abort(); }; }, [page, day, revision]);
+  const progress = workspace?.progress;
+  const percentage = Math.min(100, num(progress?.taskCompletionPercentage));
+  const remaining = workspace && now ? Math.max(0, new Date(workspace.internshipEndsAt).getTime() - now) : 0;
+  const countdown = Number.isFinite(remaining) ? `${Math.floor(remaining / 86400000)}d ${Math.floor(remaining / 3600000) % 24}h ${Math.floor(remaining / 60000) % 60}m` : "Unavailable";
+  return <main className="min-h-screen bg-slate-950 text-white"><div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
+    <header className="rounded-3xl border border-blue-900/60 bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 p-6 sm:p-9"><div className="flex flex-wrap items-center justify-between gap-4"><Link href="/student/dashboard" className="inline-flex items-center gap-2 text-sm text-blue-200 hover:text-white"><ArrowLeft size={16}/> Dashboard</Link><button type="button" disabled={loading} onClick={() => setRevision(v => v + 1)} className={control}><RefreshCw size={15} className={`mr-2 inline ${loading ? "animate-spin" : ""}`}/> Refresh</button></div><p className="mt-8 text-xs font-semibold uppercase tracking-widest text-blue-300">CyberNet Careers · Student Portal</p><h1 className="mt-2 text-3xl font-bold sm:text-4xl">My internship tasks</h1><p className="mt-3 max-w-2xl text-sm leading-6 text-slate-300">Your daily learning activities, practical assignments and verified submission progress.</p>{workspace && <div className="mt-6 flex flex-wrap gap-3 text-sm"><span className="rounded-lg bg-blue-500/20 px-3 py-2 text-blue-100">{workspace.domain}</span><span className="rounded-lg bg-blue-500/20 px-3 py-2">{plans[workspace.planCode].name} · {workspace.durationDays} days</span><span className="rounded-lg bg-emerald-500/15 px-3 py-2 text-emerald-200"><ShieldCheck size={15} className="mr-1 inline"/> Enrollment verified</span></div>}</header>
+    {loading && <section role="status" className={`${panel} py-16 text-center text-slate-300`}><RefreshCw className="mx-auto mb-4 animate-spin text-blue-400"/>Loading your verified workspace…</section>}
+    {!loading && error && <section role="alert" className={panel}><AlertCircle className="mb-3 text-amber-400"/><h2 className="font-semibold">{denied ? "Access unavailable" : "Unable to load workspace"}</h2><p className="mt-2 text-sm text-slate-300">{error}</p><div className="mt-5 flex flex-wrap gap-3"><button type="button" className={control} onClick={() => setRevision(v => v + 1)}>Try again</button><Link className={control} href="/student/dashboard">Return to dashboard</Link></div></section>}
+    {!loading && workspace && <>
+      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><Metric label="Training day" value={`${workspace.currentDay} / ${workspace.durationDays}`}>Based on verified internship dates</Metric><Metric label="Required tasks approved" value={`${num(progress?.totalApprovedRequiredTasks)} / ${num(progress?.totalRequiredTasks)}`}>Reviewed completion evidence</Metric><Metric label="Pending review" value={num(progress?.totalTasksPendingReview)}>Awaiting evaluator decision</Metric><Metric label="Time remaining" value={countdown}>Ends {date(workspace.internshipEndsAt)}</Metric></section>
+      <section className={panel}><div className="flex items-center justify-between gap-3"><h2 className="font-semibold"><Layers3 size={18} className="mr-2 inline text-blue-400"/> Verified curriculum progress</h2><span className="text-xl font-bold text-blue-300">{percentage.toFixed(1)}%</span></div><progress className="mt-4 h-3 w-full accent-blue-500" max={100} value={percentage} aria-label="Verified curriculum progress"/><p className="mt-3 text-sm text-slate-400">{num(progress?.totalCompletedTaskDays)} of {workspace.durationDays} training days completed. {progress?.curriculumComplete === true ? "Required curriculum is published." : "Some required curriculum may still be awaiting publication."} Certificate approval is handled separately.</p></section>
+      <section className={panel}><div className="flex flex-wrap items-center justify-between gap-4"><div><h2 className="text-lg font-bold">Daily task library</h2><p className="mt-1 text-sm text-slate-400">Only published tasks for your verified plan and unlocked days are displayed.</p></div><label className="text-sm text-slate-300">Training day <select className={`${control} ml-2`} value={day} onChange={event => { setDay(event.target.value); setPage(1); }}><option value="">All unlocked days</option>{Array.from({ length: workspace.currentDay }, (_, index) => <option key={index + 1} value={index + 1}>Day {index + 1}</option>)}</select></label></div><div className="mt-5 grid grid-cols-10 gap-1.5 sm:grid-cols-15 lg:grid-cols-30" aria-label="Training day availability">{Array.from({ length: workspace.durationDays }, (_, index) => { const n = index + 1; return <button key={n} type="button" disabled={n > workspace.currentDay} aria-label={`Day ${n}${n > workspace.currentDay ? ", locked" : ", unlocked"}`} aria-pressed={day === String(n)} onClick={() => { setDay(String(n)); setPage(1); }} className={`rounded-md border py-2 text-xs ${day === String(n) ? "border-blue-400 bg-blue-600" : n <= workspace.currentDay ? "border-blue-900 bg-blue-950 text-blue-200" : "border-slate-800 bg-slate-950 text-slate-500"}`}>{n}</button>; })}</div><p className="mt-3 text-xs text-slate-400">Blue days are unlocked by time; they do not indicate task completion.</p></section>
+      {workspace.tasks.length === 0 ? <section className={`${panel} py-14 text-center`}><BookOpen className="mx-auto mb-4 text-blue-400" size={32}/><h2 className="font-semibold">No published tasks available</h2><p className="mt-2 text-sm text-slate-400">Check another unlocked day or refresh when your administrator publishes tasks.</p></section> : <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{workspace.tasks.map(item => { const record = workspace.submissions.find(entry => entry.taskId === item.id); const state = status(item, record); return <article key={item.id} className={`${panel} flex flex-col gap-4`}><div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs font-semibold text-blue-300"><CalendarDays size={14} className="mr-1 inline"/> Day {item.dayNumber}</span><span className={`rounded-full px-3 py-1 text-xs font-semibold ${record?.status === "approved" ? "bg-emerald-500/15 text-emerald-300" : "bg-slate-800 text-slate-200"}`}>{state}</span></div><h3 className="text-lg font-semibold break-words">{item.title}</h3><p className="line-clamp-3 whitespace-pre-wrap break-words text-sm leading-6 text-slate-400">{item.description}</p><div className="flex flex-wrap gap-3 text-xs text-slate-300"><span><Clock3 size={14} className="mr-1 inline"/>{item.estimatedMinutes} min</span><span>{item.maximumPoints} points</span><span className="capitalize">{item.difficulty}</span></div>{item.submissionRequired && <p className="text-xs text-slate-400">Due: {date(item.access.dueAt)}</p>}{record && <div className="rounded-xl bg-slate-950 p-3 text-sm text-slate-300">{record.awardedPoints !== null && <p><CheckCircle2 size={14} className="mr-1 inline"/> Score: {record.awardedPoints}/{record.maximumPoints}</p>}{record.feedback && <p className="mt-2 line-clamp-3 whitespace-pre-wrap break-words">{record.feedback}</p>}<p className="mt-2 text-xs">Remaining attempts: {record.remainingAttempts}</p></div>}<div className="mt-auto pt-2">{item.access.unlocked ? <Link href={`/student/tasks/${encodeURIComponent(item.id)}`} className="flex items-center justify-between rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold hover:bg-blue-500">{record?.canResubmit && item.access.canSubmit ? "Revise submission" : record ? "View task and review" : item.access.canSubmit ? "Open assignment" : "View task"}<ArrowRight size={16}/></Link> : <p className="text-sm text-slate-400">Unlocks {date(item.access.unlockAt)}</p>}</div></article>; })}</section>}
+      <nav aria-label="Task pages" className="flex flex-wrap items-center justify-between gap-3 text-sm text-slate-400"><span>{workspace.total} published tasks · Page {workspace.totalPages ? workspace.page : 0} of {workspace.totalPages}</span><div className="flex gap-2"><button type="button" className={control} disabled={page <= 1} onClick={() => setPage(v => Math.max(1, v - 1))}>Previous</button><button type="button" className={control} disabled={page >= workspace.totalPages} onClick={() => setPage(v => v + 1)}>Next</button></div></nav>
+    </>}
+    <footer className="border-t border-slate-800 py-5 text-xs text-slate-500">CyberNet Careers · Student Operations · All deadlines displayed in IST</footer>
+  </div></main>;
 }

@@ -99,7 +99,9 @@ type JsonRecord = Record<string, unknown>;
 type Tab =
   | "overview"
   | "questions"
-  | "preview";
+  | "preview"
+  | "opportunities"
+  | "applications";
 
 interface Domain {
   name: string;
@@ -881,6 +883,107 @@ function QuestionCard({
       )}
     </article>
   );
+}
+
+function PlacementWorkspace({ view, domains }: { view: "opportunities" | "applications"; domains: Domain[] }) {
+  const [rows, setRows] = useState<JsonRecord[]>([]);
+  const [page, setPage] = useState(1);
+  const [pages, setPages] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [status, setStatus] = useState("");
+  const [domain, setDomain] = useState("");
+  const [plan, setPlan] = useState("");
+  const [placementId, setPlacementId] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [editor, setEditor] = useState<JsonRecord | null>(null);
+  const [decision, setDecision] = useState<{ row: JsonRecord; action: string } | null>(null);
+  const [reason, setReason] = useState("");
+  const [interviewAt, setInterviewAt] = useState("");
+  const [interviewMode, setInterviewMode] = useState("online");
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const mutation = useRef<AbortController | null>(null);
+  const alive = useRef(false);
+  const opportunity = view === "opportunities";
+  const statuses = opportunity ? ["draft", "pending-approval", "published", "closed", "archived"] : ["applied", "shortlisted", "interview", "selected", "rejected", "withdrawn"];
+  useEffect(() => { alive.current = true; return () => { alive.current = false; mutation.current?.abort(); }; }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    const timeout = window.setTimeout(() => controller.abort(), 25000);
+    const reset = window.setTimeout(() => {
+      if (active) { setLoading(true); setReady(false); setRows([]); setError(""); }
+    }, 0);
+    const params = new URLSearchParams({ view, page: String(page), limit: "12" });
+    if (status) params.set("status", status);
+    if (opportunity && domain) params.set("domain", domain);
+    if (opportunity && plan) params.set("planCode", plan);
+    if (!opportunity && placementId) params.set("placementId", placementId);
+    void (async () => {
+      try {
+        const data = asRecord((await requestJson(`${API}?${params}`, { signal: controller.signal })).data);
+        const list = opportunity ? data.placements : data.applications;
+        const count = integer(data.total), last = integer(data.totalPages);
+        if (!Array.isArray(list) || count === null || last === null || list.length > 12 || list.length > count || list.some(value => { const row = asRecord(value); return !validId(text(opportunity ? row.placementId : row.applicationId)) || integer(opportunity ? row.__v : row.version) === null; })) throw new Error("Invalid placement directory response.");
+        if (!active || controller.signal.aborted) return;
+        setRows(list.map(asRecord)); setTotal(count); setPages(last); setReady(true);
+        if (page > Math.max(1, last)) setPage(Math.max(1, last));
+      } catch (e) { if (active) setError(controller.signal.aborted ? "Request timed out." : e instanceof Error ? e.message : "Unable to load records."); }
+      finally { window.clearTimeout(timeout); window.clearTimeout(reset); if (active) setLoading(false); }
+    })();
+    return () => { active = false; controller.abort(); window.clearTimeout(timeout); window.clearTimeout(reset); };
+  }, [view, opportunity, page, status, domain, plan, placementId, revision]);
+  function change(key: string, value: unknown) { setEditor(previous => previous ? { ...previous, [key]: value } : previous); }
+  function create() { setError(""); setEditor({ company: "", title: "", description: "", location: "", workMode: "remote", employmentType: "full-time", domains: [], eligibility: [], skills: "", openings: "1", opensAt: "", closesAt: "", applicationUrl: "" }); }
+  function edit(row: JsonRecord) { setError(""); setEditor({ ...row, skills: Array.isArray(row.skills) ? row.skills.join(", ") : "", opensAt: localDate(row.opensAt), closesAt: localDate(row.closesAt) }); }
+  function localDate(value: unknown) { const date = new Date(text(value)); return Number.isFinite(date.getTime()) ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ""; }
+  function iso(value: unknown) { const date = new Date(text(value)); if (!Number.isFinite(date.getTime())) throw new Error("Enter a valid date and time."); return date.toISOString(); }
+  async function mutate(method: string, body: JsonRecord) {
+    if (!ready || lock.current) return;
+    lock.current = true; setBusy(true); setError(""); setNotice("");
+    const controller = new AbortController(); mutation.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 30000);
+    try { await requestJson(`${API}?view=${view}`, { method, body: JSON.stringify(body), signal: controller.signal }); if (alive.current) { setEditor(null); setDecision(null); setNotice("Changes saved successfully."); setRevision(v => v + 1); } }
+    catch (e) { if (alive.current) { setError(controller.signal.aborted ? "Request timed out. Refresh before retrying." : e instanceof Error ? e.message : "Operation failed."); if (controller.signal.aborted || e instanceof ApiError && [401,403,409].includes(e.status)) { setReady(false); setRows([]); setEditor(null); setDecision(null); } } }
+    finally { window.clearTimeout(timeout); lock.current = false; mutation.current = null; if (alive.current) setBusy(false); }
+  }
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!editor || busy) return;
+    try {
+      const selected = Array.isArray(editor.domains) ? editor.domains.filter((v): v is string => typeof v === "string") : [];
+      const rules = Array.isArray(editor.eligibility) ? editor.eligibility.map(asRecord) : [];
+      if (!selected.length || !rules.length || rules.some(rule => !isPlanCode(rule.planCode) || !Number.isSafeInteger(rule.minimumDay) || Number(rule.minimumDay) < 1 || Number(rule.minimumDay) > (PLANS.find(p => p.code === rule.planCode)?.days ?? 0) || selected.some(name => !domains.find(d => d.name === name)?.plans.includes(rule.planCode as PlanCode)))) throw new Error("Choose active domains and compatible plan eligibility rules.");
+      const opensAt = iso(editor.opensAt), closesAt = iso(editor.closesAt);
+      if (closesAt <= opensAt || new Date(closesAt).getTime() <= Date.now()) throw new Error("Closing time must follow opening time and be in the future.");
+      const openings = Number(editor.openings); if (!Number.isSafeInteger(openings) || openings < 1 || openings > 100000) throw new Error("Invalid vacancy count.");
+      const placement: JsonRecord = { company: text(editor.company), title: text(editor.title), description: text(editor.description), location: text(editor.location), workMode: editor.workMode, employmentType: editor.employmentType, domains: selected, eligibility: rules.map(r => ({ planCode: r.planCode, minimumDay: r.minimumDay, completionRequired: r.completionRequired === true })), skills: text(editor.skills).split(",").map(v => v.trim()).filter(Boolean), openings, opensAt, closesAt };
+      const url = text(editor.applicationUrl); if (url) { const parsed = new URL(url); if (parsed.protocol !== "https:" || parsed.username || parsed.password) throw new Error("Use a valid HTTPS application URL."); placement.applicationUrl = url; }
+      if (editor.placementId) await mutate("PATCH", { action: "update-placement", placementId: editor.placementId, expectedVersion: editor.__v, placement }); else await mutate("POST", { action: "create-placement", placement });
+    } catch (e) { setError(e instanceof Error ? e.message : "Invalid placement details."); }
+  }
+  function choose(row: JsonRecord, action: string) { setReason(""); setInterviewAt(""); setInterviewMode("online"); setDecision({ row, action }); }
+  async function confirm(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!decision) return;
+    const { row, action } = decision;
+    try {
+      if (opportunity) await mutate("PATCH", { action, placementId: row.placementId, expectedVersion: row.__v, ...(action === "close" ? { reason: reason.trim() } : {}) });
+      else { const body: JsonRecord = { action: "review-application", applicationId: row.applicationId, expectedVersion: row.version, status: action }; if (action === "interview") { const at = iso(interviewAt); if (new Date(at).getTime() <= Date.now()) throw new Error("Interview must be in the future."); Object.assign(body, { interviewAt: at, interviewMode, interviewDetails: reason.trim() }); } else if (reason.trim()) body.feedback = reason.trim(); await mutate("PATCH", body); }
+    } catch (e) { setError(e instanceof Error ? e.message : "Invalid review."); }
+  }
+  const selectedDomains = Array.isArray(editor?.domains) ? editor.domains : [];
+  const rules = Array.isArray(editor?.eligibility) ? editor.eligibility.map(asRecord) : [];
+  return <section className="mt-6 space-y-4">
+    <div className="rounded-3xl border border-slate-200 bg-white p-6"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-bold">{opportunity ? "Placement opportunities" : "Student applications"}</h2><p className="mt-2 text-sm text-slate-500">{opportunity ? "Create drafts and request Main Admin publication approval." : "Review applications, shortlist candidates and schedule interviews. Final selection is disabled until atomic vacancy accounting is available."}</p></div><div className="flex gap-2"><button className={SECONDARY_BUTTON} disabled={busy || loading} onClick={() => setRevision(v => v + 1)}>Refresh</button>{opportunity && <button className={PRIMARY_BUTTON} disabled={!ready || busy || !domains.length} onClick={create}>New opportunity</button>}</div></div>
+    <div className="mt-4 grid gap-3 md:grid-cols-3"><select aria-label="Status" className={FIELD_CLASS} disabled={busy} value={status} onChange={e => { setStatus(e.target.value); setPage(1); }}><option value="">All statuses</option>{statuses.map(s => <option key={s}>{s}</option>)}</select>{opportunity ? <><select aria-label="Domain" className={FIELD_CLASS} disabled={busy} value={domain} onChange={e => { setDomain(e.target.value); setPage(1); }}><option value="">All domains</option>{domains.map(d => <option key={d.name}>{d.name}</option>)}</select><select aria-label="Plan" className={FIELD_CLASS} disabled={busy} value={plan} onChange={e => { setPlan(e.target.value); setPage(1); }}><option value="">All plans</option>{PLANS.map(p => <option key={p.code} value={p.code}>{p.name}</option>)}</select></> : <form className="flex gap-2" onSubmit={e => { e.preventDefault(); const value = new FormData(e.currentTarget).get("placementId"); setPlacementId(text(value)); setPage(1); }}><input name="placementId" aria-label="Placement ID" placeholder="Placement ID" maxLength={64} className={FIELD_CLASS}/><button disabled={busy} className={SECONDARY_BUTTON}>Filter</button></form>}</div></div>
+    {error && <p role="alert" className="rounded-xl bg-rose-50 p-4 text-sm text-rose-800">{error}</p>}{notice && <p role="status" className="rounded-xl bg-emerald-50 p-4 text-sm text-emerald-800">{notice}</p>}
+    {loading ? <p role="status">Loading records…</p> : ready && <><p className="text-sm text-slate-500">{total} matching records</p><div className="grid gap-4 lg:grid-cols-2">{rows.map(row => { const s = text(row.status); const id = text(opportunity ? row.placementId : row.applicationId); return <article key={id} className="rounded-2xl border border-slate-200 bg-white p-5"><div className="flex justify-between gap-3"><h3 className="font-bold break-words">{text(row.title)} · {text(row.company)}</h3><span className="text-xs font-bold text-blue-700">{s}</span></div><p className="mt-2 break-all text-xs text-slate-500">{id}</p>{opportunity ? <><p className="mt-3 text-sm whitespace-pre-wrap break-words">{text(row.description)}</p><p className="mt-3 text-xs">{text(row.location)} · {text(row.workMode)} · {String(row.openings)} openings</p><p className="mt-2 text-xs">Closes {formatDate(text(row.closesAt))}</p><p className="mt-2 text-xs">{Array.isArray(row.domains) ? row.domains.join(", ") : ""}</p><p className="mt-2 text-xs">{Array.isArray(row.eligibility) ? row.eligibility.map(v => { const r = asRecord(v); return `${text(r.planCode)}: day ${String(r.minimumDay)}${r.completionRequired ? ", completion required" : ""}`; }).join(" · ") : ""}</p><div className="mt-4 flex flex-wrap gap-2">{s === "draft" && <><button className={SECONDARY_BUTTON} disabled={busy || !domains.length} onClick={() => edit(row)}>Edit</button><button className={PRIMARY_BUTTON} disabled={busy} onClick={() => choose(row,"request-approval")}>Request approval</button></>}{s === "pending-approval" && <p className="text-xs text-amber-700">Awaiting Main Admin approval</p>}{s === "published" && <button className={SECONDARY_BUTTON} disabled={busy} onClick={() => choose(row,"close")}>Close</button>}{["draft","closed"].includes(s) && <button className={SECONDARY_BUTTON} disabled={busy} onClick={() => choose(row,"archive")}>Archive</button>}</div></> : <><p className="mt-3 text-sm">Student: {text(row.internId)} · {text(row.planCode)}</p><p className="mt-2 text-xs">{text(row.domainKey)} · Applied {formatDate(text(row.appliedAt))}</p><p className="mt-2 whitespace-pre-wrap break-words text-sm">{text(row.coverLetter)}</p>{["resumeUrl","portfolioUrl"].map(key => { const value = text(row[key]); return value.startsWith("https://") ? <p key={key} className="mt-2 break-all text-xs">{key}: {value}</p> : null; })}{row.interviewAt && <p className="mt-2 text-sm">Interview: {formatDate(text(row.interviewAt))} · {text(row.interviewMode)} · {text(row.interviewDetails)}</p>}{row.feedback && <p className="mt-2 text-sm">Feedback: {text(row.feedback)}</p>}<div className="mt-4 flex flex-wrap gap-2">{(s === "applied" ? ["shortlisted","rejected"] : ["shortlisted","interview"].includes(s) ? ["interview","rejected"] : []).map(action => <button key={action} className={SECONDARY_BUTTON} disabled={busy} onClick={() => choose(row,action)}>{action === "interview" ? "Schedule interview" : action === "shortlisted" ? "Shortlist" : "Reject"}</button>)}</div></>}</article>; })}</div>{!rows.length && <p className="rounded-xl bg-white p-8 text-center text-sm text-slate-500">No matching records.</p>}<div className="flex items-center justify-between"><button className={SECONDARY_BUTTON} disabled={busy || page <= 1} onClick={() => setPage(p => p-1)}>Previous</button><span className="text-xs">Page {page} of {Math.max(1,pages)}</span><button className={SECONDARY_BUTTON} disabled={busy || page >= pages} onClick={() => setPage(p => p+1)}>Next</button></div></>}
+    {editor && ready && <form onSubmit={save} className="rounded-3xl border border-blue-200 bg-white p-6 space-y-4"><h3 className="font-bold">{editor.placementId ? "Edit draft" : "Create opportunity"}</h3><fieldset disabled={busy} className="grid gap-3 md:grid-cols-2">{([['company',180],['title',180],['location',250],['applicationUrl',2048],['skills',5000]] as const).map(([key,max]) => <label key={key} className="text-xs font-bold">{key}<input className={FIELD_CLASS} required={!["applicationUrl","skills"].includes(key)} maxLength={max} value={text(editor[key])} onChange={e => change(key,e.target.value)}/></label>)}<label className="text-xs font-bold">Openings<input className={FIELD_CLASS} type="number" min={1} max={100000} required value={String(editor.openings)} onChange={e => change("openings",e.target.value)}/></label>{([['workMode',['remote','hybrid','onsite']],['employmentType',['full-time','part-time','internship','contract']]] as const).map(([key,options]) => <label key={key} className="text-xs font-bold">{key}<select className={FIELD_CLASS} value={text(editor[key])} onChange={e => change(key,e.target.value)}>{options.map(v => <option key={v}>{v}</option>)}</select></label>)}{["opensAt","closesAt"].map(key => <label key={key} className="text-xs font-bold">{key} (local time)<input type="datetime-local" required className={FIELD_CLASS} value={text(editor[key])} onChange={e => change(key,e.target.value)}/></label>)}<label className="md:col-span-2 text-xs font-bold">Description<textarea required maxLength={12000} rows={5} className={FIELD_CLASS} value={text(editor.description)} onChange={e => change("description",e.target.value)}/></label><div className="md:col-span-2"><p className="text-sm font-bold">Eligible domains</p>{domains.map(d => <label key={d.name} className="mr-4 inline-flex gap-2 py-2 text-sm"><input type="checkbox" checked={selectedDomains.includes(d.name)} onChange={e => change("domains",e.target.checked ? [...selectedDomains,d.name] : selectedDomains.filter(v => v !== d.name))}/>{d.name}</label>)}</div><div className="md:col-span-2 space-y-3"><p className="text-sm font-bold">Plan eligibility</p>{PLANS.map(p => { const rule = rules.find(r => r.planCode === p.code); const replace = (value: JsonRecord) => change("eligibility",rules.map(r => r.planCode === p.code ? value : r)); return <div key={p.code} className="rounded-xl border p-3"><label className="flex gap-2 text-sm"><input type="checkbox" checked={!!rule} onChange={e => change("eligibility",e.target.checked ? [...rules,{planCode:p.code,minimumDay:1,completionRequired:false}] : rules.filter(r => r.planCode !== p.code))}/>{p.name} · {p.days} days</label>{rule && <div className="mt-2 flex flex-wrap items-center gap-3"><label className="text-xs">Minimum day<input type="number" min={1} max={p.days} required className={FIELD_CLASS} value={String(rule.minimumDay)} onChange={e => replace({...rule,minimumDay:Number(e.target.value)})}/></label><label className="flex gap-2 text-xs"><input type="checkbox" checked={rule.completionRequired === true} onChange={e => replace({...rule,completionRequired:e.target.checked})}/>Completion required</label></div>}</div>; })}</div></fieldset><div className="flex gap-2"><button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={() => setEditor(null)}>Cancel</button><button className={PRIMARY_BUTTON} disabled={busy}>Save draft</button></div></form>}
+    {decision && ready && <form onSubmit={confirm} className="rounded-2xl border border-blue-200 bg-white p-5 space-y-3"><h3 className="font-bold">Confirm {decision.action}</h3><p className="text-sm">{text(decision.row.title)}</p>{decision.action === "interview" && <><input aria-label="Interview date and time" type="datetime-local" required className={FIELD_CLASS} value={interviewAt} onChange={e => setInterviewAt(e.target.value)}/><select aria-label="Interview mode" className={FIELD_CLASS} value={interviewMode} onChange={e => setInterviewMode(e.target.value)}><option>online</option><option>onsite</option></select></>}{(!opportunity || decision.action === "close") && <textarea aria-label="Reason or interview details" placeholder={decision.action === "interview" ? "Interview details" : "Feedback or reason"} required={decision.action !== "shortlisted"} minLength={5} maxLength={2000} className={FIELD_CLASS} value={reason} onChange={e => setReason(e.target.value)}/>}<div className="flex gap-2"><button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={() => setDecision(null)}>Cancel</button><button className={PRIMARY_BUTTON} disabled={busy}>Confirm</button></div></form>}
+  </section>;
 }
 
 export default function StudentAdminPlacementPage() {
@@ -1822,6 +1925,16 @@ export default function StudentAdminPlacementPage() {
               icon: BookOpen,
             },
             {
+              id: "opportunities" as const,
+              label: "Job Opportunities",
+              icon: BriefcaseBusiness,
+            },
+            {
+              id: "applications" as const,
+              label: "Student Applications",
+              icon: Users,
+            },
+            {
               id: "preview" as const,
               label: "Student Dashboard Preview",
               icon: Eye,
@@ -1848,6 +1961,8 @@ export default function StudentAdminPlacementPage() {
             );
           })}
         </nav>
+
+        {(tab === "opportunities" || tab === "applications") && !blocked && <PlacementWorkspace key={tab} view={tab} domains={domains} />}
 
         {tab === "overview" && (
           <section className="mt-6 space-y-6">

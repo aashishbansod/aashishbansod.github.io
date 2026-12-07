@@ -1,0 +1,424 @@
+import "server-only";
+import type { NextRequest } from "next/server";
+import connectDB from "@/lib/db";
+import { connectStudentDB } from "@/lib/student-db";
+import { STUDENT_AUTH_COOKIE_NAME, verifyAuthToken } from "@/lib/auth";
+import { requireStudentAdminPermissions } from "@/lib/student-admin-auth";
+import Student from "@/models/Student";
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import Internship from "@/models/Internship";
+import { getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, type StudentTaskEnrollment } from "@/models/StudentTask";
+import { StudentProjectError, getStudentProjectModel, createStudentProject, updateStudentProject, publishStudentProject, archiveStudentProject, listAvailableStudentProjects, serializeStudentProject, STUDENT_PROJECT_STATUSES, type StudentProjectActor, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
+import { submitStudentProject, reviewStudentProjectSubmission, listStudentProjectSubmissions, listAdminProjectSubmissions, getProjectSubmissionModel, serializeProjectSubmission, type SubmitProjectInput, type ReviewProjectInput, type ProjectSubmissionStatus } from "@/models/ProjectSubmission";
+
+const QUERY_TIMEOUT = 8000;
+const DAY_MS = 86400000;
+type JsonRecord = Record<string, unknown>;
+function fail(code: string, message: string, statusCode = 400): never { throw new StudentProjectError(code, message, statusCode); }
+function stringValue(
+  value: unknown,
+  field: string,
+  max: number,
+  min = 1,
+): string {
+  if (typeof value !== "string") {
+    fail(
+      "INVALID_STRING",
+      `${field} must be a string.`,
+    );
+  }
+  const result = value.normalize("NFKC").trim();
+  if (
+    result.length < min ||
+    result.length > max ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(
+      result,
+    )
+  ) {
+    fail(
+      "INVALID_FIELD_LENGTH",
+      `${field} contains invalid content or length.`,
+    );
+  }
+  return result;
+}
+function dateValue(
+  value: unknown,
+  field: string,
+): Date {
+  const date =
+    value instanceof Date
+      ? value
+      : typeof value === "string"
+        ? new Date(value)
+        : null;
+  if (!date || !Number.isFinite(date.getTime())) {
+    fail(
+      "INVALID_ENROLLMENT_DATE",
+      `${field} requires verification.`,
+      409,
+    );
+  }
+  return date;
+}
+async function loadEnrollment(
+  studentId: string,
+): Promise<StudentTaskEnrollment> {
+  if (!/^[a-fA-F0-9]{24}$/.test(studentId)) {
+    fail(
+      "INVALID_STUDENT_REFERENCE",
+      "Student identity requires reconciliation.",
+      409,
+    );
+  }
+  const document = await Student.findById(
+    studentId,
+  )
+    .select(
+      [
+        "studentId",
+        "isActive",
+        "accountLocked",
+        "lockedUntil",
+        "journeyExpired",
+        "journeyExpiresAt",
+        "credentialsExpiresAt",
+        "applicationId",
+        "email",
+        "applicationStatus",
+        "adminApprovalStatus",
+        "assessmentStatus",
+        "resultStatus",
+        "studentOpsApprovalStatus",
+        "dashboardStudentId",
+        "internId",
+        "selectedInternshipDomain",
+        "internshipDomain",
+        "internshipPlanCode",
+        "internshipDurationDays",
+        "internshipStartedAt",
+        "internshipEndsAt",
+        "internshipStatus",
+        "dashboardStatus",
+        "dashboardLoginEnabled",
+        "dashboardAccountLocked",
+        "razorpayOrderId",
+        "razorpayPaymentId",
+        "paymentReconciliationRequired",
+        "paymentRefundAmount",
+      ].join(" "),
+    )
+    .maxTimeMS(QUERY_TIMEOUT)
+    .lean()
+    .exec();
+  if (!document) {
+    fail(
+      "STUDENT_NOT_FOUND",
+      "Student enrollment was not found.",
+      404,
+    );
+  }
+  const student =
+    document as unknown as JsonRecord;
+  const permanentId =
+    student.dashboardStudentId ??
+    student.internId;
+  if (typeof permanentId !== "string" || !permanentId.trim()) {
+    fail(
+      "INTERN_ID_MISMATCH",
+      "Permanent Intern ID requires verification.",
+      409,
+    );
+  }
+  const plan = getStudentTaskPlan(
+    student.internshipPlanCode,
+  );
+  if (
+    !plan ||
+    student.internshipDurationDays !==
+      plan.durationDays
+  ) {
+    fail(
+      "INVALID_ENROLLMENT_PLAN",
+      "Student internship plan requires verification.",
+      409,
+    );
+  }
+  const startedAt = dateValue(
+    student.internshipStartedAt,
+    "internshipStartedAt",
+  );
+  const endsAt = dateValue(
+    student.internshipEndsAt,
+    "internshipEndsAt",
+  );
+  if (
+    endsAt.getTime() - startedAt.getTime() !==
+    plan.durationDays * DAY_MS
+  ) {
+    fail(
+      "INVALID_ENROLLMENT_PERIOD",
+      "Internship dates do not match the selected plan.",
+      409,
+    );
+  }
+  if (
+    student.isActive !== true ||
+    student.accountLocked === true ||
+    student.journeyExpired === true ||
+    student.applicationStatus !== "approved" ||
+    student.adminApprovalStatus !== "approved" ||
+    (
+      student.assessmentStatus !== "passed" ||
+      student.resultStatus !== "passed"
+    ) ||
+    student.studentOpsApprovalStatus !== "approved" ||
+    student.dashboardAccountLocked === true
+  ) {
+    fail(
+      "ENROLLMENT_APPROVAL_REQUIRED",
+      "Student enrollment is not authorized for project access.",
+      403,
+    );
+  }
+  if (student.lockedUntil != null && dateValue(student.lockedUntil, "lockedUntil").getTime() > Date.now()) fail("ACCOUNT_LOCKED", "Student account is locked.", 403);
+  for (const value of [student.journeyExpiresAt, student.credentialsExpiresAt]) {
+    if (value != null && dateValue(value, "accessExpiry").getTime() <= Date.now()) fail("ACCESS_EXPIRED", "Student access has expired.", 403);
+  }
+  const orderId = stringValue(
+    student.razorpayOrderId,
+    "paymentOrderId",
+    128,
+  );
+  const paymentId = stringValue(
+    student.razorpayPaymentId,
+    "paymentId",
+    128,
+  );
+  const payments = await Payment.find({
+    orderId,
+    paymentId,
+  })
+    .limit(2)
+    .maxTimeMS(QUERY_TIMEOUT)
+    .exec();
+  if (payments.length !== 1) {
+    fail(
+      "PAYMENT_RECONCILIATION_REQUIRED",
+      "A unique verified payment record is required.",
+      409,
+    );
+  }
+  const payment = payments[0];
+  const paymentData =
+    payment.toObject() as unknown as JsonRecord;
+  const owner = String(payment.studentId);
+  if (
+    (
+      owner !== studentId &&
+      owner !== String(student.studentId)
+    ) ||
+    String(payment.email).toLowerCase() !==
+      String(student.email).toLowerCase() ||
+    (
+      paymentData.applicationId &&
+      String(paymentData.applicationId) !==
+        String(student.applicationId)
+    ) ||
+    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.selectedInternshipDomain ?? student.internshipDomain, "internshipDomain", 160)) ||
+    payment.planCode !== plan.code ||
+    payment.planDurationDays !== plan.durationDays ||
+    payment.amount !== plan.amount ||
+    payment.currency !== "INR" ||
+    payment.status !== "success" ||
+    paymentData.archivedAt ||
+    paymentData.reconciliationRequired === true ||
+    student.paymentReconciliationRequired === true ||
+    Number(paymentData.totalRefundedAmount ?? 0) !== 0 ||
+    Number(paymentData.totalRefundedAmountInPaise ?? 0) !== 0 ||
+    Number(student.paymentRefundAmount ?? 0) !== 0 ||
+    [
+      "pending",
+      "processing",
+      "failed",
+    ].includes(
+      String(paymentData.reconciliationStatus),
+    ) ||
+    !hasVerifiedPaymentEvidence(payment)
+  ) {
+    fail(
+      "PAYMENT_VERIFICATION_FAILED",
+      "Student payment requires reconciliation.",
+      409,
+    );
+  }
+  return {
+    studentId,
+    internId: permanentId,
+    domain: stringValue(
+      student.selectedInternshipDomain ??
+        student.internshipDomain,
+      "internshipDomain",
+      160,
+    ),
+    planCode: plan.code,
+    durationDays: plan.durationDays,
+    internshipStartedAt: startedAt,
+    internshipEndsAt: endsAt,
+    internshipStatus: String(
+      student.internshipStatus ?? "",
+    ),
+    dashboardStatus: String(
+      student.dashboardStatus ?? "",
+    ),
+    dashboardLoginEnabled:
+      student.dashboardLoginEnabled === true,
+    dashboardAccountLocked: false,
+    mainAdminApproved: true,
+    assessmentPassed: true,
+    paymentVerified: true,
+    paymentReconciliationRequired: false,
+    paymentRefundAmount: 0,
+    studentOperationsApproved: true,
+  };
+}
+
+async function authenticate(request: NextRequest) {
+  const cookies = request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME);
+  if (cookies.length !== 1 || !cookies[0].value) fail("UNAUTHORIZED", "Student login required.", 401);
+  const user = await verifyAuthToken(cookies[0].value);
+  if (!user || user.role !== "student" || user.sessionType !== "student" || typeof user.id !== "string" || !/^[a-f0-9]{24}$/i.test(user.id)) fail("INVALID_SESSION", "Invalid student session.", 401);
+  return user.id;
+}
+
+function projectKey(value: string): string {
+  if (typeof value !== "string" || !/^CN-PRJ-[A-F0-9-]{36}$/.test(value)) fail("INVALID_PROJECT", "Invalid project ID.");
+  return value;
+}
+
+function pagination(page = 1, limit = 20) {
+  if (!Number.isSafeInteger(page) || page < 1 || page > 10000 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("INVALID_PAGINATION", "Invalid pagination.");
+  return { page, limit };
+}
+
+async function adminActor(request: NextRequest, evaluate = false): Promise<StudentProjectActor> {
+  const admin = await requireStudentAdminPermissions(request, evaluate ? ["internships", "manageInternshipProjects", "evaluateInternshipProjects"] : ["internships", "manageInternshipProjects"]);
+  return { id: admin.id, role: "Student Operations Admin", authenticated: true, active: true, mainAdminApproved: admin.mainAdminApproved, permissions: admin.effectivePermissions };
+}
+
+async function studentContext(request: NextRequest) {
+  const id = await authenticate(request);
+  await connectDB();
+  const connection = await connectStudentDB();
+  const enrollment = await loadEnrollment(id);
+  assertStudentTaskEnrollment(enrollment);
+  return { connection, enrollment };
+}
+
+async function adminContext(request: NextRequest, evaluate = false) {
+  const actor = await adminActor(request, evaluate);
+  await connectDB();
+  const connection = await connectStudentDB();
+  return { actor, connection };
+}
+
+async function assertCatalog(domain: string, planCode: string) {
+  const key = normalizeStudentTaskDomain(domain);
+  const plan = getStudentTaskPlan(planCode);
+  if (!key || !plan || plan.code !== planCode) fail("INVALID_PLAN", "Invalid domain or plan.");
+  const rows = await Internship.find({ status: "active", planCode: plan.code }).select("domain assessmentDomain durationDays").limit(2001).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  if (rows.length > 2000) fail("CATALOG_LIMIT", "Catalog requires administrator review.", 503);
+  if (!rows.some(row => { const item = row as unknown as JsonRecord; return item.durationDays === plan.durationDays && [item.domain, item.assessmentDomain].some(value => typeof value === "string" && normalizeStudentTaskDomain(value) === key); })) fail("CATALOG_UNAVAILABLE", "An active Main Admin internship plan is required.", 409);
+}
+
+export async function createProject(request: NextRequest, input: CreateStudentProjectInput) {
+  const { connection } = await adminContext(request);
+  await assertCatalog(input.domain, input.planCode);
+  return (await createStudentProject(connection, await adminActor(request), input)).toObject();
+}
+
+export async function updateProject(request: NextRequest, id: string, version: number, input: UpdateStudentProjectInput) {
+  const { connection } = await adminContext(request);
+  return (await updateStudentProject(connection, await adminActor(request), projectKey(id), version, input)).toObject();
+}
+
+export async function publishProject(request: NextRequest, id: string, version: number) {
+  const { connection } = await adminContext(request);
+  const model = await getStudentProjectModel(connection);
+  const project = await model.findOne({ projectId: projectKey(id), status: "draft", __v: version }).maxTimeMS(QUERY_TIMEOUT).exec();
+  if (!project) fail("PROJECT_CONFLICT", "Draft project changed or is unavailable.", 409);
+  await assertCatalog(project.domain, project.planCode);
+  return (await publishStudentProject(connection, await adminActor(request), id, version)).toObject();
+}
+
+export async function archiveProject(request: NextRequest, id: string, version: number, reason: string) {
+  const { connection } = await adminContext(request);
+  return (await archiveStudentProject(connection, await adminActor(request), projectKey(id), version, reason)).toObject();
+}
+
+export async function listAdminProjects(request: NextRequest, options: { page?: number; limit?: number; status?: StudentProjectStatus; domain?: string; planCode?: string } = {}) {
+  const { connection } = await adminContext(request);
+  const { page, limit } = pagination(options.page, options.limit);
+  const filter: Record<string, string> = {};
+  if (options.status !== undefined) {
+    if (!STUDENT_PROJECT_STATUSES.includes(options.status)) fail("INVALID_STATUS", "Invalid project status.");
+    filter.status = options.status;
+  }
+  if (options.domain !== undefined) filter.domainKey = normalizeStudentTaskDomain(stringValue(options.domain, "domain", 180));
+  if (options.planCode !== undefined) {
+    const plan = getStudentTaskPlan(options.planCode);
+    if (!plan || plan.code !== options.planCode) fail("INVALID_PLAN", "Invalid project plan.");
+    filter.planCode = plan.code;
+  }
+  const model = await getStudentProjectModel(connection);
+  const [projects, total] = await Promise.all([model.find(filter).sort({ updatedAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).lean().exec(), model.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec()]);
+  await adminActor(request);
+  return { projects, total, page, limit, totalPages: Math.ceil(total / limit) };
+}
+
+export async function listStudentProjects(request: NextRequest, options: { page?: number; limit?: number } = {}) {
+  const { connection, enrollment } = await studentContext(request);
+  return listAvailableStudentProjects(connection, enrollment, pagination(options.page, options.limit));
+}
+
+export async function getStudentProject(request: NextRequest, id: string) {
+  const { connection, enrollment } = await studentContext(request);
+  const model = await getStudentProjectModel(connection);
+  const project = await model.findOne({ projectId: projectKey(id), status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), planCode: enrollment.planCode, durationDays: enrollment.durationDays }).maxTimeMS(QUERY_TIMEOUT).exec();
+  const safe = project && serializeStudentProject(project, enrollment);
+  if (!safe) fail("NOT_FOUND", "Project unavailable.", 404);
+  const submissions = await getProjectSubmissionModel(connection);
+  const submission = await submissions.findOne({ projectId: id, studentId: enrollment.studentId, internId: enrollment.internId, domainKey: normalizeStudentTaskDomain(enrollment.domain), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt }).select("+attempts").maxTimeMS(QUERY_TIMEOUT).exec();
+  return { project: safe, submission: submission ? serializeProjectSubmission(submission) : null };
+}
+
+export async function submitProject(request: NextRequest, input: SubmitProjectInput) {
+  const { connection, enrollment } = await studentContext(request);
+  return submitStudentProject(connection, enrollment, input);
+}
+
+export async function listMyProjectSubmissions(request: NextRequest, page = 1, limit = 20) {
+  const { connection, enrollment } = await studentContext(request);
+  pagination(page, limit);
+  return listStudentProjectSubmissions(connection, enrollment, page, limit);
+}
+
+export async function listProjectReviews(request: NextRequest, options: { page?: number; limit?: number; status?: ProjectSubmissionStatus } = {}) {
+  const { connection, actor } = await adminContext(request, true);
+  const result = await listAdminProjectSubmissions(connection, actor, options);
+  await adminActor(request, true);
+  return result;
+}
+
+export async function reviewProject(request: NextRequest, input: ReviewProjectInput) {
+  const { connection } = await adminContext(request, true);
+  if (!input || typeof input.submissionId !== "string" || !/^CN-PS-[A-F0-9-]{36}$/.test(input.submissionId)) fail("INVALID_SUBMISSION", "Invalid submission ID.");
+  const model = await getProjectSubmissionModel(connection);
+  const submission = await model.findOne({ submissionId: input.submissionId }).select("studentId").maxTimeMS(QUERY_TIMEOUT).exec();
+  if (!submission) fail("NOT_FOUND", "Submission not found.", 404);
+  const enrollment = await loadEnrollment(String(submission.studentId));
+  return reviewStudentProjectSubmission(connection, await adminActor(request, true), enrollment, input);
+}
+
+const projectService = { createProject, updateProject, publishProject, archiveProject, listAdminProjects, listStudentProjects, getStudentProject, submitProject, listMyProjectSubmissions, listProjectReviews, reviewProject };
+export default projectService;

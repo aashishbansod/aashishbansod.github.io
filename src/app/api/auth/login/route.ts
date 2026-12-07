@@ -209,6 +209,7 @@ function detectPortal(user: AuthUser, token: string): Portal | null {
   if (authenticationMode !== portal) return null;
 
   if (portal === "student-admin") {
+    if (normalize(record.mainAdminApprovalStatus) !== "approved" || normalize(record.registrationStatus) !== "active" || record.isEmailVerified !== true) return null;
     if (
       typeof payload.sessionVersion !== "number" ||
       !Number.isSafeInteger(payload.sessionVersion) ||
@@ -228,6 +229,24 @@ function detectPortal(user: AuthUser, token: string): Portal | null {
     payload.sessionVersion !== record.sessionVersion
   )) return null;
 
+  if (portal === "student-dashboard") {
+    const plans: Record<string, { months: number; days: number; amount: number }> = {
+      "one-month": { months: 1, days: 30, amount: 499 },
+      "three-months": { months: 3, days: 90, amount: 999 },
+      "six-months": { months: 6, days: 180, amount: 1699 },
+    };
+    const plan = plans[normalize(record.internshipPlanCode)];
+    if (!plan || !/^[a-f0-9]{24}$/.test(String(record.internshipId ?? "")) ||
+        record.internshipDurationMonths !== plan.months || record.internshipDurationDays !== plan.days ||
+        record.paymentAmount !== plan.amount || record.paymentCurrency !== "INR" ||
+        normalize(record.applicationStatus) !== "approved" || normalize(record.adminApprovalStatus) !== "approved" ||
+        normalize(record.resultStatus) !== "passed" || normalize(record.paymentStatus) !== "paid" ||
+        record.paymentReconciliationRequired === true || normalize(record.studentOpsApprovalStatus) !== "approved" ||
+        normalize(record.studentOpsStatus) !== "active" || normalize(record.dashboardStatus) !== "active" ||
+        record.dashboardLoginEnabled !== true || record.dashboardCredentialsGenerated !== true ||
+        typeof record.dashboardStudentId !== "string" || !record.dashboardStudentId ||
+        typeof record.requiresPasswordChange !== "boolean") return null;
+  }
   return portal;
 }
 
@@ -358,6 +377,8 @@ function getNextStep(user: AuthUser, portal: Portal): string {
   if (status("assessmentStatus") !== "passed" || status("resultStatus") !== "passed") {
     return "assessment";
   }
+
+  if (record.paymentReconciliationRequired === true) return "internships";
 
   if (status("paymentStatus") === "paid") {
     if (
@@ -798,6 +819,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    const authenticationStartedAt = Date.now();
     const input: LoginInput = { identifier, password, mode };
     const result: LoginResult =
       mode === "student-dashboard"
@@ -831,7 +853,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const payload = verifyAccessToken(result.token);
     const remainingSeconds = payload ? payload.exp - Math.floor(Date.now() / 1000) : 0;
     const cookie = getCookieConfig(portal);
-    let expiresIn = Math.min(result.expiresIn, remainingSeconds, cookie.options.maxAge);
+    if (!Number.isSafeInteger(result.expiresIn) || result.expiresIn <= 0) {
+      return invalidRequest("Unable to establish a valid session.", "AUTHENTICATION_ERROR", 500, requestId);
+    }
+    const elapsedSeconds = Math.ceil(Math.max(0, Date.now() - authenticationStartedAt) / 1000);
+    let expiresIn = Math.min(result.expiresIn - elapsedSeconds, remainingSeconds, cookie.options.maxAge);
     if (portal === "student" && normalize(result.user.resultStatus) === "passed" && normalize(result.user.paymentStatus) !== "paid") {
       const deadline = Date.parse(result.user.internshipSelectionDeadlineAt ?? "");
       const windowRemaining = Math.floor((deadline - Date.now()) / 1000);
@@ -863,15 +889,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     clearAuthenticationCookies(response);
     setSessionCookie(response, cookie.name, cookie.options, result.token, expiresIn);
 
-    if (portal === "student-admin") {
-      setSessionCookie(
-        response,
-        ADMIN_AUTH_COOKIE_NAME,
-        ADMIN_AUTH_COOKIE_OPTIONS,
-        result.token,
-        expiresIn,
-      );
-    } else {
+    if (portal !== "student-admin") {
       setSessionCookie(
         response,
         AUTH_COOKIE_NAME,
@@ -942,6 +960,10 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
 }
 
 export async function DELETE(request: NextRequest): Promise<NextResponse> {
+  return methodNotAllowed(request);
+}
+
+export async function HEAD(request: NextRequest): Promise<NextResponse> {
   return methodNotAllowed(request);
 }
 

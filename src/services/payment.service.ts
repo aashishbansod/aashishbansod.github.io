@@ -557,6 +557,9 @@ function getPlan(value: unknown): PaymentPlan {
     );
   }
 
+  if (!Number.isSafeInteger(plan.amountInPaise) || plan.amountInPaise <= 0 || !Number.isFinite(plan.amount) || plan.amount !== plan.amountInPaise / 100) {
+    fail("PLAN_CONFIGURATION_INVALID", "The official plan price is unavailable.", 503);
+  }
   return plan;
 }
 
@@ -1265,7 +1268,7 @@ function validateRazorpayOrder(
     );
   }
 
-  if (orderAmount(order) !== plan.amountInPaise) {
+  if (!Number.isSafeInteger(orderAmount(order)) || orderAmount(order) !== plan.amountInPaise) {
     fail(
       "RAZORPAY_AMOUNT_MISMATCH",
       "Gateway order amount verification failed.",
@@ -1378,7 +1381,7 @@ function validateGatewayPayment(
   }
 
   if (
-    paymentAmount(payment) !== plan.amountInPaise
+    !Number.isSafeInteger(paymentAmount(payment)) || paymentAmount(payment) !== plan.amountInPaise
   ) {
     fail(
       "PAYMENT_AMOUNT_MISMATCH",
@@ -1894,6 +1897,9 @@ async function syncSuccessfulPaymentLedger(
   }
 
   if (existingStatus === "success") {
+    if (existing.reconciliationRequired === true || existing.adminReviewStatus === "rejected" || ["pending", "processing", "failed"].includes(statusString(existing.reconciliationStatus))) {
+      fail("PAYMENT_RECONCILIATION_REQUIRED", "Main Admin reconciliation is required. Do not pay again.", 409);
+    }
     if (cleanString(existing.paymentId) !== id) {
       fail(
         "PAYMENT_LEDGER_FINAL_STATE_CONFLICT",
@@ -1915,7 +1921,7 @@ async function syncSuccessfulPaymentLedger(
   const verifiedAt = new Date();
   const expiry = toDate(existing.checkoutExpiresAt);
   const capture = fromUnixTimestamp(payment.captured_at);
-  const requiresReview = Boolean(existing.checkoutClosure || existing.checkoutClosedAt) || !expiry || (capture || verifiedAt).getTime() > expiry.getTime();
+  const requiresReview = Boolean(existing.checkoutClosure || existing.checkoutClosedAt) || !expiry || !capture || capture.getTime() > expiry.getTime() || capture.getTime() > verifiedAt.getTime();
   if (existing.reconciliationRequired || ["pending", "processing", "failed"].includes(statusString(existing.reconciliationStatus)) || existing.adminReviewStatus === "rejected") {
     fail("PAYMENT_RECONCILIATION_REQUIRED", "Main Admin reconciliation is required. Do not pay again.", 409);
   }
@@ -2185,6 +2191,7 @@ export async function reconcileUnpaidCheckout(input: {
     validateRazorpayOrder(finalOrder, plan, student, input.orderId);
     if (![order, finalOrder].every(item => ["created", "attempted"].includes(statusString(item.status)) && toNumber(item.amount_paid) === 0 && toNumber(item.amount_due) === plan.amountInPaise)) fail("PAYMENT_IN_PROGRESS", "Payment status is not safely unpaid.", 409);
     const latest = await requireStudent(studentId);
+    if (!await locks.findOne({ _id: studentId, token: input.reservationToken })) fail("CHECKOUT_RESERVATION_REQUIRED", "Checkout reservation was lost.", 409);
     assertStudentEligibleForPayment(latest, plan);
     if (latest.razorpayOrderId !== input.orderId || (latest.checkoutRevision ?? 0) !== input.checkoutRevision || requireInternshipId(latest) !== requireInternshipId(student)) fail("STALE_CHECKOUT", "Checkout changed. Refresh your status.", 409);
     const now = new Date();
@@ -2326,13 +2333,14 @@ export async function createPaymentOrder(
     );
 
     const newOrderId = orderId(order);
-    await locks.updateOne({ _id: studentId, token }, { $set: { orderId: newOrderId } });
+    const recordedReservation = await locks.updateOne({ _id: studentId, token }, { $set: { orderId: newOrderId } });
+    if (recordedReservation.matchedCount !== 1) fail("PAYMENT_RESERVATION_LOST", "Order requires Main Admin reconciliation. Do not pay again.", 409);
 
     const gatewayCreatedAt = fromUnixTimestamp(
       order.created_at,
     );
 
-    if (!gatewayCreatedAt) {
+    if (!gatewayCreatedAt || gatewayCreatedAt.getTime() > Date.now() + 60000) {
       fail(
         "RAZORPAY_ORDER_TIMESTAMP_INVALID",
         "The gateway order creation time could not be verified.",
@@ -2564,7 +2572,7 @@ async function commitCapturedPayment(
 
     if (statusString(latest.operationsSyncStatus) !== "synced") {
       const synced = await recordVerifiedPayment({ studentId, razorpayOrderId: order, razorpayPaymentId: payment, razorpaySignature: signature, amount: plan.amount, currency: plan.currency });
-      if (!synced.success) return { duplicate: true, reconciliationRequired: true };
+      if (!synced.success || statusString((await requireStudent(studentId)).operationsSyncStatus) !== "synced") return { duplicate: true, reconciliationRequired: true };
     }
     return { duplicate: true, reconciliationRequired: false };
   }
@@ -2582,7 +2590,7 @@ async function commitCapturedPayment(
 
   if (committed.success) {
     const synchronized = await requireStudent(studentId);
-    if (statusString(synchronized.operationsSyncStatus) === "failed") return { duplicate: false, reconciliationRequired: true };
+    if (statusString(synchronized.operationsSyncStatus) !== "synced") return { duplicate: false, reconciliationRequired: true };
     return {
       duplicate: false,
       reconciliationRequired: false,
@@ -2595,7 +2603,7 @@ async function commitCapturedPayment(
     statusString(refreshed.paymentStatus) === "paid" &&
     cleanString(refreshed.razorpayOrderId) === order &&
     cleanString(refreshed.razorpayPaymentId) === payment &&
-    toDate(refreshed.paymentVerifiedAt) && statusString(refreshed.operationsSyncStatus) !== "failed"
+    toDate(refreshed.paymentVerifiedAt) && statusString(refreshed.operationsSyncStatus) === "synced"
   ) {
     return {
       duplicate: true,
@@ -2804,7 +2812,7 @@ export async function verifyPayment(
 
     if (
       gatewayStatus === "refunded" ||
-      toNumber(gatewayPayment.amount_refunded) > 0
+      toNumber(gatewayPayment.amount_refunded) !== 0
     ) {
       await Payment.updateOne({ orderId: storedOrder, studentId }, { $set: { reconciliationRequired: true, reconciliationStatus: "pending", reconciliationReason: "Gateway refund detected; Main Admin review required." } }, { runValidators: true }).exec();
       fail(
@@ -2857,13 +2865,14 @@ export async function verifyPayment(
     });
 
     const confirmedLedger = await getPaymentLedger(storedOrder);
-    if (!confirmedLedger || !hasVerifiedPaymentEvidence(confirmedLedger as unknown as IPayment)) {
+    if (!confirmedLedger || confirmedLedger.reconciliationRequired === true || confirmedLedger.adminReviewStatus === "rejected" || ["pending", "processing", "failed"].includes(statusString(confirmedLedger.reconciliationStatus)) || !hasVerifiedPaymentEvidence(confirmedLedger as unknown as IPayment)) {
       fail("CAPTURED_PAYMENT_RECONCILIATION_REQUIRED", "Payment recorded. Main Admin reconciliation is required. Do not pay again.", 409);
     }
     const currentStudent = await requireStudent(studentId);
     if (statusString(currentStudent.paymentStatus) !== "paid") {
       try {
         requireInternshipId(currentStudent, selectedInternshipId);
+        assertStoredPlan(currentStudent, plan);
         await assertOfficialAssessment(currentStudent);
       } catch (error) {
         if (!(error instanceof PaymentServiceError)) throw error;
@@ -3003,7 +3012,7 @@ export async function getPaymentStatus(
 
     const ledger = plan && ORDER_ID_PATTERN.test(cleanString(student.razorpayOrderId)) ? await getPaymentLedger(cleanString(student.razorpayOrderId)) : null;
     const paymentVerified = Boolean(
-      student.paymentReconciliationRequired !== true && ledger && /^[a-f0-9]{24}$/.test(objectIdString(student.internshipId)) && objectIdString(ledger.internshipId) === objectIdString(student.internshipId) && normalizeInternshipPlanCode(ledger.planCode) === plan?.code && toNumber(ledger.amount) === plan?.amount && cleanString(ledger.currency).toUpperCase() === plan?.currency && !ledger.archivedAt && !["pending", "processing", "failed"].includes(statusString(ledger.reconciliationStatus)) && hasVerifiedPaymentEvidence(ledger as unknown as IPayment) &&
+      student.paymentReconciliationRequired !== true && ledger && ledger.reconciliationRequired !== true && ledger.adminReviewStatus !== "rejected" && /^[a-f0-9]{24}$/.test(objectIdString(student.internshipId)) && objectIdString(ledger.internshipId) === objectIdString(student.internshipId) && normalizeInternshipPlanCode(ledger.planCode) === plan?.code && toNumber(ledger.amount) === plan?.amount && cleanString(ledger.currency).toUpperCase() === plan?.currency && !ledger.archivedAt && !["pending", "processing", "failed"].includes(statusString(ledger.reconciliationStatus)) && hasVerifiedPaymentEvidence(ledger as unknown as IPayment) &&
       cleanString(ledger.studentId) === studentId && cleanString(ledger.applicationId) === cleanString(student.applicationId) &&
       cleanString(ledger.email).toLowerCase() === getStudentEmail(student) && cleanString(ledger.paymentId) === cleanString(student.razorpayPaymentId) &&
       plan &&
@@ -3088,7 +3097,7 @@ export async function getPaymentStatus(
           student.dashboardStatus,
         ),
         dashboardLoginEnabled:
-          paymentVerified && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "active" && student.dashboardLoginEnabled === true,
+          paymentVerified && student.isActive !== false && student.accountLocked !== true && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "active" && student.dashboardLoginEnabled === true,
       },
     };
   } catch (error) {

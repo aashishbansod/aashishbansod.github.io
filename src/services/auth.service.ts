@@ -13,6 +13,7 @@ import {
   getStudentAdminModel,
   getStudentAdminEffectivePermissions,
   canStudentAdminAccessPortal,
+  isStudentAdminSessionValid,
   STUDENT_ADMIN_SECURITY_LIMITS,
   type StudentAdminAccessRecord,
 } from "@/models/StudentAdmin";
@@ -630,7 +631,7 @@ async function updateStudentDashboardLogin(
   student: DatabaseRecord,
 ): Promise<boolean> {
   const result = await StudentModel.updateOne(
-    {
+    ({
       _id: student._id,
       isActive: { $ne: false },
       dashboardLoginEnabled: true,
@@ -639,8 +640,11 @@ async function updateStudentDashboardLogin(
       paymentStatus: "paid",
       studentOpsApprovalStatus: "approved",
       dashboardStatus: "active",
+      dashboardSessionVersion: student.dashboardSessionVersion,
+      paymentReconciliationRequired: { $ne: true },
+      internshipEndsAt: { $gt: new Date() },
       $or: [{ dashboardAccountLocked: { $ne: true } }, { dashboardLockedUntil: { $lte: new Date() } }],
-    },
+    } as never),
     {
       $set: {
         dashboardLastLoginAt: new Date(),
@@ -968,6 +972,7 @@ async function authenticateStudentAdmin(
   if (!user.id || !user.adminId || !user.email) {
     return failure("Student Admin account is not configured correctly.", "AUTHENTICATION_ERROR");
   }
+  if (!isStudentAdminSessionValid(currentRecord as StudentAdminAccessRecord, user.sessionVersion!, new Date(Math.floor(Date.now() / 1000) * 1000))) return failure("Account authorization changed. Please sign in again.", "SESSION_CHANGED");
   const revokedAt = dateValue(getAdminSecurity(currentRecord).sessionsRevokedAt);
   if (revokedAt && Math.floor(Date.now() / 1000) * 1000 <= revokedAt.getTime()) {
     return failure("Account sessions were recently revoked. Please sign in again.", "SESSION_CHANGED");
@@ -1048,7 +1053,6 @@ async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<Log
   if (!expiresAt || expiresAt.getTime() <= now || (journeyExpiresAt && journeyExpiresAt.getTime() <= now)) {
     return failure("Your student credentials have expired. Please contact the administration.", "CREDENTIALS_EXPIRED");
   }
-
   return null;
 }
 async function authenticateStudentMain(
@@ -1134,10 +1138,12 @@ async function validateDashboardLedger(student: DatabaseRecord): Promise<LoginFa
     payment.planCode !== planCode ||
     payment.planDurationDays !== plan.days ||
     payment.amount !== plan.amount ||
+    numberValue(asRecord(payment).amountInPaise, -1) !== plan.amount * 100 ||
     payment.currency !== "INR" ||
     payment.status !== "success" ||
     payment.archivedAt ||
     payment.reconciliationRequired === true ||
+    asRecord(payment).requiresPaymentReconciliation === true ||
     student.paymentReconciliationRequired === true ||
     ["pending", "processing", "failed"].includes(stringValue(payment.reconciliationStatus)) ||
     numberValue(payment.totalRefundedAmount) > 0 ||
@@ -1163,6 +1169,8 @@ async function loadAuthorizedOperations(student: DatabaseRecord) {
     !stringValue(student.dashboardStudentId) ||
     record.dashboardStudentId !== student.dashboardStudentId ||
     normalizeEmail(stringValue(record.email)) !== normalizeEmail(stringValue(student.email)) ||
+    record.applicationId !== student.applicationId ||
+    record.internshipId !== student.internshipId ||
     record.internshipPlanCode !== resolveInternshipPlan(student) ||
     record.razorpayOrderId !== student.razorpayOrderId ||
     record.razorpayPaymentId !== student.razorpayPaymentId ||
@@ -1172,7 +1180,7 @@ async function loadAuthorizedOperations(student: DatabaseRecord) {
     typeof record.dashboardSessionVersion !== "number" ||
     !Number.isSafeInteger(record.dashboardSessionVersion) ||
     record.dashboardSessionVersion < 0 ||
-    (student.dashboardSessionVersion !== undefined && student.dashboardSessionVersion !== record.dashboardSessionVersion)
+    student.dashboardSessionVersion !== record.dashboardSessionVersion
   ) return null;
   return record;
 }
@@ -1203,6 +1211,7 @@ async function validateDashboardWorkflow(
   if (!isStatus(student.paymentStatus, "paid")) {
     return failure("Internship payment has not been verified.", "PAYMENT_NOT_VERIFIED");
   }
+  if (!hasStudentVerifiedPayment(student as Parameters<typeof hasStudentVerifiedPayment>[0])) return failure("Payment requires verification.", "PAYMENT_RECONCILIATION_REQUIRED");
   const paymentPlanError = validatePaidPlan(student);
   if (paymentPlanError) return paymentPlanError;
   if (!isStatus(student.studentOpsApprovalStatus, "approved")) {
@@ -1312,6 +1321,10 @@ export async function loginStudentDashboard(
     }
     const currentUser = sanitizeStudent(currentStudent, "student-dashboard");
     currentUser.sessionVersion = version;
+    const end = dateValue(currentStudent.internshipEndsAt);
+    const credentialEnd = currentStudent.dashboardMustChangePassword !== false ? dateValue(currentStudent.dashboardCredentialsExpiresAt) : null;
+    const expiresIn = Math.min(AUTH_SESSION_MAX_AGE, Math.floor((Math.min(end?.getTime() ?? 0, credentialEnd?.getTime() ?? Infinity) - Date.now()) / 1000));
+    if (expiresIn < 1) return failure("Dashboard access has expired.", "DASHBOARD_NOT_ACTIVE");
     const token = createUserToken(currentUser);
     if (currentStudent.dashboardMustChangePassword === false && isStatus(currentStudent.internshipStatus, "active")) {
       try {
@@ -1326,7 +1339,7 @@ export async function loginStudentDashboard(
       message: "Student dashboard login successful.",
       user: currentUser,
       token,
-      expiresIn: AUTH_SESSION_MAX_AGE,
+      expiresIn,
     };
   } catch (error) {
     logAuthenticationFailure("Dashboard login failed", error);

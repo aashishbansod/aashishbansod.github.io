@@ -1,5 +1,4 @@
 import "server-only";
-
 import { NextRequest, NextResponse } from "next/server";
 import {
   createHash,
@@ -7,56 +6,46 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-
 import {
   ADMIN_AUTH_COOKIE_NAME,
   AUTH_COOKIE_NAME,
   STUDENT_ADMIN_AUTH_COOKIE_NAME,
   verifyAccessToken,
 } from "@/lib/auth";
-
 import {
   getStudentAdminModel,
   requireStudentAdminSessionPermission,
   type StudentAdminSessionContext,
 } from "@/models/StudentAdmin";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 export const maxDuration = 300;
-
 type UnknownRecord = Record<string, unknown>;
-
 type InvitationStatus =
   | "sent"
   | "queued"
   | "failed"
   | "skipped";
-
 type DispatchStatus =
   | "processing"
   | "sent"
   | "failed"
   | "uncertain"
   | "suppressed";
-
 type InvitationResult = {
   email: string;
   status: InvitationStatus;
   message: string;
 };
-
 type InvitationRequest = {
   emails: string[];
   idempotencyKey: string;
 };
-
 type AuthorizedAdministrator = {
   adminId: string;
   session: StudentAdminSessionContext;
 };
-
 type InvitationConfiguration = {
   apiKey: string;
   senderEmail: string;
@@ -66,7 +55,6 @@ type InvitationConfiguration = {
   campaignId: string;
   animationUrl: string;
 };
-
 type InvitationBatch = {
   _id: string;
   requestId: string;
@@ -80,7 +68,6 @@ type InvitationBatch = {
   updatedAt: Date;
   completedAt?: Date;
 };
-
 type InvitationDispatch = {
   _id: string;
   recipientHash: string;
@@ -97,21 +84,18 @@ type InvitationDispatch = {
   failedAt?: Date;
   message?: string;
 };
-
 type InvitationSuppression = {
   _id: string;
   source: "unsubscribe";
   createdAt: Date;
   updatedAt: Date;
 };
-
 type InvitationQuota = {
   _id: string;
   count: number;
   createdAt: Date;
   updatedAt: Date;
 };
-
 type ProviderResult =
   | {
       status: "sent";
@@ -124,20 +108,16 @@ type ProviderResult =
       providerStatus?: number;
       message: string;
     };
-
 const TEMPLATE =
   "INTERNSHIP_APPLICATION_OPEN";
-
 const SUBJECT =
   "Internship Applications Are Open | CyberNet Technology";
-
 const COLLECTIONS = Object.freeze({
   batches: "internship_invitation_batches",
   dispatches: "internship_invitation_dispatches",
   suppressions: "internship_invitation_suppressions",
   quotas: "internship_invitation_quotas",
 });
-
 const LIMITS = Object.freeze({
   maxRecipients: 50,
   maxBodyBytes: 24000,
@@ -148,7 +128,6 @@ const LIMITS = Object.freeze({
   processingReviewAfterMs: 15 * 60 * 1000,
   maxProcessingMs: 240000,
 });
-
 const SECURITY_HEADERS = Object.freeze({
   "Cache-Control": "no-store, private, max-age=0",
   Pragma: "no-cache",
@@ -159,12 +138,10 @@ const SECURITY_HEADERS = Object.freeze({
   "Permissions-Policy":
     "camera=(), microphone=(), geolocation=()",
 });
-
 class InvitationError extends Error {
   readonly code: string;
   readonly status: number;
   readonly retryAfter?: number;
-
   constructor(
     code: string,
     message: string,
@@ -172,14 +149,12 @@ class InvitationError extends Error {
     retryAfter?: number,
   ) {
     super(message);
-
     this.name = "InvitationError";
     this.code = code;
     this.status = status;
     this.retryAfter = retryAfter;
   }
 }
-
 function isRecord(
   value: unknown,
 ): value is UnknownRecord {
@@ -189,7 +164,6 @@ function isRecord(
     !Array.isArray(value)
   );
 }
-
 function asRecord(
   value: unknown,
 ): UnknownRecord {
@@ -197,7 +171,6 @@ function asRecord(
     ? value
     : {};
 }
-
 function safeText(
   value: unknown,
   fallback = "",
@@ -206,7 +179,6 @@ function safeText(
   if (typeof value !== "string") {
     return fallback;
   }
-
   return (
     value
       .replace(/[\u0000-\u001f\u007f]/g, "")
@@ -214,7 +186,6 @@ function safeText(
       .slice(0, maxLength) || fallback
   );
 }
-
 function normalizeStatus(
   value: unknown,
 ): string {
@@ -222,13 +193,11 @@ function normalizeStatus(
     .toLowerCase()
     .replace(/[\s_]+/g, "-");
 }
-
 function normalizeEmail(
   value: string,
 ): string {
   return value.trim().toLowerCase();
 }
-
 function isValidEmail(
   value: string,
 ): boolean {
@@ -239,15 +208,11 @@ function isValidEmail(
   ) {
     return false;
   }
-
   const parts = value.split("@");
-
   if (parts.length !== 2) {
     return false;
   }
-
   const [local, domain] = parts;
-
   if (
     !local ||
     !domain ||
@@ -258,7 +223,6 @@ function isValidEmail(
   ) {
     return false;
   }
-
   if (
     !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.test(
       local,
@@ -266,13 +230,10 @@ function isValidEmail(
   ) {
     return false;
   }
-
   const labels = domain.split(".");
-
   if (labels.length < 2) {
     return false;
   }
-
   if (
     !labels.every(
       (label) =>
@@ -285,22 +246,18 @@ function isValidEmail(
   ) {
     return false;
   }
-
   const extension =
     labels[labels.length - 1];
-
   return (
     /^[a-z]{2,63}$/i.test(extension) ||
     /^xn--[a-z0-9-]{2,59}$/i.test(extension)
   );
 }
-
 function isValidObjectId(
   value: string,
 ): boolean {
   return /^[a-f0-9]{24}$/i.test(value);
 }
-
 function isValidUuid(
   value: string,
 ): boolean {
@@ -308,7 +265,6 @@ function isValidUuid(
     value,
   );
 }
-
 function isNonNegativeInteger(
   value: unknown,
 ): value is number {
@@ -318,7 +274,6 @@ function isNonNegativeInteger(
     value >= 0
   );
 }
-
 function sha256(
   value: string,
 ): string {
@@ -326,7 +281,6 @@ function sha256(
     .update(value, "utf8")
     .digest("hex");
 }
-
 function hmac(
   value: string,
   secret: string,
@@ -335,7 +289,6 @@ function hmac(
     .update(value, "utf8")
     .digest("hex");
 }
-
 function equalHex(
   first: string,
   second: string,
@@ -346,13 +299,11 @@ function equalHex(
   ) {
     return false;
   }
-
   return timingSafeEqual(
     Buffer.from(first, "hex"),
     Buffer.from(second, "hex"),
   );
 }
-
 function isDuplicateKey(
   error: unknown,
 ): boolean {
@@ -361,7 +312,6 @@ function isDuplicateKey(
     error.code === 11000
   );
 }
-
 function escapeHtml(
   value: string,
 ): string {
@@ -372,7 +322,6 @@ function escapeHtml(
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 }
-
 function jsonResponse(
   body: UnknownRecord,
   status = 200,
@@ -386,7 +335,6 @@ function jsonResponse(
     },
   });
 }
-
 function successResponse(
   requestId: string,
   results: InvitationResult[],
@@ -399,11 +347,9 @@ function successResponse(
     failed: 0,
     skipped: 0,
   };
-
   for (const item of results) {
     statistics[item.status] += 1;
   }
-
   return jsonResponse({
     success: true,
     requestId,
@@ -418,19 +364,16 @@ function successResponse(
     },
   });
 }
-
 function errorResponse(
   error: unknown,
   requestId: string,
 ) {
   if (error instanceof InvitationError) {
     const headers: Record<string, string> = {};
-
     if (error.retryAfter !== undefined) {
       headers["Retry-After"] =
         String(error.retryAfter);
     }
-
     return jsonResponse(
       {
         success: false,
@@ -442,7 +385,6 @@ function errorResponse(
       headers,
     );
   }
-
   console.error(
     "[InternshipInvitations]",
     {
@@ -453,7 +395,6 @@ function errorResponse(
           : "UnknownError",
     },
   );
-
   return jsonResponse(
     {
       success: false,
@@ -465,13 +406,11 @@ function errorResponse(
     500,
   );
 }
-
 function getRequiredEnvironment(
   name: string,
 ): string {
   const value =
     process.env[name]?.trim() ?? "";
-
   if (!value) {
     throw new InvitationError(
       "INVITATION_CONFIGURATION_REQUIRED",
@@ -479,15 +418,12 @@ function getRequiredEnvironment(
       503,
     );
   }
-
   return value;
 }
-
 function getSigningSecret(): string {
   const secret = getRequiredEnvironment(
     "INVITATION_SIGNING_SECRET",
   );
-
   if (
     Buffer.byteLength(secret, "utf8") < 32
   ) {
@@ -497,15 +433,12 @@ function getSigningSecret(): string {
       503,
     );
   }
-
   return secret;
 }
-
 function validatePublicUrl(
   value: string,
 ): URL {
   let url: URL;
-
   try {
     url = new URL(value);
   } catch {
@@ -515,7 +448,6 @@ function validatePublicUrl(
       503,
     );
   }
-
   if (
     url.protocol !== "https:" ||
     url.username ||
@@ -529,17 +461,13 @@ function validatePublicUrl(
       503,
     );
   }
-
   return url;
 }
-
 function getPublicOrigin(): string {
   const value = getRequiredEnvironment(
     "INVITATION_PUBLIC_ORIGIN",
   );
-
   const url = validatePublicUrl(value);
-
   if (
     url.pathname !== "/" ||
     url.search
@@ -550,10 +478,8 @@ function getPublicOrigin(): string {
       503,
     );
   }
-
   return url.origin;
 }
-
 function getConfiguration(): InvitationConfiguration {
   if (
     process.env
@@ -565,17 +491,14 @@ function getConfiguration(): InvitationConfiguration {
       503,
     );
   }
-
   const apiKey = getRequiredEnvironment(
     "RESEND_API_KEY",
   );
-
   const senderEmail = normalizeEmail(
     getRequiredEnvironment(
       "INVITATION_FROM_EMAIL",
     ),
   );
-
   if (!isValidEmail(senderEmail)) {
     throw new InvitationError(
       "INVALID_INVITATION_CONFIGURATION",
@@ -583,15 +506,12 @@ function getConfiguration(): InvitationConfiguration {
       503,
     );
   }
-
   const publicOrigin = getPublicOrigin();
-
   const applicationUrl = validatePublicUrl(
     getRequiredEnvironment(
       "INVITATION_APPLICATION_URL",
     ),
   );
-
   if (
     applicationUrl.origin !== publicOrigin
   ) {
@@ -601,11 +521,9 @@ function getConfiguration(): InvitationConfiguration {
       503,
     );
   }
-
   const campaignId = getRequiredEnvironment(
     "INVITATION_CAMPAIGN_ID",
   );
-
   if (
     !/^[a-z0-9][a-z0-9_-]{2,79}$/i.test(
       campaignId,
@@ -617,17 +535,14 @@ function getConfiguration(): InvitationConfiguration {
       503,
     );
   }
-
   const rawAnimationUrl =
     process.env.INVITATION_GIF_URL?.trim() ??
     "";
-
   const animationUrl = rawAnimationUrl
     ? validatePublicUrl(
         rawAnimationUrl,
       ).toString()
     : "";
-
   return {
     apiKey,
     senderEmail,
@@ -639,17 +554,14 @@ function getConfiguration(): InvitationConfiguration {
     animationUrl,
   };
 }
-
 function validateRequestOrigin(
   request: NextRequest,
   publicOrigin: string,
 ) {
   const origin =
     request.headers.get("origin");
-
   const fetchSite =
     request.headers.get("sec-fetch-site");
-
   if (
     fetchSite === "cross-site"
   ) {
@@ -659,7 +571,6 @@ function validateRequestOrigin(
       403,
     );
   }
-
   if (!origin) {
     throw new InvitationError(
       "ORIGIN_REQUIRED",
@@ -667,7 +578,6 @@ function validateRequestOrigin(
       403,
     );
   }
-
   const localDevelopmentOrigin =
     process.env.NODE_ENV !== "production" &&
     origin === request.nextUrl.origin &&
@@ -675,7 +585,6 @@ function validateRequestOrigin(
       request.nextUrl.hostname === "localhost" ||
       request.nextUrl.hostname === "127.0.0.1"
     );
-
   if (
     origin !== publicOrigin &&
     !localDevelopmentOrigin
@@ -687,17 +596,14 @@ function validateRequestOrigin(
     );
   }
 }
-
 async function readLimitedBody(
   request: NextRequest,
   maxBytes: number,
 ): Promise<string> {
   const contentLength =
     request.headers.get("content-length");
-
   if (contentLength !== null) {
     const length = Number(contentLength);
-
     if (
       !Number.isSafeInteger(length) ||
       length < 0 ||
@@ -710,7 +616,6 @@ async function readLimitedBody(
       );
     }
   }
-
   if (!request.body) {
     throw new InvitationError(
       "REQUEST_BODY_REQUIRED",
@@ -718,41 +623,32 @@ async function readLimitedBody(
       400,
     );
   }
-
   const reader =
     request.body.getReader();
-
   const decoder = new TextDecoder(
     "utf-8",
     {
       fatal: true,
     },
   );
-
   let totalBytes = 0;
   let body = "";
-
   try {
     while (true) {
       const result = await reader.read();
-
       if (result.done) {
         break;
       }
-
       totalBytes +=
         result.value.byteLength;
-
       if (totalBytes > maxBytes) {
         await reader.cancel();
-
         throw new InvitationError(
           "REQUEST_TOO_LARGE",
           "The request exceeds the permitted size.",
           413,
         );
       }
-
       body += decoder.decode(
         result.value,
         {
@@ -760,15 +656,12 @@ async function readLimitedBody(
         },
       );
     }
-
     body += decoder.decode();
-
     return body;
   } catch (error: unknown) {
     if (error instanceof InvitationError) {
       throw error;
     }
-
     throw new InvitationError(
       "INVALID_REQUEST_BODY",
       "The request body could not be read.",
@@ -778,7 +671,6 @@ async function readLimitedBody(
     reader.releaseLock();
   }
 }
-
 async function parseInvitationRequest(
   request: NextRequest,
 ): Promise<InvitationRequest> {
@@ -788,7 +680,6 @@ async function parseInvitationRequest(
       ?.split(";")[0]
       ?.trim()
       .toLowerCase() ?? "";
-
   if (
     contentType !== "application/json"
   ) {
@@ -798,13 +689,11 @@ async function parseInvitationRequest(
       415,
     );
   }
-
   const idempotencyKey =
     request.headers
       .get("idempotency-key")
       ?.trim()
       .toLowerCase() ?? "";
-
   if (!isValidUuid(idempotencyKey)) {
     throw new InvitationError(
       "INVALID_IDEMPOTENCY_KEY",
@@ -812,14 +701,11 @@ async function parseInvitationRequest(
       400,
     );
   }
-
   const raw = await readLimitedBody(
     request,
     LIMITS.maxBodyBytes,
   );
-
   let payload: unknown;
-
   try {
     payload = JSON.parse(raw);
   } catch {
@@ -829,7 +715,6 @@ async function parseInvitationRequest(
       400,
     );
   }
-
   if (!isRecord(payload)) {
     throw new InvitationError(
       "INVALID_INVITATION_REQUEST",
@@ -837,14 +722,12 @@ async function parseInvitationRequest(
       400,
     );
   }
-
   const allowedKeys = new Set([
     "action",
     "emails",
     "template",
     "consentConfirmed",
   ]);
-
   if (
     Object.keys(payload).some(
       (key) => !allowedKeys.has(key),
@@ -856,7 +739,6 @@ async function parseInvitationRequest(
       400,
     );
   }
-
   if (
     payload.action !== "send-invitations" ||
     payload.template !== TEMPLATE
@@ -867,7 +749,6 @@ async function parseInvitationRequest(
       400,
     );
   }
-
   if (
     payload.consentConfirmed !== true
   ) {
@@ -877,7 +758,6 @@ async function parseInvitationRequest(
       422,
     );
   }
-
   if (
     !Array.isArray(payload.emails) ||
     payload.emails.length < 1 ||
@@ -890,9 +770,7 @@ async function parseInvitationRequest(
       422,
     );
   }
-
   const recipients = new Set<string>();
-
   for (const value of payload.emails) {
     if (typeof value !== "string") {
       throw new InvitationError(
@@ -901,9 +779,7 @@ async function parseInvitationRequest(
         422,
       );
     }
-
     const email = normalizeEmail(value);
-
     if (!isValidEmail(email)) {
       throw new InvitationError(
         "INVALID_RECIPIENT_EMAIL",
@@ -911,16 +787,13 @@ async function parseInvitationRequest(
         422,
       );
     }
-
     recipients.add(email);
   }
-
   return {
     emails: [...recipients].sort(),
     idempotencyKey,
   };
 }
-
 function readAuthenticationToken(
   request: NextRequest,
 ): string {
@@ -928,11 +801,9 @@ function readAuthenticationToken(
     request.cookies.get(
       STUDENT_ADMIN_AUTH_COOKIE_NAME,
     )?.value;
-
   if (primary) {
     return primary;
   }
-
   return (
     request.cookies.get(
       ADMIN_AUTH_COOKIE_NAME,
@@ -943,14 +814,13 @@ function readAuthenticationToken(
     ""
   );
 }
-
 async function authenticate(
   request: NextRequest,
+  requireSending = true,
 ): Promise<AuthorizedAdministrator> {
   const token = readAuthenticationToken(
     request,
   );
-
   if (
     !token ||
     token.length > 16384
@@ -961,9 +831,7 @@ async function authenticate(
       401,
     );
   }
-
   let claims: UnknownRecord;
-
   try {
     claims = asRecord(
       await verifyAccessToken(token),
@@ -975,20 +843,16 @@ async function authenticate(
       401,
     );
   }
-
   const role = normalizeStatus(
     claims.role,
   );
-
   const administratorRole =
     normalizeStatus(
       claims.adminRole,
     );
-
   const sessionType = normalizeStatus(
     claims.sessionType,
   );
-
   if (
     role !== "admin" ||
     administratorRole !==
@@ -1004,7 +868,6 @@ async function authenticate(
       403,
     );
   }
-
   const identity = safeText(
     claims.userId,
     safeText(
@@ -1013,7 +876,6 @@ async function authenticate(
     ),
     150,
   );
-
   if (!identity) {
     throw new InvitationError(
       "INVALID_ADMINISTRATOR_IDENTITY",
@@ -1021,7 +883,6 @@ async function authenticate(
       401,
     );
   }
-
   if (
     typeof claims.iat !== "number" ||
     !Number.isSafeInteger(claims.iat) ||
@@ -1034,12 +895,10 @@ async function authenticate(
       401,
     );
   }
-
   const rawSessionVersion =
     claims.sessionVersion ??
     claims.tokenVersion ??
     0;
-
   if (
     !isNonNegativeInteger(
       rawSessionVersion,
@@ -1051,15 +910,10 @@ async function authenticate(
       401,
     );
   }
-
   const rawPermissionsVersion =
     claims.permissionsVersion;
-
   if (
-    rawPermissionsVersion !== undefined &&
-    !isNonNegativeInteger(
-      rawPermissionsVersion,
-    )
+    !isNonNegativeInteger(rawPermissionsVersion) || rawPermissionsVersion < 1
   ) {
     throw new InvitationError(
       "INVALID_PERMISSION_VERSION",
@@ -1067,10 +921,8 @@ async function authenticate(
       401,
     );
   }
-
   const StudentAdmin =
     await getStudentAdminModel();
-
   const administrator =
     await StudentAdmin.findOne(
       isValidObjectId(identity)
@@ -1084,7 +936,6 @@ async function authenticate(
     )
       .select("adminId")
       .lean();
-
   if (!administrator) {
     throw new InvitationError(
       "ADMINISTRATOR_NOT_FOUND",
@@ -1092,13 +943,11 @@ async function authenticate(
       401,
     );
   }
-
   const adminId = safeText(
     administrator.adminId,
     "",
     150,
   ).toUpperCase();
-
   if (!adminId) {
     throw new InvitationError(
       "INVALID_ADMINISTRATOR_IDENTITY",
@@ -1106,7 +955,6 @@ async function authenticate(
       401,
     );
   }
-
   const session: StudentAdminSessionContext =
     {
       sessionVersion:
@@ -1125,54 +973,47 @@ async function authenticate(
           : {}
       ),
     };
-
   await verifyAdministratorPermission(
     {
       adminId,
       session,
-    },
-  );
-
+    }, requireSending);
   return {
     adminId,
     session,
   };
 }
-
 async function verifyAdministratorPermission(
   administrator: AuthorizedAdministrator,
+  requireSending = true,
 ): Promise<void> {
   try {
-    await requireStudentAdminSessionPermission(
+    await requireStudentAdminSessionPermission(administrator.adminId, "manageEmailCenter", administrator.session);
+    if (requireSending) await requireStudentAdminSessionPermission(
       administrator.adminId,
-      "applications",
+      "sendInternshipInvitations",
       administrator.session,
     );
   } catch (error: unknown) {
     const details = asRecord(error);
-
     const unauthorized =
-      details.statusCode === 401;
-
+      details.statusCode === 401 || details.status === 401;
     throw new InvitationError(
       unauthorized
         ? "INVALID_SESSION"
         : "INVITATION_PERMISSION_REQUIRED",
       unauthorized
         ? "The administrator session must be renewed."
-        : "Main Admin approval and application management permission are required.",
+        : "Main Admin approval and internship invitation permission are required.",
       unauthorized ? 401 : 403,
     );
   }
 }
-
 async function getCollections() {
   const StudentAdmin =
     await getStudentAdminModel();
-
   const database =
     StudentAdmin.db.db;
-
   if (
     StudentAdmin.db.readyState !== 1 ||
     !database
@@ -1183,7 +1024,6 @@ async function getCollections() {
       503,
     );
   }
-
   return {
     batches:
       database.collection<InvitationBatch>(
@@ -1203,11 +1043,9 @@ async function getCollections() {
       ),
   };
 }
-
 type Collections = Awaited<
   ReturnType<typeof getCollections>
 >;
-
 function recipientHash(
   email: string,
   secret: string,
@@ -1217,7 +1055,6 @@ function recipientHash(
     secret,
   );
 }
-
 function createDispatchId(
   campaignId: string,
   hash: string,
@@ -1226,7 +1063,6 @@ function createDispatchId(
     `invitation:${campaignId}:${hash}`,
   );
 }
-
 function createBatchId(
   adminId: string,
   key: string,
@@ -1235,7 +1071,6 @@ function createBatchId(
     `batch:${adminId}:${key}`,
   );
 }
-
 function createFingerprint(
   request: InvitationRequest,
   campaignId: string,
@@ -1248,7 +1083,6 @@ function createFingerprint(
     }),
   );
 }
-
 function createUnsubscribeToken(
   hash: string,
   secret: string,
@@ -1257,10 +1091,8 @@ function createUnsubscribeToken(
     `unsubscribe:v1:${hash}`,
     secret,
   );
-
   return `${hash}.${signature}`;
 }
-
 function verifyUnsubscribeToken(
   token: string,
   secret: string,
@@ -1277,15 +1109,12 @@ function verifyUnsubscribeToken(
       400,
     );
   }
-
   const [hash, signature] =
     token.split(".");
-
   const expected = hmac(
     `unsubscribe:v1:${hash}`,
     secret,
   );
-
   if (
     !equalHex(signature, expected)
   ) {
@@ -1295,10 +1124,8 @@ function verifyUnsubscribeToken(
       400,
     );
   }
-
   return hash;
 }
-
 function createUnsubscribeUrl(
   hash: string,
   config: InvitationConfiguration,
@@ -1307,12 +1134,10 @@ function createUnsubscribeUrl(
     "/api/student-admin/invitations",
     config.publicOrigin,
   );
-
   url.searchParams.set(
     "action",
     "unsubscribe",
   );
-
   url.searchParams.set(
     "token",
     createUnsubscribeToken(
@@ -1320,25 +1145,20 @@ function createUnsubscribeUrl(
       config.signingSecret,
     ),
   );
-
   return url.toString();
 }
-
 function getDailyWindow(
   now = new Date(),
 ) {
   const date =
     now.toISOString().slice(0, 10);
-
   const nextDay = new Date(now);
-
   nextDay.setUTCHours(
     24,
     0,
     0,
     0,
   );
-
   return {
     date,
     retryAfter: Math.max(
@@ -1352,7 +1172,6 @@ function getDailyWindow(
     ),
   };
 }
-
 async function reserveQuota(
   collections: Collections,
   key: string,
@@ -1360,7 +1179,6 @@ async function reserveQuota(
   maximum: number,
 ): Promise<void> {
   const now = new Date();
-
   try {
     const result =
       await collections.quotas.updateOne(
@@ -1386,7 +1204,6 @@ async function reserveQuota(
           upsert: true,
         },
       );
-
     if (
       result.modifiedCount !== 1 &&
       result.upsertedCount !== 1
@@ -1409,31 +1226,25 @@ async function reserveQuota(
           .retryAfter,
       );
     }
-
     throw error;
   }
 }
-
 async function reserveDailyLimits(
   collections: Collections,
   administratorId: string,
   amount: number,
 ): Promise<void> {
   const window = getDailyWindow();
-
   const administratorKey =
     `administrator:${administratorId}:${window.date}`;
-
   const globalKey =
     `global:${window.date}`;
-
   await reserveQuota(
     collections,
     administratorKey,
     amount,
     LIMITS.maxDailyAdministratorRecipients,
   );
-
   try {
     await reserveQuota(
       collections,
@@ -1463,11 +1274,9 @@ async function reserveDailyLimits(
         },
       );
     }
-
     throw error;
   }
 }
-
 function buildInvitationHtml(
   config: InvitationConfiguration,
   unsubscribeUrl: string,
@@ -1475,11 +1284,9 @@ function buildInvitationHtml(
   const applicationUrl = escapeHtml(
     config.applicationUrl,
   );
-
   const unsubscribe = escapeHtml(
     unsubscribeUrl,
   );
-
   const animation = config.animationUrl
     ? `
       <tr>
@@ -1506,7 +1313,6 @@ function buildInvitationHtml(
         </td>
       </tr>
     `;
-
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1519,16 +1325,12 @@ function buildInvitationHtml(
   <div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;">
     Internship applications are now open at CyberNet Technology. Submit your application today.
   </div>
-
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#eef2f7">
     <tr>
       <td align="center" style="padding:24px 12px;">
-
         <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:600px;border:1px solid #dce4ef;border-radius:18px;overflow:hidden;">
-
           <tr>
             <td align="center" bgcolor="#08142d" style="padding:36px 24px;color:#ffffff;">
-
               <table role="presentation" cellpadding="0" cellspacing="0" border="0">
                 <tr>
                   <td align="center" width="60" height="60" bgcolor="#2563eb" style="border-radius:16px;font-size:28px;font-weight:700;color:#ffffff;">
@@ -1536,55 +1338,40 @@ function buildInvitationHtml(
                   </td>
                 </tr>
               </table>
-
               <h1 style="margin:20px 0 8px;font-size:25px;line-height:34px;font-weight:700;color:#ffffff;">
                 CyberNet Technology
               </h1>
-
               <p style="margin:0;color:#93c5fd;font-size:11px;line-height:20px;font-weight:700;letter-spacing:2px;">
                 CAREERS &amp; INTERNSHIPS
               </p>
-
             </td>
           </tr>
-
           ${animation}
-
           <tr>
             <td align="center" style="padding:12px 28px 0;">
-
               <p style="margin:0 0 14px;color:#2563eb;font-size:11px;line-height:20px;font-weight:700;letter-spacing:2px;">
                 APPLICATIONS ARE OPEN
               </p>
-
               <h2 style="margin:0;color:#0f172a;font-size:29px;line-height:38px;font-weight:700;">
                 Internship Applications Are Open!
               </h2>
-
             </td>
           </tr>
-
           <tr>
             <td align="center" style="padding:24px 28px 4px;">
-
               <p style="margin:0 0 16px;font-size:15px;line-height:25px;color:#334155;font-weight:600;">
                 Hello Student,
               </p>
-
               <p style="margin:0 0 16px;font-size:15px;line-height:27px;color:#475569;">
                 We are pleased to announce that internship applications are now open at CyberNet Technology.
               </p>
-
               <p style="margin:0;font-size:15px;line-height:27px;color:#475569;">
                 Take the next step in your professional journey and submit your internship application today.
               </p>
-
             </td>
           </tr>
-
           <tr>
             <td align="center" style="padding:28px 24px 20px;">
-
               <table role="presentation" cellpadding="0" cellspacing="0" border="0">
                 <tr>
                   <td align="center" bgcolor="#2563eb" style="border-radius:10px;">
@@ -1594,17 +1381,13 @@ function buildInvitationHtml(
                   </td>
                 </tr>
               </table>
-
             </td>
           </tr>
-
           <tr>
             <td align="center" style="padding:0 28px 28px;">
-
               <p style="margin:0 0 12px;font-size:12px;line-height:22px;color:#64748b;">
                 Applications are subject to eligibility review and the official selection process.
               </p>
-
               <p style="margin:0;font-size:11px;line-height:20px;color:#64748b;word-break:break-all;">
                 If the button does not work, open the official application link:
                 <br/>
@@ -1612,61 +1395,46 @@ function buildInvitationHtml(
                   ${applicationUrl}
                 </a>
               </p>
-
             </td>
           </tr>
-
           <tr>
             <td align="center" style="padding:24px 28px 30px;border-top:1px solid #e2e8f0;">
-
               <p style="margin:0 0 6px;font-size:14px;line-height:23px;font-weight:700;color:#334155;">
                 Best regards,
               </p>
-
               <p style="margin:0;font-size:13px;line-height:23px;color:#64748b;">
                 Internship Recruitment Team
               </p>
-
               <p style="margin:5px 0 0;font-size:13px;line-height:23px;font-weight:700;color:#2563eb;">
                 CyberNet Technology
               </p>
-
             </td>
           </tr>
-
           <tr>
             <td align="center" bgcolor="#08142d" style="padding:25px 24px;color:#ffffff;">
-
               <p style="margin:0;font-size:14px;line-height:24px;font-weight:700;color:#ffffff;">
                 CyberNet Technology
               </p>
-
               <p style="margin:7px 0 0;font-size:11px;line-height:21px;color:#94a3b8;">
                 Student Operations &amp; Careers
               </p>
-
               <p style="margin:14px 0 0;font-size:11px;line-height:21px;color:#94a3b8;">
                 You received this invitation because you were identified as an authorized recipient of internship announcements.
               </p>
-
               <p style="margin:14px 0 0;font-size:11px;line-height:21px;">
                 <a href="${unsubscribe}" style="color:#bfdbfe;text-decoration:underline;">
                   Unsubscribe from internship invitations
                 </a>
               </p>
-
             </td>
           </tr>
-
         </table>
-
       </td>
     </tr>
   </table>
 </body>
 </html>`;
 }
-
 function buildInvitationText(
   config: InvitationConfiguration,
   unsubscribeUrl: string,
@@ -1696,7 +1464,6 @@ function buildInvitationText(
     unsubscribeUrl,
   ].join("\n");
 }
-
 async function sendProviderEmail(
   email: string,
   dispatchId: string,
@@ -1708,15 +1475,12 @@ async function sendProviderEmail(
       hash,
       config,
     );
-
   const controller =
     new AbortController();
-
   const timer = setTimeout(
     () => controller.abort(),
     LIMITS.providerTimeoutMs,
   );
-
   try {
     const response = await fetch(
       "https://api.resend.com/emails",
@@ -1767,7 +1531,6 @@ async function sendProviderEmail(
         }),
       },
     );
-
     if (!response.ok) {
       if (
         response.status === 429 ||
@@ -1786,7 +1549,6 @@ async function sendProviderEmail(
               : "The email provider rejected the invitation.",
         };
       }
-
       return {
         status: "uncertain",
         providerStatus:
@@ -1795,9 +1557,7 @@ async function sendProviderEmail(
           "The provider outcome is uncertain. Reconciliation is required before resending.",
       };
     }
-
     let payload: unknown;
-
     try {
       payload = await response.json();
     } catch {
@@ -1809,13 +1569,11 @@ async function sendProviderEmail(
           "The provider accepted the request but returned an unreadable confirmation.",
       };
     }
-
     const providerMessageId = safeText(
       asRecord(payload).id,
       "",
       150,
     );
-
     if (!providerMessageId) {
       return {
         status: "uncertain",
@@ -1825,7 +1583,6 @@ async function sendProviderEmail(
           "The email provider did not return a valid message reference.",
       };
     }
-
     return {
       status: "sent",
       providerMessageId,
@@ -1844,7 +1601,6 @@ async function sendProviderEmail(
     clearTimeout(timer);
   }
 }
-
 function resultFromExistingDispatch(
   email: string,
   dispatch: InvitationDispatch | null,
@@ -1857,7 +1613,6 @@ function resultFromExistingDispatch(
         "An existing invitation reservation requires review.",
     };
   }
-
   switch (dispatch.status) {
     case "sent":
       return {
@@ -1866,7 +1621,6 @@ function resultFromExistingDispatch(
         message:
           "An invitation has already been sent to this recipient for the current campaign.",
       };
-
     case "failed":
       return {
         email,
@@ -1874,7 +1628,6 @@ function resultFromExistingDispatch(
         message:
           "A previous attempt failed. Review the existing sending record before retrying.",
       };
-
     case "suppressed":
       return {
         email,
@@ -1882,7 +1635,6 @@ function resultFromExistingDispatch(
         message:
           "This recipient has opted out of internship invitations.",
       };
-
     case "processing":
     case "uncertain":
       return {
@@ -1893,7 +1645,6 @@ function resultFromExistingDispatch(
       };
   }
 }
-
 async function processRecipient(
   collections: Collections,
   email: string,
@@ -1905,12 +1656,10 @@ async function processRecipient(
     email,
     config.signingSecret,
   );
-
   const dispatchId = createDispatchId(
     config.campaignId,
     hash,
   );
-
   const suppressed =
     await collections.suppressions.findOne(
       {
@@ -1922,7 +1671,6 @@ async function processRecipient(
         },
       },
     );
-
   if (suppressed) {
     return {
       email,
@@ -1931,9 +1679,7 @@ async function processRecipient(
         "The recipient has unsubscribed from internship invitations.",
     };
   }
-
   const now = new Date();
-
   try {
     await collections.dispatches.insertOne(
       {
@@ -1954,20 +1700,17 @@ async function processRecipient(
     if (!isDuplicateKey(error)) {
       throw error;
     }
-
     const existing =
       await collections.dispatches.findOne(
         {
           _id: dispatchId,
         },
       );
-
     return resultFromExistingDispatch(
       email,
       existing,
     );
   }
-
   const latestSuppression =
     await collections.suppressions.findOne(
       {
@@ -1979,7 +1722,6 @@ async function processRecipient(
         },
       },
     );
-
   if (latestSuppression) {
     await collections.dispatches.updateOne(
       {
@@ -1995,7 +1737,6 @@ async function processRecipient(
         },
       },
     );
-
     return {
       email,
       status: "skipped",
@@ -2003,7 +1744,6 @@ async function processRecipient(
         "The recipient has unsubscribed from internship invitations.",
     };
   }
-
   try {
     await verifyAdministratorPermission(
       administrator,
@@ -2024,10 +1764,8 @@ async function processRecipient(
         },
       },
     );
-
     throw error;
   }
-
   const providerResult =
     await sendProviderEmail(
       email,
@@ -2035,9 +1773,7 @@ async function processRecipient(
       hash,
       config,
     );
-
   const updatedAt = new Date();
-
   if (
     providerResult.status === "sent"
   ) {
@@ -2061,7 +1797,6 @@ async function processRecipient(
           },
         },
       );
-
     if (updated.modifiedCount !== 1) {
       throw new InvitationError(
         "INVITATION_RECONCILIATION_REQUIRED",
@@ -2069,7 +1804,6 @@ async function processRecipient(
         500,
       );
     }
-
     return {
       email,
       status: "sent",
@@ -2077,7 +1811,6 @@ async function processRecipient(
         "Invitation accepted by the email sending provider.",
     };
   }
-
   const updated =
     await collections.dispatches.updateOne(
       {
@@ -2111,7 +1844,6 @@ async function processRecipient(
         },
       },
     );
-
   if (updated.modifiedCount !== 1) {
     throw new InvitationError(
       "INVITATION_RECONCILIATION_REQUIRED",
@@ -2119,7 +1851,6 @@ async function processRecipient(
       500,
     );
   }
-
   return {
     email,
     status:
@@ -2130,7 +1861,6 @@ async function processRecipient(
       providerResult.message,
   };
 }
-
 async function readExistingBatch(
   collections: Collections,
   batchId: string,
@@ -2145,7 +1875,6 @@ async function readExistingBatch(
           administrator.adminId,
       },
     );
-
   if (!existing) {
     throw new InvitationError(
       "INVITATION_BATCH_CONFLICT",
@@ -2154,7 +1883,6 @@ async function readExistingBatch(
       30,
     );
   }
-
   if (
     existing.fingerprint !== fingerprint
   ) {
@@ -2164,7 +1892,6 @@ async function readExistingBatch(
       409,
     );
   }
-
   if (
     existing.status === "completed"
   ) {
@@ -2174,12 +1901,10 @@ async function readExistingBatch(
       true,
     );
   }
-
   const processingExpired =
     Date.now() -
       existing.updatedAt.getTime() >=
     LIMITS.processingReviewAfterMs;
-
   if (
     existing.status === "review-required" ||
     processingExpired
@@ -2202,7 +1927,6 @@ async function readExistingBatch(
         },
       );
     }
-
     return jsonResponse(
       {
         success: false,
@@ -2216,7 +1940,6 @@ async function readExistingBatch(
       409,
     );
   }
-
   return jsonResponse(
     {
       success: false,
@@ -2233,7 +1956,6 @@ async function readExistingBatch(
     },
   );
 }
-
 function delay(
   milliseconds: number,
 ): Promise<void> {
@@ -2245,43 +1967,34 @@ function delay(
       ),
   );
 }
-
 async function handleInvitationRequest(
   request: NextRequest,
   requestId: string,
 ) {
   const administrator =
     await authenticate(request);
-
   const config =
     getConfiguration();
-
   validateRequestOrigin(
     request,
     config.publicOrigin,
   );
-
   const input =
     await parseInvitationRequest(
       request,
     );
-
   const collections =
     await getCollections();
-
   const batchId = createBatchId(
     administrator.adminId,
     input.idempotencyKey,
   );
-
   const fingerprint =
     createFingerprint(
       input,
       config.campaignId,
     );
-
   const now = new Date();
-
   try {
     await collections.batches.insertOne(
       {
@@ -2304,7 +2017,6 @@ async function handleInvitationRequest(
     if (!isDuplicateKey(error)) {
       throw error;
     }
-
     return readExistingBatch(
       collections,
       batchId,
@@ -2312,7 +2024,6 @@ async function handleInvitationRequest(
       administrator,
     );
   }
-
   try {
     await reserveDailyLimits(
       collections,
@@ -2346,21 +2057,15 @@ async function handleInvitationRequest(
         },
       );
     }
-
     throw error;
   }
-
   const results: InvitationResult[] = [];
-
   const processingStartedAt =
     Date.now();
-
   let authorizationUnavailable =
     false;
-
   let providerUnavailable =
     false;
-
   try {
     for (
       let index = 0;
@@ -2369,14 +2074,11 @@ async function handleInvitationRequest(
     ) {
       const email =
         input.emails[index];
-
       let result: InvitationResult;
-
       const processingLimitReached =
         Date.now() -
           processingStartedAt >=
         LIMITS.maxProcessingMs;
-
       if (
         authorizationUnavailable ||
         processingLimitReached ||
@@ -2401,7 +2103,6 @@ async function handleInvitationRequest(
               requestId,
               config,
             );
-
           if (
             result.status === "failed" &&
             result.message ===
@@ -2410,7 +2111,6 @@ async function handleInvitationRequest(
             providerUnavailable =
               true;
           }
-
           if (
             result.status === "failed" &&
             result.message ===
@@ -2429,7 +2129,6 @@ async function handleInvitationRequest(
           ) {
             authorizationUnavailable =
               true;
-
             result = {
               email,
               status: "skipped",
@@ -2441,9 +2140,7 @@ async function handleInvitationRequest(
           }
         }
       }
-
       results.push(result);
-
       const updated =
         await collections.batches.updateOne(
           {
@@ -2458,7 +2155,6 @@ async function handleInvitationRequest(
             },
           },
         );
-
       if (
         updated.matchedCount !== 1
       ) {
@@ -2468,7 +2164,6 @@ async function handleInvitationRequest(
           409,
         );
       }
-
       if (
         index <
           input.emails.length - 1 &&
@@ -2481,9 +2176,7 @@ async function handleInvitationRequest(
         );
       }
     }
-
     const completedAt = new Date();
-
     const completed =
       await collections.batches.updateOne(
         {
@@ -2501,7 +2194,6 @@ async function handleInvitationRequest(
           },
         },
       );
-
     if (
       completed.modifiedCount !== 1
     ) {
@@ -2511,7 +2203,6 @@ async function handleInvitationRequest(
         409,
       );
     }
-
     return successResponse(
       requestId,
       results,
@@ -2542,11 +2233,9 @@ async function handleInvitationRequest(
         },
       );
     }
-
     throw error;
   }
 }
-
 function getUnsubscribeToken(
   request: NextRequest,
 ): string {
@@ -2554,7 +2243,6 @@ function getUnsubscribeToken(
     request.nextUrl.searchParams.getAll(
       "token",
     );
-
   if (tokens.length !== 1) {
     throw new InvitationError(
       "INVALID_UNSUBSCRIBE_TOKEN",
@@ -2562,10 +2250,8 @@ function getUnsubscribeToken(
       400,
     );
   }
-
   return tokens[0];
 }
-
 function unsubscribeHtmlResponse(
   title: string,
   message: string,
@@ -2582,7 +2268,6 @@ function unsubscribeHtmlResponse(
       </form>
     `
     : "";
-
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -2613,7 +2298,6 @@ function unsubscribeHtmlResponse(
   </main>
 </body>
 </html>`;
-
   return new NextResponse(html, {
     status,
     headers: {
@@ -2627,23 +2311,19 @@ function unsubscribeHtmlResponse(
     },
   });
 }
-
 async function handleUnsubscribeGet(
   request: NextRequest,
 ) {
   try {
     const token =
       getUnsubscribeToken(request);
-
     const hash =
       verifyUnsubscribeToken(
         token,
         getSigningSecret(),
       );
-
     const collections =
       await getCollections();
-
     const existing =
       await collections.suppressions.findOne(
         {
@@ -2655,29 +2335,24 @@ async function handleUnsubscribeGet(
           },
         },
       );
-
     if (existing) {
       return unsubscribeHtmlResponse(
         "Already unsubscribed",
         "Your email address is already excluded from future CyberNet internship invitation campaigns.",
       );
     }
-
     const action = new URL(
       "/api/student-admin/invitations",
       getPublicOrigin(),
     );
-
     action.searchParams.set(
       "action",
       "unsubscribe",
     );
-
     action.searchParams.set(
       "token",
       token,
     );
-
     return unsubscribeHtmlResponse(
       "Unsubscribe from invitations",
       "Confirm below if you no longer wish to receive internship application announcements from CyberNet Technology.",
@@ -2697,27 +2372,23 @@ async function handleUnsubscribeGet(
     );
   }
 }
-
 async function handleUnsubscribePost(
   request: NextRequest,
 ) {
   try {
     const token =
       getUnsubscribeToken(request);
-
     const hash =
       verifyUnsubscribeToken(
         token,
         getSigningSecret(),
       );
-
     const contentType =
       request.headers
         .get("content-type")
         ?.split(";")[0]
         ?.trim()
         .toLowerCase() ?? "";
-
     if (
       contentType !==
       "application/x-www-form-urlencoded"
@@ -2728,15 +2399,12 @@ async function handleUnsubscribePost(
         415,
       );
     }
-
     const raw = await readLimitedBody(
       request,
       2048,
     );
-
     const parameters =
       new URLSearchParams(raw);
-
     const oneClick =
       parameters.getAll(
         "List-Unsubscribe",
@@ -2744,7 +2412,6 @@ async function handleUnsubscribePost(
       parameters.get(
         "List-Unsubscribe",
       ) === "One-Click";
-
     const confirmed =
       parameters.getAll(
         "confirm",
@@ -2752,7 +2419,6 @@ async function handleUnsubscribePost(
       parameters.get(
         "confirm",
       ) === "unsubscribe";
-
     if (
       !oneClick &&
       !confirmed
@@ -2763,12 +2429,9 @@ async function handleUnsubscribePost(
         400,
       );
     }
-
     const collections =
       await getCollections();
-
     const now = new Date();
-
     try {
       await collections.suppressions.updateOne(
         {
@@ -2791,7 +2454,6 @@ async function handleUnsubscribePost(
       if (!isDuplicateKey(error)) {
         throw error;
       }
-
       const existing =
         await collections.suppressions.findOne(
           {
@@ -2803,12 +2465,10 @@ async function handleUnsubscribePost(
             },
           },
         );
-
       if (!existing) {
         throw error;
       }
     }
-
     if (oneClick) {
       return new NextResponse(null, {
         status: 204,
@@ -2816,7 +2476,6 @@ async function handleUnsubscribePost(
           SECURITY_HEADERS,
       });
     }
-
     return unsubscribeHtmlResponse(
       "Successfully unsubscribed",
       "Your email address has been excluded from future CyberNet internship invitation campaigns. This does not affect an existing student account or internship enrollment.",
@@ -2834,12 +2493,10 @@ async function handleUnsubscribePost(
     );
   }
 }
-
 export async function GET(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   if (
     request.nextUrl.searchParams.get(
       "action",
@@ -2849,10 +2506,16 @@ export async function GET(
       request,
     );
   }
-
   try {
-    await authenticate(request);
-
+    const administrator = await authenticate(request, false);
+    const batchRequestId = request.nextUrl.searchParams.get("requestId");
+    if (batchRequestId !== null) {
+      if (!isValidUuid(batchRequestId)) throw new InvitationError("INVALID_REQUEST_ID", "Invalid invitation request reference.", 400);
+      const collections = await getCollections();
+      const batch = await collections.batches.findOne({ requestId: batchRequestId, administratorId: administrator.adminId });
+      if (!batch) throw new InvitationError("INVITATION_BATCH_NOT_FOUND", "Invitation batch not found.", 404);
+      return jsonResponse({ success: true, requestId, data: { requestId: batch.requestId, status: batch.status, recipientCount: batch.recipientCount, results: batch.results, createdAt: batch.createdAt, updatedAt: batch.updatedAt } });
+    }
     return jsonResponse({
       success: true,
       requestId,
@@ -2878,12 +2541,10 @@ export async function GET(
     );
   }
 }
-
 export async function POST(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   if (
     request.nextUrl.searchParams.get(
       "action",
@@ -2893,7 +2554,6 @@ export async function POST(
       request,
     );
   }
-
   try {
     return await handleInvitationRequest(
       request,

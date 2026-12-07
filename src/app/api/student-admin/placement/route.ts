@@ -2,6 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { Schema, Types, type Model } from "mongoose";
 import connectDB, { connectStudentDB } from "@/lib/db";
+import { PlacementError, PLACEMENT_STATUSES, PLACEMENT_PLAN_CODES, PLACEMENT_PLAN_CONFIG, PLACEMENT_WORK_MODES, PLACEMENT_EMPLOYMENT_TYPES, type CreatePlacementInput, type UpdatePlacementInput, type PlacementAction, type PlacementStatus } from "@/models/Placement";
+import { PLACEMENT_APPLICATION_STATUSES, type PlacementApplicationStatus, type ReviewPlacementApplicationInput } from "@/models/PlacementApplication";
+import { createPlacement, updatePlacement, transitionPlacement, listAdminPlacements, listPlacementApplications, reviewApplication } from "@/services/placement.service";
 import Internship from "@/models/Internship";
 import {
   requireStudentAdminPermissions,
@@ -9,20 +12,16 @@ import {
   isStudentAdminAuthError,
   type AuthenticatedStudentAdmin,
 } from "@/lib/student-admin-auth";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
 const COLLECTION_NAME = "placement_interview_questions";
 const MODEL_NAME = "PlacementInterviewQuestion";
-
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_PAGE = 10000;
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 12;
 const QUERY_TIMEOUT_MS = 15000;
-
 const PLAN_CONFIG = {
   ONE_MONTH: {
     code: "ONE_MONTH",
@@ -52,13 +51,11 @@ const PLAN_CONFIG = {
     currency: "INR",
   },
 } as const;
-
 const PLAN_CODES = [
   "ONE_MONTH",
   "THREE_MONTHS",
   "SIX_MONTHS",
 ] as const;
-
 const CATEGORIES = [
   "PERSONAL",
   "HR",
@@ -68,27 +65,24 @@ const CATEGORIES = [
   "PROJECT_BASED",
   "MANAGERIAL",
 ] as const;
-
 const DIFFICULTIES = [
   "BEGINNER",
   "INTERMEDIATE",
   "ADVANCED",
 ] as const;
-
 const STATUSES = [
   "draft",
   "published",
   "archived",
 ] as const;
-
 const AUDIT_ACTIONS = [
   "created",
   "updated",
   "published",
   "archived",
 ] as const;
-
 const ALLOWED_QUERY_FIELDS = new Set([
+  "view",
   "page",
   "limit",
   "search",
@@ -98,7 +92,6 @@ const ALLOWED_QUERY_FIELDS = new Set([
   "status",
   "planCode",
 ]);
-
 const QUESTION_FIELDS = new Set([
   "question",
   "answer",
@@ -111,25 +104,21 @@ const QUESTION_FIELDS = new Set([
   "difficulty",
   "eligiblePlanCodes",
 ]);
-
 const READ_PERMISSIONS = [
   "internships",
   "manageInternshipTasks",
 ] as const;
-
 const PUBLICATION_PERMISSIONS = [
   "internships",
   "manageInternshipTasks",
   "settings",
 ] as const;
-
 type PlanCode = (typeof PLAN_CODES)[number];
 type Category = (typeof CATEGORIES)[number];
 type Difficulty = (typeof DIFFICULTIES)[number];
 type QuestionStatus = (typeof STATUSES)[number];
 type AuditAction = (typeof AUDIT_ACTIONS)[number];
 type JsonRecord = Record<string, unknown>;
-
 interface QuestionInput {
   question: string;
   answer: string;
@@ -142,7 +131,6 @@ interface QuestionInput {
   difficulty: Difficulty;
   eligiblePlanCodes: PlanCode[];
 }
-
 interface QuestionAudit {
   action: AuditAction;
   actorId: string;
@@ -152,7 +140,6 @@ interface QuestionAudit {
   previousStatus: QuestionStatus | "";
   nextStatus: QuestionStatus;
 }
-
 interface PlacementQuestion extends QuestionInput {
   domainKey: string;
   topicKey: string;
@@ -170,23 +157,19 @@ interface PlacementQuestion extends QuestionInput {
   createdAt: Date;
   updatedAt: Date;
 }
-
 interface CatalogDomain {
   name: string;
   key: string;
   plans: PlanCode[];
 }
-
 interface Pagination {
   page: number;
   limit: number;
   skip: number;
 }
-
 class RouteError extends Error {
   readonly status: number;
   readonly code: string;
-
   constructor(
     message: string,
     status: number,
@@ -198,7 +181,6 @@ class RouteError extends Error {
     this.code = code;
   }
 }
-
 function fail(
   message: string,
   status = 400,
@@ -206,7 +188,6 @@ function fail(
 ): never {
   throw new RouteError(message, status, code);
 }
-
 const AuditSchema = new Schema<QuestionAudit>(
   {
     action: {
@@ -250,7 +231,6 @@ const AuditSchema = new Schema<QuestionAudit>(
     strict: "throw",
   },
 );
-
 const PlacementQuestionSchema =
   new Schema<PlacementQuestion>(
     {
@@ -418,7 +398,6 @@ const PlacementQuestionSchema =
       versionKey: "__v",
     },
   );
-
 PlacementQuestionSchema.index(
   {
     domainKey: 1,
@@ -429,7 +408,6 @@ PlacementQuestionSchema.index(
     name: "placement_unique_domain_question",
   },
 );
-
 PlacementQuestionSchema.index(
   {
     domainKey: 1,
@@ -442,7 +420,6 @@ PlacementQuestionSchema.index(
     name: "placement_student_eligibility",
   },
 );
-
 PlacementQuestionSchema.index(
   {
     status: 1,
@@ -453,7 +430,6 @@ PlacementQuestionSchema.index(
     name: "placement_status_created",
   },
 );
-
 PlacementQuestionSchema.index(
   {
     category: 1,
@@ -464,7 +440,6 @@ PlacementQuestionSchema.index(
     name: "placement_category_difficulty",
   },
 );
-
 PlacementQuestionSchema.index(
   {
     domainKey: 1,
@@ -475,7 +450,6 @@ PlacementQuestionSchema.index(
     name: "placement_domain_topic",
   },
 );
-
 PlacementQuestionSchema.pre(
   "validate",
   function validateLifecycle() {
@@ -488,7 +462,6 @@ PlacementQuestionSchema.pre(
         "Published questions require publication evidence.",
       );
     }
-
     if (
       this.status === "draft" &&
       (this.publishedAt || this.publishedBy)
@@ -498,7 +471,6 @@ PlacementQuestionSchema.pre(
         "Draft questions cannot contain publication evidence.",
       );
     }
-
     if (
       this.status === "archived" &&
       (!this.archivedAt || !this.archivedBy)
@@ -508,7 +480,6 @@ PlacementQuestionSchema.pre(
         "Archived questions require archive evidence.",
       );
     }
-
     if (
       this.status !== "archived" &&
       (this.archivedAt || this.archivedBy)
@@ -518,7 +489,6 @@ PlacementQuestionSchema.pre(
         "Active questions cannot contain archive evidence.",
       );
     }
-
     if (
       this.publishedAt &&
       this.publishedAt.getTime() > Date.now()
@@ -528,7 +498,6 @@ PlacementQuestionSchema.pre(
         "Publication date cannot be in the future.",
       );
     }
-
     if (
       this.archivedAt &&
       this.archivedAt.getTime() > Date.now()
@@ -540,17 +509,14 @@ PlacementQuestionSchema.pre(
     }
   },
 );
-
 const indexRegistry = new WeakMap<
   Model<PlacementQuestion>,
   Promise<void>
 >();
-
 async function getQuestionModel(): Promise<
   Model<PlacementQuestion>
 > {
   const connection = await connectStudentDB();
-
   if (
     connection.readyState !== 1 ||
     !connection.db
@@ -561,27 +527,22 @@ async function getQuestionModel(): Promise<
       "DATABASE_UNAVAILABLE",
     );
   }
-
   const existing = connection.models[MODEL_NAME] as
     | Model<PlacementQuestion>
     | undefined;
-
   if (existing) {
     return existing;
   }
-
   return connection.model<PlacementQuestion>(
     MODEL_NAME,
     PlacementQuestionSchema,
     COLLECTION_NAME,
   );
 }
-
 async function ensureIndexes(
   model: Model<PlacementQuestion>,
 ): Promise<void> {
   let pending = indexRegistry.get(model);
-
   if (!pending) {
     pending = model
       .createIndexes()
@@ -590,10 +551,8 @@ async function ensureIndexes(
         indexRegistry.delete(model);
         throw error;
       });
-
     indexRegistry.set(model, pending);
   }
-
   try {
     await pending;
   } catch {
@@ -604,7 +563,6 @@ async function ensureIndexes(
     );
   }
 }
-
 function responseHeaders(
   requestId: string,
 ): Record<string, string> {
@@ -623,7 +581,6 @@ function responseHeaders(
       "camera=(), microphone=(), geolocation=()",
   };
 }
-
 function json(
   payload: JsonRecord,
   requestId: string,
@@ -640,7 +597,6 @@ function json(
     },
   );
 }
-
 function asRecord(value: unknown): JsonRecord {
   if (
     !value ||
@@ -649,10 +605,8 @@ function asRecord(value: unknown): JsonRecord {
   ) {
     return {};
   }
-
   return value as JsonRecord;
 }
-
 function requireRecord(
   value: unknown,
   label: string,
@@ -668,10 +622,8 @@ function requireRecord(
       "INVALID_OBJECT",
     );
   }
-
   return value as JsonRecord;
 }
-
 function assertAllowedFields(
   value: JsonRecord,
   allowed: ReadonlySet<string>,
@@ -686,13 +638,11 @@ function assertAllowedFields(
     }
   }
 }
-
 function text(value: unknown): string {
   return typeof value === "string"
     ? value.trim()
     : "";
 }
-
 function normalizedKey(value: string): string {
   return value
     .normalize("NFKC")
@@ -700,20 +650,14 @@ function normalizedKey(value: string): string {
     .replace(/\s+/g, " ")
     .toLowerCase();
 }
-
 function fingerprint(value: string): string {
   return createHash("sha256")
     .update(normalizedKey(value), "utf8")
     .digest("hex");
 }
-
 function escapeRegex(value: string): string {
-  return value.replace(
-    /[.*+?^${}()|[\]\\]/g,
-    "\\$&",
-  );
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
 function readText(
   value: unknown,
   label: string,
@@ -727,7 +671,6 @@ function readText(
   ) {
     return "";
   }
-
   if (typeof value !== "string") {
     fail(
       `${label} must be a string.`,
@@ -735,11 +678,9 @@ function readText(
       "INVALID_TEXT",
     );
   }
-
   const result = value
     .replace(/\r\n?/g, "\n")
     .trim();
-
   if (
     /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(
       result,
@@ -751,7 +692,6 @@ function readText(
       "INVALID_TEXT",
     );
   }
-
   if (
     result.length < minLength ||
     result.length > maxLength
@@ -762,10 +702,8 @@ function readText(
       "INVALID_TEXT_LENGTH",
     );
   }
-
   return result;
 }
-
 function isPlanCode(
   value: unknown,
 ): value is PlanCode {
@@ -773,7 +711,6 @@ function isPlanCode(
     (code) => code === value,
   );
 }
-
 function isCategory(
   value: unknown,
 ): value is Category {
@@ -781,7 +718,6 @@ function isCategory(
     (category) => category === value,
   );
 }
-
 function isDifficulty(
   value: unknown,
 ): value is Difficulty {
@@ -789,7 +725,6 @@ function isDifficulty(
     (difficulty) => difficulty === value,
   );
 }
-
 function isStatus(
   value: unknown,
 ): value is QuestionStatus {
@@ -797,7 +732,6 @@ function isStatus(
     (status) => status === value,
   );
 }
-
 function readPlanCodes(
   value: unknown,
 ): PlanCode[] {
@@ -813,9 +747,7 @@ function readPlanCodes(
       "INVALID_PLAN_CODES",
     );
   }
-
   const unique = [...new Set(value)];
-
   if (unique.length !== value.length) {
     fail(
       "Duplicate internship plans are not allowed.",
@@ -823,17 +755,14 @@ function readPlanCodes(
       "DUPLICATE_PLAN_CODES",
     );
   }
-
   return PLAN_CODES.filter(
     (code) => unique.includes(code),
   );
 }
-
 function readObjectId(
   value: unknown,
 ): Types.ObjectId {
   const id = text(value);
-
   if (!/^[a-fA-F0-9]{24}$/.test(id)) {
     fail(
       "A valid question ID is required.",
@@ -841,10 +770,8 @@ function readObjectId(
       "INVALID_QUESTION_ID",
     );
   }
-
   return new Types.ObjectId(id);
 }
-
 function readExpectedUpdatedAt(
   value: unknown,
 ): Date {
@@ -858,9 +785,7 @@ function readExpectedUpdatedAt(
       "INVALID_RECORD_VERSION",
     );
   }
-
   const date = new Date(value);
-
   if (
     !Number.isFinite(date.getTime()) ||
     date.toISOString() !== value
@@ -871,10 +796,8 @@ function readExpectedUpdatedAt(
       "INVALID_RECORD_VERSION",
     );
   }
-
   return date;
 }
-
 function isoDate(value: unknown): string {
   if (
     value instanceof Date &&
@@ -882,27 +805,21 @@ function isoDate(value: unknown): string {
   ) {
     return value.toISOString();
   }
-
   if (typeof value === "string") {
     const date = new Date(value);
-
     if (Number.isFinite(date.getTime())) {
       return date.toISOString();
     }
   }
-
   return "";
 }
-
 function assertTrustedOrigin(
   request: NextRequest,
 ): void {
   const origin = request.headers.get("origin");
-
   const fetchSite = request.headers.get(
     "sec-fetch-site",
   );
-
   if (fetchSite === "cross-site" || !origin) {
     fail(
       "Cross-origin requests are not allowed.",
@@ -910,9 +827,7 @@ function assertTrustedOrigin(
       "INVALID_ORIGIN",
     );
   }
-
   let parsedOrigin: URL;
-
   try {
     parsedOrigin = new URL(origin);
   } catch {
@@ -922,23 +837,18 @@ function assertTrustedOrigin(
       "INVALID_ORIGIN",
     );
   }
-
   const allowedOrigins = new Set<string>();
-
   const configuredOrigins = [
     process.env.APP_URL,
     process.env.NEXT_PUBLIC_APP_URL,
     process.env.INVITATION_PUBLIC_ORIGIN,
   ];
-
   for (const value of configuredOrigins) {
     if (!value) {
       continue;
     }
-
     try {
       const url = new URL(value);
-
       if (
         url.protocol === "https:" &&
         !url.username &&
@@ -950,10 +860,8 @@ function assertTrustedOrigin(
       continue;
     }
   }
-
   if (process.env.NODE_ENV !== "production") {
     const requestUrl = new URL(request.url);
-
     if (
       [
         "localhost",
@@ -964,7 +872,6 @@ function assertTrustedOrigin(
       allowedOrigins.add(requestUrl.origin);
     }
   }
-
   if (
     origin !== parsedOrigin.origin ||
     !allowedOrigins.has(parsedOrigin.origin)
@@ -976,7 +883,6 @@ function assertTrustedOrigin(
     );
   }
 }
-
 async function readJson(
   request: NextRequest,
 ): Promise<JsonRecord> {
@@ -986,7 +892,6 @@ async function readJson(
     .split(";")[0]
     .trim()
     .toLowerCase();
-
   if (contentType !== "application/json") {
     fail(
       "Content-Type must be application/json.",
@@ -994,11 +899,9 @@ async function readJson(
       "INVALID_CONTENT_TYPE",
     );
   }
-
   const encoding = request.headers.get(
     "content-encoding",
   );
-
   if (
     encoding &&
     encoding.toLowerCase() !== "identity"
@@ -1009,11 +912,9 @@ async function readJson(
       "UNSUPPORTED_ENCODING",
     );
   }
-
   const contentLength = request.headers.get(
     "content-length",
   );
-
   if (contentLength !== null) {
     if (!/^\d+$/.test(contentLength)) {
       fail(
@@ -1022,7 +923,6 @@ async function readJson(
         "INVALID_CONTENT_LENGTH",
       );
     }
-
     if (
       Number(contentLength) > MAX_BODY_BYTES
     ) {
@@ -1033,7 +933,6 @@ async function readJson(
       );
     }
   }
-
   if (!request.body) {
     fail(
       "Request body is required.",
@@ -1041,41 +940,32 @@ async function readJson(
       "EMPTY_BODY",
     );
   }
-
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
-
   let total = 0;
-
   try {
     while (true) {
       const { done, value } =
         await reader.read();
-
       if (done) {
         break;
       }
-
       total += value.byteLength;
-
       if (total > MAX_BODY_BYTES) {
         await reader.cancel().catch(
           () => undefined,
         );
-
         fail(
           "Request body is too large.",
           413,
           "REQUEST_TOO_LARGE",
         );
       }
-
       chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
-
   if (total === 0) {
     fail(
       "Request body is empty.",
@@ -1083,24 +973,18 @@ async function readJson(
       "EMPTY_BODY",
     );
   }
-
   const bytes = new Uint8Array(total);
-
   let offset = 0;
-
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-
   let parsed: unknown;
-
   try {
     const decoded = new TextDecoder(
       "utf-8",
       { fatal: true },
     ).decode(bytes);
-
     parsed = JSON.parse(decoded);
   } catch {
     fail(
@@ -1109,16 +993,13 @@ async function readJson(
       "INVALID_JSON",
     );
   }
-
   return requireRecord(
     parsed,
     "Request body",
   );
 }
-
 function validateQuery(url: URL): void {
   const seen = new Set<string>();
-
   for (const key of url.searchParams.keys()) {
     if (!ALLOWED_QUERY_FIELDS.has(key)) {
       fail(
@@ -1127,7 +1008,6 @@ function validateQuery(url: URL): void {
         "UNSUPPORTED_QUERY_PARAMETER",
       );
     }
-
     if (seen.has(key)) {
       fail(
         "Duplicate query parameters are not allowed.",
@@ -1135,22 +1015,18 @@ function validateQuery(url: URL): void {
         "DUPLICATE_QUERY_PARAMETER",
       );
     }
-
     seen.add(key);
   }
 }
-
 function queryText(
   url: URL,
   key: string,
   maximum: number,
 ): string {
   const value = url.searchParams.get(key);
-
   if (value === null) {
     return "";
   }
-
   return readText(
     value,
     key,
@@ -1158,7 +1034,6 @@ function queryText(
     maximum,
   );
 }
-
 function queryInteger(
   url: URL,
   key: string,
@@ -1166,11 +1041,9 @@ function queryInteger(
   maximum: number,
 ): number {
   const value = url.searchParams.get(key);
-
   if (value === null) {
     return fallback;
   }
-
   if (!/^[1-9]\d*$/.test(value)) {
     fail(
       `Invalid ${key} parameter.`,
@@ -1178,9 +1051,7 @@ function queryInteger(
       "INVALID_PAGINATION",
     );
   }
-
   const number = Number(value);
-
   if (
     !Number.isSafeInteger(number) ||
     number < 1 ||
@@ -1192,10 +1063,8 @@ function queryInteger(
       "INVALID_PAGINATION",
     );
   }
-
   return number;
 }
-
 function parsePagination(
   url: URL,
 ): Pagination {
@@ -1205,21 +1074,18 @@ function parsePagination(
     1,
     MAX_PAGE,
   );
-
   const limit = queryInteger(
     url,
     "limit",
     DEFAULT_LIMIT,
     MAX_LIMIT,
   );
-
   return {
     page,
     limit,
     skip: (page - 1) * limit,
   };
 }
-
 async function authenticate(
   request: NextRequest,
   publication = false,
@@ -1231,7 +1097,6 @@ async function authenticate(
       : READ_PERMISSIONS,
   );
 }
-
 function permissionsOf(
   actor: AuthenticatedStudentAdmin,
 ) {
@@ -1239,34 +1104,27 @@ function permissionsOf(
     internships:
       actor.effectivePermissions.internships ===
       true,
-
     manageInternshipTasks:
       actor.effectivePermissions
         .manageInternshipTasks === true,
-
     settings:
       actor.effectivePermissions.settings ===
       true,
-
     reports:
       actor.effectivePermissions.reports ===
       true,
-
     viewAuditHistory:
       actor.effectivePermissions
         .viewAuditHistory === true,
   };
 }
-
 function capabilitiesOf(
   actor: AuthenticatedStudentAdmin,
 ) {
   const permissions = permissionsOf(actor);
-
   const authorized =
     permissions.internships &&
     permissions.manageInternshipTasks;
-
   return {
     createQuestion: authorized,
     updateQuestion: authorized,
@@ -1290,12 +1148,10 @@ function capabilitiesOf(
     auditHistory: true,
   };
 }
-
 function actorIdentifier(
   actor: AuthenticatedStudentAdmin,
 ): string {
   const id = text(actor.id);
-
   if (!id || id.length > 150) {
     fail(
       "The administrator identity is invalid.",
@@ -1303,10 +1159,8 @@ function actorIdentifier(
       "INVALID_ADMINISTRATOR",
     );
   }
-
   return id;
 }
-
 function createAudit(
   actor: AuthenticatedStudentAdmin,
   requestId: string,
@@ -1325,12 +1179,10 @@ function createAudit(
     nextStatus,
   };
 }
-
 async function loadCatalog(): Promise<
   CatalogDomain[]
 > {
   await connectDB();
-
   const records = await Internship.find({
     status: "active",
     planCode: {
@@ -1353,7 +1205,6 @@ async function loadCatalog(): Promise<
     .maxTimeMS(QUERY_TIMEOUT_MS)
     .lean()
     .exec();
-
   if (records.length > 10000) {
     fail(
       "The active internship catalog exceeds the supported directory size.",
@@ -1361,22 +1212,17 @@ async function loadCatalog(): Promise<
       "CATALOG_LIMIT_EXCEEDED",
     );
   }
-
   const domains = new Map<
     string,
     CatalogDomain
   >();
-
   for (const record of records) {
     const row = asRecord(record);
-
     if (!isPlanCode(row.planCode)) {
       continue;
     }
-
     const plan = PLAN_CONFIG[row.planCode];
     const domain = text(row.domain);
-
     if (
       !domain ||
       domain.length > 150 ||
@@ -1388,7 +1234,6 @@ async function loadCatalog(): Promise<
     ) {
       continue;
     }
-
     if (
       row.durationDays !== undefined &&
       row.durationDays !== null &&
@@ -1396,26 +1241,20 @@ async function loadCatalog(): Promise<
     ) {
       continue;
     }
-
     const key = normalizedKey(domain);
-
     if (!key || key.length > 300) {
       continue;
     }
-
     const existing = domains.get(key) ?? {
       name: domain,
       key,
       plans: [],
     };
-
     if (!existing.plans.includes(plan.code)) {
       existing.plans.push(plan.code);
     }
-
     domains.set(key, existing);
   }
-
   return [...domains.values()]
     .map((domain) => ({
       ...domain,
@@ -1427,7 +1266,6 @@ async function loadCatalog(): Promise<
       first.name.localeCompare(second.name),
     );
 }
-
 function validateQuestion(
   value: unknown,
 ): QuestionInput {
@@ -1435,12 +1273,10 @@ function validateQuestion(
     value,
     "Question",
   );
-
   assertAllowedFields(
     input,
     QUESTION_FIELDS,
   );
-
   if (!isCategory(input.category)) {
     fail(
       "Select a valid interview category.",
@@ -1448,7 +1284,6 @@ function validateQuestion(
       "INVALID_CATEGORY",
     );
   }
-
   if (!isDifficulty(input.difficulty)) {
     fail(
       "Select a valid difficulty level.",
@@ -1456,21 +1291,18 @@ function validateQuestion(
       "INVALID_DIFFICULTY",
     );
   }
-
   const domain = readText(
     input.domain,
     "Internship domain",
     1,
     150,
   );
-
   const topic = readText(
     input.topic,
     "Interview topic",
     2,
     150,
   );
-
   if (
     normalizedKey(domain).length > 300 ||
     normalizedKey(topic).length > 300
@@ -1481,7 +1313,6 @@ function validateQuestion(
       "INVALID_NORMALIZED_LENGTH",
     );
   }
-
   return {
     question: readText(
       input.question,
@@ -1489,14 +1320,12 @@ function validateQuestion(
       10,
       1000,
     ),
-
     answer: readText(
       input.answer,
       "Model answer",
       20,
       12000,
     ),
-
     answeringTips: readText(
       input.answeringTips,
       "Answering tips",
@@ -1504,7 +1333,6 @@ function validateQuestion(
       5000,
       true,
     ),
-
     exampleAnswer: readText(
       input.exampleAnswer,
       "Example answer",
@@ -1512,7 +1340,6 @@ function validateQuestion(
       8000,
       true,
     ),
-
     commonMistakes: readText(
       input.commonMistakes,
       "Common mistakes",
@@ -1520,28 +1347,23 @@ function validateQuestion(
       5000,
       true,
     ),
-
     domain,
     topic,
     category: input.category,
     difficulty: input.difficulty,
-
     eligiblePlanCodes: readPlanCodes(
       input.eligiblePlanCodes,
     ),
   };
 }
-
 async function validateCatalogEligibility(
   input: QuestionInput,
 ): Promise<QuestionInput> {
   const catalog = await loadCatalog();
-
   const domain = catalog.find(
     (item) =>
       item.key === normalizedKey(input.domain),
   );
-
   if (!domain) {
     fail(
       "The selected internship domain is not active.",
@@ -1549,7 +1371,6 @@ async function validateCatalogEligibility(
       "INACTIVE_INTERNSHIP_DOMAIN",
     );
   }
-
   if (
     input.eligiblePlanCodes.some(
       (code) => !domain.plans.includes(code),
@@ -1561,7 +1382,6 @@ async function validateCatalogEligibility(
       "INELIGIBLE_INTERNSHIP_PLAN",
     );
   }
-
   return {
     ...input,
     domain: domain.name,
@@ -1571,18 +1391,15 @@ async function validateCatalogEligibility(
     ),
   };
 }
-
 function serializeQuestion(
   value: unknown,
 ) {
   const row = asRecord(value);
-
   const plans = Array.isArray(
     row.eligiblePlanCodes,
   )
     ? row.eligiblePlanCodes.filter(isPlanCode)
     : [];
-
   return {
     id: String(row._id ?? ""),
     question: text(row.question),
@@ -1603,20 +1420,17 @@ function serializeQuestion(
       isoDate(row.publishedAt) || null,
     archivedAt:
       isoDate(row.archivedAt) || null,
-
     eligiblePlans: plans.map((code) => ({
       ...PLAN_CONFIG[code],
     })),
   };
 }
-
 function responseMetadata(
   actor: AuthenticatedStudentAdmin,
 ) {
   return {
     permissions: permissionsOf(actor),
     capabilities: capabilitiesOf(actor),
-
     viewer: {
       id: actorIdentifier(actor),
       role: actor.role,
@@ -1624,31 +1438,29 @@ function responseMetadata(
       effectivePermissions:
         permissionsOf(actor),
     },
-
     plans: PLAN_CODES.map((code) => ({
       ...PLAN_CONFIG[code],
     })),
-
     categories: [...CATEGORIES],
     difficulties: [...DIFFICULTIES],
     statuses: [...STATUSES],
-
     generatedAt: new Date().toISOString(),
   };
 }
-
 function handleError(
   error: unknown,
   operation: string,
   requestId: string,
 ) {
+  if (error instanceof PlacementError) {
+    return json({ success: false, code: error.code, message: error.message }, requestId, error.statusCode);
+  }
   if (isStudentAdminAuthError(error)) {
     return createStudentAdminAuthErrorResponse(
       error,
       requestId,
     );
   }
-
   if (error instanceof RouteError) {
     return json(
       {
@@ -1660,9 +1472,7 @@ function handleError(
       error.status,
     );
   }
-
   const row = asRecord(error);
-
   if (row.code === 11000) {
     return json(
       {
@@ -1675,7 +1485,6 @@ function handleError(
       409,
     );
   }
-
   if (
     row.name === "VersionError" ||
     row.name === "DocumentNotFoundError"
@@ -1691,7 +1500,6 @@ function handleError(
       409,
     );
   }
-
   if (
     row.name === "ValidationError" ||
     row.name === "CastError" ||
@@ -1708,7 +1516,6 @@ function handleError(
       422,
     );
   }
-
   if (
     row.name === "MongoServerSelectionError" ||
     row.name === "MongoNetworkError" ||
@@ -1727,7 +1534,6 @@ function handleError(
       503,
     );
   }
-
   console.error(
     "[STUDENT_ADMIN_PLACEMENT]",
     {
@@ -1744,7 +1550,6 @@ function handleError(
           : undefined,
     },
   );
-
   return json(
     {
       success: false,
@@ -1756,50 +1561,41 @@ function handleError(
     500,
   );
 }
-
 function buildFilters(url: URL) {
   const search = queryText(
     url,
     "search",
     120,
   );
-
   const domain = queryText(
     url,
     "domain",
     150,
   );
-
   const category = queryText(
     url,
     "category",
     30,
   );
-
   const difficulty = queryText(
     url,
     "difficulty",
     30,
   );
-
   const status = queryText(
     url,
     "status",
     20,
   );
-
   const planCode = queryText(
     url,
     "planCode",
     30,
   );
-
   const filter: JsonRecord = {};
-
   if (domain) {
     filter.domainKey = normalizedKey(domain);
   }
-
   if (category) {
     if (!isCategory(category)) {
       fail(
@@ -1808,10 +1604,8 @@ function buildFilters(url: URL) {
         "INVALID_CATEGORY",
       );
     }
-
     filter.category = category;
   }
-
   if (difficulty) {
     if (!isDifficulty(difficulty)) {
       fail(
@@ -1820,10 +1614,8 @@ function buildFilters(url: URL) {
         "INVALID_DIFFICULTY",
       );
     }
-
     filter.difficulty = difficulty;
   }
-
   if (status) {
     if (!isStatus(status)) {
       fail(
@@ -1832,10 +1624,8 @@ function buildFilters(url: URL) {
         "INVALID_STATUS",
       );
     }
-
     filter.status = status;
   }
-
   if (planCode) {
     if (!isPlanCode(planCode)) {
       fail(
@@ -1844,23 +1634,19 @@ function buildFilters(url: URL) {
         "INVALID_PLAN_CODE",
       );
     }
-
     filter.eligiblePlanCodes = planCode;
   }
-
   if (search) {
     const regex = new RegExp(
       escapeRegex(search),
       "i",
     );
-
     filter.$or = [
       { question: regex },
       { topic: regex },
       { domain: regex },
     ];
   }
-
   return {
     filter,
     selected: {
@@ -1873,7 +1659,6 @@ function buildFilters(url: URL) {
     },
   };
 }
-
 async function loadStatistics(
   Question: Model<PlacementQuestion>,
 ) {
@@ -1894,14 +1679,12 @@ async function loadStatistics(
       maxTimeMS: QUERY_TIMEOUT_MS,
     })
     .exec();
-
   const statistics = {
     total: 0,
     published: 0,
     draft: 0,
     archived: 0,
   };
-
   for (const row of rows) {
     if (
       isStatus(row._id) &&
@@ -1912,10 +1695,8 @@ async function loadStatistics(
       statistics.total += row.count;
     }
   }
-
   return statistics;
 }
-
 async function loadPlanStatistics(
   Question: Model<PlacementQuestion>,
 ) {
@@ -1945,7 +1726,6 @@ async function loadPlanStatistics(
       maxTimeMS: QUERY_TIMEOUT_MS,
     })
     .exec();
-
   return PLAN_CODES.map((code) => {
     const statistics = {
       total: 0,
@@ -1953,7 +1733,6 @@ async function loadPlanStatistics(
       draft: 0,
       archived: 0,
     };
-
     for (const row of rows) {
       if (
         row._id.planCode === code &&
@@ -1965,14 +1744,12 @@ async function loadPlanStatistics(
         statistics.total += row.count;
       }
     }
-
     return {
       ...PLAN_CONFIG[code],
       ...statistics,
     };
   });
 }
-
 async function loadCategoryStatistics(
   Question: Model<PlacementQuestion>,
 ) {
@@ -2000,7 +1777,6 @@ async function loadCategoryStatistics(
       maxTimeMS: QUERY_TIMEOUT_MS,
     })
     .exec();
-
   return CATEGORIES.map((category) => ({
     category,
     total:
@@ -2009,7 +1785,6 @@ async function loadCategoryStatistics(
       )?.count ?? 0,
   }));
 }
-
 async function findCurrentQuestion(
   Question: Model<PlacementQuestion>,
   id: Types.ObjectId,
@@ -2019,7 +1794,6 @@ async function findCurrentQuestion(
     .select("+auditHistory")
     .maxTimeMS(QUERY_TIMEOUT_MS)
     .exec();
-
   if (!current) {
     fail(
       "Interview question was not found.",
@@ -2027,7 +1801,6 @@ async function findCurrentQuestion(
       "QUESTION_NOT_FOUND",
     );
   }
-
   if (
     current.updatedAt.getTime() !==
     expectedUpdatedAt.getTime()
@@ -2038,7 +1811,6 @@ async function findCurrentQuestion(
       "RECORD_VERSION_CONFLICT",
     );
   }
-
   if (current.status === "archived") {
     fail(
       "Archived questions cannot be modified.",
@@ -2046,10 +1818,8 @@ async function findCurrentQuestion(
       "QUESTION_ARCHIVED",
     );
   }
-
   return current;
 }
-
 function nextTimestamp(
   previous: Date,
 ): Date {
@@ -2060,28 +1830,20 @@ function nextTimestamp(
     ),
   );
 }
-
-export async function GET(
+async function getQuestions(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     const actor = await authenticate(request);
-
     const url = new URL(request.url);
-
     validateQuery(url);
-
     const pagination =
       parsePagination(url);
-
     const { filter, selected } =
       buildFilters(url);
-
     const Question =
       await getQuestionModel();
-
     const [
       documents,
       total,
@@ -2120,37 +1882,29 @@ export async function GET(
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .lean()
         .exec(),
-
       Question.countDocuments(filter)
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .exec(),
-
       loadStatistics(Question),
-
       loadPlanStatistics(Question),
-
       loadCategoryStatistics(Question),
     ]);
-
     const totalPages = Math.ceil(
       total / pagination.limit,
     );
-
+    await authenticate(request);
     const questions = documents.map(
       serializeQuestion,
     );
-
     return json(
       {
         success: true,
         message:
           "Interview questions loaded successfully.",
-
         data: {
           questions,
           records: questions,
           total,
-
           pagination: {
             page: pagination.page,
             limit: pagination.limit,
@@ -2163,13 +1917,11 @@ export async function GET(
             hasPreviousPage:
               pagination.page > 1,
           },
-
           statistics,
           stats: statistics,
           planStatistics,
           categoryStatistics,
           filters: selected,
-
           ...responseMetadata(actor),
         },
       },
@@ -2183,19 +1935,14 @@ export async function GET(
     );
   }
 }
-
-export async function POST(
+async function postQuestion(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     const actor = await authenticate(request);
-
     assertTrustedOrigin(request);
-
     const body = await readJson(request);
-
     assertAllowedFields(
       body,
       new Set([
@@ -2203,7 +1950,6 @@ export async function POST(
         "question",
       ]),
     );
-
     if (body.action !== "create-question") {
       fail(
         "Unsupported placement action.",
@@ -2211,35 +1957,27 @@ export async function POST(
         "INVALID_ACTION",
       );
     }
-
     const validated = validateQuestion(
       body.question,
     );
-
     const input =
       await validateCatalogEligibility(
         validated,
       );
-
     const Question =
       await getQuestionModel();
-
     await ensureIndexes(Question);
-
     const domainKey = normalizedKey(
       input.domain,
     );
-
     const questionFingerprint =
       fingerprint(input.question);
-
     const existing = await Question.exists({
       domainKey,
       questionFingerprint,
     })
       .maxTimeMS(QUERY_TIMEOUT_MS)
       .exec();
-
     if (existing) {
       fail(
         "This interview question already exists for the selected domain.",
@@ -2247,13 +1985,10 @@ export async function POST(
         "DUPLICATE_QUESTION",
       );
     }
-
     const currentActor =
       await authenticate(request);
-
     const actorId =
       actorIdentifier(currentActor);
-
     if (
       actorId !== actorIdentifier(actor)
     ) {
@@ -2263,36 +1998,21 @@ export async function POST(
         "SESSION_CHANGED",
       );
     }
-
     const now = new Date();
-
     const created = await Question.create({
       ...input,
-
       domainKey,
-
       topicKey: normalizedKey(input.topic),
-
       questionFingerprint,
-
       status: "draft",
-
       revision: 1,
-
       createdBy: actorId,
-
       createdByRole: currentActor.adminRole,
-
       updatedBy: actorId,
-
       publishedBy: "",
-
       publishedAt: null,
-
       archivedBy: "",
-
       archivedAt: null,
-
       auditHistory: [
         createAudit(
           currentActor,
@@ -2304,18 +2024,15 @@ export async function POST(
         ),
       ],
     });
-
     return json(
       {
         success: true,
         message:
           "Interview question created successfully as a draft.",
-
         data: {
           question: serializeQuestion(
             created.toObject(),
           ),
-
           ...responseMetadata(currentActor),
         },
       },
@@ -2330,7 +2047,6 @@ export async function POST(
     );
   }
 }
-
 async function updateQuestion(
   request: NextRequest,
   requestId: string,
@@ -2346,39 +2062,31 @@ async function updateQuestion(
       "question",
     ]),
   );
-
   const id = readObjectId(
     body.questionId,
   );
-
   const expectedUpdatedAt =
     readExpectedUpdatedAt(
       body.expectedUpdatedAt,
     );
-
   const input =
     await validateCatalogEligibility(
       validateQuestion(body.question),
     );
-
   const Question =
     await getQuestionModel();
-
   await ensureIndexes(Question);
-
   const current =
     await findCurrentQuestion(
       Question,
       id,
       expectedUpdatedAt,
     );
-
   const currentActor =
     await authenticate(
       request,
       current.status === "published",
     );
-
   if (
     actorIdentifier(currentActor) !==
     actorIdentifier(actor)
@@ -2389,14 +2097,11 @@ async function updateQuestion(
       "SESSION_CHANGED",
     );
   }
-
   const domainKey = normalizedKey(
     input.domain,
   );
-
   const questionFingerprint =
     fingerprint(input.question);
-
   const duplicate = await Question.exists({
     _id: {
       $ne: id,
@@ -2406,7 +2111,6 @@ async function updateQuestion(
   })
     .maxTimeMS(QUERY_TIMEOUT_MS)
     .exec();
-
   if (duplicate) {
     fail(
       "Another interview question already uses this question in the selected domain.",
@@ -2414,14 +2118,11 @@ async function updateQuestion(
       "DUPLICATE_QUESTION",
     );
   }
-
   const now = nextTimestamp(
     current.updatedAt,
   );
-
   const nextStatus: QuestionStatus =
     "draft";
-
   const audit = createAudit(
     currentActor,
     requestId,
@@ -2430,7 +2131,6 @@ async function updateQuestion(
     nextStatus,
     now,
   );
-
   const updated =
     await Question.findOneAndUpdate(
       {
@@ -2454,11 +2154,9 @@ async function updateQuestion(
           publishedBy: "",
           updatedAt: now,
         },
-
         $inc: {
           revision: 1,
         },
-
         $push: {
           auditHistory: {
             $each: [audit],
@@ -2475,7 +2173,6 @@ async function updateQuestion(
       .maxTimeMS(QUERY_TIMEOUT_MS)
       .lean()
       .exec();
-
   if (!updated) {
     fail(
       "The question changed during the update. Refresh before retrying.",
@@ -2483,26 +2180,21 @@ async function updateQuestion(
       "RECORD_VERSION_CONFLICT",
     );
   }
-
   return json(
     {
       success: true,
-
       message:
         current.status === "published"
           ? "Question updated and returned to draft for publication review."
           : "Interview question updated successfully.",
-
       data: {
         question: serializeQuestion(updated),
-
         ...responseMetadata(currentActor),
       },
     },
     requestId,
   );
 }
-
 async function publishQuestion(
   request: NextRequest,
   requestId: string,
@@ -2512,7 +2204,6 @@ async function publishQuestion(
     request,
     true,
   );
-
   assertAllowedFields(
     body,
     new Set([
@@ -2521,28 +2212,22 @@ async function publishQuestion(
       "expectedUpdatedAt",
     ]),
   );
-
   const id = readObjectId(
     body.questionId,
   );
-
   const expectedUpdatedAt =
     readExpectedUpdatedAt(
       body.expectedUpdatedAt,
     );
-
   const Question =
     await getQuestionModel();
-
   await ensureIndexes(Question);
-
   const current =
     await findCurrentQuestion(
       Question,
       id,
       expectedUpdatedAt,
     );
-
   if (current.status !== "draft") {
     fail(
       "Only draft interview questions can be published.",
@@ -2550,7 +2235,6 @@ async function publishQuestion(
       "INVALID_STATUS_TRANSITION",
     );
   }
-
   const input = validateQuestion({
     question: current.question,
     answer: current.answer,
@@ -2564,13 +2248,10 @@ async function publishQuestion(
     eligiblePlanCodes:
       current.eligiblePlanCodes,
   });
-
   const validated =
     await validateCatalogEligibility(input);
-
   const currentActor =
     await authenticate(request, true);
-
   if (
     actorIdentifier(currentActor) !==
     actorIdentifier(actor)
@@ -2581,11 +2262,9 @@ async function publishQuestion(
       "SESSION_CHANGED",
     );
   }
-
   const now = nextTimestamp(
     current.updatedAt,
   );
-
   const audit = createAudit(
     currentActor,
     requestId,
@@ -2594,7 +2273,6 @@ async function publishQuestion(
     "published",
     now,
   );
-
   const updated =
     await Question.findOneAndUpdate(
       {
@@ -2619,11 +2297,9 @@ async function publishQuestion(
             actorIdentifier(currentActor),
           updatedAt: now,
         },
-
         $inc: {
           revision: 1,
         },
-
         $push: {
           auditHistory: {
             $each: [audit],
@@ -2640,7 +2316,6 @@ async function publishQuestion(
       .maxTimeMS(QUERY_TIMEOUT_MS)
       .lean()
       .exec();
-
   if (!updated) {
     fail(
       "The question changed during publication. Refresh before retrying.",
@@ -2648,24 +2323,19 @@ async function publishQuestion(
       "RECORD_VERSION_CONFLICT",
     );
   }
-
   return json(
     {
       success: true,
-
       message:
         "Interview question published successfully.",
-
       data: {
         question: serializeQuestion(updated),
-
         ...responseMetadata(currentActor),
       },
     },
     requestId,
   );
 }
-
 async function archiveQuestion(
   request: NextRequest,
   requestId: string,
@@ -2675,7 +2345,6 @@ async function archiveQuestion(
     request,
     true,
   );
-
   assertAllowedFields(
     body,
     new Set([
@@ -2684,29 +2353,23 @@ async function archiveQuestion(
       "expectedUpdatedAt",
     ]),
   );
-
   const id = readObjectId(
     body.questionId,
   );
-
   const expectedUpdatedAt =
     readExpectedUpdatedAt(
       body.expectedUpdatedAt,
     );
-
   const Question =
     await getQuestionModel();
-
   const current =
     await findCurrentQuestion(
       Question,
       id,
       expectedUpdatedAt,
     );
-
   const currentActor =
     await authenticate(request, true);
-
   if (
     actorIdentifier(currentActor) !==
     actorIdentifier(actor)
@@ -2717,11 +2380,9 @@ async function archiveQuestion(
       "SESSION_CHANGED",
     );
   }
-
   const now = nextTimestamp(
     current.updatedAt,
   );
-
   const audit = createAudit(
     currentActor,
     requestId,
@@ -2730,7 +2391,6 @@ async function archiveQuestion(
     "archived",
     now,
   );
-
   const archived =
     await Question.findOneAndUpdate(
       {
@@ -2749,11 +2409,9 @@ async function archiveQuestion(
             actorIdentifier(currentActor),
           updatedAt: now,
         },
-
         $inc: {
           revision: 1,
         },
-
         $push: {
           auditHistory: {
             $each: [audit],
@@ -2770,7 +2428,6 @@ async function archiveQuestion(
       .maxTimeMS(QUERY_TIMEOUT_MS)
       .lean()
       .exec();
-
   if (!archived) {
     fail(
       "The question changed during archiving. Refresh before retrying.",
@@ -2778,36 +2435,27 @@ async function archiveQuestion(
       "RECORD_VERSION_CONFLICT",
     );
   }
-
   return json(
     {
       success: true,
-
       message:
         "Interview question archived successfully.",
-
       data: {
         question: serializeQuestion(archived),
-
         ...responseMetadata(currentActor),
       },
     },
     requestId,
   );
 }
-
-export async function PATCH(
+async function patchQuestion(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
     const actor = await authenticate(request);
-
     assertTrustedOrigin(request);
-
     const body = await readJson(request);
-
     switch (body.action) {
       case "update-question":
         return await updateQuestion(
@@ -2816,21 +2464,18 @@ export async function PATCH(
           body,
           actor,
         );
-
       case "publish-question":
         return await publishQuestion(
           request,
           requestId,
           body,
         );
-
       case "archive-question":
         return await archiveQuestion(
           request,
           requestId,
           body,
         );
-
       default:
         fail(
           "Unsupported placement action.",
@@ -2846,19 +2491,15 @@ export async function PATCH(
     );
   }
 }
-
 export async function DELETE(
   request: NextRequest,
 ) {
   const requestId = randomUUID();
-
   try {
+    if (placementView(request) !== "questions") fail("Use PATCH to archive a placement.", 405, "METHOD_NOT_ALLOWED");
     await authenticate(request, true);
-
     assertTrustedOrigin(request);
-
     const body = await readJson(request);
-
     assertAllowedFields(
       body,
       new Set([
@@ -2866,7 +2507,6 @@ export async function DELETE(
         "expectedUpdatedAt",
       ]),
     );
-
     return await archiveQuestion(
       request,
       requestId,
@@ -2885,45 +2525,144 @@ export async function DELETE(
     );
   }
 }
-
 export async function OPTIONS() {
   const requestId = randomUUID();
-
   return new NextResponse(null, {
     status: 204,
-
     headers: {
       ...responseHeaders(requestId),
-
       Allow:
         "GET, POST, PATCH, DELETE, OPTIONS",
     },
   });
 }
-
 export async function PUT() {
   const requestId = randomUUID();
-
   return NextResponse.json(
     {
       success: false,
-
       message:
         "Use PATCH to update an interview question.",
-
       code: "METHOD_NOT_ALLOWED",
-
       requestId,
     },
     {
       status: 405,
-
       headers: {
         ...responseHeaders(requestId),
-
         Allow:
           "GET, POST, PATCH, DELETE, OPTIONS",
       },
     },
   );
+}
+function placementView(request: NextRequest): string {
+  const values = new URL(request.url).searchParams.getAll("view");
+  if (values.length > 1) fail("Duplicate view parameter.");
+  const view = values[0] ?? "questions";
+  if (!["questions", "opportunities", "applications"].includes(view)) fail("Unsupported placement view.");
+  return view;
+}
+function version(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) fail("Invalid record version.");
+  return value;
+}
+function dateInput(value: unknown): Date {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) fail("Use an ISO UTC timestamp.");
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()) || date.toISOString() !== value) fail("Invalid timestamp.");
+  return date;
+}
+function placementInput(value: unknown, partial: boolean): UpdatePlacementInput {
+  const input = requireRecord(value, "Placement");
+  const required = ["company", "title", "description", "location", "workMode", "employmentType", "domains", "eligibility", "openings", "opensAt", "closesAt"];
+  assertAllowedFields(input, new Set([...required, "skills", "applicationUrl"]));
+  if (!Object.keys(input).length || (!partial && required.some(key => !Object.prototype.hasOwnProperty.call(input, key)))) fail("Missing placement fields.");
+  const result: JsonRecord = {};
+  for (const [key, max] of Object.entries({ company: 180, title: 180, description: 12000, location: 250, applicationUrl: 2048 })) {
+    if (Object.prototype.hasOwnProperty.call(input, key)) result[key] = readText(input[key], key, 1, max);
+  }
+  for (const [key, choices] of [["workMode", PLACEMENT_WORK_MODES], ["employmentType", PLACEMENT_EMPLOYMENT_TYPES]] as const) {
+    if (Object.prototype.hasOwnProperty.call(input, key)) { if (!choices.some(choice => choice === input[key])) fail(`Invalid ${key}.`); result[key] = input[key]; }
+  }
+  for (const key of ["domains", "skills"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(input, key)) continue;
+    const items = input[key];
+    if (!Array.isArray(items) || items.length > 50 || (key === "domains" && !items.length)) fail(`Invalid ${key}.`);
+    result[key] = items.map(item => readText(item, key, 1, key === "domains" ? 160 : 100));
+  }
+  if (Object.hasOwn(input, "eligibility")) {
+    const rules = input.eligibility;
+    if (!Array.isArray(rules) || !rules.length || rules.length > 3) fail("Invalid eligibility rules.");
+    result.eligibility = rules.map(value => {
+      const rule = requireRecord(value, "Eligibility rule");
+      assertAllowedFields(rule, new Set(["planCode", "minimumDay", "completionRequired"]));
+      if (!isPlanCode(rule.planCode) || typeof rule.minimumDay !== "number" || !Number.isSafeInteger(rule.minimumDay) || rule.minimumDay < 1 || rule.minimumDay > PLAN_CONFIG[rule.planCode].durationDays || typeof rule.completionRequired !== "boolean") fail("Invalid plan eligibility.");
+      return { planCode: rule.planCode, minimumDay: rule.minimumDay, completionRequired: rule.completionRequired };
+    });
+  }
+  if (Object.hasOwn(input, "openings")) { const n = input.openings; if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > 100000) fail("Invalid openings."); result.openings = n; }
+  for (const key of ["opensAt", "closesAt"]) if (Object.prototype.hasOwnProperty.call(input, key)) result[key] = dateInput(input[key]);
+  return result as UpdatePlacementInput;
+}
+export async function GET(request: NextRequest) {
+  const requestId = randomUUID();
+  try {
+    const view = placementView(request);
+    if (view === "questions") return await getQuestions(request);
+    const url = new URL(request.url);
+    const allowed = new Set(["view", "page", "limit", "status", ...(view === "opportunities" ? ["domain", "planCode"] : ["placementId"])]);
+    const seen = new Set<string>();
+    for (const key of url.searchParams.keys()) { if (!allowed.has(key) || seen.has(key)) fail("Invalid query parameter."); seen.add(key); }
+    const { page, limit } = parsePagination(url);
+    const status = queryText(url, "status", 30);
+    const selected = status && status !== "all" ? status : undefined;
+    const data = view === "opportunities"
+      ? await listAdminPlacements(request, { page, limit, status: selected as PlacementStatus | undefined, domain: queryText(url, "domain", 160) || undefined, planCode: queryText(url, "planCode", 30) || undefined })
+      : await listPlacementApplications(request, { page, limit, status: selected as PlacementApplicationStatus | undefined, placementId: queryText(url, "placementId", 64) || undefined });
+    return json({ success: true, data: { ...data, pagination: { page, limit, total: data.total, totalPages: data.totalPages }, plans: PLACEMENT_PLAN_CODES.map(code => PLACEMENT_PLAN_CONFIG[code]), statuses: view === "opportunities" ? PLACEMENT_STATUSES : PLACEMENT_APPLICATION_STATUSES, capabilities: { finalSelection: false, publicationRequiresMainAdmin: true } } }, requestId);
+  } catch (error) { return handleError(error, "GET", requestId); }
+}
+export async function POST(request: NextRequest) {
+  const requestId = randomUUID();
+  try {
+    const view = placementView(request);
+    if (view === "questions") return await postQuestion(request);
+    assertTrustedOrigin(request);
+    const body = await readJson(request);
+    assertAllowedFields(body, new Set(["action", "placement"]));
+    if (view !== "opportunities" || body.action !== "create-placement") fail("Unsupported action.");
+    const placement = await createPlacement(request, placementInput(body.placement, false) as CreatePlacementInput);
+    return json({ success: true, data: { placement } }, requestId, 201);
+  } catch (error) { return handleError(error, "POST", requestId); }
+}
+export async function PATCH(request: NextRequest) {
+  const requestId = randomUUID();
+  try {
+    const view = placementView(request);
+    if (view === "questions") return await patchQuestion(request);
+    assertTrustedOrigin(request);
+    const body = await readJson(request);
+    if (view === "applications") {
+      assertAllowedFields(body, new Set(["action", "applicationId", "expectedVersion", "status", "feedback", "interviewAt", "interviewMode", "interviewDetails"]));
+      if (body.action !== "review-application" || !["shortlisted", "interview", "rejected", "selected"].some(status => status === body.status)) fail("Invalid review action.");
+      const input: ReviewPlacementApplicationInput = { applicationId: readText(body.applicationId, "applicationId", 1, 64), expectedVersion: version(body.expectedVersion), status: body.status as ReviewPlacementApplicationInput["status"] };
+      if (body.feedback !== undefined) input.feedback = readText(body.feedback, "feedback", 5, 2000);
+      if (body.interviewAt !== undefined) input.interviewAt = dateInput(body.interviewAt);
+      if (body.interviewMode !== undefined) { if (body.interviewMode !== "online" && body.interviewMode !== "onsite") fail("Invalid interview mode."); input.interviewMode = body.interviewMode; }
+      if (body.interviewDetails !== undefined) input.interviewDetails = readText(body.interviewDetails, "interviewDetails", 5, 2000);
+      return json({ success: true, data: { application: await reviewApplication(request, input) } }, requestId);
+    }
+    const id = readText(body.placementId, "placementId", 1, 64);
+    const expected = version(body.expectedVersion);
+    if (body.action === "update-placement") {
+      assertAllowedFields(body, new Set(["action", "placementId", "expectedVersion", "placement"]));
+      return json({ success: true, data: { placement: await updatePlacement(request, id, expected, placementInput(body.placement, true)) } }, requestId);
+    }
+    assertAllowedFields(body, new Set(["action", "placementId", "expectedVersion", "reason"]));
+    const actions = ["request-approval", "return-to-draft", "publish", "close", "archive"];
+    if (typeof body.action !== "string" || !actions.includes(body.action)) fail("Unsupported placement action.");
+    const reason = body.reason === undefined ? undefined : readText(body.reason, "reason", 5, 2000);
+    return json({ success: true, data: { placement: await transitionPlacement(request, id, expected, body.action as PlacementAction, reason) } }, requestId);
+  } catch (error) { return handleError(error, "PATCH", requestId); }
 }

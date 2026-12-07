@@ -14,11 +14,13 @@ import Assessment, {
 import Question from "@/models/Question";
 import StudentModel from "@/models/Student";
 import getAssessmentAttemptModel, {
-  getAssessmentPlanEligibility,
+  getVerifiedAssessmentPlanEligibility,
   type IAssessmentAttempt,
   type AttemptQuestion,
   type MCQAnswer,
 } from "@/models/AssessmentAttempt";
+import { PAYMENT_PLAN_CONFIG } from "@/models/Payment";
+import { listWeeklyAssessments, WeeklyAssessmentServiceError } from "@/services/weekly-assessment.service";
 import { finalizeAssessmentAttempt } from "@/services/assessment.service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,37 +36,17 @@ const CONFIG = Object.freeze({
   maximumBodyBytes: 48 * 1024,
 });
 const ACTIVE_STATUSES = ["in-progress", "coding-in-progress", "submitted", "evaluating"] as const;
-const INTERNSHIP_PLANS = Object.freeze([
-  {
-    planCode: "ONE_MONTH",
-    durationMonths: 1,
-    durationDays: 30,
-    duration: "1 Month",
-    price: 499,
-    priceInPaise: 49900,
-    currency: "INR",
-  },
-  {
-    planCode: "THREE_MONTHS",
-    durationMonths: 3,
-    durationDays: 90,
-    duration: "3 Months",
-    price: 999,
-    priceInPaise: 99900,
-    currency: "INR",
-  },
-  {
-    planCode: "SIX_MONTHS",
-    durationMonths: 6,
-    durationDays: 180,
-    duration: "6 Months",
-    price: 1699,
-    priceInPaise: 169900,
-    currency: "INR",
-  },
-] as const);
+const INTERNSHIP_PLANS = Object.freeze(Object.values(PAYMENT_PLAN_CONFIG).map(plan => ({
+  planCode: plan.code,
+  durationMonths: plan.durationDays / 30,
+  durationDays: plan.durationDays,
+  duration: plan.name,
+  price: plan.amount,
+  priceInPaise: plan.amountInPaise,
+  currency: "INR",
+})));
 function getInternshipPlanFlow(passed: boolean, student: AnyRecord = {}, attempt?: AnyRecord) {
-  const official = attempt ? getAssessmentPlanEligibility({ status: attempt.status as IAssessmentAttempt["status"], passed: attempt.passed === true, totalScore: Number(attempt.totalScore), resultDeclaredAt: safeDate(attempt.resultDeclaredAt) ?? undefined }) : null;
+  const official = attempt ? getVerifiedAssessmentPlanEligibility(attempt as unknown as IAssessmentAttempt) : null;
   const deadline = official?.selectionDeadline ?? null;
   const remainingSeconds = deadline ? Math.max(0, Math.ceil((deadline.getTime() - Date.now()) / 1000)) : 0;
   const selected = Boolean(student.internshipPlanCode || student.internshipSelectionAt);
@@ -266,7 +248,7 @@ async function getStudentContext(request: NextRequest): Promise<
   await connectDB();
   const student = await StudentModel.findById(user.id)
     .select(
-      "_id fullName email studentId isActive loginEnabled accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus assessmentStatus assessmentScore assessmentStartedAt assessmentSubmittedAt assessmentEvaluatedAt resultDeclaredAt resultVisibleAt resultStatus internshipApplicationAllowed internshipTrack internshipSelectionDeadlineAt internshipSelectionWindowExpired internshipSelectionAt internshipPlanCode paymentStatus internshipStatus",
+      "_id fullName email studentId dashboardLoginEnabled dashboardStatus isActive loginEnabled accountLocked lockedUntil credentialsExpiresAt journeyExpired journeyExpiresAt applicationStatus adminApprovalStatus assessmentStatus assessmentScore assessmentStartedAt assessmentSubmittedAt assessmentEvaluatedAt resultDeclaredAt resultVisibleAt resultStatus internshipApplicationAllowed internshipTrack internshipSelectionDeadlineAt internshipSelectionWindowExpired internshipSelectionAt internshipPlanCode paymentStatus internshipStatus",
     )
     .lean()
     .exec() as unknown as AnyRecord | null;
@@ -279,7 +261,7 @@ async function getStudentContext(request: NextRequest): Promise<
   const now = new Date();
   const credentialExpiry = safeDate(student.credentialsExpiresAt);
   const journeyExpiry = safeDate(student.journeyExpiresAt);
-  if (student.isActive !== true || student.loginEnabled !== true) {
+  if (student.isActive !== true || (student.loginEnabled !== true && student.dashboardLoginEnabled !== true)) {
     return {
       valid: false,
       response: failure("Your student account is not enabled. Contact the administration team.", "STUDENT_LOGIN_DISABLED", 403),
@@ -291,7 +273,7 @@ async function getStudentContext(request: NextRequest): Promise<
       response: failure("Your application must be approved before starting the assessment.", "APPLICATION_NOT_APPROVED", 403),
     };
   }
-  if (student.accountLocked === true && (!safeDate(student.lockedUntil) || (safeDate(student.lockedUntil) as Date) > now)) {
+  if (student.accountLocked === true) {
     return {
       valid: false,
       response: failure("Your student account is temporarily locked. Contact support.", "STUDENT_ACCOUNT_LOCKED", 403),
@@ -621,7 +603,7 @@ async function finalizeAttempt(
   const submittedAnswers: MCQAnswer[] = mergedAnswers.map((answer) => ({
     questionId: answer.questionId,
     answer: answer.answer,
-    answeredAt: now,
+    answeredAt: expired ? (safeDate((Array.isArray(attempt.mcqAnswers) ? attempt.mcqAnswers : []).find((entry: AnyRecord) => entry.questionId === answer.questionId)?.answeredAt) ?? deadlineAt) : now,
     marksAwarded: answer.answer === answerKey.get(answer.questionId)
       ? CONFIG.marksPerQuestion
       : 0,
@@ -696,7 +678,7 @@ async function synchronizeResult(attempt: AnyRecord, studentId: Types.ObjectId):
   const result = await finalizeAssessmentAttempt({ studentId: String(student.studentId), attemptId: text(attempt.attemptId, 100), score, mcqScore: score, codingScore: 0 });
   if (!result.success) throw new Error("ASSESSMENT_STUDENT_RESULT_SYNC_FAILED");
   const Attempt = await getAssessmentAttemptModel();
-  const refreshed = await Attempt.findOne({ attemptId: text(attempt.attemptId, 100), studentId }).lean().exec() as unknown as AnyRecord | null;
+  const refreshed = await Attempt.findOne({ attemptId: text(attempt.attemptId, 100), studentId }).select("+answerKey").lean().exec() as unknown as AnyRecord | null;
   if (!refreshed || !["passed", "failed"].includes(text(refreshed.status, 40))) throw new Error("ASSESSMENT_STUDENT_RESULT_SYNC_FAILED");
   await Attempt.updateOne({ attemptId: text(attempt.attemptId, 100), studentId, resultSynchronizedAt: { $exists: false } }, { $set: { resultSynchronizedAt: new Date() } }).exec();
   return refreshed;
@@ -807,10 +789,19 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const auth = await getStudentContext(request);
     if (auth.valid === false) return auth.response;
     const { student } = auth;
+    const scope = request.nextUrl.searchParams.get("scope");
+    if (scope === "weekly") {
+      const page = Number(request.nextUrl.searchParams.get("page") ?? "1");
+      const limit = Number(request.nextUrl.searchParams.get("limit") ?? "25");
+      const data = await listWeeklyAssessments(text(student.record.studentId, 150), page, limit);
+      return success({ ...data, scope: "weekly", serverTime: new Date().toISOString() });
+    }
+    if (scope !== null && scope !== "selection") return failure("Invalid assessment scope.", "INVALID_SCOPE", 400);
+    if (student.record.loginEnabled !== true) return failure("Selection assessment access is disabled.", "ACCESS_DENIED", 403);
     let activeAttempt = await getActiveAttempt(student.id);
     if (!activeAttempt) {
       const Attempt = await getAssessmentAttemptModel();
-      const terminal = await Attempt.findOne({ studentId: student.id, status: { $in: ["passed", "failed"] } }).sort({ createdAt: -1 }).lean().exec() as unknown as AnyRecord | null;
+      const terminal = await Attempt.findOne({ studentId: student.id, status: { $in: ["passed", "failed"] } }).sort({ createdAt: -1 }).select("+answerKey").lean().exec() as unknown as AnyRecord | null;
       if (terminal) activeAttempt = terminal.resultSynchronizedAt ? terminal : await synchronizeResult(terminal, student.id);
     }
     if (activeAttempt && ACTIVE_STATUSES.includes(text(activeAttempt.status, 40) as typeof ACTIVE_STATUSES[number]) && (!Array.isArray(activeAttempt.questions) || activeAttempt.questions.length !== CONFIG.questionCount)) {
@@ -961,6 +952,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       "Assessment is ready.",
     );
   } catch (error) {
+    if (error instanceof WeeklyAssessmentServiceError) return failure(error.message, error.code, error.status);
     console.error("[STUDENT ASSESSMENT GET]", {
       name: error instanceof Error ? error.name : "UnknownError",
       code: isRecord(error) ? text(error.code, 40) : "",
@@ -978,6 +970,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const parsed = await readRequestBody(request);
     if (parsed.valid === false) return parsed.response;
     const { student } = auth;
+    if (student.record.loginEnabled !== true) return failure("Selection assessment access is disabled.", "ACCESS_DENIED", 403);
     const body = parsed.body;
     const action = text(body.action, 20).toLowerCase();
     const allowedBodyKeys = action === "start"

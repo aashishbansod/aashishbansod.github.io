@@ -59,6 +59,7 @@ interface DomainAccumulator {
     PlanAccumulator
   >;
   sourceDomains: Set<string>;
+  searchMatched: boolean;
 }
 
 interface CatalogDiagnostics {
@@ -371,7 +372,7 @@ function readTextParameter(
     return "";
   }
 
-  const value = values[0].trim();
+  const value = values[0].normalize("NFKC").trim();
 
   if (
     value.length > maximumLength ||
@@ -477,8 +478,13 @@ function parseFilters(
       40,
     );
 
-  const selectedPlan =
-    rawPlanCode || rawPlan;
+  for (const value of [rawPlanCode, rawPlan]) {
+    if (value && value.toLowerCase() !== "all" && !normalizeWeeklyAssessmentPlanCode(value)) {
+      throw new RouteError("Select a valid internship plan.", 400, "INVALID_PLAN_CODE");
+    }
+  }
+
+  const selectedPlan = rawPlanCode || rawPlan;
 
   const planCode =
     selectedPlan &&
@@ -546,7 +552,7 @@ async function authenticate(
     request,
     [
       "internships",
-      "manageInternshipTasks",
+      "manageInternshipAssessments",
     ],
   );
 }
@@ -622,8 +628,15 @@ function validateCatalogPlan(
   record: RecordValue,
   code: WeeklyAssessmentPlanCode,
 ): boolean {
-  const plan =
-    WEEKLY_ASSESSMENT_PLAN_CONFIG[code];
+  const plan = WEEKLY_ASSESSMENT_PLAN_CONFIG[code];
+
+  if (record.durationMonths !== plan.durationMonths ||
+      record.durationDays !== plan.durationDays ||
+      record.price !== plan.amount ||
+      record.priceInPaise !== plan.amountInPaise ||
+      record.currency !== CURRENCY) {
+    return false;
+  }
 
   const durationMonths =
     numberValue(record.durationMonths);
@@ -723,6 +736,7 @@ function createDomainAccumulator(
       PlanAccumulator
     >(),
     sourceDomains: new Set<string>(),
+    searchMatched: false,
   };
 }
 
@@ -733,6 +747,7 @@ function addCatalogRecord(
   >,
   record: RecordValue,
   diagnostics: CatalogDiagnostics,
+  search: string,
 ): void {
   diagnostics.scannedRecords += 1;
 
@@ -744,16 +759,14 @@ function addCatalogRecord(
     record.assessmentDomain,
   );
 
-  const domain =
-    assessmentDomain ||
-    primaryDomain;
+  const domain = assessmentDomain || primaryDomain;
 
   const domainKey =
     normalizeWeeklyAssessmentDomain(
       domain,
     );
 
-  if (!domain || !domainKey) {
+  if (!domain || domain.length < 2 || domain.length > 120 || !domainKey) {
     diagnostics.invalidDomainRecords += 1;
     return;
   }
@@ -797,6 +810,10 @@ function addCatalogRecord(
     cleanText(record.title, 200) ||
     cleanText(record.name, 200);
 
+  if (search && [domain, domainKey, primaryDomain, title].some(value => normalizeSearch(value).includes(search))) {
+    current.searchMatched = true;
+  }
+
   current.internshipCount += 1;
   plan.internshipCount += 1;
 
@@ -835,7 +852,7 @@ function addCatalogRecord(
   diagnostics.eligibleRecords += 1;
 }
 
-async function loadDomainCatalog(): Promise<{
+async function loadDomainCatalog(search: string): Promise<{
   domains: DomainAccumulator[];
   diagnostics: CatalogDiagnostics;
 }> {
@@ -911,10 +928,11 @@ async function loadDomainCatalog(): Promise<{
         grouped,
         record,
         diagnostics,
+        search,
       );
     }
   } finally {
-    await cursor.close();
+    await cursor.close().catch(() => undefined);
   }
 
   const domains = Array.from(
@@ -936,7 +954,7 @@ function matchesSearch(
   domain: DomainAccumulator,
   search: string,
 ): boolean {
-  if (!search) {
+  if (!search || domain.searchMatched) {
     return true;
   }
 
@@ -1253,7 +1271,7 @@ function getViewerPermissions(
   const canViewDomains =
     mainAdminApproved &&
     permissions.internships === true &&
-    permissions.manageInternshipTasks === true;
+    permissions.manageInternshipAssessments === true;
 
   const canManageAssessments =
     canViewDomains;
@@ -1300,8 +1318,7 @@ export async function GET(
     randomUUID();
 
   try {
-    const administrator =
-      await authenticate(request);
+    const initialAdministrator = await authenticate(request);
 
     const filters =
       parseFilters(request);
@@ -1309,7 +1326,12 @@ export async function GET(
     const {
       domains: catalogDomains,
       diagnostics,
-    } = await loadDomainCatalog();
+    } = await loadDomainCatalog(filters.search);
+
+    const administrator = await authenticate(request);
+    if (administrator.id !== initialAdministrator.id || administrator.mainAdminApproved !== true) {
+      throw new RouteError("Administrator authorization changed during the request.", 403, "AUTHORIZATION_CHANGED");
+    }
 
     const matchedDomains =
       catalogDomains.filter(

@@ -2,6 +2,7 @@ import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
+import { STUDENT_ADMIN_PERMISSION_KEYS } from "@/lib/permissions";
 import {
   requireStudentAdminPermissions,
   createStudentAdminAuthErrorResponse,
@@ -15,6 +16,19 @@ import {
   type StudentOperationsDashboardStudent,
 } from "@/services/student.service";
 
+import {
+  getStudentOperationsModel,
+  STUDENT_OPERATIONS_INTERNSHIP_PLANS,
+  STUDENT_OPERATIONS_FLOW_LIMITS,
+  hasStudentOperationsMainAdminApproval,
+  hasStudentOperationsPassedAssessment,
+  hasStudentOperationsValidPlan,
+  hasStudentOperationsVerifiedPayment,
+  hasStudentOperationsApproval,
+  canStudentOperationsAccessDashboard,
+  type StudentOperationsAccessRecord,
+} from "@/models/StudentOperations";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -27,9 +41,9 @@ const MAX_ID_LENGTH = 150;
 const MAX_FILTER_LENGTH = 80;
 
 const DAY_MS = 86400000;
-const PLAN_SELECTION_WINDOW_SECONDS = 259200;
-const CHECKOUT_SESSION_SECONDS = 600;
-const INITIAL_CREDENTIAL_VALIDITY_SECONDS = 259200;
+const PLAN_SELECTION_WINDOW_SECONDS = STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600;
+const CHECKOUT_SESSION_SECONDS = STUDENT_OPERATIONS_FLOW_LIMITS.CHECKOUT_EXPIRY_MINUTES * 60;
+const INITIAL_CREDENTIAL_VALIDITY_SECONDS = STUDENT_OPERATIONS_FLOW_LIMITS.INITIAL_CREDENTIALS_EXPIRY_DAYS * 86400;
 
 type JsonObject = Record<string, unknown>;
 
@@ -66,10 +80,10 @@ const INTERNSHIP_PLANS: Readonly<
     name: "1 Month",
     durationDays: 30,
     durationMonths: 1,
-    amountRupees: 499,
-    amountPaise: 49900,
-    price: 499,
-    priceInPaise: 49900,
+    amountRupees: STUDENT_OPERATIONS_INTERNSHIP_PLANS.ONE_MONTH.amount,
+    amountPaise: STUDENT_OPERATIONS_INTERNSHIP_PLANS.ONE_MONTH.amount * 100,
+    price: STUDENT_OPERATIONS_INTERNSHIP_PLANS.ONE_MONTH.amount,
+    priceInPaise: STUDENT_OPERATIONS_INTERNSHIP_PLANS.ONE_MONTH.amount * 100,
     currency: "INR",
   }),
   THREE_MONTHS: Object.freeze({
@@ -78,10 +92,10 @@ const INTERNSHIP_PLANS: Readonly<
     name: "3 Months",
     durationDays: 90,
     durationMonths: 3,
-    amountRupees: 999,
-    amountPaise: 99900,
-    price: 999,
-    priceInPaise: 99900,
+    amountRupees: STUDENT_OPERATIONS_INTERNSHIP_PLANS.THREE_MONTHS.amount,
+    amountPaise: STUDENT_OPERATIONS_INTERNSHIP_PLANS.THREE_MONTHS.amount * 100,
+    price: STUDENT_OPERATIONS_INTERNSHIP_PLANS.THREE_MONTHS.amount,
+    priceInPaise: STUDENT_OPERATIONS_INTERNSHIP_PLANS.THREE_MONTHS.amount * 100,
     currency: "INR",
   }),
   SIX_MONTHS: Object.freeze({
@@ -90,10 +104,10 @@ const INTERNSHIP_PLANS: Readonly<
     name: "6 Months",
     durationDays: 180,
     durationMonths: 6,
-    amountRupees: 1699,
-    amountPaise: 169900,
-    price: 1699,
-    priceInPaise: 169900,
+    amountRupees: STUDENT_OPERATIONS_INTERNSHIP_PLANS.SIX_MONTHS.amount,
+    amountPaise: STUDENT_OPERATIONS_INTERNSHIP_PLANS.SIX_MONTHS.amount * 100,
+    price: STUDENT_OPERATIONS_INTERNSHIP_PLANS.SIX_MONTHS.amount,
+    priceInPaise: STUDENT_OPERATIONS_INTERNSHIP_PLANS.SIX_MONTHS.amount * 100,
     currency: "INR",
   }),
 });
@@ -398,8 +412,13 @@ function validateOrigin(request: NextRequest): void {
   }
 
   const trustedOrigins = new Set<string>([
-    request.nextUrl.origin,
+    "https://cncareers.me",
+    "https://www.cncareers.me",
   ]);
+
+  if (process.env.NODE_ENV !== "production") {
+    trustedOrigins.add(request.nextUrl.origin);
+  }
 
   for (const configuredUrl of [
     process.env.APP_URL,
@@ -445,6 +464,7 @@ async function authenticateStudentAdmin(
     "dashboard",
     "students",
     "payments",
+    "reviewVerifiedPayments",
   ]);
 }
 
@@ -552,7 +572,7 @@ function parseStatusFilter(
     );
   }
 
-  return normalized;
+  return normalized.replace(/_/g, "-");
 }
 
 function parseQuery(
@@ -770,11 +790,46 @@ function deadlineState(
   };
 }
 
+const EVIDENCE_PROJECTION = [
+  "_id", "updatedAt", "applicationStatus", "adminApprovalStatus", "adminApprovedBy", "adminApprovedAt",
+  "assessmentStatus", "assessmentScore", "assessmentPassingScore", "resultStatus", "resultDeclaredAt",
+  "internshipId", "internshipTrack", "internshipPlan", "internshipPlanCode", "internshipDurationDays", "internshipDurationMonths",
+  "internshipSelectionAt", "internshipSelectionWindowStartedAt", "internshipSelectionDeadlineAt", "internshipStartedAt", "internshipEndsAt", "internshipCompletedAt",
+  "paymentStatus", "paymentAmount", "paymentCurrency", "paymentVerifiedAt", "paymentCompletedAt", "paymentVerificationSource",
+  "razorpayOrderId", "razorpayPaymentId", "razorpayCheckoutExpiresAt", "paymentGatewayOrderStatus", "paymentGatewayPaymentStatus",
+  "paymentReconciliationRequired", "paymentReconciledBy", "paymentReconciledAt", "paymentRefundAmount", "paymentRefundedAt", "checkoutLifecycleStatus",
+  "studentOpsApprovalStatus", "operationsApprovalStatus", "studentOpsApprovedBy", "operationsApprovedBy", "operationsApprovedAt", "studentOpsApprovedAt",
+  "studentOpsStatus", "operationsStatus", "syncStatus", "dashboardStatus", "dashboardStudentId", "dashboardLoginEnabled", "dashboardLoginEnabledAt",
+  "dashboardCredentialsGenerated", "dashboardCredentialsGeneratedAt", "dashboardCredentialsExpiresAt", "dashboardCredentialsEmailSent",
+  "dashboardMustChangePassword", "dashboardPasswordChangedAt", "dashboardAccountLocked", "dashboardLockedUntil", "dashboardDeactivatedAt", "dashboardActivatedAt", "dashboardLastLoginAt",
+].join(" ");
+
+async function loadEvidence(students: StudentOperationsDashboardStudent[]): Promise<Map<string, StudentOperationsAccessRecord>> {
+  if (!students.length) return new Map();
+  const ids = students.map((student) => student.id);
+  if (ids.some((id) => !/^[a-f0-9]{24}$/i.test(id))) {
+    throw new DashboardError(500, "INVALID_STUDENT_RECORD", "A synchronized student record is invalid.");
+  }
+  const model = await getStudentOperationsModel();
+  const records = await model.find({ _id: { $in: ids } }).select(EVIDENCE_PROJECTION).maxTimeMS(10000).lean().exec();
+  const evidence = new Map<string, StudentOperationsAccessRecord>();
+  for (const record of records) evidence.set(String(record._id), record);
+  for (const student of students) {
+    const record = evidence.get(student.id);
+    if (!record || safeDate(record.updatedAt) !== safeDate(student.updatedAt)) {
+      throw new DashboardError(503, "RECORD_REFRESH_REQUIRED", "Student records changed while loading. Please refresh.");
+    }
+  }
+  return evidence;
+}
+
 function normalizeStudent(
   student: StudentOperationsDashboardStudent,
   now: number,
+  evidence: StudentOperationsAccessRecord,
 ): JsonObject {
-  const record = student as unknown as JsonObject;
+  const record: JsonObject = { ...student, ...evidence };
+  const currentTime = new Date(now);
 
   const id = cleanString(student.id, MAX_ID_LENGTH);
 
@@ -889,8 +944,7 @@ function normalizeStudent(
   );
 
   const initialCredentialsExpiresAt = safeDate(
-    record.dashboardCredentialsExpiresAt ??
-      record.initialCredentialsExpiresAt,
+    record.dashboardCredentialsExpiresAt,
   );
 
   const dashboardPasswordChangedAt = safeDate(
@@ -905,15 +959,13 @@ function normalizeStudent(
     applicationStatus === "approved";
 
   const mainAdminApprovalRecorded =
-    applicationApproved &&
-    adminApprovalStatus === "approved";
+    applicationApproved && hasStudentOperationsMainAdminApproval(evidence, currentTime);
 
   const assessmentPassed =
-    assessmentStatus === "passed" &&
-    resultStatus === "passed";
+    hasStudentOperationsPassedAssessment(evidence);
 
   const operationsApproved =
-    studentOpsApprovalStatus === "approved";
+    hasStudentOperationsApproval(evidence, currentTime);
 
   const paymentReportedSuccessful =
     paymentStatus === "paid" ||
@@ -931,7 +983,7 @@ function normalizeStudent(
   ];
 
   const refundRecorded =
-    paymentStatus === "refunded" ||
+    paymentStatus === "refunded" || Boolean(record.paymentRefundedAt) ||
     refundFields.some(
       (value) =>
         value !== undefined &&
@@ -953,12 +1005,12 @@ function normalizeStudent(
       paymentVerificationSource,
     ) &&
     !refundRecorded &&
-    !reconciliationRequired;
+    !reconciliationRequired && hasStudentOperationsVerifiedPayment(evidence, currentTime);
 
   const paymentRecordConsistent =
     paymentVerificationRecorded &&
     paymentAmountMatchesPlan &&
-    consistent;
+    consistent && hasStudentOperationsValidPlan(evidence, currentTime);
 
   const restricted = [
     applicationStatus,
@@ -1049,7 +1101,7 @@ function normalizeStudent(
     studentOpsStatus === "active" &&
     internshipStatus === "active" &&
     internshipPeriodActive &&
-    credentialsValid;
+    credentialsValid && canStudentOperationsAccessDashboard(evidence, currentTime);
 
   const accessIssues = [...planIssues];
 
@@ -1136,7 +1188,7 @@ function normalizeStudent(
   const planSelection = deadlineState(
     planSelectionExpiresAt,
     now,
-    planSelectionCompleted,
+    paymentRecordConsistent,
   );
 
   const checkout = deadlineState(
@@ -1171,12 +1223,12 @@ function normalizeStudent(
         ? "plan_selection_expired"
         : "plan_selection";
   } else if (!paymentRecordConsistent) {
-    workflowStage = paymentReportedSuccessful
+    workflowStage = reconciliationRequired || refundRecorded || paymentReportedSuccessful
       ? "payment_verification_review"
-      : checkout.status === "expired"
-        ? "checkout_expired"
-        : planSelection.status === "expired"
-          ? "plan_selection_expired"
+      : planSelection.status === "expired"
+        ? "plan_selection_expired"
+        : checkout.status === "expired"
+          ? "checkout_expired"
           : "payment_pending";
   } else if (!operationsApproved) {
     workflowStage = "operations_review";
@@ -1303,6 +1355,7 @@ function normalizeStudent(
     internshipCompleted,
     elapsedDays,
     remainingDays,
+    planSelectionCompleted,
     planSelectedAt,
     internshipPlanSelectedAt: planSelectedAt,
     paymentStatus,
@@ -1608,18 +1661,43 @@ function getWorkflow() {
   };
 }
 
-function getViewer(
-  admin: AuthenticatedStudentAdmin,
-) {
+function getViewer(admin: AuthenticatedStudentAdmin) {
+  const effectivePermissions = Object.fromEntries(
+    STUDENT_ADMIN_PERMISSION_KEYS.map((permission) => [
+      permission,
+      admin.effectivePermissions[permission] === true,
+    ]),
+  );
+  const canManageEmailCenter =
+    admin.mainAdminApproved === true &&
+    effectivePermissions.manageEmailCenter === true;
+  const canSendInternshipInvitations =
+    canManageEmailCenter &&
+    effectivePermissions.sendInternshipInvitations === true;
+
   return {
-    id: admin.adminId,
+    id: admin.id,
+    adminId: admin.adminId,
+    identifier: admin.identifier,
+    fullName: admin.fullName,
     role: "Student Operations Admin",
     adminRole: admin.adminRole,
+    sessionType: admin.sessionType,
     mainAdminApproved: admin.mainAdminApproved,
-    mainAdminApprovalStatus:
-      admin.mainAdminApprovalStatus,
-    effectivePermissions:
-      admin.effectivePermissions,
+    mainAdminApprovalStatus: admin.mainAdminApprovalStatus,
+    permissionsVersion: admin.permissionsVersion,
+    expiresAt: admin.expiresAt.toISOString(),
+    permissions: effectivePermissions,
+    effectivePermissions,
+    permissionSummary: {
+      total: STUDENT_ADMIN_PERMISSION_KEYS.length,
+      granted: Object.values(effectivePermissions).filter(Boolean).length,
+    },
+    emailCenter: {
+      canAccess: canManageEmailCenter,
+      canSendInvitations: canSendInternshipInvitations,
+      requiresMainAdminApproval: true,
+    },
   };
 }
 
@@ -1778,6 +1856,7 @@ export async function GET(
     validateQueryParameters(request);
 
     const now = Date.now();
+    const viewer = getViewer(admin);
 
     const id = queryValue(
       request,
@@ -1807,6 +1886,7 @@ export async function GET(
         throw serviceFailure(result.code);
       }
 
+      const evidence = await loadEvidence([result.data]);
       return reply(requestId, 200, {
         success: true,
         message: "Student record loaded successfully.",
@@ -1814,15 +1894,17 @@ export async function GET(
           student: normalizeStudent(
             result.data,
             now,
+            evidence.get(result.data.id)!,
           ),
           internshipPlans: Object.values(
             INTERNSHIP_PLANS,
           ),
           workflow: getWorkflow(),
-          permissions: admin.effectivePermissions,
+          permissions: viewer.effectivePermissions,
           effectivePermissions:
-            admin.effectivePermissions,
-          viewer: getViewer(admin),
+            viewer.effectivePermissions,
+          viewer,
+          emailCenter: viewer.emailCenter,
           generatedAt: new Date().toISOString(),
         },
       });
@@ -1870,8 +1952,9 @@ export async function GET(
       );
     }
 
+    const evidence = await loadEvidence(result.students);
     const students = result.students.map((student) =>
-      normalizeStudent(student, now),
+      normalizeStudent(student, now, evidence.get(student.id)!),
     );
 
     const uniqueIds = new Set(
@@ -2036,10 +2119,11 @@ export async function GET(
           hasMore: page < expectedTotalPages,
         },
         filters: query,
-        permissions: admin.effectivePermissions,
+        permissions: viewer.effectivePermissions,
         effectivePermissions:
-          admin.effectivePermissions,
-        viewer: getViewer(admin),
+          viewer.effectivePermissions,
+        viewer,
+        emailCenter: viewer.emailCenter,
         capabilities: {
           readOnly: true,
           studentDetails: true,
@@ -2054,6 +2138,8 @@ export async function GET(
           certificateApproval: false,
           globalPlanStatistics: false,
           currentPagePlanStatistics: true,
+          emailCenter: viewer.emailCenter.canAccess,
+          sendInternshipInvitations: viewer.emailCenter.canSendInvitations,
         },
         generatedAt: new Date().toISOString(),
       },

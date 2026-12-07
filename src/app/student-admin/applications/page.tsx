@@ -20,7 +20,34 @@ type PlanCode = keyof typeof PLANS;
 type Filter = "all" | "pending" | "approved" | "rejected";
 type Action = "approve" | "reject";
 
+interface ReviewEligibility {
+  eligible?: boolean;
+  canApprove?: boolean;
+  canReject?: boolean;
+  mainAdminApproved?: boolean;
+  emailVerified?: boolean;
+  assessmentPassed?: boolean;
+  validPlan?: boolean;
+  paymentEvidencePresent?: boolean;
+  pendingReview?: boolean;
+  reasons?: string[];
+}
+
+interface Provisioning {
+  credentialsGenerated?: boolean;
+  permanentIdAvailable?: boolean;
+  credentialEmailConfirmed?: boolean;
+  requiresAttention?: boolean;
+  dashboardStudentId?: string | null;
+  internId?: string | null;
+}
+
 interface Student {
+  reviewEligibility?: ReviewEligibility;
+  internshipApplicationAllowed?: boolean;
+  internshipId?: string;
+  dashboardCredentialsExpiresAt?: string;
+  paymentCompletedAt?: string;
   id: string;
   studentId?: string;
   applicationId?: string;
@@ -68,6 +95,8 @@ interface Student {
 }
 
 interface Reviewer {
+  mainAdminApproved?: boolean;
+  readOnly?: boolean;
   adminId?: string;
   fullName?: string;
   permissions?: Record<string, boolean>;
@@ -87,7 +116,8 @@ interface ApiResponse {
   message?: string;
   code?: string;
   requestId?: string;
-  data?: Queue;
+  data?: Queue & { provisioning?: Provisioning };
+  warning?: string;
   students?: Student[];
   total?: number;
   totalPages?: number;
@@ -119,12 +149,6 @@ function formatDate(value?: string): string {
     : "Not available";
 }
 
-function historical(value?: string): boolean {
-  if (!value) return false;
-  const timestamp = new Date(value).getTime();
-  return Number.isFinite(timestamp) && timestamp <= Date.now();
-}
-
 function getPlan(student: Student) {
   const code = student.internshipPlanCode?.trim().toUpperCase();
 
@@ -144,68 +168,22 @@ function reviewStatus(student: Student): string {
 }
 
 function getChecks(student: Student) {
-  const plan = getPlan(student);
-
-  const mainApproval =
-    normalize(student.adminApprovalStatus) === "approved" &&
-    !["rejected", "cancelled", "withdrawn"].includes(
-      normalize(student.applicationStatus),
-    ) &&
-    Boolean(student.adminApprovedBy) &&
-    historical(student.adminApprovedAt);
-
-  const score = student.assessmentScore;
-  const passingScore = student.assessmentPassingScore ?? 36;
-
-  const assessment =
-    normalize(student.resultStatus) === "passed" &&
-    ["passed", "completed"].includes(
-      normalize(student.assessmentStatus),
-    ) &&
-    typeof score === "number" &&
-    Number.isFinite(score) &&
-    score >= passingScore &&
-    score <= 100 &&
-    passingScore >= 0 &&
-    passingScore <= 100;
-
-  const validPlan =
-    Boolean(plan) &&
-    Boolean(student.internshipTrack?.trim()) &&
-    student.internshipDurationDays === plan?.days;
-
-  const source = normalize(student.paymentVerificationSource);
-
-  const payment =
-    Boolean(plan) &&
-    normalize(student.paymentStatus) === "paid" &&
-    student.paymentAmount === plan?.amount &&
-    student.paymentCurrency?.toUpperCase() === "INR" &&
-    /^order_[A-Za-z0-9]+$/.test(student.razorpayOrderId || "") &&
-    /^pay_[A-Za-z0-9]+$/.test(student.razorpayPaymentId || "") &&
-    historical(student.paymentVerifiedAt) &&
-    ["razorpay_checkout", "razorpay_webhook", "admin_reconciliation"].includes(
-      source,
-    ) &&
-    (!student.paymentGatewayOrderStatus ||
-      normalize(student.paymentGatewayOrderStatus) === "paid") &&
-    (!student.paymentGatewayPaymentStatus ||
-      normalize(student.paymentGatewayPaymentStatus) === "captured") &&
-    student.paymentReconciliationRequired !== true &&
-    (student.paymentRefundAmount ?? 0) === 0;
-
-  const pending =
-    reviewStatus(student) === "pending" &&
-    student.dashboardCredentialsGenerated !== true &&
-    student.dashboardLoginEnabled !== true;
-
+  const evidence = student.reviewEligibility;
   return [
-    { label: "Main Admin approval", passed: mainApproval },
-    { label: "Assessment qualification", passed: assessment },
-    { label: "Internship plan validation", passed: validPlan },
-    { label: "Payment verification evidence", passed: payment },
-    { label: "Pending Operations review", passed: pending },
+    { label: "Main Admin approval", passed: evidence?.mainAdminApproved === true },
+    { label: "Verified email", passed: evidence?.emailVerified === true },
+    { label: "Assessment qualification", passed: evidence?.assessmentPassed === true },
+    { label: "Internship plan validation", passed: evidence?.validPlan === true },
+    { label: "Payment verification evidence", passed: evidence?.paymentEvidencePresent === true },
+    { label: "Pending Operations review", passed: evidence?.pendingReview === true },
+    { label: "Internship enrollment authorization", passed: student.internshipApplicationAllowed === true },
   ];
+}
+
+function canReview(student: Student, action: Action): boolean {
+  return student.reviewEligibility?.eligible === true &&
+    student.internshipApplicationAllowed === true &&
+    (action === "approve" ? student.reviewEligibility.canApprove === true : student.reviewEligibility.canReject === true);
 }
 
 function errorMessage(error: unknown): string {
@@ -321,6 +299,7 @@ export default function StudentAdminApplicationsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [noticeWarning, setNoticeWarning] = useState(false);
   const [selected, setSelected] = useState<Student | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [reason, setReason] = useState("");
@@ -337,8 +316,8 @@ export default function StudentAdminApplicationsPage() {
   const permissions =
     reviewer?.effectivePermissions ?? reviewer?.permissions;
 
-  const canApprove = permissions?.approveInternships === true;
-  const canReject = permissions?.rejectInternships === true;
+  const canApprove = reviewer?.mainAdminApproved === true && permissions?.approveInternships === true;
+  const canReject = reviewer?.mainAdminApproved === true && permissions?.rejectInternships === true;
 
   const load = useCallback(
     async (background = false) => {
@@ -531,27 +510,27 @@ export default function StudentAdminApplicationsPage() {
         return;
       }
 
-      if (!getChecks(selected).every((check) => check.passed)) {
+      if (!canReview(selected, "approve") || !getChecks(selected).every((check) => check.passed)) {
         setActionError("The application has not passed all required checks.");
         return;
       }
     }
 
-    const cleanReason = reason.trim();
+    const cleanReason = reason.normalize("NFKC").trim();
 
     if (action === "reject") {
-      if (!canReject) {
+      if (!canReject || !canReview(selected, "reject")) {
         setActionError("Internship rejection permission is required.");
         return;
       }
 
       if (
         cleanReason.length < 10 ||
-        cleanReason.length > 500 ||
+        cleanReason.length > 1000 ||
         /[\u0000-\u001F\u007F]/.test(cleanReason)
       ) {
         setActionError(
-          "Enter a valid single-line rejection reason of 10–500 characters.",
+          "Enter a valid single-line rejection reason of 10–1000 characters.",
         );
         return;
       }
@@ -573,8 +552,12 @@ export default function StudentAdminApplicationsPage() {
         }),
       });
 
+      const provisioning = result.data?.provisioning;
+      const attention = Boolean(result.warning) || provisioning?.requiresAttention === true || (action === "approve" && (!provisioning || provisioning.credentialEmailConfirmed !== true || provisioning.permanentIdAvailable !== true || provisioning.credentialsGenerated !== true));
+      setNoticeWarning(attention);
+      const assignedId = provisioning?.dashboardStudentId || provisioning?.internId;
       setNotice(
-        result.message ||
+        attention ? `${result.message || "Review saved."} ${result.warning || "Refresh the saved record before taking further action. Do not repeat approval to regenerate credentials."}` : assignedId ? `Internship approved. Permanent Intern ID: ${assignedId}. Credential email confirmed.` : result.message ||
           (action === "approve"
             ? "Internship application approved successfully."
             : "Internship application rejected successfully."),
@@ -587,7 +570,11 @@ export default function StudentAdminApplicationsPage() {
 
       await load(true);
     } catch (caught) {
-      setActionError(errorMessage(caught));
+      setActionError(`${errorMessage(caught)} Refresh the saved application before retrying; the decision may already have been recorded.`);
+      setSelected(null);
+      setNoticeWarning(true);
+      setNotice(`${errorMessage(caught)} Refresh the saved application before retrying.`);
+      await load(true);
     } finally {
       submissionRef.current = false;
       setSubmitting(false);
@@ -653,7 +640,7 @@ export default function StudentAdminApplicationsPage() {
     "inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50";
 
   const checks = selected ? getChecks(selected) : [];
-  const eligible = checks.length > 0 && checks.every((check) => check.passed);
+  const eligible = selected !== null && canReview(selected, "approve") && checks.every((check) => check.passed);
 
   return (
     <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
@@ -737,14 +724,14 @@ export default function StudentAdminApplicationsPage() {
 
           <p className="mt-4 text-xs leading-6 text-slate-500">
             Plan selection: 72 hours · Payment checkout: up to 10 minutes ·
-            Initial dashboard credentials: 3 days
+            Temporary dashboard credentials: server-managed expiry
           </p>
         </section>
 
         {notice && (
           <div
             role="status"
-            className="flex items-start justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800"
+            className={`flex items-start justify-between gap-3 rounded-xl border p-4 text-sm ${noticeWarning ? "border-amber-200 bg-amber-50 text-amber-900" : "border-emerald-200 bg-emerald-50 text-emerald-800"}`}
           >
             <span>{notice}</span>
             <button type="button" onClick={() => setNotice("")}>
@@ -951,6 +938,7 @@ export default function StudentAdminApplicationsPage() {
                           <button
                             type="button"
                             className={buttonClass}
+                            disabled={refreshing || submitting || Boolean(error)}
                             onClick={() => openStudent(student)}
                           >
                             Review
@@ -1077,6 +1065,7 @@ export default function StudentAdminApplicationsPage() {
 
                 <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
                   <Field label="Internship domain" value={selected.internshipTrack} />
+                  <Field label="Internship record ID" value={selected.internshipId} />
                   <Field label="Selected plan" value={getPlan(selected)?.name} />
                   <Field label="Duration in days" value={getPlan(selected)?.days} />
                   <Field
@@ -1155,8 +1144,13 @@ export default function StudentAdminApplicationsPage() {
                   ))}
                 </div>
 
+                {selected.reviewEligibility?.reasons?.length ? (
+                  <div className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+                    {selected.reviewEligibility.reasons.map((reason) => <p key={reason}>{reason.replace(/_/g, " ")}</p>)}
+                  </div>
+                ) : null}
                 <p className="mt-3 text-xs leading-5 text-slate-500">
-                  These are preliminary interface checks. The server must
+                  These checks reflect the latest server review snapshot. The server must
                   independently validate authorization, the payment ledger,
                   application state and eligibility before recording a decision.
                 </p>
@@ -1190,7 +1184,7 @@ export default function StudentAdminApplicationsPage() {
                   />
                   <Field
                     label="Credentials email"
-                    value={selected.dashboardCredentialsEmailSent ? "Sent" : "Not sent"}
+                    value={selected.dashboardCredentialsEmailSent === true ? "Confirmed sent" : "Not confirmed"}
                   />
                   <Field
                     label="Dashboard status"
@@ -1200,6 +1194,7 @@ export default function StudentAdminApplicationsPage() {
                     label="Dashboard login"
                     value={selected.dashboardLoginEnabled ? "Enabled" : "Disabled"}
                   />
+                  <Field label="Temporary credential expiry" value={formatDate(selected.dashboardCredentialsExpiresAt)} />
                   <Field
                     label="Dashboard activated"
                     value={formatDate(selected.dashboardActivatedAt)}
@@ -1212,9 +1207,7 @@ export default function StudentAdminApplicationsPage() {
                   <h3 className="font-bold">Record review decision</h3>
 
                   <p className="mt-2 text-sm text-slate-500">
-                    Approval does not independently activate dashboard access.
-                    Credential generation and activation must be authorized by
-                    the server.
+                    Approval requests server-authorized onboarding, domain-wise permanent Intern ID assignment and credential delivery. Never repeat approval solely to resend credentials. Rejection does not confirm a refund.
                   </p>
 
                   <div className="mt-4 flex flex-wrap gap-3">
@@ -1229,7 +1222,7 @@ export default function StudentAdminApplicationsPage() {
 
                     <button
                       type="button"
-                      disabled={!canReject || submitting}
+                      disabled={!canReject || !canReview(selected, "reject") || submitting}
                       onClick={() => chooseAction("reject")}
                       className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
                     >
@@ -1260,7 +1253,7 @@ export default function StudentAdminApplicationsPage() {
                             value={reason}
                             onChange={(event) => setReason(event.target.value)}
                             minLength={10}
-                            maxLength={500}
+                            maxLength={1000}
                             required
                             disabled={submitting}
                             className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3 text-sm outline-none focus:border-blue-500"
@@ -1268,7 +1261,7 @@ export default function StudentAdminApplicationsPage() {
                           />
 
                           <p className="mt-1 text-right text-xs text-slate-500">
-                            {reason.length}/500
+                            {reason.length}/1000
                           </p>
                         </div>
                       )}

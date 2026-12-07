@@ -1,7 +1,7 @@
 import "server-only";
 import StudentModel from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
-import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
+import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getVerifiedAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 import { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
 import connectDB from "@/lib/db";
 import {
@@ -12,6 +12,8 @@ import {
 } from "node:crypto";
 import {
   getStudentAdminModel,
+  canStudentAdminReviewVerifiedEnrollment,
+  canStudentAdminIssueEnrollmentCredentials,
   requireStudentAdminSessionPermission,
   STUDENT_ADMIN_SECURITY_LIMITS,
   type StudentAdminPermission,
@@ -222,7 +224,7 @@ function requireEmail(
   value: unknown,
 ): string {
   const email = normalizeEmail(value);
-  if (!EMAIL_PATTERN.test(email)) {
+  if (!EMAIL_PATTERN.test(email) || /[\x00-\x1f\x7f]/.test(email)) {
     throw new StudentOperationsServiceError(
       "INVALID_EMAIL",
       "Enter a valid email address.",
@@ -1022,7 +1024,7 @@ export async function requireStudentOperationsPermission(
     !actor ||
     typeof actor.authenticatedAdminId !==
       "string" ||
-    !actor.session
+    !actor.session || !Number.isSafeInteger(actor.session.permissionsVersion) || (actor.session.permissionsVersion ?? 0) < 1
   ) {
     throw new StudentOperationsServiceError(
       "AUTHENTICATION_REQUIRED",
@@ -1037,6 +1039,9 @@ export async function requireStudentOperationsPermission(
   );
 }
 export interface StudentOperationsEligibilityRecord {
+  internshipId?: string;
+  checkoutRevision?: number;
+  checkoutLifecycleStatus?: string;
   isActive?: boolean;
   accountLocked?: boolean;
   applicationStatus?: string;
@@ -1077,7 +1082,7 @@ export interface StudentOperationsEligibilityRecord {
 export function assertStudentOperationsMainApproval(
   student: StudentOperationsEligibilityRecord,
 ): void {
-  if (student.isActive === false || student.accountLocked === true || student.adminApprovalStatus !== "approved" || student.applicationStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) || !isValidDate(student.adminApprovedAt) || student.adminApprovedAt.getTime() > Date.now()) {
+  if (student.isActive !== true || student.accountLocked === true || student.adminApprovalStatus !== "approved" || student.applicationStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) || !isValidDate(student.adminApprovedAt) || student.adminApprovedAt.getTime() > Date.now()) {
     throw new StudentOperationsServiceError(
       "MAIN_ADMIN_APPROVAL_REQUIRED",
       "Main Admin approval is required.",
@@ -1089,7 +1094,7 @@ export function assertStudentOperationsAssessmentPassed(
   student: StudentOperationsEligibilityRecord,
 ): void {
   assertStudentOperationsMainApproval(student);
-  if (student.resultStatus !== "passed" || student.assessmentStatus !== "passed" || typeof student.assessmentScore !== "number" || student.assessmentScore < ASSESSMENT_CONSTANTS.PASSING_MARKS) {
+  if (student.resultStatus !== "passed" || student.assessmentStatus !== "passed" || typeof student.assessmentScore !== "number" || !Number.isSafeInteger(student.assessmentScore) || student.assessmentScore < ASSESSMENT_CONSTANTS.PASSING_MARKS) {
     throw new StudentOperationsServiceError(
       "ASSESSMENT_NOT_PASSED",
       "The student must pass the assessment.",
@@ -1140,7 +1145,7 @@ export function assertStudentOperationsPlanSelection(
       "The current date is invalid.",
     );
   }
-  if (!clean(student.internshipTrack, 150)) {
+  if (!/^[a-f0-9]{24}$/.test(student.internshipId ?? "") || !clean(student.internshipTrack, 150)) {
     throw new StudentOperationsServiceError(
       "INTERNSHIP_TRACK_REQUIRED",
       "An internship track is required.",
@@ -1207,6 +1212,10 @@ export function assertStudentOperationsCheckoutAllowed(
   return plan;
 }
 export interface StudentOperationsPaymentEvidence {
+  internshipId?: string;
+  checkoutClosure?: string;
+  checkoutClosedAt?: Date | null;
+  requiresPaymentReconciliation?: boolean;
   archivedAt?: Date | null;
   refundedAt?: Date | null;
   planDurationDays?: number;
@@ -1247,7 +1256,7 @@ export function assertStudentOperationsVerifiedPayment(
       now,
     );
   if (
-    student.paymentStatus !== "paid" || student.paymentReconciliationRequired === true || (student.paymentRefundAmount ?? 0) !== 0 || payment.archivedAt != null || payment.refundedAt != null || payment.planDurationDays !== plan.durationDays ||
+    student.paymentStatus !== "paid" || payment.internshipId !== student.internshipId || Boolean(payment.checkoutClosure) || payment.checkoutClosedAt != null || payment.requiresPaymentReconciliation === true || student.paymentReconciliationRequired === true || (student.paymentRefundAmount ?? 0) !== 0 || payment.archivedAt != null || payment.refundedAt != null || payment.planDurationDays !== plan.durationDays ||
     payment.status !== "success" ||
     student.paymentAmount !== plan.amount ||
     payment.amount !== plan.amount ||
@@ -1330,7 +1339,7 @@ export function assertStudentOperationsVerifiedPayment(
   }
   const captures = payment.paymentAttempts?.filter(attempt => attempt.status === "captured") ?? [];
   const capture = captures[0];
-  if (captures.length !== 1 || !capture || capture.paymentId !== payment.paymentId || capture.amountInPaise !== plan.amountInPaise || capture.currency !== plan.currency || !isValidDate(capture.capturedAt) || capture.capturedAt.getTime() > now.getTime()) {
+  if (captures.length !== 1 || !capture || capture.paymentId !== payment.paymentId || capture.amountInPaise !== plan.amountInPaise || capture.currency !== plan.currency || !isValidDate(capture.capturedAt) || capture.capturedAt.getTime() > now.getTime() || capture.capturedAt.getTime() < student.internshipSelectionAt!.getTime() || capture.capturedAt.getTime() > payment.verifiedAt.getTime() || capture.capturedAt.getTime() > student.paymentVerifiedAt.getTime()) {
     throw new StudentOperationsServiceError("PAYMENT_CAPTURE_INVALID", "A unique verified capture is required.", 409);
   }
   return plan;
@@ -1449,6 +1458,9 @@ export async function assertStudentOperationsDashboardActivationAllowed(
     eligible: true as const,
   };
 }
+function normalizeDomain(value: unknown): string {
+  return clean(value, 150).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+}
 function requireStudentIdentifier(value: unknown): string {
   if (typeof value !== "string" || value.length > 100 || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)) {
     throw new StudentOperationsServiceError("INVALID_STUDENT_ID", "A valid student identifier is required.", 400);
@@ -1475,10 +1487,10 @@ async function requireAuthoritativeEnrollment(mainStudentId: string) {
   const snapshot = student.toObject() as unknown as StudentOperationsPaymentRecord & { email?: string; updatedAt?: Date; resultDeclaredAt?: Date };
   assertStudentOperationsAssessmentPassed(snapshot);
   const Attempt = await getAssessmentAttemptModel();
-  const attempt = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("status passed totalScore resultDeclaredAt domain").maxTimeMS(8000).exec();
-  const eligibility = attempt ? getAssessmentPlanEligibility(attempt) : null;
+  const attempt = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+  const eligibility = attempt ? getVerifiedAssessmentPlanEligibility(attempt) : null;
   const selectedAt = snapshot.internshipSelectionAt;
-  if (!attempt || !eligibility?.selectionDeadline || attempt.totalScore !== snapshot.assessmentScore || !isValidDate(attempt.resultDeclaredAt) || !isValidDate(selectedAt) || selectedAt < attempt.resultDeclaredAt || selectedAt >= eligibility.selectionDeadline || clean(attempt.domain, 150).toLowerCase() !== clean(snapshot.internshipTrack, 150).toLowerCase()) {
+  if (!attempt || !eligibility?.selectionDeadline || attempt.totalScore !== snapshot.assessmentScore || !isValidDate(attempt.resultDeclaredAt) || !isValidDate(selectedAt) || selectedAt < attempt.resultDeclaredAt || selectedAt >= eligibility.selectionDeadline || !normalizeDomain(snapshot.internshipTrack) || normalizeDomain(attempt.domain) !== normalizeDomain(snapshot.internshipTrack)) {
     throw new StudentOperationsServiceError("ASSESSMENT_EVIDENCE_INVALID", "The official assessment and selection require Main Admin review.", 409);
   }
   const deadline = snapshot.internshipSelectionDeadlineAt;
@@ -1492,7 +1504,7 @@ async function requireAuthoritativeEnrollment(mainStudentId: string) {
   if (!snapshot.applicationId || !snapshot.studentId) throw new StudentOperationsServiceError("PAYMENT_OWNERSHIP_MISMATCH", "Student application ownership is required.", 409);
   const payments = await Payment.find({ $or: [{ orderId }, { paymentId }, { applicationId: snapshot.applicationId, status: "success" }] }).limit(2).maxTimeMS(8000).exec();
   const payment = payments[0];
-  if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || clean(payment.internship, 150).toLowerCase() !== clean(snapshot.internshipTrack, 150).toLowerCase()) {
+  if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || !EMAIL_PATTERN.test(normalizeEmail(snapshot.email)) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || normalizeDomain(payment.internship) !== normalizeDomain(snapshot.internshipTrack)) {
     throw new StudentOperationsServiceError("PAYMENT_EVIDENCE_INVALID", "Payment requires Main Admin reconciliation.", 409);
   }
   assertStudentOperationsVerifiedPayment(snapshot, payment);
@@ -1529,7 +1541,7 @@ export async function requireStudentOperationsTrainingAccess(
     throw new StudentOperationsServiceError("TRAINING_ACCESS_DENIED", "This training module is not available for the current enrollment.", 403);
   }
   const enrollment = await requireAuthoritativeEnrollment(requireStudentIdentifier(record.mainStudentId));
-  if (enrollment.student.dashboardSessionVersion !== session.sessionVersion || enrollment.snapshot.studentId !== record.studentId || enrollment.snapshot.applicationId !== record.applicationId || enrollment.snapshot.studentOpsApprovalStatus !== "approved" || enrollment.student.dashboardLoginEnabled !== true || enrollment.student.dashboardStatus !== "active" || enrollment.snapshot.dashboardAccountLocked === true || !isValidDate(enrollment.snapshot.internshipEndsAt) || enrollment.snapshot.internshipEndsAt <= now) {
+  if (record.internshipId !== enrollment.snapshot.internshipId || enrollment.student.dashboardSessionVersion !== session.sessionVersion || enrollment.snapshot.studentId !== record.studentId || enrollment.snapshot.applicationId !== record.applicationId || enrollment.snapshot.studentOpsApprovalStatus !== "approved" || enrollment.student.dashboardLoginEnabled !== true || enrollment.student.dashboardStatus !== "active" || enrollment.snapshot.dashboardAccountLocked === true || !isValidDate(enrollment.snapshot.internshipEndsAt) || enrollment.snapshot.internshipEndsAt <= now) {
     throw new StudentOperationsServiceError("TRAINING_ACCESS_DENIED", "The main enrollment is not active.", 403);
   }
   return { mainStudentId: record.mainStudentId, studentId: record.studentId, applicationId: record.applicationId, plan: getStudentOperationsPlan(enrollment.snapshot.internshipPlanCode), internshipEndsAt: enrollment.snapshot.internshipEndsAt };
@@ -1552,8 +1564,9 @@ export async function approveStudentInternship(actor: StudentOperationsActor, st
   const administrator = await resolveOperationsActor(actor, "approveInternships");
   requireStudentIdentifier(studentId);
   const record = await loadOperationsRecord(studentId);
-  if (!canStudentOperationsApprove(record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
+  if (!canStudentOperationsApprove(record) || !canStudentAdminReviewVerifiedEnrollment(await requireStudentOperationsPermission(actor, "approveInternships"), record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
   const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (record.internshipId !== enrollment.snapshot.internshipId || record.studentId !== enrollment.snapshot.studentId || record.applicationId !== enrollment.snapshot.applicationId) throw new StudentOperationsServiceError("ENROLLMENT_SYNC_REQUIRED", "The synchronized enrollment requires review.", 409);
   await assertStudentOperationsApprovalAllowed(actor, enrollment.snapshot, enrollment.payment);
   await requireStudentOperationsPermission(actor, "approveInternships");
   await requireStudentOperationsPermission(actor, "generateDashboardCredentials");
@@ -1568,6 +1581,7 @@ export async function rejectStudentInternship(actor: StudentOperationsActor, stu
   requireStudentIdentifier(studentId);
   const record = await loadOperationsRecord(studentId);
   const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (record.internshipId !== enrollment.snapshot.internshipId || record.studentId !== enrollment.snapshot.studentId || record.applicationId !== enrollment.snapshot.applicationId) throw new StudentOperationsServiceError("ENROLLMENT_SYNC_REQUIRED", "The synchronized enrollment requires review.", 409);
   if (enrollment.snapshot.studentOpsApprovalStatus !== "pending") throw new StudentOperationsServiceError("OPERATIONS_APPROVAL_CONFLICT", "The internship is not pending review.", 409);
   await requireStudentOperationsPermission(actor, "rejectInternships");
   return approveStudentOperations({ studentId: record.mainStudentId, actor: administrator, approved: false, reason: validatedReason });
@@ -1576,8 +1590,9 @@ export async function generateStudentDashboardCredentials(actor: StudentOperatio
   const administrator = await resolveOperationsActor(actor, "generateDashboardCredentials");
   requireStudentIdentifier(studentId);
   const record = await loadOperationsRecord(studentId);
-  if (!canStudentOperationsGenerateCredentials(record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
+  if (!canStudentOperationsGenerateCredentials(record) || !canStudentAdminIssueEnrollmentCredentials(await requireStudentOperationsPermission(actor, "generateDashboardCredentials"), record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
   const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (record.internshipId !== enrollment.snapshot.internshipId || record.studentId !== enrollment.snapshot.studentId || record.applicationId !== enrollment.snapshot.applicationId) throw new StudentOperationsServiceError("ENROLLMENT_SYNC_REQUIRED", "The synchronized enrollment requires review.", 409);
   if (enrollment.snapshot.studentOpsApprovalStatus !== "approved") throw new StudentOperationsServiceError("OPERATIONS_APPROVAL_REQUIRED", "Student Operations approval is required.", 403);
   await requireStudentOperationsPermission(actor, "generateDashboardCredentials");
   return generateDashboardCredentials({ studentId: record.mainStudentId, actor: administrator, sendCredentials: true });
@@ -1588,13 +1603,14 @@ export async function activateStudentDashboard(actor: StudentOperationsActor, st
   const record = await loadOperationsRecord(studentId);
   if (!canStudentOperationsActivateDashboard(record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
   const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (record.internshipId !== enrollment.snapshot.internshipId || record.studentId !== enrollment.snapshot.studentId || record.applicationId !== enrollment.snapshot.applicationId) throw new StudentOperationsServiceError("ENROLLMENT_SYNC_REQUIRED", "The synchronized enrollment requires review.", 409);
   await assertStudentOperationsDashboardActivationAllowed(actor, enrollment.snapshot, enrollment.payment);
   await requireStudentOperationsPermission(actor, "activateStudentDashboard");
   return updateDashboardStatus({ studentId: record.mainStudentId, actor: administrator, status: "active" });
 }
 export async function suspendStudentDashboard(actor: StudentOperationsActor, studentId: string, reason: string) {
   const validatedReason = clean(reason, 500);
-  if (validatedReason.length < 10) throw new StudentOperationsServiceError("INVALID_REASON", "A suspension reason is required.");
+  if (validatedReason.length < 10 || /[\r\n]/.test(validatedReason)) throw new StudentOperationsServiceError("INVALID_REASON", "A suspension reason is required.");
   const administrator = await resolveOperationsActor(actor, "suspendStudentDashboard");
   requireStudentIdentifier(studentId);
   const record = await loadOperationsRecord(studentId);

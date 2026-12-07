@@ -165,7 +165,7 @@ function validateQuestionSnapshot(questions: IAttemptQuestion[]): boolean {
 
   for (const question of questions) {
     if (!question || typeof question !== "object") return false;
-    if (!nonEmpty(question.questionId) || !safeInteger(question.order)) return false;
+    if (!nonEmpty(question.questionId) || question.questionId !== question.questionId.trim() || question.questionId.length > 256 || /[.$\u0000]/.test(question.questionId) || ["__proto__", "constructor", "prototype"].includes(question.questionId) || !safeInteger(question.order)) return false;
     questionIds.push(question.questionId.trim());
     orders.push(question.order);
   }
@@ -195,7 +195,8 @@ function validateQuestionSnapshot(questions: IAttemptQuestion[]): boolean {
       question.marks !== C.MCQ_MARKS_PER_QUESTION ||
       !Array.isArray(question.options) ||
       question.options.length !== 4 ||
-      !question.options.every((option) => nonEmpty(option) && option.length <= 5000)
+      !question.options.every((option) => nonEmpty(option) && option.length <= 5000) ||
+      new Set(question.options.map(option => option.trim())).size !== 4
     ) {
       return false;
     }
@@ -263,7 +264,8 @@ const AttemptQuestionSchema = new Schema<IAttemptQuestion>(
         validator: (value: string[]) =>
           Array.isArray(value) &&
           value.length === 4 &&
-          value.every((option) => nonEmpty(option) && option.length <= 5000),
+          value.every((option) => nonEmpty(option) && option.length <= 5000) &&
+           new Set(value.map(option => option.trim())).size === 4,
         message: "Every MCQ must contain exactly four non-empty options.",
       },
     },
@@ -785,6 +787,10 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
       document.invalidate("mcqAnswers", "An answer cannot precede the assessment start.");
       break;
     }
+    if (validDate(document.finalDeadline) && validDate(answer.answeredAt) && answer.answeredAt > document.finalDeadline) {
+      document.invalidate("mcqAnswers", "Answers cannot be recorded after the assessment deadline.");
+      break;
+    }
     if (!questionIds.has(answer.questionId)) {
       document.invalidate("mcqAnswers", "An answer references a question outside this attempt.");
       break;
@@ -878,6 +884,15 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
   }
 
   if (["passed", "failed"].includes(document.status)) {
+    if (!document.submittedBy || !["student", "system"].includes(document.submittedBy)) {
+      document.invalidate("submittedBy", "Final results require an official submission source.");
+    }
+    if (document.submittedBy === "student" && validDate(document.submittedAt) && validDate(document.finalDeadline) && document.submittedAt > document.finalDeadline) {
+      document.invalidate("submittedAt", "Manual submission cannot occur after the deadline.");
+    }
+    if (document.answerKey && !hasOfficialAssessmentEvidence(document)) {
+      document.invalidate("totalScore", "Final result must match official assessment evidence.");
+    }
     if (document.submittedBy === "student" && answers.length !== C.MCQ_COUNT) {
       document.invalidate("mcqAnswers", "Manual submission requires all 90 answers.");
     }
@@ -946,13 +961,16 @@ export function getAssessmentPlanEligibility(
 }
 
 export function hasOfficialAssessmentEvidence(attempt: IAssessmentAttempt, now = new Date()): boolean {
-  if (!validDate(now) || !["passed", "failed"].includes(attempt.status) ||
+  if (!attempt || !validDate(now) || !["passed", "failed"].includes(attempt.status) ||
       attempt.currentPhase !== "completed" || !validateQuestionSnapshot(attempt.questions) ||
       !validDate(attempt.startedAt) || !validDate(attempt.mcqStartedAt) ||
       !validDate(attempt.mcqDeadline) || !validDate(attempt.finalDeadline) ||
       !validDate(attempt.submittedAt) || !validDate(attempt.evaluatedAt) ||
       !validDate(attempt.resultDeclaredAt) || attempt.resultDeclaredAt > now ||
       attempt.submittedAt < attempt.startedAt || attempt.evaluatedAt < attempt.submittedAt ||
+      !["student", "system"].includes(attempt.submittedBy ?? "") ||
+      (attempt.submittedBy === "student" && attempt.submittedAt > attempt.finalDeadline) ||
+      attempt.codingStartedAt != null || attempt.codingDeadline != null ||
       attempt.resultDeclaredAt < attempt.evaluatedAt ||
       Math.abs(attempt.mcqStartedAt.getTime() - attempt.startedAt.getTime()) > 1000 ||
       Math.abs(attempt.finalDeadline.getTime() - attempt.startedAt.getTime() - C.TOTAL_DURATION_SECONDS * 1000) > 1000 ||
@@ -972,7 +990,7 @@ export function hasOfficialAssessmentEvidence(attempt: IAssessmentAttempt, now =
     if (!answer || !ids.has(answer.questionId) || seen.has(answer.questionId) ||
         !OPTION_IDS.includes(answer.answer as (typeof OPTION_IDS)[number]) ||
         !validDate(answer.answeredAt) || answer.answeredAt < attempt.startedAt ||
-        answer.answeredAt > attempt.submittedAt) return false;
+        answer.answeredAt > attempt.submittedAt || answer.answeredAt > attempt.finalDeadline) return false;
     seen.add(answer.questionId);
     const marks = key.get(answer.questionId) === answer.answer ? 1 : 0;
     if (answer.marksAwarded !== marks) return false;
@@ -1007,6 +1025,18 @@ AssessmentAttemptSchema.index(
     },
   },
 );
+
+AssessmentAttemptSchema.pre(["updateOne", "updateMany", "findOneAndUpdate"], function () {
+  const options = this.getOptions();
+  if (options.upsert) throw new Error("Assessment attempts must be created through document validation.");
+  const update = this.getUpdate();
+  if (!update || Array.isArray(update)) throw new Error("Assessment update pipelines are not supported.");
+  this.setOptions({ runValidators: true, strict: "throw" });
+});
+
+AssessmentAttemptSchema.pre(["replaceOne", "findOneAndReplace"], function () {
+  throw new Error("Assessment attempt replacement is not permitted.");
+});
 
 const MODEL_NAME = "AssessmentAttempt";
 const COLLECTION_NAME = "assessmentattempts";

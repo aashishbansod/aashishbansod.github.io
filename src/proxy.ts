@@ -1,3 +1,6 @@
+import { canAccessStudentDashboard } from "@/services/auth.service";
+import { getStudentAdminModel, isStudentAdminSessionValid } from "@/models/StudentAdmin";
+import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/models/StudentOperations";
 import connectDB from "@/lib/db";
 import StudentModel, { canStudentAccessInitialPortal, hasStudentVerifiedPayment } from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
@@ -329,8 +332,7 @@ function matchesPortal(
         payload.adminRole !==
           "Student Operations Admin" &&
         (
-          payload.sessionType === "admin" ||
-          payload.sessionType === "legacy"
+          payload.sessionType === "admin"
         )
       );
     case "student-admin":
@@ -764,36 +766,14 @@ function authenticationRequired(
     requestId,
   );
 }
-function isValidSessionSelection(
-  request: NextRequest,
-): boolean {
-  const params =
-    request.nextUrl.searchParams;
-  const modes =
-    params.getAll("mode");
-  const sessionTypes =
-    params.getAll("sessionType");
-  if (
-    modes.length > 1 ||
-    sessionTypes.length > 1
-  ) {
-    return false;
-  }
-  if (
-    modes.length === 1 &&
-    modes[0].trim().toLowerCase() !==
-      "student-admin"
-  ) {
-    return false;
-  }
-  if (
-    sessionTypes.length === 1 &&
-    sessionTypes[0].trim().toLowerCase() !==
-      "student-admin"
-  ) {
-    return false;
-  }
-  return true;
+function isValidSessionSelection(request: NextRequest): boolean {
+  const params = request.nextUrl.searchParams;
+  const modes = params.getAll("mode");
+  const types = params.getAll("sessionType");
+  const allowed = ["auto", "admin", "student-admin", "student", "student-dashboard"];
+  return modes.length <= 1 && types.length <= 1 &&
+    [...modes, ...types].every(value => allowed.includes(value.trim().toLowerCase())) &&
+    (!modes.length || !types.length || modes[0].trim().toLowerCase() === types[0].trim().toLowerCase());
 }
 function handleSessionApi(
   request: NextRequest,
@@ -810,7 +790,7 @@ function handleSessionApi(
       requestId,
       400,
       "INVALID_SESSION",
-      "This endpoint requires a Student Operations Admin session.",
+      "Invalid portal session selection.",
       {
         requiresLogin: false,
         retryable: false,
@@ -935,6 +915,46 @@ export async function proxy(
       requestId,
       policy[0],
     );
+  }
+  if (session.portal === "student-admin" || session.portal === "student-dashboard") {
+    try {
+      const { payload, portal } = session;
+      if (!/^[a-f0-9]{24}$/i.test(payload.sub) || !isValidVersion(payload.sessionVersion) ||
+          !isValidVersion(payload.iat) || payload.iat > Math.floor(Date.now() / 1000)) {
+        return authenticationRequired(request, requestId, portal);
+      }
+      const issuedAt = new Date(payload.iat * 1000);
+      await connectDB();
+      if (portal === "student-admin") {
+        const model = await getStudentAdminModel();
+        const admin = await model.findById(payload.sub).maxTimeMS(8000).lean().exec();
+        if (!admin || admin.permissionsVersion !== payload.permissionsVersion ||
+            !isStudentAdminSessionValid(admin, payload.sessionVersion, issuedAt)) {
+          return authenticationRequired(request, requestId, portal);
+        }
+      } else {
+        const student = await StudentModel.findById(payload.sub).maxTimeMS(8000).lean().exec();
+        if (!student || !student.studentId || student.isActive === false ||
+            (student.dashboardStudentId || student.email || "").trim().toLowerCase() !== payload.identifier.trim().toLowerCase() ||
+            student.dashboardSessionVersion !== payload.sessionVersion) {
+          return authenticationRequired(request, requestId, portal);
+        }
+        const access = await canAccessStudentDashboard(student.studentId);
+        if (!access.allowed) {
+          if (["DATABASE_UNAVAILABLE", "INTERNAL_SERVER_ERROR"].includes(access.code)) {
+            return createErrorResponse(request, requestId, 503, "AUTHORIZATION_UNAVAILABLE", "Unable to verify dashboard access.", { retryable: true });
+          }
+          return authenticationRequired(request, requestId, portal);
+        }
+        const model = await getStudentOperationsModel();
+        const records = await model.find({ mainStudentId: payload.sub }).limit(2).maxTimeMS(8000).lean().exec();
+        if (records.length !== 1 || !isStudentOperationsSessionValid(records[0], payload.sessionVersion, issuedAt)) {
+          return authenticationRequired(request, requestId, portal);
+        }
+      }
+    } catch {
+      return createErrorResponse(request, requestId, 503, "AUTHORIZATION_UNAVAILABLE", "Unable to verify portal access. Please try again shortly.", { retryable: true });
+    }
   }
   if (session.portal === "student") {
     try {

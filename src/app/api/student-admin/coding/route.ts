@@ -1,13 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
-import {
-  Schema,
-  type Connection,
-  type Model,
-} from "mongoose";
+import { type Connection, type Model } from "mongoose";
+import { getCodingQuestionModel, type CodingQuestionDocument } from "@/models/CodingQuestion";
 import connectDB from "@/lib/db";
-import { connectStudentDB } from "@/lib/student-db";
-import Internship from "@/models/Internship";
+import Internship, { INTERNSHIP_PLAN_PRICES } from "@/models/Internship";
 import {
   requireStudentAdminPermissions,
   createStudentAdminAuthErrorResponse,
@@ -18,8 +14,6 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const COLLECTION_NAME = "codingquestions";
-const MODEL_NAME = "CodingQuestion";
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 100;
 const MAX_PAGE = 10000;
@@ -30,7 +24,7 @@ const MAX_CATALOG_RECORDS = 10000;
 
 const REQUIRED_PERMISSIONS = [
   "internships",
-  "manageInternshipTasks",
+  "manageInternshipCoding",
 ] as const;
 
 const PLAN_CONFIG = {
@@ -39,8 +33,8 @@ const PLAN_CONFIG = {
     name: "1 Month",
     durationDays: 30,
     durationMonths: 1,
-    amount: 499,
-    amountInPaise: 49900,
+    amount: INTERNSHIP_PLAN_PRICES.ONE_MONTH,
+    amountInPaise: INTERNSHIP_PLAN_PRICES.ONE_MONTH * 100,
     currency: "INR",
   },
   THREE_MONTHS: {
@@ -48,8 +42,8 @@ const PLAN_CONFIG = {
     name: "3 Months",
     durationDays: 90,
     durationMonths: 3,
-    amount: 999,
-    amountInPaise: 99900,
+    amount: INTERNSHIP_PLAN_PRICES.THREE_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES.THREE_MONTHS * 100,
     currency: "INR",
   },
   SIX_MONTHS: {
@@ -57,8 +51,8 @@ const PLAN_CONFIG = {
     name: "6 Months",
     durationDays: 180,
     durationMonths: 6,
-    amount: 1699,
-    amountInPaise: 169900,
+    amount: INTERNSHIP_PLAN_PRICES.SIX_MONTHS,
+    amountInPaise: INTERNSHIP_PLAN_PRICES.SIX_MONTHS * 100,
     currency: "INR",
   },
 } as const;
@@ -68,8 +62,6 @@ type Plan = (typeof PLAN_CONFIG)[PlanCode];
 type Difficulty = "easy" | "medium" | "hard";
 type QuestionStatus = "draft" | "published" | "archived";
 type JsonRecord = Record<string, unknown>;
-
-const PLAN_CODES = Object.keys(PLAN_CONFIG) as PlanCode[];
 
 const DIFFICULTIES = [
   "easy",
@@ -126,13 +118,14 @@ const ALLOWED_QUESTION_FIELDS = new Set([
   "sampleInput",
   "sampleOutput",
   "explanation",
+  "testCases",
+  "starterCode",
 ]);
 
 const QUESTION_PROJECTION = {
   _id: 1,
   title: 1,
   track: 1,
-  trackKey: 1,
   topic: 1,
   difficulty: 1,
   language: 1,
@@ -152,46 +145,22 @@ const QUESTION_PROJECTION = {
   updatedAt: 1,
   publishedAt: 1,
   archivedAt: 1,
-  schemaVersion: 1,
+  questionCode: 1,
+  version: 1,
+  estimatedMinutes: 1,
+  starterCode: 1,
+  maxAttempts: 1,
+  allowResubmission: 1,
 } as const;
 
-interface CodingQuestionRecord {
-  title: string;
-  track: string;
-  trackKey?: string;
-  topic: string;
-  difficulty: Difficulty;
-  language: string;
-  planCode?: PlanCode;
-  durationDays: number;
-  dayNumber: number;
-  points: number;
-  problemStatement: string;
-  inputFormat: string;
-  outputFormat: string;
-  constraints: string;
-  sampleInput: string;
-  sampleOutput: string;
-  explanation: string;
-  status: QuestionStatus;
-  slotKey?: string;
-  schemaVersion?: number;
-  createdBy: string;
-  updatedBy?: string;
-  publishedBy?: string;
-  archivedBy?: string;
-  publishedAt?: Date | null;
-  archivedAt?: Date | null;
-  createdAt: Date;
-  updatedAt: Date;
-}
+type CodingQuestionRecord = CodingQuestionDocument;
 
 interface ValidatedQuestion {
   title: string;
   track: string;
   topic: string;
   difficulty: Difficulty;
-  language: string;
+  language: (typeof LANGUAGES)[number];
   planCode: PlanCode;
   durationDays: number;
   dayNumber: number;
@@ -258,298 +227,6 @@ class CodingApiError extends Error {
     this.code = code;
   }
 }
-
-const questionSchema = new Schema<CodingQuestionRecord>(
-  {
-    title: {
-      type: String,
-      required: true,
-      trim: true,
-      minlength: 5,
-      maxlength: 180,
-    },
-
-    track: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 180,
-    },
-
-    trackKey: {
-      type: String,
-      maxlength: 180,
-    },
-
-    topic: {
-      type: String,
-      required: true,
-      trim: true,
-      minlength: 2,
-      maxlength: 120,
-    },
-
-    difficulty: {
-      type: String,
-      enum: DIFFICULTIES,
-      required: true,
-    },
-
-    language: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 60,
-    },
-
-    planCode: {
-      type: String,
-      enum: PLAN_CODES,
-    },
-
-    durationDays: {
-      type: Number,
-      required: true,
-      min: 1,
-      max: 365,
-      validate: {
-        validator: Number.isSafeInteger,
-        message: "Duration must be an integer.",
-      },
-    },
-
-    dayNumber: {
-      type: Number,
-      required: true,
-      min: 1,
-      max: 365,
-      validate: {
-        validator: Number.isSafeInteger,
-        message: "Day number must be an integer.",
-      },
-    },
-
-    points: {
-      type: Number,
-      required: true,
-      min: 1,
-      max: 1000,
-      validate: {
-        validator: Number.isSafeInteger,
-        message: "Points must be an integer.",
-      },
-    },
-
-    problemStatement: {
-      type: String,
-      required: true,
-      minlength: 20,
-      maxlength: 20000,
-    },
-
-    inputFormat: {
-      type: String,
-      maxlength: 5000,
-      default: "",
-    },
-
-    outputFormat: {
-      type: String,
-      maxlength: 5000,
-      default: "",
-    },
-
-    constraints: {
-      type: String,
-      maxlength: 5000,
-      default: "",
-    },
-
-    sampleInput: {
-      type: String,
-      required: true,
-      maxlength: 10000,
-    },
-
-    sampleOutput: {
-      type: String,
-      required: true,
-      maxlength: 10000,
-    },
-
-    explanation: {
-      type: String,
-      maxlength: 20000,
-      default: "",
-    },
-
-    status: {
-      type: String,
-      enum: QUESTION_STATUSES,
-      default: "draft",
-      required: true,
-    },
-
-    slotKey: {
-      type: String,
-      maxlength: 512,
-    },
-
-    schemaVersion: {
-      type: Number,
-      min: 1,
-      max: 2,
-    },
-
-    createdBy: {
-      type: String,
-      required: true,
-      maxlength: 150,
-    },
-
-    updatedBy: {
-      type: String,
-      maxlength: 150,
-    },
-
-    publishedBy: {
-      type: String,
-      maxlength: 150,
-    },
-
-    archivedBy: {
-      type: String,
-      maxlength: 150,
-    },
-
-    publishedAt: {
-      type: Date,
-      default: null,
-    },
-
-    archivedAt: {
-      type: Date,
-      default: null,
-    },
-  },
-  {
-    timestamps: true,
-    strict: "throw",
-    versionKey: false,
-    collection: COLLECTION_NAME,
-    autoIndex: process.env.NODE_ENV !== "production",
-  },
-);
-
-questionSchema.index({
-  status: 1,
-  createdAt: -1,
-});
-
-questionSchema.index({
-  track: 1,
-  dayNumber: 1,
-  durationDays: 1,
-});
-
-questionSchema.index({
-  difficulty: 1,
-  status: 1,
-});
-
-questionSchema.index({
-  planCode: 1,
-  trackKey: 1,
-  dayNumber: 1,
-  status: 1,
-});
-
-questionSchema.index({
-  createdAt: -1,
-  _id: -1,
-});
-
-questionSchema.index(
-  {
-    slotKey: 1,
-  },
-  {
-    name: "coding_question_unique_slot_v2",
-    unique: true,
-    partialFilterExpression: {
-      slotKey: {
-        $type: "string",
-      },
-    },
-  },
-);
-
-questionSchema.pre("validate", function () {
-  if (this.dayNumber > this.durationDays) {
-    this.invalidate(
-      "dayNumber",
-      "Day number cannot exceed internship duration.",
-    );
-  }
-
-  if (this.schemaVersion === 2) {
-    if (!this.planCode) {
-      this.invalidate(
-        "planCode",
-        "A canonical internship plan is required.",
-      );
-
-      return;
-    }
-
-    const plan = PLAN_CONFIG[this.planCode];
-
-    if (!plan) {
-      this.invalidate(
-        "planCode",
-        "Invalid internship plan.",
-      );
-
-      return;
-    }
-
-    if (this.durationDays !== plan.durationDays) {
-      this.invalidate(
-        "durationDays",
-        "Duration does not match the selected internship plan.",
-      );
-    }
-
-    if (!this.trackKey) {
-      this.invalidate(
-        "trackKey",
-        "A normalized internship domain is required.",
-      );
-    }
-
-    if (!this.slotKey) {
-      this.invalidate(
-        "slotKey",
-        "A unique question slot is required.",
-      );
-    }
-
-    if (
-      this.trackKey &&
-      this.slotKey !==
-        createSlotKey(
-          this.trackKey,
-          this.planCode,
-          this.dayNumber,
-        )
-    ) {
-      this.invalidate(
-        "slotKey",
-        "Question slot does not match the selected domain, plan and day.",
-      );
-    }
-  }
-});
 
 const indexPromises = new WeakMap<
   Connection,
@@ -835,18 +512,6 @@ function getPlan(
   return code ? PLAN_CONFIG[code] : null;
 }
 
-function createSlotKey(
-  trackKey: string,
-  planCode: PlanCode,
-  dayNumber: number,
-): string {
-  return JSON.stringify([
-    trackKey,
-    planCode,
-    dayNumber,
-  ]);
-}
-
 function escapeRegex(value: string): string {
   return value.replace(
     /[.*+?^${}()|[\]\\]/g,
@@ -1067,74 +732,24 @@ function handleError(
   );
 }
 
-async function getQuestionModel(): Promise<
-  Model<CodingQuestionRecord>
-> {
-  const connection: Connection =
-    await connectStudentDB();
+const getQuestionModel = getCodingQuestionModel;
 
-  const existing = connection.models
-    .CodingQuestion as
-    | Model<CodingQuestionRecord>
-    | undefined;
-
-  if (existing) {
-    return existing;
-  }
-
-  return connection.model<CodingQuestionRecord>(
-    MODEL_NAME,
-    questionSchema,
-    COLLECTION_NAME,
-  );
-}
-
-async function ensureUniqueSlotIndex(
-  Question: Model<CodingQuestionRecord>,
-): Promise<void> {
+async function ensureUniqueSlotIndex(Question: Model<CodingQuestionRecord>): Promise<void> {
   const connection = Question.db;
-
-  const existing = indexPromises.get(connection);
-
-  if (existing) {
-    return existing;
-  }
-
-  const promise = (async () => {
-    try {
+  let promise = indexPromises.get(connection);
+  if (!promise) {
+    promise = (async () => {
+      await Question.createIndexes();
       await Question.collection.createIndex(
-        {
-          slotKey: 1,
-        },
-        {
-          name: "coding_question_unique_slot_v2",
-          unique: true,
-          partialFilterExpression: {
-            slotKey: {
-              $type: "string",
-            },
-          },
-        },
+        { track: 1, durationDays: 1, dayNumber: 1 },
+        { name: "uniq_coding_canonical_slot", unique: true, collation: { locale: "en", strength: 2 } },
       );
-    } catch {
-      throw new CodingApiError(
-        503,
-        "QUESTION_INDEX_UNAVAILABLE",
-        "Question creation is unavailable because the required uniqueness index could not be initialized.",
-      );
-    }
-  })();
-
-  indexPromises.set(
-    connection,
-    promise,
-  );
-
-  try {
-    await promise;
-  } catch (error) {
+    })();
+    indexPromises.set(connection, promise);
+  }
+  try { await promise; } catch {
     indexPromises.delete(connection);
-    throw error;
+    throw new CodingApiError(503, "QUESTION_INDEX_UNAVAILABLE", "Resolve existing duplicate slots before modifying questions.");
   }
 }
 
@@ -1199,7 +814,7 @@ function assertRequestOrigin(
     "sec-fetch-site",
   );
 
-  if (fetchSite === "cross-site") {
+  if (fetchSite === "cross-site" || fetchSite === "same-site") {
     throw new CodingApiError(
       403,
       "INVALID_ORIGIN",
@@ -1652,14 +1267,7 @@ function buildQuestionFilter(
 
   if (filters.track) {
     conditions.push({
-      $or: [
-        {
-          trackKey: normalizeKey(filters.track),
-        },
-        {
-          track: exactRegex(filters.track),
-        },
-      ],
+      track: exactRegex(filters.track),
     });
   }
 
@@ -1960,7 +1568,7 @@ function validateQuestion(
     "Internship domain",
     {
       required: true,
-      max: 180,
+      max: 150,
       singleLine: true,
     },
   );
@@ -2152,6 +1760,25 @@ function validateQuestion(
   };
 }
 
+function validateTestCases(value: unknown, maximum: number) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 200) throw new CodingApiError(422, "INVALID_TEST_CASES", "Provide at most 200 test cases.");
+  const seen = new Set<string>();
+  let total = 0;
+  return value.map(item => {
+    if (!isRecord(item)) throw new CodingApiError(422, "INVALID_TEST_CASE", "Invalid test case.");
+    assertAllowedFields(item, new Set(["input", "expectedOutput", "isHidden", "points", "explanation"]));
+    const input = validateText(item.input, "Test input", { required: true, max: 20000, preserveWhitespace: true });
+    const expectedOutput = validateText(item.expectedOutput, "Expected output", { required: true, max: 20000, preserveWhitespace: true });
+    if (seen.has(input) || typeof item.isHidden !== "boolean") throw new CodingApiError(422, "INVALID_TEST_CASE", "Duplicate input or invalid visibility.");
+    seen.add(input);
+    const points = validateInteger(item.points, "Test points", 1, maximum);
+    total += points;
+    if (total > maximum) throw new CodingApiError(422, "INVALID_TEST_POINTS", "Test points exceed question points.");
+    return { input, expectedOutput, isHidden: item.isHidden, points, explanation: validateText(item.explanation, "Test explanation", { max: 2000 }) };
+  });
+}
+
 function serializeQuestion(
   value: unknown,
 ): JsonRecord {
@@ -2192,6 +1819,12 @@ function serializeQuestion(
   ).toLowerCase();
 
   return {
+    questionCode: safeText(row.questionCode, 80),
+    version: integerValue(row.version),
+    starterCode: safeText(row.starterCode, 20000, true),
+    estimatedMinutes: integerValue(row.estimatedMinutes),
+    maxAttempts: integerValue(row.maxAttempts),
+    allowResubmission: row.allowResubmission === true,
     id: row._id
       ? String(row._id)
       : "",
@@ -2306,7 +1939,7 @@ function serializeQuestion(
     planMismatch,
 
     legacyRecord:
-      row.schemaVersion !== 2,
+      !row.questionCode || !row.planCode,
 
     requiresReview:
       planMismatch,
@@ -2361,10 +1994,10 @@ function getCapabilities() {
     mainAdminPermissionValidation: true,
     historicalQuestionAccess: true,
     sampleTestCases: true,
-    questionPublication: false,
-    questionEditing: false,
-    questionArchiving: false,
-    hiddenTestCases: false,
+    questionPublication: true,
+    questionEditing: true,
+    questionArchiving: true,
+    hiddenTestCases: true,
     secureCodeExecution: false,
     studentAnalyticsAvailable: false,
     studentSubmissionIntegration: false,
@@ -2469,14 +2102,14 @@ async function getQuestionStatistics(
           $sum: {
             $cond: [
               {
-                $ne: [
+                $eq: [
                   {
                     $ifNull: [
-                      "$schemaVersion",
-                      1,
+                      "$questionCode",
+                      "",
                     ],
                   },
-                  2,
+                  "",
                 ],
               },
               1,
@@ -2657,38 +2290,15 @@ async function assertQuestionSlotAvailable(
   domain: CatalogDomain,
   question: ValidatedQuestion,
 ): Promise<void> {
-  const slotKey = createSlotKey(
-    domain.key,
-    question.planCode,
-    question.dayNumber,
-  );
-
-  const existingSlot = await Question.exists({
-    slotKey,
-  })
-    .maxTimeMS(QUERY_TIMEOUT)
-    .exec();
-
-  if (existingSlot) {
-    throw new CodingApiError(
-      409,
-      "DUPLICATE_QUESTION",
-      "A coding question already occupies this internship domain, plan and day.",
-    );
-  }
-
   const cursor = Question.find({
     durationDays: question.durationDays,
     dayNumber: question.dayNumber,
-    status: {
-      $ne: "archived",
-    },
+
   })
     .select({
       _id: 1,
       track: 1,
-      trackKey: 1,
-    })
+        })
     .maxTimeMS(QUERY_TIMEOUT)
     .lean()
     .cursor({
@@ -2780,6 +2390,9 @@ export async function GET(
       getPlanStatistics(Question),
     ]);
 
+    const domains = await loadCatalogDomains();
+    const currentAdministrator = await requireStudentAdminPermissions(request, REQUIRED_PERMISSIONS);
+    if (currentAdministrator.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
     const questions = records.map(
       serializeQuestion,
     );
@@ -2794,9 +2407,9 @@ export async function GET(
         administrator.effectivePermissions
           .internships === true,
 
-      manageInternshipTasks:
+      manageInternshipCoding:
         administrator.effectivePermissions
-          .manageInternshipTasks === true,
+          .manageInternshipCoding === true,
 
       reports:
         administrator.effectivePermissions
@@ -2822,7 +2435,8 @@ export async function GET(
 
         data: {
           questions,
-
+          domains: domains.map(domain => ({ name: domain.name, key: domain.key, eligiblePlanCodes: Array.from(domain.plans) })),
+          domainNames: domains.map(domain => domain.name),
           records: questions,
 
           students: [],
@@ -2862,11 +2476,11 @@ export async function GET(
 
             canManageCoding:
               permissions.internships &&
-              permissions.manageInternshipTasks,
+              permissions.manageInternshipCoding,
 
             canCreateQuestion:
               permissions.internships &&
-              permissions.manageInternshipTasks,
+              permissions.manageInternshipCoding,
 
             canExportReports:
               permissions.reports,
@@ -3063,11 +2677,9 @@ export async function POST(
       question,
     );
 
-    const slotKey = createSlotKey(
-      domain.key,
-      question.planCode,
-      question.dayNumber,
-    );
+    await validateCatalogEligibility(domain.name, question.planCode);
+    const currentAdministrator = await requireStudentAdminPermissions(request, REQUIRED_PERMISSIONS);
+    if (currentAdministrator.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
 
     const administratorId = validateText(
       administrator.adminId ||
@@ -3075,7 +2687,7 @@ export async function POST(
       "Administrator identifier",
       {
         required: true,
-        max: 150,
+        max: 100,
         singleLine: true,
       },
     );
@@ -3085,7 +2697,6 @@ export async function POST(
 
       track: domain.name,
 
-      trackKey: domain.key,
 
       topic: question.topic,
 
@@ -3125,11 +2736,11 @@ export async function POST(
       explanation:
         question.explanation,
 
+      testCases: validateTestCases(body.question.testCases, question.points),
+      starterCode: validateText(body.question.starterCode, "Starter code", { max: 20000, preserveWhitespace: true }),
       status: "draft",
 
-      slotKey,
 
-      schemaVersion: 2,
 
       createdBy:
         administratorId,
@@ -3240,7 +2851,7 @@ function methodNotAllowed(): NextResponse {
 
   response.headers.set(
     "Allow",
-    "GET, POST, OPTIONS",
+    "GET, POST, PATCH, OPTIONS",
   );
 
   return response;
@@ -3250,8 +2861,55 @@ export async function PUT(): Promise<NextResponse> {
   return methodNotAllowed();
 }
 
-export async function PATCH(): Promise<NextResponse> {
-  return methodNotAllowed();
+export async function PATCH(request: NextRequest): Promise<NextResponse> {
+  const requestId = randomUUID();
+  try {
+    assertRequestOrigin(request);
+    const administrator = await requireStudentAdminPermissions(request, REQUIRED_PERMISSIONS);
+    const body = await readJson(request);
+    assertAllowedFields(body, new Set(["action", "id", "expectedVersion", "question"]));
+    if (typeof body.id !== "string" || !/^[a-f0-9]{24}$/i.test(body.id)) throw new CodingApiError(422, "INVALID_ID", "Invalid question ID.");
+    const expectedVersion = validateInteger(body.expectedVersion, "Version", 1, 999999);
+    if (body.action !== "update-question" && body.action !== "publish-question" && body.action !== "archive-question") throw new CodingApiError(400, "INVALID_ACTION", "Unsupported action.");
+    const Question = await getQuestionModel();
+    await ensureUniqueSlotIndex(Question);
+    const doc = await Question.findById(body.id).select("+testCases").maxTimeMS(QUERY_TIMEOUT).exec();
+    if (!doc) throw new CodingApiError(404, "QUESTION_NOT_FOUND", "Question not found.");
+    if (doc.version !== expectedVersion || doc.status !== "draft") throw new CodingApiError(409, "QUESTION_LOCKED", "Only the current draft can be modified.");
+    const actor = validateText(administrator.adminId || administrator.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
+    if (body.action === "update-question") {
+      if (!isRecord(body.question)) throw new CodingApiError(422, "INVALID_QUESTION", "Question object required.");
+      const updated = validateQuestion(body.question);
+      if (normalizeKey(updated.track) !== normalizeKey(doc.track) || updated.durationDays !== doc.durationDays || updated.dayNumber !== doc.dayNumber) throw new CodingApiError(409, "IMMUTABLE_SLOT", "Question schedule cannot be changed.");
+      await validateCatalogEligibility(doc.track, updated.planCode);
+      doc.set({ ...updated, track: doc.track });
+      if (body.question.testCases !== undefined) doc.set("testCases", validateTestCases(body.question.testCases, updated.points));
+      if (body.question.starterCode !== undefined) doc.set("starterCode", validateText(body.question.starterCode, "Starter code", { max: 20000, preserveWhitespace: true }));
+    } else {
+      if (body.question !== undefined) throw new CodingApiError(400, "UNSUPPORTED_FIELDS", "Question content is not allowed for this action.");
+      if (body.action === "publish-question") {
+        const plan = getPlanByDays(doc.durationDays);
+        if (!plan || doc.planCode !== plan.code) throw new CodingApiError(422, "INVALID_PLAN", "Canonical plan required.");
+        await validateCatalogEligibility(doc.track, plan.code);
+        doc.status = "published";
+        doc.publishedBy = actor;
+        doc.publishedAt = new Date();
+      } else {
+        doc.status = "archived";
+        doc.archivedAt = new Date();
+      }
+    }
+    doc.updatedBy = actor;
+    doc.version = expectedVersion + 1;
+    await doc.validate();
+    const current = await requireStudentAdminPermissions(request, REQUIRED_PERMISSIONS);
+    if (current.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+    await doc.save();
+    return jsonResponse({ success: true, message: "Question updated successfully.", data: { question: serializeQuestion(doc.toObject()) }, requestId }, 200, requestId);
+  } catch (error) {
+    if (error instanceof Error && error.name === "VersionError") return fail(requestId, 409, "VERSION_CONFLICT", "Question changed. Reload and retry.");
+    return handleError(error, requestId, "PATCH");
+  }
 }
 
 export async function DELETE(): Promise<NextResponse> {
@@ -3264,7 +2922,7 @@ export async function HEAD(): Promise<NextResponse> {
     {
       status: 405,
       headers: {
-        Allow: "GET, POST, OPTIONS",
+        Allow: "GET, POST, PATCH, OPTIONS",
       },
     },
   );
@@ -3281,7 +2939,7 @@ export async function OPTIONS(): Promise<NextResponse> {
     {
       status: 204,
       headers: {
-        Allow: "GET, POST, OPTIONS",
+        Allow: "GET, POST, PATCH, OPTIONS",
       },
     },
   );

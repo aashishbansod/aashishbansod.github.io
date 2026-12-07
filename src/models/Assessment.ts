@@ -246,7 +246,7 @@ function sanitizeEditableValues(
     sanitized.domain = domain;
     const domainKey = normalizeAssessmentDomain(domain);
 
-    if (domain.length < 2 || !domainKey) {
+    if (domain.length < 2 || domain.length > 120 || domainKey.length < 2) {
       throw new Error("A valid assessment domain is required.");
     }
 
@@ -276,6 +276,25 @@ function sanitizeEditableValues(
     throw new Error("Assessment version must be an integer between 1 and 10000.");
   }
 
+  for (const [field, max] of [["title", 160], ["description", 2000], ["adminNotes", 3000]] as const) {
+    if (!Object.prototype.hasOwnProperty.call(sanitized, field)) continue;
+    const value = sanitized[field];
+    if (typeof value !== "string") throw new Error(`Invalid assessment ${field}.`);
+    const normalized = value.normalize("NFKC").trim();
+    if (normalized.length > max || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(normalized)) {
+      throw new Error(`Invalid assessment ${field}.`);
+    }
+    sanitized[field] = normalized;
+  }
+  if (Object.prototype.hasOwnProperty.call(sanitized, "publishedBy")) {
+    const actor = sanitized.publishedBy;
+    if (!(actor instanceof Types.ObjectId) && !(typeof actor === "string" && /^[a-fA-F0-9]{24}$/.test(actor))) {
+      throw new Error("A valid publishing administrator is required.");
+    }
+  }
+  if (sanitized.status === "published" && !sanitized.publishedBy) {
+    throw new Error("Publishing requires an administrator identifier.");
+  }
   return sanitized;
 }
 
@@ -283,6 +302,7 @@ function buildSafeUpdate(
   rawUpdate: Record<string, unknown>,
 ): mongoose.UpdateQuery<IAssessment> {
   const keys = Object.keys(rawUpdate);
+  if (keys.length === 0) throw new Error("Empty assessment update.");
   const hasOperators = keys.some((key) => key.startsWith("$"));
   const hasPlainKeys = keys.some((key) => !key.startsWith("$"));
 
@@ -297,7 +317,7 @@ function buildSafeUpdate(
     setValues = sanitizeEditableValues(rawUpdate);
   } else {
     for (const [operator, rawValue] of Object.entries(rawUpdate)) {
-      if (operator !== "$set" && operator !== "$setOnInsert") {
+      if (operator !== "$set") {
         throw new Error(`Assessment update operator "${operator}" is not permitted.`);
       }
 
@@ -520,8 +540,9 @@ const AssessmentSchema = new Schema<IAssessment>(
               current.questionCount === 30 &&
               current.durationMinutes === 30 &&
               Number.isInteger(current.minimumQuestionBankSize) &&
-              current.minimumQuestionBankSize >= 30 &&
-              current.minimumQuestionBankSize <= 1000
+              current.minimumQuestionBankSize === 30 &&
+              current.randomizeQuestions === true &&
+              current.randomizeOptions === true
             );
           });
         },
@@ -605,6 +626,7 @@ const AssessmentSchema = new Schema<IAssessment>(
   {
     timestamps: true,
     versionKey: false,
+    strictQuery: false,
     strict: "throw",
     minimize: false,
     collection: ASSESSMENT_COLLECTION,
@@ -612,11 +634,11 @@ const AssessmentSchema = new Schema<IAssessment>(
 );
 
 AssessmentSchema.pre("validate", function () {
-  this.title = typeof this.title === "string" ? this.title.trim() : this.title;
-  this.domain = typeof this.domain === "string" ? this.domain.trim() : this.domain;
+  this.title = typeof this.title === "string" ? this.title.normalize("NFKC").trim() : this.title;
+  this.domain = typeof this.domain === "string" ? this.domain.normalize("NFKC").trim() : this.domain;
   this.domainKey = normalizeAssessmentDomain(this.domain);
 
-  if (!this.domainKey) {
+  if (this.domainKey.length < 2) {
     this.invalidate("domainKey", "A valid assessment domain is required.");
   }
 
@@ -633,6 +655,7 @@ AssessmentSchema.pre("validate", function () {
   applyFixedConfiguration(this);
 
   if (this.status === "published") {
+    if (!this.publishedBy) this.invalidate("publishedBy", "Publishing requires an administrator identifier.");
     this.isActive = true;
     this.isSelectable = true;
     if (!this.publishedAt) {
@@ -679,18 +702,35 @@ function installUpdateGuards(): void {
       throw new Error("Aggregation pipeline updates are not permitted for assessments.");
     }
 
+    if (this.getOptions().upsert) throw new Error("Assessment upserts are not permitted. Create a validated document instead.");
     this.setOptions({
       runValidators: true,
       context: "query",
       strict: "throw",
     });
 
-    this.setUpdate(buildSafeUpdate(update as Record<string, unknown>));
+    const raw = { ...update } as Record<string, unknown>;
+    if (isPlainObject(raw.$set)) {
+      const values = { ...raw.$set };
+      delete values.updatedAt;
+      raw.$set = values;
+    }
+    if (isPlainObject(raw.$setOnInsert)) {
+      const values = { ...raw.$setOnInsert };
+      delete values.createdAt;
+      if (Object.keys(values).length) throw new Error("Insert-only assessment updates are not permitted.");
+      delete raw.$setOnInsert;
+    }
+    const safe = buildSafeUpdate(raw);
+    safe.$set = { ...safe.$set, updatedAt: new Date() };
+    this.setUpdate(safe);
   };
 
   AssessmentSchema.pre("findOneAndUpdate", guard);
   AssessmentSchema.pre("updateOne", guard);
-  AssessmentSchema.pre("updateMany", guard);
+  AssessmentSchema.pre("updateMany", function () {
+    throw new Error("Bulk assessment updates are not permitted.");
+  });
 
   AssessmentSchema.pre("replaceOne", function () {
     throw new Error("Assessment replacement updates are not permitted.");

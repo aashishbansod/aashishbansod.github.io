@@ -112,7 +112,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         href: "/student/coding",
         icon: "coding",
         description: "Domain-specific coding challenges",
-        available: false,
+        available: true,
       },
       {
         label: "Weekly Assessments",
@@ -126,14 +126,14 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         href: "/student/projects",
         icon: "projects",
         description: "Internship projects and submissions",
-        available: false,
+        available: true,
       },
       {
         label: "Placement Preparation",
         href: "/student/placement",
         icon: "placement",
         description: "Interview preparation resources",
-        available: false,
+        available: true,
       },
     ],
   },
@@ -145,7 +145,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         href: "/student/certificates",
         icon: "certificate",
         description: "Internship certificate workspace",
-        available: true,
+        available: false,
       },
     ],
   },
@@ -301,7 +301,7 @@ function Icon({
 }) {
   return (
     <svg
-      xmlns="http://www.w3.org/2000/svg"
+      xmlns="http\://www.w3.org/2000/svg"
       width={size}
       height={size}
       viewBox="0 0 24 24"
@@ -543,7 +543,7 @@ function NavigationEntry({
       <div
         className={className}
         aria-disabled="true"
-        title={`${item.label} — integration pending`}
+        title={item.icon === "certificate" ? "Requires 100% verified progress and Main Admin approval" : `${item.label} — integration pending`}
       >
         {content}
       </div>
@@ -646,12 +646,14 @@ function Sidebar({
   mobileOpen,
   onClose,
   onToggle,
+  certificateUnlocked,
 }: {
   pathname: string;
   collapsed: boolean;
   mobileOpen: boolean;
   onClose: () => void;
   onToggle: () => void;
+  certificateUnlocked: boolean;
 }) {
   return (
     <aside
@@ -719,7 +721,7 @@ function Sidebar({
             {group.items.map((item) => (
               <NavigationEntry
                 key={item.href}
-                item={item}
+                item={item.icon === "certificate" ? { ...item, available: certificateUnlocked } : item}
                 pathname={pathname}
                 collapsed={collapsed}
                 onNavigate={onClose}
@@ -939,6 +941,41 @@ function WorkspaceFooter() {
     </footer>
   );
 }
+function useCertificateAccess(pathname: string, online: boolean | null) {
+  const [verified, setVerified] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    let controller: AbortController | undefined;
+    let timeout: number | undefined;
+    const check = async () => {
+      controller?.abort();
+      window.clearTimeout(timeout);
+      setVerified(false);
+      if (online === false) return;
+      const current = new AbortController();
+      controller = current;
+      timeout = window.setTimeout(() => current.abort(), 15000);
+      try {
+        const response = await fetch("/api/student/certificates", { credentials: "same-origin", cache: "no-store", signal: current.signal });
+        const result = response.ok ? await response.json() : null;
+        const c = result?.data?.certificate;
+        const plan = c?.internshipPlanCode;
+        const duration = plan === "ONE_MONTH" ? 30 : plan === "THREE_MONTHS" ? 90 : plan === "SIX_MONTHS" ? 180 : 0;
+        if (!disposed && controller === current && !current.signal.aborted) setVerified(result?.success === true && result?.data?.unlocked === true && c?.dashboardCertificateUnlocked === true && c?.eligibilityApprovalStatus === "approved" && c?.overallProgressPercentage === 100 && duration > 0 && c?.internshipDurationDays === duration);
+      } catch {
+        if (!disposed && controller === current) setVerified(false);
+      } finally {
+        if (controller === current) window.clearTimeout(timeout);
+      }
+    };
+    const refresh = () => { if (document.visibilityState === "visible") void check(); };
+    void check();
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { disposed = true; controller?.abort(); window.clearTimeout(timeout); window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); };
+  }, [pathname, online]);
+  return verified && online !== false;
+}
 function StudentWorkspace({
   children,
   pathname,
@@ -953,6 +990,7 @@ function StudentWorkspace({
   const mobileOpen = mobileOpenPath === pathname;
   const now = useWorkspaceClock();
   const online = useNetworkStatus();
+  const certificateUnlocked = useCertificateAccess(pathname, online);
   const closeMobile = useCallback(() => {
     setMobileOpenPath(null);
   }, []);
@@ -1087,6 +1125,7 @@ function StudentWorkspace({
         mobileOpen={mobileOpen}
         onClose={closeMobile}
         onToggle={toggleSidebar}
+        certificateUnlocked={certificateUnlocked}
       />
       <div
         className="cn-student-main-shell"

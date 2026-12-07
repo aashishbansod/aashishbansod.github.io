@@ -1,21 +1,10 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
-import {
-  ADMIN_AUTH_COOKIE_NAME,
-  AUTH_COOKIE_NAME,
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  verifyAccessToken,
-} from "@/lib/auth";
-import {
-  getStudentAdminModel,
-  getStudentAdminEffectivePermissions,
-  hasStudentAdminMainApproval,
-  isStudentAdminSessionValid,
-} from "@/models/StudentAdmin";
+import { requireStudentAdminAuth, StudentAdminAuthError } from "@/lib/student-admin-auth";
 import connectDB from "@/lib/db";
-import StudentModel from "@/models/Student";
-import Payment from "@/models/Payment";
+import StudentModel, { STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import {
   approveStudentOperations,
   listStudents,
@@ -41,34 +30,13 @@ const FLOW_LIMITS = Object.freeze({
   CURRENCY: "INR",
 });
 const INTERNSHIP_PLANS = Object.freeze({
-  ONE_MONTH: Object.freeze({
-    code: "ONE_MONTH",
-    name: "1 Month",
-    durationMonths: 1,
-    durationDays: 30,
-    amount: 499,
-    amountInPaise: 49900,
-    currency: "INR",
-  }),
-  THREE_MONTHS: Object.freeze({
-    code: "THREE_MONTHS",
-    name: "3 Months",
-    durationMonths: 3,
-    durationDays: 90,
-    amount: 999,
-    amountInPaise: 99900,
-    currency: "INR",
-  }),
-  SIX_MONTHS: Object.freeze({
-    code: "SIX_MONTHS",
-    name: "6 Months",
-    durationMonths: 6,
-    durationDays: 180,
-    amount: 1699,
-    amountInPaise: 169900,
-    currency: "INR",
-  }),
+  ONE_MONTH: planConfig(STUDENT_INTERNSHIP_PLANS.ONE_MONTH),
+  THREE_MONTHS: planConfig(STUDENT_INTERNSHIP_PLANS.THREE_MONTHS),
+  SIX_MONTHS: planConfig(STUDENT_INTERNSHIP_PLANS.SIX_MONTHS),
 });
+function planConfig(plan: (typeof STUDENT_INTERNSHIP_PLANS)[keyof typeof STUDENT_INTERNSHIP_PLANS]) {
+  return Object.freeze({ code: plan.code, name: plan.name, durationMonths: plan.months, durationDays: plan.days, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR" });
+}
 type JsonObject = Record<string, unknown>;
 type PlanCode = keyof typeof INTERNSHIP_PLANS;
 type ReviewAction = "approve" | "reject";
@@ -142,12 +110,6 @@ function cleanString(
       .replace(/[\u0000-\u001f\u007f]/g, "")
       .trim() || fallback
   );
-}
-function normalizeRole(value: unknown): string {
-  return cleanString(value)
-    .toLowerCase()
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ");
 }
 function normalizeStatus(value: unknown): string {
   return cleanString(value)
@@ -351,109 +313,20 @@ function validateContentHeaders(
     );
   }
 }
-function getSessionPayload(
-  request: NextRequest
-): JsonObject {
-  const primaryToken = cleanString(
-    request.cookies.get(
-      STUDENT_ADMIN_AUTH_COOKIE_NAME
-    )?.value
-  );
-  const fallbackTokens = [
-    cleanString(
-      request.cookies.get(
-        ADMIN_AUTH_COOKIE_NAME
-      )?.value
-    ),
-    cleanString(
-      request.cookies.get(
-        AUTH_COOKIE_NAME
-      )?.value
-    ),
-  ].filter(Boolean);
-  const tokens = primaryToken
-    ? [primaryToken]
-    : [...new Set(fallbackTokens)];
-  for (const token of tokens) {
-    try {
-      const payload = verifyAccessToken(token);
-      if (!isObject(payload)) {
-        continue;
-      }
-      const role = normalizeRole(payload.role);
-      const adminRole = normalizeRole(payload.adminRole);
-      const sessionType = normalizeRole(payload.sessionType);
-      if (
-        role !== "admin" ||
-        adminRole !== "student operations admin" ||
-        sessionType !== "student admin"
-      ) {
-        continue;
-      }
-      return payload;
-    } catch {
-      continue;
-    }
-  }
-  throw new RouteError(
-    "UNAUTHORIZED",
-    "A valid Student Operations Admin session is required.",
-    401
-  );
-}
 async function authenticate(request: NextRequest): Promise<AuthenticatedAdmin> {
-  const payload = getSessionPayload(request);
-  const id = cleanString(payload.userId || payload.id || payload.sub);
-  if (!validIdentifier(id)) {
-    throw new RouteError("INVALID_ADMIN_SESSION", "Invalid administrator identity.", 401);
-  }
-  const model = await getStudentAdminModel();
-  const administrator = await model.findOne({
-    $or: [
-      { adminId: id.toUpperCase() },
-      ...(/^[a-fA-F0-9]{24}$/.test(id) ? [{ _id: id }] : []),
-    ],
-  }).select("adminId fullName role registrationStatus isActive isEmailVerified emailVerifiedAt mainAdminApprovalStatus mainAdminApprovedAt mainAdminApprovedBy permissions permissionsVersion security").lean().exec();
-  if (!administrator) {
-    throw new RouteError("ADMIN_ACCOUNT_NOT_FOUND", "Administrator account unavailable.", 401);
-  }
-  const version = payload.sessionVersion ?? payload.tokenVersion ?? 0;
-  const issuedAt = typeof payload.iat === "number" ? new Date(payload.iat * 1000) : new Date(NaN);
-  if (typeof version !== "number" || !isStudentAdminSessionValid(administrator, version, issuedAt)) {
-    throw new RouteError("SESSION_REVOKED", "Session unavailable. Please sign in again.", 401);
-  }
-  if (payload.permissionsVersion !== undefined && payload.permissionsVersion !== administrator.permissionsVersion) {
-    throw new RouteError("SESSION_REVOKED", "Permissions changed. Please sign in again.", 401);
-  }
-  if (!hasStudentAdminMainApproval(administrator)) {
-    throw new RouteError("MAIN_ADMIN_AUTHORIZATION_REQUIRED", "Main Admin approval is required.", 403);
-  }
-  const effective = getStudentAdminEffectivePermissions(administrator);
-  if (!effective.applications) {
-    throw new RouteError("APPLICATIONS_PERMISSION_REQUIRED", "Main Admin must grant application access.", 403);
-  }
-  if (!effective.reviewVerifiedPayments) {
-    throw new RouteError("PAYMENT_REVIEW_PERMISSION_REQUIRED", "Main Admin must grant verified payment review access.", 403);
-  }
+  const administrator = await requireStudentAdminAuth(request, { permissions: ["applications", "reviewVerifiedPayments"], requireAllPermissions: true, requireMainAdminApproval: true });
+  const effective = administrator.effectivePermissions;
   const permissions: Record<Permission, boolean> = {
     applications: effective.applications,
     reviewVerifiedPayments: effective.reviewVerifiedPayments,
     approveInternships: effective.approveInternships && effective.generateDashboardCredentials && effective.activateStudentDashboard,
     rejectInternships: effective.rejectInternships,
   };
-  return {
-    id: String(administrator._id),
-    role: "Student Operations Admin",
-    reviewer: {
-      adminId: administrator.adminId,
-      fullName: administrator.fullName,
-      role: "Student Operations Admin",
-      mainAdminApprovalStatus: administrator.mainAdminApprovalStatus,
-      mainAdminApproved: true,
-      readOnly: !permissions.approveInternships && !permissions.rejectInternships,
-      permissions,
-    },
-  };
+  return { id: administrator.id, role: "Student Operations Admin", reviewer: {
+    adminId: administrator.adminId, fullName: administrator.fullName, role: "Student Operations Admin",
+    mainAdminApprovalStatus: administrator.mainAdminApprovalStatus, mainAdminApproved: administrator.mainAdminApproved,
+    readOnly: !permissions.approveInternships && !permissions.rejectInternships, permissions,
+  } };
 }
 function requireReviewPermission(
   administrator: AuthenticatedAdmin,
@@ -963,10 +836,10 @@ function getReviewEligibility(
     typeof score === "number" &&
     Number.isFinite(score) &&
     score >= 0 &&
-    score <= 100 &&
+    score <= 90 &&
     Number.isFinite(passingScore) &&
-    passingScore >= 0 &&
-    passingScore <= 100 &&
+    passingScore === 36 &&
+    Number.isSafeInteger(score) &&
     score >= passingScore;
   if (!assessmentPassed) {
     reasons.push("ASSESSMENT_NOT_PASSED");
@@ -1351,6 +1224,9 @@ function handleError(
   requestId: string,
   method: "GET" | "POST"
 ): NextResponse {
+  if (error instanceof StudentAdminAuthError) {
+    return failure(requestId, error.statusCode, error.code, error.message);
+  }
   if (error instanceof RouteError) {
     return failure(
       requestId,
@@ -1511,11 +1387,13 @@ async function validateReviewEvidence(body: ReviewBody, reviewer: Reviewer): Pro
     Boolean(cleanString(payment.adminReviewedBy)) && historicalDate(payment.adminReviewedAt) && Boolean(cleanString(payment.adminReviewReason))
   );
   if (
-    payment.status !== "success" || payment.archivedAt || payment.reconciliationRequired === true ||
+    payment.status !== "success" || !hasVerifiedPaymentEvidence(payment) || payment.archivedAt || payment.reconciliationRequired === true ||
     payment.studentId !== student.studentId || !cleanString(student.applicationId) || payment.applicationId !== student.applicationId ||
     payment.orderId !== student.razorpayOrderId || payment.paymentId !== student.razorpayPaymentId ||
+    payment.internshipId !== student.internshipId || !/^[a-f0-9]{24}$/.test(cleanString(student.internshipId)) ||
+    cleanString(payment.email).toLowerCase() !== cleanString(student.email).toLowerCase() ||
     payment.planCode !== planCode || payment.planDurationDays !== plan.durationDays ||
-    payment.amount !== plan.amount || payment.currency !== plan.currency ||
+    payment.amount !== plan.amount || payment.amountInPaise !== plan.amountInPaise || payment.currency !== plan.currency ||
     !historicalDate(payment.verifiedAt) || !sourceValid || source !== normalizeStatus(student.paymentVerificationSource) ||
     payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured" ||
     positiveAmount(payment.totalRefundedAmount) || positiveAmount(payment.totalRefundedAmountInPaise) || payment.refundedAt ||
@@ -1608,8 +1486,7 @@ export async function POST(
         student.internId
     );
     const permanentIdAvailable =
-      validIdentifier(dashboardStudentId) ||
-      validIdentifier(internId);
+      /^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(dashboardStudentId || internId);
     const emailFailed =
       result.code ===
         "DASHBOARD_CREDENTIAL_EMAIL_FAILED" ||

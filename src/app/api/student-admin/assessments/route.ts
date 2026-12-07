@@ -22,28 +22,22 @@ import {
   type WeeklyAssessmentStatus,
   type WeeklyAssessmentPlanCode,
 } from "@/models/WeeklyAssessment";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_PAGE = 10000;
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 25;
 const MAX_SEARCH_LENGTH = 120;
 const QUERY_TIMEOUT_MS = 15000;
-
 type AnyRecord = Record<string, unknown>;
-
 type AuthenticatedAdmin = Awaited<
   ReturnType<typeof requireStudentAdminPermissions>
 >;
-
 class RouteError extends Error {
   readonly status: number;
   readonly code: string;
-
   constructor(
     message: string,
     status = 400,
@@ -55,7 +49,6 @@ class RouteError extends Error {
     this.code = code;
   }
 }
-
 function isRecord(value: unknown): value is AnyRecord {
   return (
     typeof value === "object" &&
@@ -63,7 +56,6 @@ function isRecord(value: unknown): value is AnyRecord {
     !Array.isArray(value)
   );
 }
-
 function text(
   value: unknown,
   maximum: number,
@@ -74,16 +66,12 @@ function text(
     if (minimum === 0) {
       return "";
     }
-
     throw new RouteError(`${label} is required.`);
   }
-
   if (typeof value !== "string") {
     throw new RouteError(`${label} must be text.`);
   }
-
   const normalized = value.trim();
-
   if (
     normalized.length < minimum ||
     normalized.length > maximum ||
@@ -93,10 +81,8 @@ function text(
       `${label} must contain between ${minimum} and ${maximum} characters.`,
     );
   }
-
   return normalized;
 }
-
 function integer(
   value: unknown,
   minimum: number,
@@ -110,7 +96,6 @@ function integer(
           /^\d+$/.test(value.trim())
         ? Number(value)
         : NaN;
-
   if (
     !Number.isSafeInteger(parsed) ||
     parsed < minimum ||
@@ -120,10 +105,8 @@ function integer(
       `${label} must be an integer between ${minimum} and ${maximum}.`,
     );
   }
-
   return parsed;
 }
-
 function queryInteger(
   value: string | null,
   fallback: number,
@@ -134,7 +117,6 @@ function queryInteger(
     ? fallback
     : integer(value, 1, maximum, label);
 }
-
 function normalizeText(value: string): string {
   return value
     .normalize("NFKC")
@@ -142,27 +124,20 @@ function normalizeText(value: string): string {
     .replace(/\s+/g, " ")
     .toLowerCase();
 }
-
 function escapeRegex(value: string): string {
-  return value.replace(
-    /[.*+?^${}()|[\]\\]/g,
-    "\\$&",
-  );
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
 function validDate(value: unknown): value is Date {
   return (
     value instanceof Date &&
     Number.isFinite(value.getTime())
   );
 }
-
 function isoDate(value: unknown): string | null {
   return validDate(value)
     ? value.toISOString()
     : null;
 }
-
 function parseDate(
   value: unknown,
   label: string,
@@ -175,15 +150,11 @@ function parseDate(
       `${label} must be a valid date and time.`,
     );
   }
-
   const normalized = value.trim();
-
   const localDateTime =
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/;
-
   const zonedDateTime =
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
-
   if (
     !localDateTime.test(normalized) &&
     !zonedDateTime.test(normalized)
@@ -192,17 +163,14 @@ function parseDate(
       `${label} must use an ISO date and time.`,
     );
   }
-
   const year = Number(normalized.slice(0, 4));
   const month = Number(normalized.slice(5, 7));
   const day = Number(normalized.slice(8, 10));
   const hour = Number(normalized.slice(11, 13));
   const minute = Number(normalized.slice(14, 16));
-
   const calendar = new Date(
     Date.UTC(year, month - 1, day),
   );
-
   if (
     year < 2000 ||
     year > 2100 ||
@@ -216,22 +184,18 @@ function parseDate(
       `${label} contains an invalid calendar date.`,
     );
   }
-
   const date = new Date(
     localDateTime.test(normalized)
       ? `${normalized}+05:30`
       : normalized,
   );
-
   if (!validDate(date)) {
     throw new RouteError(
       `${label} is invalid.`,
     );
   }
-
   return date;
 }
-
 function localDateKey(value: Date): string {
   return new Intl.DateTimeFormat("en-CA", {
     year: "numeric",
@@ -240,7 +204,6 @@ function localDateKey(value: Date): string {
     timeZone: WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
   }).format(value);
 }
-
 function secure(
   response: NextResponse,
   requestId: string,
@@ -249,7 +212,6 @@ function secure(
     "Cache-Control",
     "private, no-store, no-cache, must-revalidate",
   );
-
   response.headers.set("Pragma", "no-cache");
   response.headers.set("Expires", "0");
   response.headers.set("Vary", "Cookie");
@@ -267,10 +229,8 @@ function secure(
     "noindex, nofollow, noarchive",
   );
   response.headers.set("X-Request-Id", requestId);
-
   return response;
 }
-
 function json(
   requestId: string,
   body: unknown,
@@ -281,7 +241,6 @@ function json(
     requestId,
   );
 }
-
 function failure(
   requestId: string,
   status: number,
@@ -299,7 +258,6 @@ function failure(
     status,
   );
 }
-
 function handleError(
   error: unknown,
   requestId: string,
@@ -313,7 +271,6 @@ function handleError(
       requestId,
     );
   }
-
   if (error instanceof RouteError) {
     return failure(
       requestId,
@@ -322,7 +279,6 @@ function handleError(
       error.message,
     );
   }
-
   if (isRecord(error)) {
     if (error.code === 11000) {
       return failure(
@@ -332,7 +288,6 @@ function handleError(
         "An assessment with the same domain, week and title already exists.",
       );
     }
-
     if (
       error.name === "VersionError" ||
       error.name === "DocumentNotFoundError"
@@ -344,7 +299,6 @@ function handleError(
         "The assessment has changed. Refresh and try again.",
       );
     }
-
     if (
       error.name === "ValidationError" ||
       error.name === "CastError" ||
@@ -357,7 +311,6 @@ function handleError(
         "The assessment contains invalid fields or does not satisfy the examination policy.",
       );
     }
-
     if (
       error.code === 50 ||
       error.name === "MongoServerSelectionError" ||
@@ -371,7 +324,6 @@ function handleError(
       );
     }
   }
-
   console.error(
     "[STUDENT_ADMIN_ASSESSMENTS]",
     {
@@ -382,7 +334,6 @@ function handleError(
           : "UnknownError",
     },
   );
-
   return failure(
     requestId,
     500,
@@ -390,15 +341,12 @@ function handleError(
     "The assessment request could not be completed.",
   );
 }
-
 function assertSameOrigin(
   request: NextRequest,
 ): void {
   const origin = request.headers.get("origin");
-
   const fetchSite =
     request.headers.get("sec-fetch-site");
-
   if (fetchSite === "cross-site") {
     throw new RouteError(
       "Cross-site assessment requests are not permitted.",
@@ -406,7 +354,6 @@ function assertSameOrigin(
       "INVALID_ORIGIN",
     );
   }
-
   if (!origin || origin === "null") {
     throw new RouteError(
       "A valid request origin is required.",
@@ -414,22 +361,17 @@ function assertSameOrigin(
       "INVALID_ORIGIN",
     );
   }
-
   const allowedOrigins = new Set<string>();
-
   const configuredUrls = [
     process.env.APP_URL,
     process.env.NEXT_PUBLIC_APP_URL,
   ];
-
   for (const value of configuredUrls) {
     if (!value) {
       continue;
     }
-
     try {
       const parsed = new URL(value);
-
       if (
         parsed.protocol === "https:" ||
         (
@@ -443,9 +385,7 @@ function assertSameOrigin(
       continue;
     }
   }
-
   const requestUrl = new URL(request.url);
-
   if (
     process.env.NODE_ENV !== "production" &&
     [
@@ -456,14 +396,13 @@ function assertSameOrigin(
   ) {
     allowedOrigins.add(requestUrl.origin);
   }
-
   if (
     allowedOrigins.size === 0 &&
+    process.env.NODE_ENV !== "production" &&
     requestUrl.protocol === "https:"
   ) {
     allowedOrigins.add(requestUrl.origin);
   }
-
   if (!allowedOrigins.has(origin)) {
     throw new RouteError(
       "The request origin is not authorized.",
@@ -472,7 +411,6 @@ function assertSameOrigin(
     );
   }
 }
-
 async function readBody(
   request: NextRequest,
 ): Promise<AnyRecord> {
@@ -482,7 +420,6 @@ async function readBody(
     .split(";")[0]
     .trim()
     .toLowerCase();
-
   if (contentType !== "application/json") {
     throw new RouteError(
       "Content-Type must be application/json.",
@@ -490,13 +427,10 @@ async function readBody(
       "UNSUPPORTED_CONTENT_TYPE",
     );
   }
-
   const rawLength =
     request.headers.get("content-length");
-
   if (rawLength !== null) {
     const length = Number(rawLength);
-
     if (
       !Number.isSafeInteger(length) ||
       length < 0
@@ -505,7 +439,6 @@ async function readBody(
         "Content length is invalid.",
       );
     }
-
     if (length > MAX_BODY_BYTES) {
       throw new RouteError(
         "The assessment request is too large.",
@@ -514,63 +447,49 @@ async function readBody(
       );
     }
   }
-
   if (!request.body) {
     throw new RouteError(
       "An assessment request body is required.",
     );
   }
-
   const reader = request.body.getReader();
-
   const decoder = new TextDecoder("utf-8", {
     fatal: true,
   });
-
   let size = 0;
   let content = "";
-
   try {
     while (true) {
       const { done, value } =
         await reader.read();
-
       if (done) {
         break;
       }
-
       size += value.byteLength;
-
       if (size > MAX_BODY_BYTES) {
         await reader.cancel();
-
         throw new RouteError(
           "The assessment request is too large.",
           413,
           "PAYLOAD_TOO_LARGE",
         );
       }
-
       content += decoder.decode(value, {
         stream: true,
       });
     }
-
     content += decoder.decode();
   } catch (error) {
     if (error instanceof RouteError) {
       throw error;
     }
-
     throw new RouteError(
       "The request body could not be read.",
     );
   } finally {
     reader.releaseLock();
   }
-
   let parsed: unknown;
-
   try {
     parsed = JSON.parse(content);
   } catch {
@@ -578,16 +497,13 @@ async function readBody(
       "The request contains invalid JSON.",
     );
   }
-
   if (!isRecord(parsed)) {
     throw new RouteError(
       "The request must contain a JSON object.",
     );
   }
-
   return parsed;
 }
-
 async function authenticate(
   request: NextRequest,
 ): Promise<AuthenticatedAdmin> {
@@ -595,23 +511,20 @@ async function authenticate(
     request,
     [
       "internships",
-      "manageInternshipTasks",
+      "manageInternshipAssessments",
     ],
   );
 }
-
 type ActiveDomain = {
   name: string;
   key: string;
   isActive: true;
   eligiblePlanCodes: WeeklyAssessmentPlanCode[];
 };
-
 async function getActiveMainAdminDomains(): Promise<
   ActiveDomain[]
 > {
   await connectDB();
-
   const records = await InternshipModel.find({
     status: "active",
     domain: {
@@ -625,29 +538,23 @@ async function getActiveMainAdminDomains(): Promise<
     .maxTimeMS(QUERY_TIMEOUT_MS)
     .lean()
     .exec();
-
   const domains = new Map<
     string,
     ActiveDomain
   >();
-
   for (const record of records) {
     const raw = record as unknown as AnyRecord;
-
     const planCode =
       normalizeWeeklyAssessmentPlanCode(
         raw.planCode,
       );
-
     if (!planCode) {
       continue;
     }
-
     const candidates = [
       raw.domain,
       raw.assessmentDomain,
     ];
-
     for (const candidate of candidates) {
       if (
         typeof candidate !== "string" ||
@@ -656,18 +563,13 @@ async function getActiveMainAdminDomains(): Promise<
       ) {
         continue;
       }
-
       const name = candidate.trim();
-
       const key =
         normalizeWeeklyAssessmentDomain(name);
-
       if (!key) {
         continue;
       }
-
       const existing = domains.get(key);
-
       if (existing) {
         if (
           !existing.eligiblePlanCodes.includes(
@@ -678,10 +580,8 @@ async function getActiveMainAdminDomains(): Promise<
             planCode,
           );
         }
-
         continue;
       }
-
       domains.set(key, {
         name,
         key,
@@ -690,7 +590,6 @@ async function getActiveMainAdminDomains(): Promise<
       });
     }
   }
-
   return Array.from(domains.values())
     .map((domain) => ({
       ...domain,
@@ -706,7 +605,6 @@ async function getActiveMainAdminDomains(): Promise<
       a.name.localeCompare(b.name),
     );
 }
-
 function parseTopics(
   value: unknown,
 ): string[] {
@@ -715,7 +613,6 @@ function parseTopics(
     : typeof value === "string"
       ? value.split(/\r?\n|,/)
       : [];
-
   if (
     raw.length < 1 ||
     raw.length >
@@ -725,7 +622,6 @@ function parseTopics(
       "Add between one and forty covered topics.",
     );
   }
-
   const topics = raw.map(
     (topic, index) =>
       text(
@@ -735,7 +631,6 @@ function parseTopics(
         2,
       ),
   );
-
   if (
     new Set(topics.map(normalizeText)).size !==
     topics.length
@@ -744,10 +639,8 @@ function parseTopics(
       "Duplicate assessment topics are not allowed.",
     );
   }
-
   return topics;
 }
-
 function parsePlanCodes(
   body: AnyRecord,
   domain: ActiveDomain,
@@ -758,7 +651,9 @@ function parsePlanCodes(
     body.planCodes ??
     body.selectedPlanCodes ??
     body.planCode;
-
+  if (supplied !== undefined && supplied !== null && !Array.isArray(supplied) && typeof supplied !== "string") {
+    throw new RouteError("Internship plans must be supplied as plan codes.");
+  }
   const raw = Array.isArray(supplied)
     ? supplied
     : typeof supplied === "string" &&
@@ -770,32 +665,26 @@ function parsePlanCodes(
             WEEKLY_ASSESSMENT_PLAN_CONFIG[code]
               .maximumWeekNumber,
         );
-
   if (raw.length < 1 || raw.length > 3) {
     throw new RouteError(
       "Select at least one eligible internship plan.",
     );
   }
-
   const result: WeeklyAssessmentPlanCode[] =
     [];
-
   for (const value of raw) {
     const code =
       normalizeWeeklyAssessmentPlanCode(value);
-
     if (!code) {
       throw new RouteError(
         "An internship plan code is invalid.",
       );
     }
-
     if (result.includes(code)) {
       throw new RouteError(
         "Duplicate internship plans are not allowed.",
       );
     }
-
     if (
       !domain.eligiblePlanCodes.includes(code)
     ) {
@@ -805,10 +694,8 @@ function parsePlanCodes(
         "PLAN_NOT_AVAILABLE",
       );
     }
-
     const plan =
       getWeeklyAssessmentPlanConfig(code);
-
     if (
       !plan ||
       weekNumber > plan.maximumWeekNumber
@@ -819,21 +706,20 @@ function parsePlanCodes(
         "PLAN_WEEK_MISMATCH",
       );
     }
-
     result.push(code);
   }
-
   return result;
 }
-
 function parseStatus(
   value: unknown,
 ): WeeklyAssessmentStatus {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    throw new RouteError("Assessment status is invalid.");
+  }
   const status =
     typeof value === "string"
       ? value.trim().toLowerCase()
       : "draft";
-
   if (
     !WEEKLY_ASSESSMENT_STATUSES.includes(
       status as WeeklyAssessmentStatus,
@@ -843,10 +729,8 @@ function parseStatus(
       "Assessment status is invalid.",
     );
   }
-
   return status as WeeklyAssessmentStatus;
 }
-
 function parseQuestionOption(
   value: unknown,
   questionNumber: number,
@@ -857,7 +741,6 @@ function parseQuestionOption(
       value.label ??
       value.value
     : value;
-
   return text(
     raw,
     WEEKLY_ASSESSMENT_LIMITS.MAX_OPTION_LENGTH,
@@ -865,7 +748,6 @@ function parseQuestionOption(
     1,
   );
 }
-
 function parseCorrectOption(
   question: AnyRecord,
   options: string[],
@@ -875,7 +757,6 @@ function parseCorrectOption(
     question.correctOptionIndex ??
     question.correctAnswerIndex ??
     question.answerIndex;
-
   if (direct !== undefined) {
     return integer(
       direct,
@@ -884,11 +765,9 @@ function parseCorrectOption(
       `Question ${questionNumber} correct answer`,
     );
   }
-
   const answer =
     question.correctAnswer ??
     question.correctOption;
-
   if (typeof answer === "number") {
     return integer(
       answer,
@@ -897,37 +776,30 @@ function parseCorrectOption(
       `Question ${questionNumber} correct answer`,
     );
   }
-
   if (typeof answer === "string") {
     const normalized = answer.trim();
-
     const exactMatch = options.findIndex(
       (option) =>
         normalizeText(option) ===
         normalizeText(normalized),
     );
-
     if (exactMatch >= 0) {
       return exactMatch;
     }
-
     if (/^[A-D]$/i.test(normalized)) {
       return (
         normalized.toUpperCase().charCodeAt(0) -
         65
       );
     }
-
     if (/^[0-3]$/.test(normalized)) {
       return Number(normalized);
     }
   }
-
   throw new RouteError(
     `Question ${questionNumber} requires a valid correct answer.`,
   );
 }
-
 function parseQuestions(
   value: unknown,
 ) {
@@ -942,19 +814,15 @@ function parseQuestions(
       "INVALID_QUESTION_COUNT",
     );
   }
-
   const questionIds = new Set<string>();
   const questionTexts = new Set<string>();
-
   return value.map((raw, index) => {
     const questionNumber = index + 1;
-
     if (!isRecord(raw)) {
       throw new RouteError(
         `Question ${questionNumber} is invalid.`,
       );
     }
-
     const question = text(
       raw.question ??
         raw.questionText ??
@@ -964,10 +832,8 @@ function parseQuestions(
       `Question ${questionNumber}`,
       5,
     );
-
     const normalizedQuestion =
       normalizeText(question);
-
     if (
       questionTexts.has(normalizedQuestion)
     ) {
@@ -975,9 +841,7 @@ function parseQuestions(
         `Question ${questionNumber} duplicates another question.`,
       );
     }
-
     questionTexts.add(normalizedQuestion);
-
     if (
       !Array.isArray(raw.options) ||
       raw.options.length !==
@@ -987,7 +851,6 @@ function parseQuestions(
         `Question ${questionNumber} must have exactly four options.`,
       );
     }
-
     const options = raw.options.map(
       (option, optionIndex) =>
         parseQuestionOption(
@@ -996,7 +859,6 @@ function parseQuestions(
           optionIndex + 1,
         ),
     );
-
     if (
       new Set(options.map(normalizeText)).size !==
       options.length
@@ -1005,14 +867,12 @@ function parseQuestions(
         `Question ${questionNumber} contains duplicate options.`,
       );
     }
-
     const questionId =
       text(
         raw.questionId ?? raw.id,
         80,
         "Question identifier",
       ) || randomUUID();
-
     if (
       !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(
         questionId,
@@ -1023,23 +883,19 @@ function parseQuestions(
         `Question ${questionNumber} has an invalid or duplicate identifier.`,
       );
     }
-
     questionIds.add(questionId);
-
     const correctOptionIndex =
       parseCorrectOption(
         raw,
         options,
         questionNumber,
       );
-
     const difficulty = text(
       raw.difficulty ?? "medium",
       20,
       "Question difficulty",
       1,
     ).toLowerCase();
-
     if (
       !["easy", "medium", "hard"].includes(
         difficulty,
@@ -1049,7 +905,6 @@ function parseQuestions(
         `Question ${questionNumber} has an invalid difficulty.`,
       );
     }
-
     return {
       questionId,
       question,
@@ -1077,7 +932,6 @@ function parseQuestions(
     };
   });
 }
-
 function parseAssessmentBody(
   body: AnyRecord,
   domains: ActiveDomain[],
@@ -1091,7 +945,6 @@ function parseAssessmentBody(
     "Assessment type",
     1,
   ).toLowerCase();
-
   if (
     !["mcq", "multiple-choice", "multiple_choice"].includes(
       assessmentType,
@@ -1103,30 +956,25 @@ function parseAssessmentBody(
       "INVALID_ASSESSMENT_TYPE",
     );
   }
-
   const title = text(
     body.title,
     180,
     "Assessment title",
     4,
   );
-
   const requestedDomain = text(
     body.domain ?? body.domainKey,
     140,
     "Internship domain",
     2,
   );
-
   const domainKey =
     normalizeWeeklyAssessmentDomain(
       requestedDomain,
     );
-
   const domain = domains.find(
     (item) => item.key === domainKey,
   );
-
   if (!domain) {
     throw new RouteError(
       "Select an active internship domain configured by Main Admin.",
@@ -1134,33 +982,27 @@ function parseAssessmentBody(
       "INVALID_INTERNSHIP_DOMAIN",
     );
   }
-
   const weekNumber = integer(
     body.weekNumber ?? body.week,
     1,
     WEEKLY_ASSESSMENT_LIMITS.MAX_WEEK_NUMBER,
     "Assessment week",
   );
-
   const eligiblePlanCodes =
     parsePlanCodes(
       body,
       domain,
       weekNumber,
     );
-
   const topics = parseTopics(body.topics);
-
   const questions = parseQuestions(
     body.questions ?? body.mcqs,
   );
-
   const totalMarks = questions.reduce(
     (total, question) =>
       total + question.marks,
     0,
   );
-
   if (
     body.totalMarks !== undefined &&
     integer(
@@ -1174,14 +1016,15 @@ function parseAssessmentBody(
       "Total marks must equal the sum of all question marks.",
     );
   }
-
+  if (totalMarks > WEEKLY_ASSESSMENT_LIMITS.MAX_TOTAL_MARKS) {
+    throw new RouteError("Total marks exceed the examination policy.", 422, "INVALID_TOTAL_MARKS");
+  }
   const passingMarks = integer(
     body.passingMarks,
     1,
     totalMarks,
     "Passing marks",
   );
-
   const durationMinutes = integer(
     body.durationMinutes ??
       body.duration ??
@@ -1190,14 +1033,12 @@ function parseAssessmentBody(
     WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES,
     "Examination duration",
   );
-
   const maxAttempts = integer(
     body.maxAttempts ?? 1,
     1,
     1,
     "Maximum attempts",
   );
-
   if (
     body.questionCount !== undefined &&
     integer(
@@ -1211,7 +1052,6 @@ function parseAssessmentBody(
       "Question count does not match the examination.",
     );
   }
-
   if (
     body.negativeMarking === true ||
     body.lateSubmissionAllowed === true ||
@@ -1227,14 +1067,12 @@ function parseAssessmentBody(
       "Negative marking and late examination submissions are not permitted.",
     );
   }
-
   const startAt = parseDate(
     body.startAt ??
       body.scheduledAt ??
       body.startDate,
     "Assessment start",
   );
-
   const dueAt = parseDate(
     body.dueAt ??
       body.deadline ??
@@ -1242,7 +1080,6 @@ function parseAssessmentBody(
       body.endDate,
     "Assessment deadline",
   );
-
   if (
     !isWeeklyAssessmentSaturday(startAt)
   ) {
@@ -1252,7 +1089,6 @@ function parseAssessmentBody(
       "INVALID_ASSESSMENT_DAY",
     );
   }
-
   if (
     dueAt.getTime() - startAt.getTime() <
     WEEKLY_ASSESSMENT_LIMITS.DURATION_MS
@@ -1261,7 +1097,6 @@ function parseAssessmentBody(
       "The assessment window must allow at least fifteen minutes.",
     );
   }
-
   if (
     localDateKey(startAt) !==
     localDateKey(dueAt)
@@ -1270,9 +1105,7 @@ function parseAssessmentBody(
       "The examination must open and close on the same Saturday.",
     );
   }
-
   const now = new Date();
-
   if (
     dueAt.getTime() <= now.getTime()
   ) {
@@ -1280,7 +1113,6 @@ function parseAssessmentBody(
       "An assessment cannot be created with an expired deadline.",
     );
   }
-
   const status = parseStatus(
     body.status ??
       (
@@ -1289,7 +1121,6 @@ function parseAssessmentBody(
           : "draft"
       ),
   );
-
   if (
     status !== "draft" &&
     status !== "published"
@@ -1298,7 +1129,6 @@ function parseAssessmentBody(
       "New assessments must be created as draft or published.",
     );
   }
-
   if (
     status === "published" &&
     startAt.getTime() < now.getTime()
@@ -1307,11 +1137,9 @@ function parseAssessmentBody(
       "New published examinations must have a future start time.",
     );
   }
-
   const administratorId =
     administrator.adminId ||
     administrator.id;
-
   if (
     !administratorId ||
     !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,149}$/.test(
@@ -1324,7 +1152,6 @@ function parseAssessmentBody(
       "INVALID_ADMIN_IDENTITY",
     );
   }
-
   return {
     assessmentType: "mcq" as const,
     title,
@@ -1388,7 +1215,6 @@ function parseAssessmentBody(
     schemaVersion: 2,
   };
 }
-
 function generateAssessmentCode(
   weekNumber: number,
 ): string {
@@ -1396,14 +1222,11 @@ function generateAssessmentCode(
     2,
     "0",
   );
-
   const unique = randomBytes(8)
     .toString("hex")
     .toUpperCase();
-
   return `CN-WA-W${week}-${unique}`;
 }
-
 function serializeQuestion(
   value: unknown,
   includeAnswerKey: boolean,
@@ -1411,7 +1234,6 @@ function serializeQuestion(
   if (!isRecord(value)) {
     return null;
   }
-
   const result: AnyRecord = {
     questionId: value.questionId,
     id: value.questionId,
@@ -1427,10 +1249,8 @@ function serializeQuestion(
     position: value.position ?? 0,
     isRequired: true,
   };
-
   if (includeAnswerKey) {
     const correct = value.correctOptionIndex;
-
     if (
       typeof correct === "number" &&
       Number.isInteger(correct) &&
@@ -1441,21 +1261,17 @@ function serializeQuestion(
       result.correctAnswerIndex = correct;
       result.correctAnswer = correct;
     }
-
     result.explanation =
       value.explanation ?? "";
   }
-
   return result;
 }
-
 function serializeTask(
   value: unknown,
 ) {
   if (!isRecord(value)) {
     return null;
   }
-
   return {
     taskId: value.taskId,
     id: value.taskId,
@@ -1476,7 +1292,6 @@ function serializeTask(
       value.isRequired !== false,
   };
 }
-
 function serializeAssessment(
   value: unknown,
   now: Date,
@@ -1490,15 +1305,12 @@ function serializeAssessment(
       "INVALID_ASSESSMENT_RECORD",
     );
   }
-
   const assessmentType =
     value.assessmentType === "mcq"
       ? "mcq"
       : "task";
-
   const isMcq =
     assessmentType === "mcq";
-
   const availability =
     getWeeklyAssessmentAvailability(
       {
@@ -1523,11 +1335,9 @@ function serializeAssessment(
       },
       now,
     );
-
   const id = String(
     value._id ?? value.id ?? "",
   );
-
   const questions =
     includeQuestions &&
     Array.isArray(value.questions)
@@ -1542,13 +1352,11 @@ function serializeAssessment(
             (question) => question !== null,
           )
       : [];
-
   const tasks = Array.isArray(value.tasks)
     ? value.tasks
         .map(serializeTask)
         .filter((task) => task !== null)
     : [];
-
   const eligiblePlanCodes = Array.isArray(
     value.eligiblePlanCodes,
   )
@@ -1563,10 +1371,8 @@ function serializeAssessment(
             code !== null,
         )
     : [];
-
   const startAt = isoDate(value.startAt);
   const dueAt = isoDate(value.dueAt);
-
   return {
     id,
     _id: id,
@@ -1701,7 +1507,6 @@ function serializeAssessment(
     updatedAt: isoDate(value.updatedAt),
   };
 }
-
 function getPolicyConfiguration() {
   return {
     assessmentType: "mcq",
@@ -1731,7 +1536,6 @@ function getPolicyConfiguration() {
     ),
   };
 }
-
 function getViewer(
   administrator: AuthenticatedAdmin,
 ) {
@@ -1746,7 +1550,6 @@ function getViewer(
       administrator.effectivePermissions,
   };
 }
-
 const ASSESSMENT_PROJECTION = [
   "_id",
   "assessmentCode",
@@ -1788,7 +1591,6 @@ const ASSESSMENT_PROJECTION = [
   "createdAt",
   "updatedAt",
 ].join(" ");
-
 type AssessmentStatistics = {
   total: number;
   draft: number;
@@ -1801,7 +1603,6 @@ type AssessmentStatistics = {
   available: number;
   expired: number;
 };
-
 async function getStatistics(
   model: Awaited<
     ReturnType<typeof getWeeklyAssessmentModel>
@@ -2020,7 +1821,6 @@ async function getStatistics(
         maxTimeMS: QUERY_TIMEOUT_MS,
       })
       .exec();
-
   const statistics = rows[0] ?? {
     total: 0,
     draft: 0,
@@ -2033,7 +1833,6 @@ async function getStatistics(
     available: 0,
     expired: 0,
   };
-
   return {
     ...statistics,
     totalAssessments: statistics.total,
@@ -2053,45 +1852,37 @@ async function getStatistics(
       statistics.expired,
   };
 }
-
 export async function GET(
   request: NextRequest,
 ): Promise<NextResponse> {
   const requestId = randomUUID();
-
   try {
     const administrator =
       await authenticate(request);
-
     const params =
       request.nextUrl.searchParams;
-
     const page = queryInteger(
       params.get("page"),
       1,
       MAX_PAGE,
       "Page",
     );
-
     const limit = queryInteger(
       params.get("limit"),
       DEFAULT_LIMIT,
       MAX_LIMIT,
       "Page size",
     );
-
     const search = text(
       params.get("search") ?? "",
       MAX_SEARCH_LENGTH,
       "Search",
     );
-
     const rawStatus = text(
       params.get("status") ?? "",
       20,
       "Assessment status",
     ).toLowerCase();
-
     const domain = text(
       params.get("domain") ??
         params.get("domainKey") ??
@@ -2099,7 +1890,6 @@ export async function GET(
       140,
       "Internship domain",
     );
-
     const rawPlan = text(
       params.get("planCode") ??
         params.get("plan") ??
@@ -2107,7 +1897,6 @@ export async function GET(
       40,
       "Internship plan",
     );
-
     const rawType = text(
       params.get("assessmentType") ??
         params.get("type") ??
@@ -2115,17 +1904,14 @@ export async function GET(
       20,
       "Assessment type",
     ).toLowerCase();
-
     const rawWeek =
       params.get("weekNumber") ??
       params.get("week");
-
     const rawAvailability = text(
       params.get("availability") ?? "",
       20,
       "Assessment availability",
     ).toLowerCase();
-
     const assessmentId = text(
       params.get("assessmentId") ??
         params.get("id") ??
@@ -2133,16 +1919,13 @@ export async function GET(
       40,
       "Assessment identifier",
     );
-
     const includeQuestions =
       params.get("includeQuestions") ===
         "true" ||
       Boolean(assessmentId);
-
     const includeAnswerKey =
       params.get("includeAnswerKey") ===
       "true";
-
     if (
       includeAnswerKey &&
       !assessmentId
@@ -2153,7 +1936,6 @@ export async function GET(
         "ASSESSMENT_ID_REQUIRED",
       );
     }
-
     if (
       assessmentId &&
       !/^[a-fA-F0-9]{24}$/.test(
@@ -2164,12 +1946,9 @@ export async function GET(
         "Assessment identifier is invalid.",
       );
     }
-
     const model =
       await getWeeklyAssessmentModel();
-
     const now = new Date();
-
     if (assessmentId) {
       const projection = [
         ASSESSMENT_PROJECTION,
@@ -2180,14 +1959,12 @@ export async function GET(
       ]
         .filter(Boolean)
         .join(" ");
-
       const assessment =
         await model.findById(assessmentId)
           .select(projection)
           .maxTimeMS(QUERY_TIMEOUT_MS)
           .lean()
           .exec();
-
       if (!assessment) {
         throw new RouteError(
           "Assessment not found.",
@@ -2195,7 +1972,10 @@ export async function GET(
           "ASSESSMENT_NOT_FOUND",
         );
       }
-
+      const currentAdministrator = await authenticate(request);
+      if (currentAdministrator.id !== administrator.id) {
+        throw new RouteError("Administrator session changed.", 403, "SESSION_CHANGED");
+      }
       const serialized =
         serializeAssessment(
           assessment,
@@ -2203,7 +1983,6 @@ export async function GET(
           true,
           includeAnswerKey,
         );
-
       return json(requestId, {
         success: true,
         message:
@@ -2223,9 +2002,7 @@ export async function GET(
         requestId,
       });
     }
-
     const conditions: AnyRecord[] = [];
-
     if (
       rawStatus &&
       rawStatus !== "all"
@@ -2234,7 +2011,6 @@ export async function GET(
         status: parseStatus(rawStatus),
       });
     }
-
     if (
       domain &&
       domain.toLowerCase() !== "all"
@@ -2243,18 +2019,15 @@ export async function GET(
         normalizeWeeklyAssessmentDomain(
           domain,
         );
-
       if (!key) {
         throw new RouteError(
           "Internship domain is invalid.",
         );
       }
-
       conditions.push({
         domainKey: key,
       });
     }
-
     if (
       rawPlan &&
       rawPlan.toLowerCase() !== "all"
@@ -2263,18 +2036,15 @@ export async function GET(
         normalizeWeeklyAssessmentPlanCode(
           rawPlan,
         );
-
       if (!code) {
         throw new RouteError(
           "Internship plan is invalid.",
         );
       }
-
       conditions.push({
         eligiblePlanCodes: code,
       });
     }
-
     if (
       rawType &&
       rawType !== "all"
@@ -2288,7 +2058,6 @@ export async function GET(
           "Assessment type is invalid.",
         );
       }
-
       if (rawType === "task") {
         conditions.push({
           $or: [
@@ -2308,7 +2077,6 @@ export async function GET(
         });
       }
     }
-
     if (
       rawWeek &&
       rawWeek !== "all"
@@ -2322,13 +2090,11 @@ export async function GET(
         ),
       });
     }
-
     if (search) {
       const regex = new RegExp(
         escapeRegex(search),
         "i",
       );
-
       conditions.push({
         $or: [
           {
@@ -2349,7 +2115,6 @@ export async function GET(
         ],
       });
     }
-
     if (
       rawAvailability &&
       rawAvailability !== "all"
@@ -2364,7 +2129,6 @@ export async function GET(
             },
           });
           break;
-
         case "available":
         case "active":
           conditions.push({
@@ -2394,7 +2158,6 @@ export async function GET(
             ],
           });
           break;
-
         case "closing":
           conditions.push({
             assessmentType: "mcq",
@@ -2412,7 +2175,6 @@ export async function GET(
             },
           });
           break;
-
         case "expired":
           conditions.push({
             status: "published",
@@ -2421,7 +2183,6 @@ export async function GET(
             },
           });
           break;
-
         case "draft":
         case "locked":
         case "archived":
@@ -2429,28 +2190,23 @@ export async function GET(
             status: rawAvailability,
           });
           break;
-
         default:
           throw new RouteError(
             "Assessment availability is invalid.",
           );
       }
     }
-
     const filter = conditions.length
       ? {
           $and: conditions,
         }
       : {};
-
     const sortBy =
       params.get("sortBy") ??
       "createdAt";
-
     const sortOrder =
       params.get("sortOrder") ??
       "desc";
-
     const allowedSortFields = [
       "createdAt",
       "updatedAt",
@@ -2460,7 +2216,6 @@ export async function GET(
       "title",
       "domain",
     ];
-
     if (
       !allowedSortFields.includes(sortBy)
     ) {
@@ -2468,7 +2223,6 @@ export async function GET(
         "Assessment sort field is invalid.",
       );
     }
-
     if (
       !["asc", "desc"].includes(sortOrder)
     ) {
@@ -2476,20 +2230,16 @@ export async function GET(
         "Assessment sort order is invalid.",
       );
     }
-
     const direction: 1 | -1 =
       sortOrder === "asc" ? 1 : -1;
-
     const sort: Record<string, 1 | -1> =
       {
         [sortBy]: direction,
         _id: direction,
       };
-
     const projection = includeQuestions
       ? `${ASSESSMENT_PROJECTION} questions`
       : ASSESSMENT_PROJECTION;
-
     const [
       records,
       total,
@@ -2504,16 +2254,16 @@ export async function GET(
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .lean()
         .exec(),
-
       model.countDocuments(filter)
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .exec(),
-
       getStatistics(model, now),
-
       getActiveMainAdminDomains(),
     ]);
-
+    const currentAdministrator = await authenticate(request);
+    if (currentAdministrator.id !== administrator.id) {
+      throw new RouteError("Administrator session changed.", 403, "SESSION_CHANGED");
+    }
     const assessments = records.map(
       (record) =>
         serializeAssessment(
@@ -2523,12 +2273,10 @@ export async function GET(
           false,
         ),
     );
-
     const totalPages = Math.max(
       1,
       Math.ceil(total / limit),
     );
-
     return json(requestId, {
       success: true,
       message:
@@ -2594,23 +2342,17 @@ export async function GET(
     );
   }
 }
-
 export async function POST(
   request: NextRequest,
 ): Promise<NextResponse> {
   const requestId = randomUUID();
-
   try {
     assertSameOrigin(request);
-
     const administrator =
       await authenticate(request);
-
     const body = await readBody(request);
-
     const domains =
       await getActiveMainAdminDomains();
-
     if (domains.length === 0) {
       throw new RouteError(
         "Main Admin must configure an active internship domain and plan before assessments can be created.",
@@ -2618,16 +2360,13 @@ export async function POST(
         "NO_ACTIVE_INTERNSHIP_DOMAINS",
       );
     }
-
     const parsed = parseAssessmentBody(
       body,
       domains,
       administrator,
     );
-
     const model =
       await getWeeklyAssessmentModel();
-
     const duplicate =
       await model.exists({
         domainKey: parsed.domainKey,
@@ -2636,7 +2375,6 @@ export async function POST(
       })
         .maxTimeMS(QUERY_TIMEOUT_MS)
         .exec();
-
     if (duplicate) {
       throw new RouteError(
         "An assessment with this title already exists for the selected domain and learning week.",
@@ -2644,7 +2382,18 @@ export async function POST(
         "ASSESSMENT_ALREADY_EXISTS",
       );
     }
-
+    const currentAdministrator = await authenticate(request);
+    if (currentAdministrator.id !== administrator.id) {
+      throw new RouteError("Administrator session changed.", 403, "SESSION_CHANGED");
+    }
+    const currentDomains = await getActiveMainAdminDomains();
+    const currentDomain = currentDomains.find((item) => item.key === parsed.domainKey);
+    if (!currentDomain || !parsed.eligiblePlanCodes.every((code) => currentDomain.eligiblePlanCodes.includes(code))) {
+      throw new RouteError("The internship domain or plan is no longer active.", 409, "PLAN_NOT_AVAILABLE");
+    }
+    if (parsed.dueAt.getTime() <= Date.now() || (parsed.status === "published" && parsed.startAt.getTime() <= Date.now())) {
+      throw new RouteError("The examination schedule has expired.", 409, "SCHEDULE_EXPIRED");
+    }
     const assessment =
       await model.create({
         ...parsed,
@@ -2653,9 +2402,7 @@ export async function POST(
             parsed.weekNumber,
           ),
       });
-
     const now = new Date();
-
     const serialized =
       serializeAssessment(
         assessment.toObject(),
@@ -2663,7 +2410,6 @@ export async function POST(
         true,
         false,
       );
-
     return json(
       requestId,
       {
@@ -2696,37 +2442,29 @@ export async function POST(
     );
   }
 }
-
 function methodNotAllowed(): NextResponse {
   const requestId = randomUUID();
-
   const response = failure(
     requestId,
     405,
     "METHOD_NOT_ALLOWED",
     "Use the assessment-specific endpoint to update or archive an existing assessment.",
   );
-
   response.headers.set(
     "Allow",
     "GET, POST, OPTIONS",
   );
-
   return response;
 }
-
 export async function PUT(): Promise<NextResponse> {
   return methodNotAllowed();
 }
-
 export async function PATCH(): Promise<NextResponse> {
   return methodNotAllowed();
 }
-
 export async function DELETE(): Promise<NextResponse> {
   return methodNotAllowed();
 }
-
 export async function OPTIONS(): Promise<NextResponse> {
   const response = new NextResponse(null, {
     status: 204,
@@ -2734,7 +2472,6 @@ export async function OPTIONS(): Promise<NextResponse> {
       Allow: "GET, POST, OPTIONS",
     },
   });
-
   return secure(
     response,
     randomUUID(),

@@ -23,6 +23,7 @@ const MAX_HISTORY_LIMIT = 50;
 const MAX_ID_LENGTH = 200;
 const MAX_TEXT_LENGTH = 300;
 const MAX_INCREMENT = 100;
+const SELECTION_WINDOW_MS = 72 * 60 * 60 * 1000;
 type AnyRecord = Record<string, unknown>;
 export interface AssessmentStartInput {
   studentId: string;
@@ -134,7 +135,8 @@ export class AssessmentServiceError extends Error {
 }
 function cleanString(value: unknown, maxLength = MAX_TEXT_LENGTH): string {
   if (typeof value !== "string") return "";
-  return value.replace(/\u0000/g, "").trim().slice(0, maxLength);
+  const normalized = value.trim();
+  return normalized.length <= maxLength && !/[\u0000-\u001f\u007f]/.test(normalized) ? normalized : "";
 }
 function normalizeStatus(value: unknown): string {
   return cleanString(value, 100).toLowerCase();
@@ -271,7 +273,8 @@ async function expireAttemptIfRequired(attempt: {
 }): Promise<boolean> {
   if (!isActiveStatus(attempt.status)) return false;
   const deadline = safeDate(attempt.finalDeadline);
-  if (!deadline || Date.now() < deadline.getTime()) return false;
+  if (!deadline) throw new AssessmentServiceError("ASSESSMENT_DEADLINE_INVALID", "Assessment deadline requires reconciliation.", 409);
+  if (Date.now() < deadline.getTime()) return false;
   const Attempt = await getAttemptModel();
   const now = new Date();
   const result = await Attempt.updateOne(
@@ -288,7 +291,10 @@ async function expireAttemptIfRequired(attempt: {
       },
     },
   ).exec();
-  return Number(result.modifiedCount ?? 0) > 0;
+  if (Number(result.modifiedCount ?? 0) > 0) return true;
+  const latest = await Attempt.findById(attempt._id).select("status finalDeadline").lean().exec();
+  if (!latest || !isActiveStatus(latest.status)) return true;
+  throw new AssessmentServiceError("ASSESSMENT_STATE_CONFLICT", "Assessment deadline state changed. Retry safely.", 409);
 }
 function errorResult<T = unknown>(context: string, error: unknown): ServiceResult<T> {
   if (error instanceof AssessmentServiceError) {
@@ -332,6 +338,9 @@ async function synchronizeOfficialResult(studentId: string, attemptId: string): 
   }
   const official = getVerifiedAssessmentPlanEligibility(attempt);
   const deadline = official.selectionDeadline;
+  if (passed && (!deadline || deadline.getTime() !== declared.getTime() + SELECTION_WINDOW_MS)) {
+    throw new AssessmentServiceError("ASSESSMENT_WINDOW_INVALID", "Official plan selection deadline requires Main Admin reconciliation.", 409);
+  }
   const currentDeadline = safeDate(record.internshipSelectionDeadlineAt);
   const matches = normalizeStatus(record.assessmentStatus) === status && normalizeStatus(record.resultStatus) === status && record.assessmentScore === score && safeDate(record.resultDeclaredAt)?.getTime() === declared.getTime() && (!passed || (!!deadline && currentDeadline?.getTime() === deadline.getTime() && safeDate(record.internshipSelectionWindowStartedAt)?.getTime() === declared.getTime()));
   if (matches && (!passed || !official.eligible || record.internshipApplicationAllowed === true || record.paymentStatus === "paid")) return record;
@@ -362,6 +371,8 @@ function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
   }) : null;
   const deadline = official?.selectionDeadline ?? undefined;
   const remaining = getRemainingSeconds(deadline);
+  const declared = safeDate(attempt?.resultDeclaredAt);
+  const exactWindow = !!declared && !!deadline && declared.getTime() <= Date.now() && deadline.getTime() === declared.getTime() + SELECTION_WINDOW_MS && safeDate(student.internshipSelectionDeadlineAt)?.getTime() === deadline.getTime() && safeDate(student.resultDeclaredAt)?.getTime() === declared.getTime();
   const expired = student.internshipSelectionWindowExpired === true || (!!deadline && remaining === 0);
   return {
     internshipSelectionUnlocked:
@@ -371,7 +382,8 @@ function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
       student.loginEnabled === true && student.accountLocked !== true &&
       normalizeStatus(student.resultStatus) === "passed" &&
       student.internshipApplicationAllowed === true &&
-      official?.eligible === true && !!deadline && !expired &&
+      official?.eligible === true && exactWindow && !expired &&
+      student.paymentReconciliationRequired !== true && !student.paymentRefundedAt && !student.initialCredentialsRevokedAt &&
       canStudentReplaceInternshipPlan(student as Parameters<typeof canStudentReplaceInternshipPlan>[0]),
     internshipSelectionDeadlineAt: deadline,
     internshipSelectionRemainingSeconds: remaining,
@@ -385,6 +397,9 @@ function eligibility(student: AnyRecord): { valid: boolean; code?: string; messa
   }
   if (student.isActive === false || student.loginEnabled !== true || student.accountLocked === true || student.journeyExpired === true) {
     return { valid: false, code: "LOGIN_NOT_ENABLED", message: "Student login is currently disabled." };
+  }
+  if (student.paymentReconciliationRequired === true || student.paymentVerifiedAt || student.paymentCompletedAt || student.paymentRefundedAt || student.internshipSelectionAt || student.initialCredentialsRevokedAt || student.internshipSelectionWindowExpired === true || normalizeStatus(student.paymentStatus) !== "unpaid") {
+    return { valid: false, code: "ASSESSMENT_LIFECYCLE_CONFLICT", message: "Student lifecycle requires Main Admin review before another assessment." };
   }
   const status = normalizeStatus(student.assessmentStatus);
   if (["passed", "evaluated", "submitted", "evaluating"].includes(status)) {
@@ -647,6 +662,8 @@ export async function recordIntegrityEvents(input: AssessmentIntegrityInput): Pr
     const found = await findStudentAndAttempt(studentId, attemptId);
     if (!found) return { success: false, message: "Assessment attempt was not found.", code: "ATTEMPT_NOT_FOUND" };
     const { attempt } = found;
+    const access = found.student.toObject() as unknown as AnyRecord;
+    if (normalizeStatus(access.applicationStatus) !== "approved" || normalizeStatus(access.adminApprovalStatus) !== "approved" || access.isActive === false || access.loginEnabled !== true || access.accountLocked === true || access.journeyExpired === true) return { success: false, message: "Assessment access is disabled.", code: "ASSESSMENT_ACCESS_DENIED" };
     if (await expireAttemptIfRequired(attempt)) return { success: false, message: "Assessment attempt has expired.", code: "ASSESSMENT_EXPIRED" };
     if (!isActiveStatus(attempt.status)) return { success: false, message: "Assessment attempt is no longer active.", code: "ATTEMPT_NOT_ACTIVE" };
     const increments: Record<string, number> = {};
@@ -727,6 +744,8 @@ export async function finalizeAssessmentAttempt(input: {
     const found = await findStudentAndAttempt(studentId, attemptId);
     if (!found) return { success: false, message: "Assessment attempt was not found.", code: "ATTEMPT_NOT_FOUND" };
     const { attempt } = found;
+    const studentRecordBeforeFinalization = found.student.toObject() as unknown as AnyRecord;
+    if (normalizeStatus(studentRecordBeforeFinalization.applicationStatus) !== "approved" || normalizeStatus(studentRecordBeforeFinalization.adminApprovalStatus) !== "approved") return { success: false, message: "Main Admin approval is required.", code: "APPLICATION_NOT_APPROVED" };
     const status = normalizeStatus(attempt.status);
     if (status === "passed" || status === "failed") {
       if (attempt.totalScore !== score) return { success: false, message: "Final score conflicts with the official result.", code: "RESULT_MISMATCH" };
@@ -756,8 +775,9 @@ export async function finalizeAssessmentAttempt(input: {
     if (!Number.isSafeInteger(authoritativeScore) || authoritativeScore !== score || attempt.totalScore !== score || !safeDate(attempt.submittedAt)) {
       return { success: false, message: "Final score must match the persisted evaluated answers.", code: "ASSESSMENT_EVIDENCE_INVALID" };
     }
-    const mcqScore = input.mcqScore ?? numberValue(attempt.mcqScore);
-    const codingScore = input.codingScore ?? numberValue(attempt.codingScore);
+    const mcqScore = numberValue(attempt.mcqScore, -1);
+    const codingScore = numberValue(attempt.codingScore, -1);
+    if ((input.mcqScore !== undefined && input.mcqScore !== mcqScore) || (input.codingScore !== undefined && input.codingScore !== codingScore) || (input.percentage !== undefined && input.percentage !== calculatePercentage(score))) return { success: false, message: "Supplied evaluation values conflict with persisted evidence.", code: "RESULT_MISMATCH" };
     if (!Number.isSafeInteger(mcqScore) || !Number.isSafeInteger(codingScore) || mcqScore < 0 || codingScore < 0 || mcqScore > C.MCQ_TOTAL_MARKS || codingScore > C.CODING_TOTAL_MARKS) return { success: false, message: "Invalid section scores.", code: "INVALID_SECTION_SCORES" };
     const sectionScoresProvided = input.mcqScore !== undefined || input.codingScore !== undefined;
     if (sectionScoresProvided && (input.mcqScore === undefined || input.codingScore === undefined)) {

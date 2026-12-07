@@ -33,7 +33,6 @@ import {
 } from "lucide-react";
 
 const API_URL = "/api/student-admin/coding";
-const CATALOG_URL = "/api/student-admin/internships";
 const PAGE_SIZE = 10;
 const REQUEST_TIMEOUT = 25000;
 const REFRESH_INTERVAL = 30000;
@@ -106,11 +105,13 @@ type Domain = {
 
 type Permissions = {
   internships: boolean;
-  manageInternshipTasks: boolean;
+  manageInternshipCoding: boolean;
   reports: boolean;
 };
 
 type CodingQuestion = {
+  version: number | null;
+  starterCode: string;
   id: string;
   title: string;
   topic: string;
@@ -168,6 +169,7 @@ type QuestionForm = {
 };
 
 type Directory = {
+  domains: Domain[];
   questions: CodingQuestion[];
   students: CodingStudent[];
   stats: CodingStats;
@@ -181,7 +183,7 @@ type Directory = {
 
 const EMPTY_PERMISSIONS: Permissions = {
   internships: false,
-  manageInternshipTasks: false,
+  manageInternshipCoding: false,
   reports: false,
 };
 
@@ -413,6 +415,8 @@ function normalizeQuestion(value: unknown): CodingQuestion {
   const dayNumber = integer(row.dayNumber);
 
   return {
+    version: integer(row.version),
+    starterCode: typeof row.starterCode === "string" ? row.starterCode : "",
     id: text(row.id ?? row._id, "", 128),
     title: text(row.title, "Untitled question", 180),
     topic: text(row.topic, "Unspecified", 100),
@@ -496,9 +500,19 @@ function normalizePermissions(value: unknown): Permissions {
 
   return {
     internships: row.internships === true,
-    manageInternshipTasks: row.manageInternshipTasks === true,
+    manageInternshipCoding: row.manageInternshipCoding === true,
     reports: row.reports === true,
   };
+}
+
+function parseDomains(value: unknown): Domain[] {
+  if (!Array.isArray(value)) throw new Error("Invalid coding catalog response.");
+  return value.flatMap((item): Domain[] => {
+    const row = record(item);
+    const name = text(row.name, "", 150);
+    const plans = Array.isArray(row.eligiblePlanCodes) ? PLANS.filter(plan => (row.eligiblePlanCodes as unknown[]).includes(plan.code)).map(plan => plan.code) : [];
+    return name && plans.length ? [{ name, plans }] : [];
+  });
 }
 
 function parseDirectory(
@@ -572,7 +586,8 @@ function parseDirectory(
     questions,
     students: Array.from(studentMap.values()),
     stats: normalizeStats(data.stats ?? data.statistics),
-    permissions: normalizePermissions(permissionSource),
+    domains: parseDomains(data.domains),
+    permissions: viewer.mainAdminApproved === true ? normalizePermissions(permissionSource) : EMPTY_PERMISSIONS,
     permissionsAvailable:
       Object.keys(record(permissionSource)).length > 0,
     total,
@@ -1131,6 +1146,10 @@ export default function StudentAdminCodingPage() {
   const [reloadVersion, setReloadVersion] = useState(0);
 
   const [showForm, setShowForm] = useState(false);
+  const [editing, setEditing] = useState<CodingQuestion | null>(null);
+  const [starterCode, setStarterCode] = useState("");
+  const [tests, setTests] = useState("");
+  const [replaceTests, setReplaceTests] = useState(false);
   const [selectedQuestion, setSelectedQuestion] =
     useState<CodingQuestion | null>(null);
 
@@ -1147,7 +1166,7 @@ export default function StudentAdminCodingPage() {
     connected &&
     !blocked &&
     permissions.internships &&
-    permissions.manageInternshipTasks;
+    permissions.manageInternshipCoding;
 
   const canCreate =
     canManage &&
@@ -1213,13 +1232,14 @@ export default function StudentAdminCodingPage() {
 
   useEffect(() => {
     mountedRef.current = true;
+    const catalogController = catalogAbort.current;
 
     return () => {
       mountedRef.current = false;
       requestSequence.current += 1;
       catalogSequence.current += 1;
       directoryAbort.current?.abort();
-      catalogAbort.current?.abort();
+      catalogController?.abort();
       mutationAbort.current?.abort();
     };
   }, []);
@@ -1257,6 +1277,7 @@ export default function StudentAdminCodingPage() {
       if (track) params.set("track", track);
       if (difficulty) params.set("difficulty", difficulty);
       if (status) params.set("status", status);
+      if (planFilter) params.set("planCode", planFilter);
 
       try {
         const payload = await requestJson(
@@ -1277,6 +1298,9 @@ export default function StudentAdminCodingPage() {
         const directory = parseDirectory(payload, page);
 
         setQuestions(directory.questions);
+        setDomains(directory.domains);
+        setCatalogLoading(false);
+        setCatalogError("");
         setStudents(directory.students);
         setStats(directory.stats);
         setPermissions(directory.permissions);
@@ -1298,7 +1322,7 @@ export default function StudentAdminCodingPage() {
 
         if (
           !directory.permissions.internships ||
-          !directory.permissions.manageInternshipTasks
+          !directory.permissions.manageInternshipCoding
         ) {
           setShowForm(false);
         }
@@ -1324,6 +1348,7 @@ export default function StudentAdminCodingPage() {
         }
 
         setConnected(false);
+        setCatalogLoading(false);
         setPermissions(EMPTY_PERMISSIONS);
         setError(errorMessage(requestError));
       } finally {
@@ -1342,203 +1367,14 @@ export default function StudentAdminCodingPage() {
       track,
       difficulty,
       status,
+      planFilter,
       handleAuthorizationError,
     ],
   );
 
   const loadDomains = useCallback(async () => {
-    if (blockedRef.current) return;
-
-    catalogAbort.current?.abort();
-
-    const controller = new AbortController();
-    catalogAbort.current = controller;
-
-    const sequence = ++catalogSequence.current;
-
-    setCatalogLoading(true);
-    setCatalogError("");
-
-    const domainMap = new Map<string, Domain>();
-
-    try {
-      let currentPage = 1;
-      let maximumPages = 1;
-
-      do {
-        const params = new URLSearchParams({
-          page: String(currentPage),
-          limit: "100",
-        });
-
-        const payload = await requestJson(
-          `${CATALOG_URL}?${params.toString()}`,
-          {},
-          controller.signal,
-        );
-
-        if (
-          controller.signal.aborted ||
-          sequence !== catalogSequence.current ||
-          blockedRef.current
-        ) {
-          return;
-        }
-
-        const data = record(payload.data);
-
-        const rows = Array.isArray(data.internships)
-          ? data.internships
-          : Array.isArray(data.records)
-            ? data.records
-            : Array.isArray(data.items)
-              ? data.items
-              : Array.isArray(payload.data)
-                ? payload.data
-                : null;
-
-        if (!rows) {
-          throw new Error("Invalid internship catalog response.");
-        }
-
-        for (const value of rows) {
-          const row = record(value);
-
-          const catalogStatus = text(row.status).toLowerCase();
-
-          if (catalogStatus !== "active") {
-            continue;
-          }
-
-          const name = text(
-            row.domain ?? row.internshipDomain ?? row.track,
-            "",
-            180,
-          );
-
-          const code = normalizePlanCode(
-            row.planCode ?? row.internshipPlanCode,
-          );
-
-          const plan = getPlan(code);
-
-          if (!name || !code || !plan) {
-            continue;
-          }
-
-          const reportedDays = integer(
-            row.durationDays ?? row.internshipDurationDays,
-          );
-
-          const reportedPrice = numberValue(
-            row.price ?? row.amount,
-          );
-
-          const reportedPaise = integer(
-            row.priceInPaise ?? row.amountInPaise,
-          );
-
-          if (
-            (reportedDays !== null &&
-              reportedDays !== plan.days) ||
-            (reportedPrice !== null &&
-              reportedPrice !== plan.price) ||
-            (reportedPaise !== null &&
-              reportedPaise !== plan.price * 100)
-          ) {
-            continue;
-          }
-
-          const currency = text(row.currency).toUpperCase();
-
-          if (currency && currency !== "INR") {
-            continue;
-          }
-
-          const key = normalizeKey(name);
-
-          const existing = domainMap.get(key);
-
-          if (existing) {
-            if (!existing.plans.includes(code)) {
-              existing.plans.push(code);
-            }
-          } else {
-            domainMap.set(key, {
-              name,
-              plans: [code],
-            });
-          }
-        }
-
-        const pagination = record(data.pagination);
-
-        const reportedPages = integer(
-          pagination.totalPages ?? data.totalPages,
-        );
-
-        const reportedTotal = integer(
-          pagination.total ?? data.total,
-        );
-
-        maximumPages = Math.max(
-          1,
-          reportedPages ??
-            (reportedTotal !== null
-              ? Math.ceil(reportedTotal / 100)
-              : rows.length === 100
-                ? currentPage + 1
-                : currentPage),
-        );
-
-        if (maximumPages > 100) {
-          throw new Error(
-            "The internship catalog exceeds the supported loading limit.",
-          );
-        }
-
-        currentPage += 1;
-      } while (currentPage <= maximumPages);
-
-      if (
-        !mountedRef.current ||
-        controller.signal.aborted ||
-        sequence !== catalogSequence.current ||
-        blockedRef.current
-      ) {
-        return;
-      }
-
-      setDomains(
-        Array.from(domainMap.values()).sort((a, b) =>
-          a.name.localeCompare(b.name),
-        ),
-      );
-    } catch (requestError) {
-      if (
-        !mountedRef.current ||
-        sequence !== catalogSequence.current ||
-        isAbortError(requestError)
-      ) {
-        return;
-      }
-
-      if (isAuthorizationError(requestError)) {
-        handleAuthorizationError(requestError);
-        return;
-      }
-
-      setDomains([]);
-      setCatalogError(errorMessage(requestError));
-    } finally {
-      if (
-        mountedRef.current &&
-        sequence === catalogSequence.current
-      ) {
-        setCatalogLoading(false);
-      }
-    }
-  }, [handleAuthorizationError]);
+    await loadCodingData(false);
+  }, [loadCodingData]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1550,17 +1386,6 @@ export default function StudentAdminCodingPage() {
       directoryAbort.current?.abort();
     };
   }, [loadCodingData, reloadVersion]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadDomains();
-    }, 0);
-
-    return () => {
-      window.clearTimeout(timer);
-      catalogAbort.current?.abort();
-    };
-  }, [loadDomains]);
 
   useEffect(() => {
     if (blocked) return;
@@ -1731,6 +1556,10 @@ export default function StudentAdminCodingPage() {
 
     const plan = getPlan(code);
 
+    setEditing(null);
+    setTests("");
+    setStarterCode("");
+    setReplaceTests(true);
     setForm({
       ...EMPTY_FORM,
       track: domain.name,
@@ -1871,7 +1700,7 @@ export default function StudentAdminCodingPage() {
           normalizeKey(form.track) &&
         question.durationDays === plan.days &&
         question.dayNumber === day &&
-        question.status !== "archived",
+        question.status !== "archived" && question.id !== editing?.id,
     );
 
     if (duplicate) {
@@ -1896,8 +1725,24 @@ export default function StudentAdminCodingPage() {
     }
 
     const plan = getPlan(form.planCode);
-
     if (!plan) return;
+    let testCases: unknown[] | undefined;
+    try {
+      if (replaceTests) {
+        const parsed: unknown = JSON.parse(tests || "[]");
+        if (!Array.isArray(parsed) || parsed.length > 200) throw new Error("Provide a JSON array of at most 200 tests.");
+        const seen = new Set<string>();
+        let sum = 0;
+        for (const item of parsed) {
+          const row = record(item);
+          if (typeof row.input !== "string" || !row.input.trim() || row.input.length > 20000 || typeof row.expectedOutput !== "string" || !row.expectedOutput.trim() || row.expectedOutput.length > 20000 || typeof row.isHidden !== "boolean" || typeof row.points !== "number" || !Number.isInteger(row.points) || row.points < 1 || seen.has(row.input) || Object.keys(row).some(key => !["input", "expectedOutput", "isHidden", "points", "explanation"].includes(key))) throw new Error("Invalid or duplicate test case.");
+          seen.add(row.input); sum += row.points;
+        }
+        if (sum > Number(form.points)) throw new Error("Test points exceed question points.");
+        testCases = parsed;
+      }
+    } catch (err) { setFormError(errorMessage(err)); return; }
+
 
     savingRef.current = true;
     setSaving(true);
@@ -1911,12 +1756,13 @@ export default function StudentAdminCodingPage() {
       const payload = await requestJson(
         API_URL,
         {
-          method: "POST",
+          method: editing ? "PATCH" : "POST",
           headers: {
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            action: "create-question",
+            action: editing ? "update-question" : "create-question",
+            ...(editing ? { id: editing.id, expectedVersion: editing.version } : {}),
             question: {
               title: form.title.trim(),
               track: form.track,
@@ -1924,6 +1770,9 @@ export default function StudentAdminCodingPage() {
               difficulty: form.difficulty,
               language: form.language,
               durationDays: plan.days,
+              planCode: plan.code,
+              starterCode,
+              ...(replaceTests ? { testCases } : {}),
               dayNumber: Number(form.dayNumber),
               points: Number(form.points),
               problemStatement: form.problemStatement.trim(),
@@ -1980,6 +1829,29 @@ export default function StudentAdminCodingPage() {
         setSaving(false);
       }
     }
+  }
+
+  function editDraft(question: CodingQuestion) {
+    if (!canCreate || question.status !== "draft" || !question.version || !question.planCode || question.planMismatch || !["easy", "medium", "hard"].includes(question.difficulty)) return;
+    setEditing(question);
+    setForm({ title: question.title, track: question.track, topic: question.topic, difficulty: question.difficulty as Difficulty, language: question.language, planCode: question.planCode, dayNumber: String(question.dayNumber), points: String(question.points), problemStatement: question.problemStatement, inputFormat: question.inputFormat, outputFormat: question.outputFormat, constraints: question.constraints, sampleInput: question.sampleInput, sampleOutput: question.sampleOutput, explanation: question.explanation });
+    setStarterCode(question.starterCode); setTests(""); setReplaceTests(false); setFormError(""); setSelectedQuestion(null); setShowForm(true);
+  }
+
+  async function changeDraft(question: CodingQuestion, action: "publish-question" | "archive-question") {
+    if (!canManage || savingRef.current || question.status !== "draft" || !question.version) return;
+    if (!window.confirm(action === "publish-question" ? "Publish this draft? Published questions cannot be edited here." : "Archive this draft?")) return;
+    savingRef.current = true; setSaving(true); setFormError(""); setError(""); setSuccess("");
+    const controller = new AbortController(); mutationAbort.current = controller;
+    try {
+      const payload = await requestJson(API_URL, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, id: question.id, expectedVersion: question.version }) }, controller.signal);
+      if (!mountedRef.current || blockedRef.current || controller.signal.aborted) return;
+      setSelectedQuestion(null); setSuccess(text(payload.message, "Question updated successfully.", 500)); setReloadVersion(value => value + 1);
+    } catch (err) {
+      if (!mountedRef.current || isAbortError(err)) return;
+      if (isAuthorizationError(err)) { handleAuthorizationError(err); return; }
+      setFormError(errorMessage(err));
+    } finally { savingRef.current = false; if (mountedRef.current) setSaving(false); }
   }
 
   function exportQuestions() {
@@ -2225,7 +2097,7 @@ export default function StudentAdminCodingPage() {
           <Notice>
             Your current permissions do not allow coding question
             management. Contact the Main Admin to request the
-            required internship and task management permissions.
+            required internship and coding management permissions.
           </Notice>
         ) : null}
 
@@ -2641,12 +2513,10 @@ export default function StudentAdminCodingPage() {
                       </select>
                     </Field>
 
-                    <Field label="Plan · loaded records">
+                    <Field label="Internship plan">
                       <select
                         value={planFilter}
-                        onChange={(event) =>
-                          setPlanFilter(event.target.value)
-                        }
+                        onChange={(event) => { setPage(1); setPlanFilter(event.target.value); }}
                         className={INPUT}
                       >
                         <option value="">All plans</option>
@@ -3263,7 +3133,7 @@ export default function StudentAdminCodingPage() {
 
       {showForm && !blocked ? (
         <Modal
-          title="Create Coding Question"
+          title={editing ? "Edit Draft Question" : "Create Coding Question"}
           subtitle="Configure a domain-specific daily coding assignment"
           onClose={closeForm}
           busy={saving}
@@ -3300,6 +3170,7 @@ export default function StudentAdminCodingPage() {
                   <Field label="Internship domain" required>
                     <select
                       required
+                      disabled={!!editing}
                       value={form.track}
                       onChange={(event) =>
                         changeFormDomain(event.target.value)
@@ -3395,7 +3266,7 @@ export default function StudentAdminCodingPage() {
                       <button
                         key={plan.code}
                         type="button"
-                        disabled={!eligible || saving}
+                        disabled={!eligible || saving || !!editing}
                         aria-pressed={selected}
                         onClick={() => {
                           setForm((current) => ({
@@ -3459,6 +3330,7 @@ export default function StudentAdminCodingPage() {
                       min={1}
                       max={selectedPlan?.days ?? 30}
                       step={1}
+                      disabled={!!editing}
                       value={form.dayNumber}
                       onChange={(event) =>
                         updateForm("dayNumber", event.target.value)
@@ -3623,6 +3495,11 @@ export default function StudentAdminCodingPage() {
                 </Field>
               </section>
 
+              <section className="space-y-4 border-t border-slate-200 pt-5">
+                <Field label="Starter code"><textarea className={TEXTAREA} rows={5} maxLength={20000} value={starterCode} onChange={event => setStarterCode(event.target.value)} /></Field>
+                {editing && <label className="flex gap-2 text-sm"><input type="checkbox" checked={replaceTests} onChange={event => setReplaceTests(event.target.checked)} /> Replace all stored test cases</label>}
+                {replaceTests && <Field label="Test cases (JSON array)"><textarea className={TEXTAREA} rows={8} maxLength={200000} value={tests} onChange={event => setTests(event.target.value)} placeholder={'[{"input":"1","expectedOutput":"1","isHidden":true,"points":100}]'} /><p className="text-xs text-slate-500">Publication requires at least one hidden test and total test points equal to question points. Existing hidden tests are never returned by the API.</p></Field>}
+              </section>
               <section className="rounded-2xl border border-blue-100 bg-blue-50 p-4">
                 <div className="flex items-start gap-3">
                   <ShieldCheck
@@ -3698,7 +3575,8 @@ export default function StudentAdminCodingPage() {
         <Modal
           title={selectedQuestion.title}
           subtitle="Coding question record"
-          onClose={() => setSelectedQuestion(null)}
+          onClose={() => { if (!savingRef.current) { setSelectedQuestion(null); setFormError(""); } }}
+          busy={saving}
         >
           <div className="space-y-5 p-5 sm:p-6">
             {selectedQuestion.planMismatch ? (
@@ -3838,10 +3716,17 @@ export default function StudentAdminCodingPage() {
             ))}
           </div>
 
-          <footer className="flex justify-end border-t border-slate-200 p-5">
+          <footer className="flex flex-wrap justify-end gap-2 border-t border-slate-200 p-5">
+            {formError && <div className="w-full"><Notice error>{formError}</Notice></div>}
+            {canManage && selectedQuestion.status === "draft" && !!selectedQuestion.version && <>
+              <button type="button" className={BUTTON} disabled={saving || !canCreate || selectedQuestion.planMismatch} onClick={() => editDraft(selectedQuestion)}>Edit draft</button>
+              <button type="button" className={BUTTON} disabled={saving || selectedQuestion.planMismatch} onClick={() => void changeDraft(selectedQuestion, "publish-question")}>Publish</button>
+              <button type="button" className={BUTTON} disabled={saving} onClick={() => void changeDraft(selectedQuestion, "archive-question")}>Archive</button>
+            </>}
             <button
               type="button"
-              onClick={() => setSelectedQuestion(null)}
+              disabled={saving}
+              onClick={() => { setSelectedQuestion(null); setFormError(""); }}
               className={PRIMARY}
             >
               Close

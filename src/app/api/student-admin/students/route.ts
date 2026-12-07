@@ -21,6 +21,7 @@ import {
   type StudentActor,
 } from "@/services/student.service";
 
+import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import StudentModel from "@/models/Student";
 import connectDB from "@/lib/db";
 
@@ -168,6 +169,7 @@ const TEXT_FIELDS = [
   "studentId",
   "dashboardStudentId",
   "applicationId",
+  "internshipId",
   "fullName",
   "email",
   "phone",
@@ -218,8 +220,8 @@ const DATE_FIELDS = [
   "internshipCompletedAt",
   "internshipExpiredAt",
   "internshipCompletionDate",
-  "planSelectedAt",
-  "planSelectionExpiresAt",
+  "internshipSelectionAt",
+  "internshipSelectionDeadlineAt",
   "razorpayCheckoutExpiresAt",
   "paymentExpiredAt",
   "paymentCompletedAt",
@@ -549,6 +551,7 @@ function hasValidPlan(record: JsonObject): boolean {
   }
 
   return (
+    /^[a-f0-9]{24}$/.test(cleanString(record.internshipId)) &&
     integerOrNull(record.internshipDurationMonths) ===
       plan.durationMonths &&
     integerOrNull(record.internshipDurationDays) ===
@@ -686,8 +689,8 @@ function getEffectivePaymentStatus(
   }
 
   if (
-    !toDate(record.planSelectedAt) &&
-    isExpired(record.planSelectionExpiresAt, now)
+    !toDate(record.internshipSelectionAt) &&
+    isExpired(record.internshipSelectionDeadlineAt, now)
   ) {
     return "expired";
   }
@@ -1182,7 +1185,7 @@ function getFlowStage(
   }
 
   if (!eligibility.validPlan) {
-    return isExpired(record.planSelectionExpiresAt, now)
+    return isExpired(record.internshipSelectionDeadlineAt, now)
       ? "PLAN_SELECTION_EXPIRED"
       : "PLAN_SELECTION_PENDING";
   }
@@ -1576,21 +1579,18 @@ function normalizeStudentRecord(
     planAmountInPaise: plan?.amountInPaise ?? null,
     planCurrency: plan?.currency ?? null,
     planValid: hasValidPlan(record),
-    planSelectedAt: iso(record.planSelectedAt),
-    internshipSelectionAt: iso(record.planSelectedAt),
-    internshipPlanSelectedAt: iso(record.planSelectedAt),
+    planSelectedAt: iso(record.internshipSelectionAt),
+    internshipSelectionAt: iso(record.internshipSelectionAt),
+    internshipPlanSelectedAt: iso(record.internshipSelectionAt),
     internshipSelectionDeadlineAt: iso(
-      record.planSelectionExpiresAt,
+      record.internshipSelectionDeadlineAt,
     ),
     planSelectionExpiresAt: iso(
-      record.planSelectionExpiresAt,
+      record.internshipSelectionDeadlineAt,
     ),
-    planSelectionRemainingSeconds: record.planSelectedAt
-      ? null
-      : remainingSeconds(record.planSelectionExpiresAt, now),
+    planSelectionRemainingSeconds: eligibility.paymentVerified ? null : remainingSeconds(record.internshipSelectionDeadlineAt, now),
     planSelectionExpired:
-      !record.planSelectedAt &&
-      isExpired(record.planSelectionExpiresAt, now),
+      !eligibility.paymentVerified && isExpired(record.internshipSelectionDeadlineAt, now),
     storedPaymentStatus: cleanString(record.paymentStatus),
     paymentStatus: getEffectivePaymentStatus(record, now),
     paymentVerified: eligibility.paymentVerified,
@@ -2041,7 +2041,7 @@ async function authenticateAdmin(
   };
 
   return {
-    id: identity,
+    id: String(administratorRecord._id),
     adminId,
     role: "Student Operations Admin",
     sessionType: "student-admin",
@@ -2749,8 +2749,8 @@ function buildExpiredPaymentFilter(now: Date): JsonObject {
             "reversed",
           ],
         },
-        planSelectedAt: null,
-        planSelectionExpiresAt: {
+        internshipSelectionAt: null,
+        internshipSelectionDeadlineAt: {
           $type: "date",
           $lte: now,
         },
@@ -3271,8 +3271,8 @@ async function loadStatistics(
       buildPlanFilter("SIX_MONTHS"),
     ),
     expiredPlanSelections: countPipeline({
-      planSelectedAt: null,
-      planSelectionExpiresAt: {
+      internshipSelectionAt: null,
+      internshipSelectionDeadlineAt: {
         $type: "date",
         $lte: now,
       },
@@ -3850,218 +3850,27 @@ async function assertAuthoritativePayment(
     );
   }
 
-  const database = StudentModel.db.db;
-
-  if (!database || StudentModel.db.readyState !== 1) {
-    throw new ApiError(
-      503,
-      "PAYMENT_LEDGER_UNAVAILABLE",
-      "The authoritative payment ledger is unavailable.",
-    );
-  }
-
-  const canonicalStudentId = cleanString(student.studentId);
-
-  const razorpayOrderId = cleanString(student.razorpayOrderId);
-
-  const razorpayPaymentId = cleanString(
-    student.razorpayPaymentId,
-  );
-
-  const identities: Array<string | Types.ObjectId> = [
-    canonicalStudentId,
-  ];
-
-  const objectId =
-    student._id === undefined || student._id === null
-      ? ""
-      : String(student._id);
-
-  if (/^[a-fA-F0-9]{24}$/.test(objectId)) {
-    identities.push(
-      objectId,
-      new Types.ObjectId(objectId),
-    );
-  }
-
-  const paymentRecords = await database
-    .collection("payments")
-    .find(
-      {
-        $and: [
-          {
-            $or: [
-              {
-                studentId: {
-                  $in: identities,
-                },
-              },
-              {
-                student: {
-                  $in: identities,
-                },
-              },
-            ],
-          },
-          {
-            $or: [
-              { razorpayOrderId },
-              { orderId: razorpayOrderId },
-            ],
-          },
-          {
-            $or: [
-              { razorpayPaymentId },
-              { paymentId: razorpayPaymentId },
-            ],
-          },
-        ],
-      },
-      {
-        projection: {
-          studentId: 1,
-          student: 1,
-          status: 1,
-          paymentStatus: 1,
-          planCode: 1,
-          internshipPlanCode: 1,
-          amount: 1,
-          amountInPaise: 1,
-          paymentAmount: 1,
-          currency: 1,
-          paymentCurrency: 1,
-          razorpayOrderId: 1,
-          razorpayPaymentId: 1,
-          orderId: 1,
-          paymentId: 1,
-          verifiedAt: 1,
-          paymentVerifiedAt: 1,
-          verificationSource: 1,
-          paymentVerificationSource: 1,
-          gatewayPaymentStatus: 1,
-          paymentGatewayPaymentStatus: 1,
-          gatewayOrderStatus: 1,
-          paymentGatewayOrderStatus: 1,
-          reconciliationRequired: 1,
-          paymentReconciliationRequired: 1,
-          refundedAmount: 1,
-          refundAmount: 1,
-          totalRefundedAmount: 1,
-          refundedAmountInPaise: 1,
-          refundedAt: 1,
-          paymentRefundedAt: 1,
-          refundStatus: 1,
-          disputeStatus: 1,
-        },
-      },
-    )
-    .limit(2)
-    .maxTimeMS(QUERY_TIMEOUT)
-    .toArray();
-
-  if (paymentRecords.length !== 1) {
-    throw new ApiError(
-      409,
-      "PAYMENT_LEDGER_REVIEW_REQUIRED",
-      "A unique matching payment ledger record is required.",
-    );
-  }
-
-  const ledger = asRecord(paymentRecords[0]);
-
-  const ledgerStatus = normalizeStatus(
-    ledger.status ?? ledger.paymentStatus,
-  );
-
-  const ledgerPlan = normalizePlanCode(
-    ledger.planCode ?? ledger.internshipPlanCode,
-  );
-
-  const ledgerCurrency = firstString(
-    ledger.currency,
-    ledger.paymentCurrency,
-  ).toUpperCase();
-
-  const ledgerPaise = integerOrNull(
-    ledger.amountInPaise,
-  );
-
-  const ledgerRupees = numberOrNull(
-    ledger.amount ?? ledger.paymentAmount,
-  );
-
-  const verifiedAt = toDate(
-    ledger.verifiedAt ?? ledger.paymentVerifiedAt,
-  );
-
-  const verificationSource = normalizeStatus(
-    ledger.verificationSource ??
-      ledger.paymentVerificationSource,
-  );
-
-  const gatewayPaymentStatus = normalizeStatus(
-    ledger.gatewayPaymentStatus ??
-      ledger.paymentGatewayPaymentStatus,
-  );
-
-  const gatewayOrderStatus = normalizeStatus(
-    ledger.gatewayOrderStatus ??
-      ledger.paymentGatewayOrderStatus,
-  );
-
-  const refundStatus = normalizeStatus(
-    ledger.refundStatus,
-  );
-
-  const disputeStatus = normalizeStatus(
-    ledger.disputeStatus,
-  );
-
-  const amountMatches =
-    ledgerPaise !== null
-      ? ledgerPaise === plan.amountInPaise
-      : ledgerRupees === plan.amount;
-
-  const refundRecorded =
-    [
-      ledger.refundedAmount,
-      ledger.refundAmount,
-      ledger.totalRefundedAmount,
-      ledger.refundedAmountInPaise,
-    ].some(
-      (value) => (numberOrNull(value) ?? 0) > 0,
-    ) ||
-    Boolean(
-      toDate(
-        ledger.refundedAt ?? ledger.paymentRefundedAt,
-      ),
-    ) ||
-    !["", "none", "not_refunded"].includes(refundStatus);
-
+  const records = await Payment.find({
+    $or: [
+      { orderId: cleanString(student.razorpayOrderId) },
+      { paymentId: cleanString(student.razorpayPaymentId) },
+    ],
+  }).limit(2).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  const payment = records[0];
   if (
-    !["paid", "captured", "verified"].includes(
-      ledgerStatus,
-    ) ||
-    ledgerPlan !== plan.code ||
-    ledgerCurrency !== "INR" ||
-    !amountMatches ||
-    !verifiedAt ||
-    verifiedAt.getTime() > now.getTime() ||
-    !PAYMENT_VERIFICATION_SOURCES.has(
-      verificationSource,
-    ) ||
-    gatewayPaymentStatus !== "captured" ||
-    gatewayOrderStatus !== "paid" ||
-    ledger.reconciliationRequired === true ||
-    ledger.paymentReconciliationRequired === true ||
-    refundRecorded ||
-    !["", "none", "not_disputed"].includes(disputeStatus)
+    records.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) ||
+    payment.studentId !== student.studentId ||
+    !cleanString(student.applicationId) || payment.applicationId !== student.applicationId ||
+    !/^[a-f0-9]{24}$/.test(cleanString(student.internshipId)) || payment.internshipId !== student.internshipId ||
+    lowerString(payment.email) !== lowerString(student.email) ||
+    payment.orderId !== student.razorpayOrderId || payment.paymentId !== student.razorpayPaymentId ||
+    payment.planCode !== plan.code || payment.planDurationDays !== plan.durationDays ||
+    payment.amount !== plan.amount ||
+    (payment as typeof payment & { amountInPaise?: number }).amountInPaise !== plan.amountInPaise ||
+    payment.currency !== plan.currency ||
+    normalizeStatus(payment.verificationSource) !== normalizeStatus(student.paymentVerificationSource)
   ) {
-    throw new ApiError(
-      409,
-      "PAYMENT_LEDGER_VERIFICATION_FAILED",
-      "The authoritative payment record requires reconciliation before this operation.",
-    );
+    throw new ApiError(409, "PAYMENT_LEDGER_VERIFICATION_FAILED", "The authoritative payment record requires reconciliation before this operation.");
   }
 }
 
@@ -4428,6 +4237,10 @@ export async function GET(
   const requestId = randomUUID();
 
   try {
+    if (request.headers.get("sec-fetch-site") === "cross-site") {
+      throw new ApiError(403, "CROSS_ORIGIN_FORBIDDEN", "Cross-origin requests are not permitted.");
+    }
+
     const administrator = await authenticateAdmin(
       request,
     );
@@ -4471,7 +4284,7 @@ export async function GET(
       );
     }
 
-    const permissions = await loadPermissions(
+    let permissions = await loadPermissions(
       administrator,
     );
 
@@ -4524,6 +4337,12 @@ export async function GET(
       );
     }
 
+    permissions = await loadPermissions(administrator);
+
+    if (!permissions.students || (view === "internships" && !permissions.internships)) {
+      throw new ApiError(403, "MAIN_ADMIN_PERMISSION_REQUIRED", "Student directory permission is required.");
+    }
+
     const students = directory.records.map(
       (record) =>
         normalizeStudentRecord(
@@ -4556,8 +4375,8 @@ export async function GET(
         pagination,
         statistics,
         domains:
-          domainStatistics?.domains ?? [],
-        domainStatistics,
+          permissions.internships ? domainStatistics?.domains ?? [] : [],
+        domainStatistics: permissions.internships ? domainStatistics : null,
         internshipStatistics: {
           scope: "all_students",
           active:
@@ -4611,7 +4430,7 @@ export async function GET(
           serverExpiringSoonFiltering: true,
           serverReviewFiltering: true,
           globalStatistics: true,
-          globalDomainStatistics: includeDomains,
+          globalDomainStatistics: includeDomains && permissions.internships,
           recordedCompletionHistory: true,
           automaticCompletion: false,
           automaticCertificateIssuance: false,

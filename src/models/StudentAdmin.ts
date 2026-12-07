@@ -1,5 +1,4 @@
 import "server-only";
-
 import {
   Schema,
   type Connection,
@@ -7,18 +6,16 @@ import {
   type InferSchemaType,
   type Model,
 } from "mongoose";
+import { canStudentOperationsApprove, canStudentOperationsGenerateCredentials } from "./StudentOperations";
 import { getStudentConnection } from "@/lib/student-db";
-
 const COLLECTION_NAME = "studentadmins";
 const MODEL_NAME = "StudentAdmin";
 const STUDENT_ADMIN_ROLE = "Student Operations Admin" as const;
-
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])$/;
 const ADMIN_ID_PATTERN = /^[A-Z0-9][A-Z0-9_-]*$/;
 const PHONE_PATTERN = /^\+?[1-9]\d{6,14}$/;
 const OTP_HASH_PATTERN = /^[a-f0-9]{64}$/i;
-
 export const STUDENT_ADMIN_SECURITY_LIMITS = Object.freeze({
   OTP_LENGTH: 6,
   OTP_EXPIRY_MINUTES: 10,
@@ -30,7 +27,6 @@ export const STUDENT_ADMIN_SECURITY_LIMITS = Object.freeze({
   MIN_PASSWORD_LENGTH: 10,
   MAX_PASSWORD_LENGTH: 128,
 });
-
 export const STUDENT_ADMIN_PERMISSIONS = [
   "dashboard",
   "students",
@@ -59,28 +55,24 @@ export const STUDENT_ADMIN_PERMISSIONS = [
   "manageInternshipPlacement",
   "issueInternshipCertificates",
   "revokeInternshipCertificates",
+  "manageEmailCenter",
+  "sendInternshipInvitations",
 ] as const;
-
 export type StudentAdminPermission =
   (typeof STUDENT_ADMIN_PERMISSIONS)[number];
-
 export type StudentAdminRegistrationStatus =
   | "pending-verification"
   | "active"
   | "suspended";
-
 export type StudentAdminApprovalStatus =
   | "pending"
   | "approved"
   | "rejected"
   | "revoked";
-
 export type StudentAdminRole = typeof STUDENT_ADMIN_ROLE;
-
 export type StudentAdminPermissionMap = Partial<
   Record<StudentAdminPermission, boolean>
 >;
-
 export const STUDENT_ADMIN_DEFAULT_PERMISSIONS = Object.freeze({
   dashboard: true,
   students: true,
@@ -109,8 +101,9 @@ export const STUDENT_ADMIN_DEFAULT_PERMISSIONS = Object.freeze({
   manageInternshipPlacement: false,
   issueInternshipCertificates: false,
   revokeInternshipCertificates: false,
+  manageEmailCenter: false,
+  sendInternshipInvitations: false,
 } satisfies Record<StudentAdminPermission, boolean>);
-
 const SENSITIVE_PERMISSIONS = new Set<StudentAdminPermission>([
   "settings",
   "reviewVerifiedPayments",
@@ -132,9 +125,10 @@ const SENSITIVE_PERMISSIONS = new Set<StudentAdminPermission>([
   "manageInternshipPlacement",
   "issueInternshipCertificates",
   "revokeInternshipCertificates",
+  "manageEmailCenter",
+  "sendInternshipInvitations",
 ]);
-
-const PERMISSION_DEPENDENCIES: Partial<
+export const PERMISSION_DEPENDENCIES: Partial<
   Record<StudentAdminPermission, readonly StudentAdminPermission[]>
 > = {
   reviewVerifiedPayments: ["payments"],
@@ -167,33 +161,29 @@ const PERMISSION_DEPENDENCIES: Partial<
   manageInternshipPlacement: ["students", "internships"],
   issueInternshipCertificates: ["reviewCertificates"],
   revokeInternshipCertificates: ["reviewCertificates"],
-
+  manageEmailCenter: ["applications", "internships"],
+  sendInternshipInvitations: ["manageEmailCenter"],
 };
-
 function isValidDate(value: unknown): value is Date {
   return (
     value instanceof Date &&
     Number.isFinite(value.getTime())
   );
 }
-
 function isHistoricalDate(
   value: unknown,
   now = Date.now(),
 ): value is Date {
   return isValidDate(value) && value.getTime() <= now;
 }
-
 function normalizeText(value: unknown): string {
   return typeof value === "string"
     ? value.normalize("NFKC").replace(/\u0000/g, "").trim()
     : "";
 }
-
 function hasText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
-
 function nullableDate() {
   return {
     type: Date,
@@ -205,7 +195,6 @@ function nullableDate() {
     },
   };
 }
-
 function optionalText(maxlength = 120) {
   return {
     type: String,
@@ -214,7 +203,6 @@ function optionalText(maxlength = 120) {
     maxlength,
   };
 }
-
 function nonNegativeInteger(max = Number.MAX_SAFE_INTEGER) {
   return {
     type: Number,
@@ -227,7 +215,6 @@ function nonNegativeInteger(max = Number.MAX_SAFE_INTEGER) {
     },
   };
 }
-
 function isValidPasswordHash(value: unknown): boolean {
   return (
     typeof value === "string" &&
@@ -237,7 +224,6 @@ function isValidPasswordHash(value: unknown): boolean {
     !/[\r\n\u0000]/.test(value)
   );
 }
-
 function sanitizeAdminResult(
   _document: unknown,
   result: Record<string, unknown>,
@@ -249,10 +235,8 @@ function sanitizeAdminResult(
   delete result.emailOtpResendCount;
   delete result.emailOtpSentAt;
   delete result.auditHistory;
-
   return result;
 }
-
 const PermissionSchema = new Schema(
   {
     manageInternshipAssessments: { type: Boolean, default: false },
@@ -264,6 +248,8 @@ const PermissionSchema = new Schema(
     manageInternshipPlacement: { type: Boolean, default: false },
     issueInternshipCertificates: { type: Boolean, default: false },
     revokeInternshipCertificates: { type: Boolean, default: false },
+    manageEmailCenter: { type: Boolean, default: false },
+    sendInternshipInvitations: { type: Boolean, default: false },
     dashboard: { type: Boolean, default: true },
     students: { type: Boolean, default: true },
     applications: { type: Boolean, default: true },
@@ -310,7 +296,6 @@ const PermissionSchema = new Schema(
     minimize: false,
   },
 );
-
 const SecuritySchema = new Schema(
   {
     loginAttempts: nonNegativeInteger(100),
@@ -335,7 +320,6 @@ const SecuritySchema = new Schema(
     minimize: false,
   },
 );
-
 const AuditEntrySchema = new Schema(
   {
     action: {
@@ -367,7 +351,6 @@ const AuditEntrySchema = new Schema(
     minimize: false,
   },
 );
-
 const StudentAdminSchema = new Schema(
   {
     adminId: {
@@ -578,36 +561,34 @@ const StudentAdminSchema = new Schema(
     },
   },
 );
-
 StudentAdminSchema.pre("validate", function (
   this: HydratedDocument<InferSchemaType<typeof StudentAdminSchema>>,
 ) {
   const now = Date.now();
-
+  const registrationChanged = this.isNew || ["registrationStatus", "isActive", "isEmailVerified", "emailVerifiedAt", "registrationCompletedAt"].some((field) => this.isModified(field));
+  const otpChanged = this.isNew || ["emailOtpHash", "emailOtpSentAt", "emailOtpExpiresAt"].some((field) => this.isModified(field));
   if (
     this.isModified("password") &&
     !isValidPasswordHash(this.password)
   ) {
     this.invalidate("password", "Unsupported password hash.");
   }
-
   if (this.role !== STUDENT_ADMIN_ROLE) {
     this.invalidate("role", "Invalid administrator role.");
   }
-
   if (
     this.registrationStatus === "active" &&
     (!this.isActive ||
       !this.isEmailVerified ||
       !isHistoricalDate(this.emailVerifiedAt, now) ||
-      !isHistoricalDate(this.registrationCompletedAt, now))
+      (registrationChanged && !isHistoricalDate(this.registrationCompletedAt, now)) ||
+      (this.registrationCompletedAt != null && !isHistoricalDate(this.registrationCompletedAt, now)))
   ) {
     this.invalidate(
       "registrationStatus",
       "Active accounts require completed email verification.",
     );
   }
-
   if (
     this.registrationStatus === "pending-verification" &&
     (this.isActive || this.isEmailVerified)
@@ -617,14 +598,12 @@ StudentAdminSchema.pre("validate", function (
       "Pending registrations cannot be active or verified.",
     );
   }
-
   if (this.isActive && !this.isEmailVerified) {
     this.invalidate(
       "isActive",
       "Email verification is required.",
     );
   }
-
   if (
     this.isEmailVerified &&
     !isHistoricalDate(this.emailVerifiedAt, now)
@@ -634,7 +613,6 @@ StudentAdminSchema.pre("validate", function (
       "A valid verification timestamp is required.",
     );
   }
-
   if (
     this.registrationStatus === "suspended" &&
     this.isActive
@@ -644,7 +622,6 @@ StudentAdminSchema.pre("validate", function (
       "Suspended accounts cannot remain active.",
     );
   }
-
   if (
     this.registrationStatus === "suspended" &&
     this.isModified("registrationStatus") &&
@@ -657,7 +634,6 @@ StudentAdminSchema.pre("validate", function (
       "Suspension requires administrator details and a reason.",
     );
   }
-
   if (
     this.isModified("emailOtpHash") &&
     this.emailOtpHash
@@ -674,15 +650,14 @@ StudentAdminSchema.pre("validate", function (
       );
     }
   }
-
   if (
+    otpChanged &&
     isValidDate(this.emailOtpSentAt) &&
     isValidDate(this.emailOtpExpiresAt)
   ) {
     const duration =
       this.emailOtpExpiresAt.getTime() -
       this.emailOtpSentAt.getTime();
-
     if (
       duration <= 0 ||
       duration >
@@ -696,7 +671,6 @@ StudentAdminSchema.pre("validate", function (
       );
     }
   }
-
   if (this.mainAdminApprovalStatus === "approved") {
     if (
       !this.isEmailVerified ||
@@ -710,7 +684,6 @@ StudentAdminSchema.pre("validate", function (
       );
     }
   }
-
   if (
     this.mainAdminApprovalStatus === "rejected" &&
     (!hasText(this.mainAdminRejectedBy) ||
@@ -722,7 +695,6 @@ StudentAdminSchema.pre("validate", function (
       "Rejection requires reviewer details and a reason.",
     );
   }
-
   if (
     this.mainAdminApprovalStatus === "revoked" &&
     (!hasText(this.mainAdminRevokedBy) ||
@@ -734,7 +706,6 @@ StudentAdminSchema.pre("validate", function (
       "Revocation requires reviewer details and a reason.",
     );
   }
-
   if (this.permissions) {
     for (const permission of SENSITIVE_PERMISSIONS) {
       if (
@@ -747,15 +718,12 @@ StudentAdminSchema.pre("validate", function (
         );
       }
     }
-
     for (const permission of STUDENT_ADMIN_PERMISSIONS) {
       if (this.permissions[permission] !== true) {
         continue;
       }
-
       const dependencies =
         PERMISSION_DEPENDENCIES[permission] ?? [];
-
       for (const dependency of dependencies) {
         if (this.permissions[dependency] !== true) {
           this.invalidate(
@@ -766,7 +734,6 @@ StudentAdminSchema.pre("validate", function (
       }
     }
   }
-
   if (
     !this.isNew &&
     this.isModified("permissions") &&
@@ -780,7 +747,6 @@ StudentAdminSchema.pre("validate", function (
       "Permission changes require administrator details and a reason.",
     );
   }
-
   if (
     this.security?.accountLocked === true &&
     !isValidDate(this.security.lockedUntil)
@@ -790,7 +756,6 @@ StudentAdminSchema.pre("validate", function (
       "Locked accounts require a lock expiration timestamp.",
     );
   }
-
   const historicalDates = [
     ["emailVerifiedAt", this.emailVerifiedAt],
     ["registrationCompletedAt", this.registrationCompletedAt],
@@ -803,7 +768,6 @@ StudentAdminSchema.pre("validate", function (
     ["lastLogin", this.lastLogin],
     ["lastActivityAt", this.lastActivityAt],
   ] as const;
-
   for (const [field, value] of historicalDates) {
     if (isValidDate(value) && value.getTime() > now) {
       this.invalidate(
@@ -813,48 +777,39 @@ StudentAdminSchema.pre("validate", function (
     }
   }
 });
-
 StudentAdminSchema.pre("updateOne", function () {
   this.setOptions({
     runValidators: true,
     strict: "throw",
   });
-
   if (Array.isArray(this.getUpdate())) {
     throw new Error("Update pipelines are not permitted.");
   }
 });
-
 StudentAdminSchema.pre("updateMany", function () {
   this.setOptions({
     runValidators: true,
     strict: "throw",
   });
-
   if (Array.isArray(this.getUpdate())) {
     throw new Error("Update pipelines are not permitted.");
   }
 });
-
 StudentAdminSchema.pre("findOneAndUpdate", function () {
   this.setOptions({
     runValidators: true,
     strict: "throw",
   });
-
   if (Array.isArray(this.getUpdate())) {
     throw new Error("Update pipelines are not permitted.");
   }
 });
-
 StudentAdminSchema.pre("replaceOne", function () {
   throw new Error("Administrator document replacement is not permitted.");
 });
-
 StudentAdminSchema.pre("findOneAndReplace", function () {
   throw new Error("Administrator document replacement is not permitted.");
 });
-
 StudentAdminSchema.index(
   {
     role: 1,
@@ -865,7 +820,6 @@ StudentAdminSchema.index(
     name: "student_admin_role_status",
   },
 );
-
 StudentAdminSchema.index(
   {
     "security.accountLocked": 1,
@@ -875,7 +829,6 @@ StudentAdminSchema.index(
     name: "student_admin_lock_lookup",
   },
 );
-
 StudentAdminSchema.index(
   {
     emailOtpExpiresAt: 1,
@@ -885,12 +838,10 @@ StudentAdminSchema.index(
     name: "student_admin_otp_expiry_status",
   },
 );
-
 StudentAdminSchema.index(
   { createdAt: -1 },
   { name: "student_admin_created_at" },
 );
-
 StudentAdminSchema.index(
   {
     mainAdminApprovalStatus: 1,
@@ -901,7 +852,6 @@ StudentAdminSchema.index(
     name: "student_admin_main_approval_queue",
   },
 );
-
 StudentAdminSchema.index(
   {
     mainAdminApprovedBy: 1,
@@ -911,7 +861,6 @@ StudentAdminSchema.index(
     name: "student_admin_approved_by",
   },
 );
-
 StudentAdminSchema.index(
   {
     isActive: 1,
@@ -922,16 +871,13 @@ StudentAdminSchema.index(
     name: "student_admin_authorization_lookup",
   },
 );
-
 StudentAdminSchema.index(
   { lastActivityAt: -1 },
   { name: "student_admin_last_activity" },
 );
-
 export type StudentAdminDocument = InferSchemaType<
   typeof StudentAdminSchema
 >;
-
 export interface StudentAdminAccessRecord {
   adminId?: string;
   role?: string;
@@ -952,32 +898,27 @@ export interface StudentAdminAccessRecord {
     sessionsRevokedAt?: Date | null;
   } | null;
 }
-
 export interface StudentAdminSessionContext {
   sessionVersion: number;
   issuedAt: Date;
   permissionsVersion?: number;
 }
-
 export function isStudentAdminAccountLocked(
   admin: StudentAdminAccessRecord,
   now = new Date(),
 ): boolean {
   if (!isValidDate(now)) return true;
-
   if (admin.security?.accountLocked !== true) {
-    return false;
+    const until = admin.security?.lockedUntil;
+    return until != null && (!isValidDate(until) || until.getTime() > now.getTime());
   }
-
   const lockedUntil = admin.security.lockedUntil;
-
   return (
     !isValidDate(now) ||
     !isValidDate(lockedUntil) ||
     lockedUntil.getTime() > now.getTime()
   );
 }
-
 export function isStudentAdminAccountActive(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -992,7 +933,6 @@ export function isStudentAdminAccountActive(
     !isStudentAdminAccountLocked(admin)
   );
 }
-
 export function hasStudentAdminMainApproval(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1006,7 +946,6 @@ export function hasStudentAdminMainApproval(
     isHistoricalDate(admin.mainAdminApprovedAt)
   );
 }
-
 export function canStudentAdminAccessPortal(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1016,7 +955,6 @@ export function canStudentAdminAccessPortal(
     admin.permissions?.dashboard === true
   );
 }
-
 export function hasStudentAdminPermission(
   admin: StudentAdminAccessRecord,
   permission: StudentAdminPermission,
@@ -1028,22 +966,30 @@ export function hasStudentAdminPermission(
   ) {
     return false;
   }
-
   if (
     permission !== "dashboard" &&
     !hasStudentAdminMainApproval(admin)
   ) {
     return false;
   }
-
   const dependencies =
     PERMISSION_DEPENDENCIES[permission] ?? [];
-
   return dependencies.every((dependency) =>
     hasStudentAdminPermission(admin, dependency),
   );
 }
-
+export function getStudentAdminPermissionDependencyErrors(
+  permissions: StudentAdminPermissionMap,
+): Array<{ permission: StudentAdminPermission; dependency: StudentAdminPermission }> {
+  const errors: Array<{ permission: StudentAdminPermission; dependency: StudentAdminPermission }> = [];
+  for (const permission of STUDENT_ADMIN_PERMISSIONS) {
+    if (permissions[permission] !== true) continue;
+    for (const dependency of PERMISSION_DEPENDENCIES[permission] ?? []) {
+      if (permissions[dependency] !== true) errors.push({ permission, dependency });
+    }
+  }
+  return errors;
+}
 export function canStudentAdminReviewPayments(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1052,7 +998,6 @@ export function canStudentAdminReviewPayments(
     "reviewVerifiedPayments",
   );
 }
-
 export function canStudentAdminApproveInternships(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1061,7 +1006,6 @@ export function canStudentAdminApproveInternships(
     "approveInternships",
   );
 }
-
 export function canStudentAdminRejectInternships(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1070,7 +1014,6 @@ export function canStudentAdminRejectInternships(
     "rejectInternships",
   );
 }
-
 export function canStudentAdminGenerateCredentials(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1079,7 +1022,6 @@ export function canStudentAdminGenerateCredentials(
     "generateDashboardCredentials",
   );
 }
-
 export function canStudentAdminActivateDashboard(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1088,7 +1030,6 @@ export function canStudentAdminActivateDashboard(
     "activateStudentDashboard",
   );
 }
-
 export function canStudentAdminSuspendDashboard(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1097,7 +1038,6 @@ export function canStudentAdminSuspendDashboard(
     "suspendStudentDashboard",
   );
 }
-
 export function canStudentAdminManageTasks(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1106,7 +1046,6 @@ export function canStudentAdminManageTasks(
     "manageInternshipTasks",
   );
 }
-
 export function canStudentAdminManageProjects(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1115,7 +1054,6 @@ export function canStudentAdminManageProjects(
     "manageInternshipProjects",
   );
 }
-
 export function canStudentAdminReviewCertificates(
   admin: StudentAdminAccessRecord,
 ): boolean {
@@ -1124,7 +1062,6 @@ export function canStudentAdminReviewCertificates(
     "reviewCertificates",
   );
 }
-
 export function getStudentAdminEffectivePermissions(
   admin: StudentAdminAccessRecord,
 ): Record<StudentAdminPermission, boolean> {
@@ -1132,17 +1069,14 @@ export function getStudentAdminEffectivePermissions(
     StudentAdminPermission,
     boolean
   >;
-
   for (const permission of STUDENT_ADMIN_PERMISSIONS) {
     permissions[permission] = hasStudentAdminPermission(
       admin,
       permission,
     );
   }
-
   return permissions;
 }
-
 export function isStudentAdminSessionValid(
   admin: StudentAdminAccessRecord,
   sessionVersion: number,
@@ -1156,17 +1090,14 @@ export function isStudentAdminSessionValid(
   ) {
     return false;
   }
-
   const currentVersion = admin.security?.sessionVersion ?? 0;
-
+  if (!Number.isSafeInteger(admin.permissionsVersion) || (admin.permissionsVersion ?? 0) < 1) return false;
   if (!Number.isSafeInteger(currentVersion) || currentVersion < 0) return false;
-
+  if (Date.now() - issuedAt.getTime() >= 604800000) return false;
   if (sessionVersion !== currentVersion) {
     return false;
   }
-
   const revokedAt = admin.security?.sessionsRevokedAt;
-
   if (revokedAt != null) {
     if (
       !isValidDate(revokedAt) ||
@@ -1175,27 +1106,22 @@ export function isStudentAdminSessionValid(
       return false;
     }
   }
-
   return true;
 }
-
 export class StudentAdminAuthorizationError extends Error {
   readonly code: string;
   readonly statusCode: number;
-
   constructor(
     code: string,
     message: string,
     statusCode = 403,
   ) {
     super(message);
-
     this.name = "StudentAdminAuthorizationError";
     this.code = code;
     this.statusCode = statusCode;
   }
 }
-
 function assertStudentOperationsConnection(
   connection: Connection,
 ): void {
@@ -1205,30 +1131,24 @@ function assertStudentOperationsConnection(
     );
   }
 }
-
 export async function getStudentAdminModel(
   connection?: Connection,
 ): Promise<Model<StudentAdminDocument>> {
   const studentConnection =
     connection ?? (await getStudentConnection());
-
   assertStudentOperationsConnection(studentConnection);
-
   const existing = studentConnection.models[MODEL_NAME] as
     | Model<StudentAdminDocument>
     | undefined;
-
   if (existing) {
     return existing;
   }
-
   return studentConnection.model<StudentAdminDocument>(
     MODEL_NAME,
     StudentAdminSchema,
     COLLECTION_NAME,
   );
 }
-
 export async function requireAuthorizedStudentAdmin(
   authenticatedAdminId: string,
   permission: StudentAdminPermission,
@@ -1237,7 +1157,6 @@ export async function requireAuthorizedStudentAdmin(
   const adminId = normalizeText(
     authenticatedAdminId,
   ).toUpperCase();
-
   if (
     adminId.length < 4 ||
     adminId.length > 40 ||
@@ -1249,16 +1168,13 @@ export async function requireAuthorizedStudentAdmin(
       401,
     );
   }
-
   if (!STUDENT_ADMIN_PERMISSIONS.includes(permission)) {
     throw new StudentAdminAuthorizationError(
       "INVALID_PERMISSION",
       "Invalid administrator permission.",
     );
   }
-
   const StudentAdmin = await getStudentAdminModel();
-
   const admin = await StudentAdmin.findOne({
     adminId,
     role: STUDENT_ADMIN_ROLE,
@@ -1282,27 +1198,30 @@ export async function requireAuthorizedStudentAdmin(
         "security",
       ].join(" "),
     )
+    .maxTimeMS(8000)
     .lean()
     .exec();
-
   if (!admin) {
     throw new StudentAdminAuthorizationError(
       "ADMIN_ACCOUNT_UNAVAILABLE",
       "The administrator account is unavailable.",
     );
   }
-
   const accessRecord =
     admin as unknown as StudentAdminAccessRecord;
-
   if (!hasStudentAdminPermission(accessRecord, permission)) {
     throw new StudentAdminAuthorizationError(
       "ADMIN_PERMISSION_DENIED",
       "You do not have permission to perform this operation.",
     );
   }
-
+  if (!session && permission !== "dashboard") {
+    throw new StudentAdminAuthorizationError("ADMIN_SESSION_REQUIRED", "A current administrator session is required.", 401);
+  }
   if (session) {
+    if (permission !== "dashboard" && (!Number.isSafeInteger(session.permissionsVersion) || (session.permissionsVersion ?? 0) < 1)) {
+      throw new StudentAdminAuthorizationError("ADMIN_SESSION_REQUIRED", "A current administrator session is required.", 401);
+    }
     if (
       !isStudentAdminSessionValid(
         accessRecord,
@@ -1316,7 +1235,6 @@ export async function requireAuthorizedStudentAdmin(
         401,
       );
     }
-
     if (
       session.permissionsVersion !== undefined &&
       session.permissionsVersion !==
@@ -1329,10 +1247,8 @@ export async function requireAuthorizedStudentAdmin(
       );
     }
   }
-
   return accessRecord;
 }
-
 export async function requireStudentAdminSessionPermission(
   authenticatedAdminId: string,
   permission: StudentAdminPermission,
@@ -1349,14 +1265,12 @@ export async function requireStudentAdminSessionPermission(
       401,
     );
   }
-
   return requireAuthorizedStudentAdmin(
     authenticatedAdminId,
     permission,
     session,
   );
 }
-
 export const STUDENT_ADMIN_TRAINING_PERMISSIONS = Object.freeze({
   assessments: Object.freeze({ manage: "manageInternshipAssessments", evaluate: "evaluateInternshipAssessments" }),
   tasks: Object.freeze({ manage: "manageInternshipTasks", evaluate: "evaluateInternshipTasks" }),
@@ -1365,10 +1279,8 @@ export const STUDENT_ADMIN_TRAINING_PERMISSIONS = Object.freeze({
   placement: Object.freeze({ manage: "manageInternshipPlacement" }),
   certificates: Object.freeze({ manage: "reviewCertificates", issue: "issueInternshipCertificates", revoke: "revokeInternshipCertificates" }),
 } as const);
-
 export type StudentAdminTrainingModule = keyof typeof STUDENT_ADMIN_TRAINING_PERMISSIONS;
 export type StudentAdminTrainingAction = "manage" | "evaluate" | "issue" | "revoke";
-
 function resolveStudentAdminTrainingPermission(
   module: StudentAdminTrainingModule,
   action: StudentAdminTrainingAction,
@@ -1377,7 +1289,6 @@ function resolveStudentAdminTrainingPermission(
   const permissions: Partial<Record<StudentAdminTrainingAction, StudentAdminPermission>> = STUDENT_ADMIN_TRAINING_PERMISSIONS[module];
   return Object.prototype.hasOwnProperty.call(permissions, action) ? permissions[action] : undefined;
 }
-
 export function canStudentAdminAccessTrainingModule(
   admin: StudentAdminAccessRecord,
   module: StudentAdminTrainingModule,
@@ -1386,7 +1297,6 @@ export function canStudentAdminAccessTrainingModule(
   const permission = resolveStudentAdminTrainingPermission(module, action);
   return permission !== undefined && hasStudentAdminMainApproval(admin) && hasStudentAdminPermission(admin, permission);
 }
-
 export async function requireStudentAdminTrainingPermission(
   authenticatedAdminId: string,
   module: StudentAdminTrainingModule,
@@ -1402,17 +1312,34 @@ export async function requireStudentAdminTrainingPermission(
   }
   return requireStudentAdminSessionPermission(authenticatedAdminId, permission, session);
 }
-
+export function canStudentAdminReviewVerifiedEnrollment(
+  admin: StudentAdminAccessRecord,
+  record: import("./StudentOperations").StudentOperationsAccessRecord,
+  now = new Date(),
+): boolean {
+  return canStudentAdminApproveInternships(admin) && canStudentOperationsApprove(record, now);
+}
+export function canStudentAdminIssueEnrollmentCredentials(
+  admin: StudentAdminAccessRecord,
+  record: import("./StudentOperations").StudentOperationsAccessRecord,
+  now = new Date(),
+): boolean {
+  return canStudentAdminGenerateCredentials(admin) && canStudentOperationsGenerateCredentials(record, now);
+}
+export function canStudentAdminManageEmailCenter(admin: StudentAdminAccessRecord): boolean {
+  return hasStudentAdminPermission(admin, "manageEmailCenter");
+}
+export function canStudentAdminSendInternshipInvitations(admin: StudentAdminAccessRecord): boolean {
+  return hasStudentAdminPermission(admin, "sendInternshipInvitations");
+}
 export async function ensureStudentAdminIndexes(): Promise<void> {
   const model = await getStudentAdminModel();
   await model.createIndexes();
 }
-
 export {
   StudentAdminSchema,
   PermissionSchema,
   SecuritySchema,
   AuditEntrySchema,
 };
-
 export default getStudentAdminModel;

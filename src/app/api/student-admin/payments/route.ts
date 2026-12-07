@@ -1,63 +1,33 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import connectDB from "@/lib/db";
-import Payment from "@/models/Payment";
+import Payment, { PAYMENT_PLAN_CONFIG, hasVerifiedPaymentEvidence, type IPayment } from "@/models/Payment";
 import Student from "@/models/Student";
 import {
   requireStudentAdminPermissions,
   createStudentAdminAuthErrorResponse,
   isStudentAdminAuthError,
 } from "@/lib/student-admin-auth";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 100;
 const MAX_PAGE = 10000;
 const QUERY_TIMEOUT = 15000;
 const CURRENCY = "INR";
-
 const REQUIRED_PERMISSIONS = [
   "payments",
   "reviewVerifiedPayments",
 ] as const;
-
 const PLAN_CONFIG = {
-  ONE_MONTH: {
-    code: "ONE_MONTH",
-    name: "1 Month Internship",
-    durationMonths: 1,
-    durationDays: 30,
-    amount: 499,
-    amountInPaise: 49900,
-    currency: CURRENCY,
-  },
-  THREE_MONTHS: {
-    code: "THREE_MONTHS",
-    name: "3 Months Internship",
-    durationMonths: 3,
-    durationDays: 90,
-    amount: 999,
-    amountInPaise: 99900,
-    currency: CURRENCY,
-  },
-  SIX_MONTHS: {
-    code: "SIX_MONTHS",
-    name: "6 Months Internship",
-    durationMonths: 6,
-    durationDays: 180,
-    amount: 1699,
-    amountInPaise: 169900,
-    currency: CURRENCY,
-  },
+  ONE_MONTH: { ...PAYMENT_PLAN_CONFIG.ONE_MONTH, durationMonths: 1, currency: CURRENCY },
+  THREE_MONTHS: { ...PAYMENT_PLAN_CONFIG.THREE_MONTHS, durationMonths: 3, currency: CURRENCY },
+  SIX_MONTHS: { ...PAYMENT_PLAN_CONFIG.SIX_MONTHS, durationMonths: 6, currency: CURRENCY },
 } as const;
-
 type PlanCode = keyof typeof PLAN_CONFIG;
 type DataRecord = Record<string, unknown>;
 type QueryFilter = Record<string, unknown>;
-
 const STATUS_ALIASES = {
   success: [
     "success",
@@ -89,9 +59,7 @@ const STATUS_ALIASES = {
   ],
   unknown: [],
 } as const;
-
 type PaymentStatus = keyof typeof STATUS_ALIASES;
-
 const PLAN_ALIASES: Record<
   PlanCode,
   readonly string[]
@@ -103,6 +71,7 @@ const PLAN_ALIASES: Record<
     "1 month",
     "1 Month",
     "1 Month Internship",
+    "1M",
     "30_days",
     "30 days",
     "30 Days",
@@ -114,6 +83,7 @@ const PLAN_ALIASES: Record<
     "3 months",
     "3 Months",
     "3 Months Internship",
+    "3M",
     "90_days",
     "90 days",
     "90 Days",
@@ -125,12 +95,12 @@ const PLAN_ALIASES: Record<
     "6 months",
     "6 Months",
     "6 Months Internship",
+    "6M",
     "180_days",
     "180 days",
     "180 Days",
   ],
 };
-
 const RECONCILIATION_STATUSES = [
   "required",
   "pending",
@@ -138,7 +108,6 @@ const RECONCILIATION_STATUSES = [
   "mismatch",
   "failed",
 ] as const;
-
 const PAYMENT_PROJECTION = [
   "_id",
   "studentObjectId",
@@ -170,7 +139,18 @@ const PAYMENT_PROJECTION = [
   "orderId",
   "razorpayPaymentId",
   "razorpayOrderId",
-  "paymentAttempts",
+  "paymentAttempts.paymentId",
+  "paymentAttempts.status",
+  "paymentAttempts.amount",
+  "paymentAttempts.amountInPaise",
+  "paymentAttempts.currency",
+  "paymentAttempts.capturedAt",
+  "attemptGroupId",
+  "checkoutClosure",
+  "checkoutClosedAt",
+  "reconciledAt",
+  "reconciledBy",
+  "adminReviewReason",
   "verificationStatus",
   "verificationSource",
   "paymentVerificationSource",
@@ -212,7 +192,6 @@ const PAYMENT_PROJECTION = [
   "updatedAt",
   "archivedAt",
 ].join(" ");
-
 const STUDENT_PROJECTION = [
   "_id",
   "studentId",
@@ -248,7 +227,6 @@ const STUDENT_PROJECTION = [
   "internshipStartedAt",
   "internshipEndsAt",
 ].join(" ");
-
 const ALLOWED_QUERY_PARAMETERS = new Set([
   "page",
   "limit",
@@ -270,7 +248,6 @@ const ALLOWED_QUERY_PARAMETERS = new Set([
   "sort",
   "reconciliation",
 ]);
-
 type PaymentQuery = {
   page: number;
   limit: number;
@@ -284,11 +261,9 @@ type PaymentQuery = {
   sort: string;
   reconciliation: "all" | "required" | "clear";
 };
-
 class RouteError extends Error {
   readonly status: number;
   readonly code: string;
-
   constructor(
     status: number,
     code: string,
@@ -300,7 +275,6 @@ class RouteError extends Error {
     this.code = code;
   }
 }
-
 function asRecord(value: unknown): DataRecord {
   return typeof value === "object" &&
     value !== null &&
@@ -308,7 +282,6 @@ function asRecord(value: unknown): DataRecord {
     ? (value as DataRecord)
     : {};
 }
-
 function cleanString(
   value: unknown,
   maximum = 300,
@@ -316,69 +289,53 @@ function cleanString(
   if (typeof value !== "string") {
     return "";
   }
-
   return value
     .replace(/[\u0000-\u001f\u007f]/g, "")
     .trim()
     .slice(0, maximum);
 }
-
 function identifier(value: unknown): string {
   if (typeof value === "string") {
     return cleanString(value, 150);
   }
-
   if (
     value &&
     typeof value === "object" &&
     typeof value.toString === "function"
   ) {
     const result = value.toString();
-
     return result === "[object Object]"
       ? ""
       : cleanString(result, 150);
   }
-
   return "";
 }
-
 function firstString(...values: unknown[]): string {
   for (const value of values) {
     const result = cleanString(value);
-
     if (result) {
       return result;
     }
   }
-
   return "";
 }
-
 function normalizeKey(value: unknown): string {
   return cleanString(value, 150)
     .toLowerCase()
     .replace(/[\s-]+/g, "_");
 }
-
 function normalizeEmail(value: unknown): string {
   return cleanString(value, 254).toLowerCase();
 }
-
 function validEmail(value: string): boolean {
   return (
     value.length <= 254 &&
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
   );
 }
-
 function escapeRegex(value: string): string {
-  return value.replace(
-    /[.*+?^${}()|[\]\\]/g,
-    "\\$&",
-  );
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-
 function numberValue(value: unknown): number | null {
   if (
     typeof value !== "number" &&
@@ -386,34 +343,28 @@ function numberValue(value: unknown): number | null {
   ) {
     return null;
   }
-
   if (
     typeof value === "string" &&
     !/^\d+(?:\.\d+)?$/.test(value.trim())
   ) {
     return null;
   }
-
   const number = Number(value);
-
   return Number.isFinite(number) &&
     number >= 0 &&
     number <= Number.MAX_SAFE_INTEGER
     ? number
     : null;
 }
-
 function integerValue(
   value: unknown,
 ): number | null {
   const number = numberValue(value);
-
   return number !== null &&
     Number.isSafeInteger(number)
     ? number
     : null;
 }
-
 function dateValue(value: unknown): Date | null {
   if (
     !(value instanceof Date) &&
@@ -422,68 +373,55 @@ function dateValue(value: unknown): Date | null {
   ) {
     return null;
   }
-
   const date =
     value instanceof Date
       ? value
       : new Date(value);
-
   return Number.isFinite(date.getTime())
     ? date
     : null;
 }
-
 function isoDate(
   ...values: unknown[]
 ): string | null {
   for (const value of values) {
     const date = dateValue(value);
-
     if (date) {
       return date.toISOString();
     }
   }
-
   return null;
 }
-
 function validPastDate(
   value: unknown,
   now: number,
 ): boolean {
   const date = dateValue(value);
-
   return Boolean(
     date &&
       date.getTime() > 0 &&
       date.getTime() <= now,
   );
 }
-
 function normalizeStatus(
   value: unknown,
 ): PaymentStatus {
   const key = normalizeKey(value);
-
   for (const status of Object.keys(
     STATUS_ALIASES,
   ) as PaymentStatus[]) {
     const aliases: readonly string[] =
       STATUS_ALIASES[status];
-
     if (aliases.includes(key)) {
       return status;
     }
   }
-
   return "unknown";
 }
-
 function normalizePlan(
   value: unknown,
 ): PlanCode | null {
   const key = normalizeKey(value);
-
   for (const code of Object.keys(
     PLAN_CONFIG,
   ) as PlanCode[]) {
@@ -496,10 +434,8 @@ function normalizePlan(
       return code;
     }
   }
-
   return null;
 }
-
 function resolvePlan(
   payment: DataRecord,
 ): PlanCode | null {
@@ -510,29 +446,23 @@ function resolvePlan(
     normalizePlan(payment.planName)
   );
 }
-
 function rupeesToPaise(
   value: unknown,
 ): number | null {
   const amount = numberValue(value);
-
   if (amount === null) {
     return null;
   }
-
   const converted = amount * 100;
   const rounded = Math.round(converted);
-
   if (
     !Number.isSafeInteger(rounded) ||
     Math.abs(converted - rounded) > 0.000001
   ) {
     return null;
   }
-
   return rounded;
 }
-
 function resolveMoney(
   rupees: unknown,
   paise: unknown,
@@ -540,20 +470,16 @@ function resolveMoney(
 ): number | null {
   const hasRupees =
     rupees !== undefined && rupees !== null;
-
   const hasPaise =
     paise !== undefined && paise !== null;
-
   const converted = rupeesToPaise(rupees);
   const explicit = integerValue(paise);
-
   if (
     (hasRupees && converted === null) ||
     (hasPaise && explicit === null)
   ) {
     return null;
   }
-
   if (
     converted !== null &&
     explicit !== null &&
@@ -561,14 +487,12 @@ function resolveMoney(
   ) {
     return null;
   }
-
   return (
     explicit ??
     converted ??
     (defaultZero ? 0 : null)
   );
 }
-
 function resolveAmountInPaise(
   payment: DataRecord,
 ): number | null {
@@ -577,7 +501,6 @@ function resolveAmountInPaise(
     payment.amountInPaise,
   );
 }
-
 function resolveRefundInPaise(
   payment: DataRecord,
 ): number | null {
@@ -589,7 +512,6 @@ function resolveRefundInPaise(
     true,
   );
 }
-
 function secure(
   response: NextResponse,
   requestId: string,
@@ -609,19 +531,15 @@ function secure(
     "X-Robots-Tag": "noindex, nofollow, noarchive",
     "X-Request-ID": requestId,
   };
-
   for (const [key, value] of Object.entries(
     headers,
   )) {
     response.headers.set(key, value);
   }
-
   const existingVary =
     response.headers.get("Vary") || "";
-
   if (existingVary.trim() !== "*") {
     const values = new Map<string, string>();
-
     for (const value of [
       ...existingVary.split(","),
       "Cookie",
@@ -629,7 +547,6 @@ function secure(
       "Sec-Fetch-Site",
     ]) {
       const normalized = value.trim();
-
       if (normalized) {
         values.set(
           normalized.toLowerCase(),
@@ -637,16 +554,13 @@ function secure(
         );
       }
     }
-
     response.headers.set(
       "Vary",
       Array.from(values.values()).join(", "),
     );
   }
-
   return response;
 }
-
 function json(
   requestId: string,
   body: unknown,
@@ -657,7 +571,6 @@ function json(
     requestId,
   );
 }
-
 function failure(
   requestId: string,
   status: number,
@@ -677,21 +590,17 @@ function failure(
     },
     status,
   );
-
   if (status === 503) {
     response.headers.set("Retry-After", "5");
   }
-
   return response;
 }
-
 function assertRequestContext(
   request: NextRequest,
 ): void {
   const fetchSite = request.headers
     .get("sec-fetch-site")
     ?.toLowerCase();
-
   if (fetchSite === "cross-site") {
     throw new RouteError(
       403,
@@ -700,7 +609,6 @@ function assertRequestContext(
     );
   }
 }
-
 function positiveInteger(
   value: string | null,
   fallback: number,
@@ -710,7 +618,6 @@ function positiveInteger(
   if (value === null) {
     return fallback;
   }
-
   if (!/^\d+$/.test(value)) {
     throw new RouteError(
       400,
@@ -718,9 +625,7 @@ function positiveInteger(
       `${field} must be a positive integer.`,
     );
   }
-
   const result = Number(value);
-
   if (
     !Number.isSafeInteger(result) ||
     result < 1 ||
@@ -732,10 +637,8 @@ function positiveInteger(
       `${field} must be between 1 and ${maximum}.`,
     );
   }
-
   return result;
 }
-
 function parseDateFilter(
   value: string | null,
   field: string,
@@ -744,7 +647,6 @@ function parseDateFilter(
   if (!value) {
     return null;
   }
-
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     throw new RouteError(
       400,
@@ -752,11 +654,9 @@ function parseDateFilter(
       `${field} must use YYYY-MM-DD format.`,
     );
   }
-
   const date = new Date(
     `${value}T00:00:00.000Z`,
   );
-
   if (
     !Number.isFinite(date.getTime()) ||
     date.toISOString().slice(0, 10) !== value
@@ -767,14 +667,11 @@ function parseDateFilter(
       `${field} is invalid.`,
     );
   }
-
   if (endOfDay) {
     date.setUTCHours(23, 59, 59, 999);
   }
-
   return date;
 }
-
 function readAlias(
   params: URLSearchParams,
   names: readonly string[],
@@ -785,7 +682,6 @@ function readAlias(
       (value): value is string =>
         value !== null,
     );
-
   if (
     new Set(
       values.map((value) =>
@@ -799,15 +695,12 @@ function readAlias(
       `Conflicting values were supplied for ${names[0]}.`,
     );
   }
-
   return values[0] ?? null;
 }
-
 function parseQuery(
   request: NextRequest,
 ): PaymentQuery {
   const params = request.nextUrl.searchParams;
-
   if (request.nextUrl.search.length > 4096) {
     throw new RouteError(
       400,
@@ -815,7 +708,6 @@ function parseQuery(
       "The request query is too long.",
     );
   }
-
   for (const key of params.keys()) {
     if (!ALLOWED_QUERY_PARAMETERS.has(key)) {
       throw new RouteError(
@@ -824,7 +716,6 @@ function parseQuery(
         `Unsupported query parameter: ${cleanString(key, 80)}.`,
       );
     }
-
     if (params.getAll(key).length !== 1) {
       throw new RouteError(
         400,
@@ -833,23 +724,19 @@ function parseQuery(
       );
     }
   }
-
   const page = positiveInteger(
     params.get("page"),
     1,
     MAX_PAGE,
     "page",
   );
-
   const limit = positiveInteger(
     params.get("limit"),
     DEFAULT_LIMIT,
     MAX_LIMIT,
     "limit",
   );
-
   const rawSearch = params.get("search") || "";
-
   if (rawSearch.length > 120) {
     throw new RouteError(
       400,
@@ -857,19 +744,16 @@ function parseQuery(
       "Search cannot exceed 120 characters.",
     );
   }
-
   const rawStatus = normalizeKey(
     readAlias(params, [
       "status",
       "paymentStatus",
     ]) || "all",
   );
-
   const status =
     rawStatus === "all"
       ? "all"
       : normalizeStatus(rawStatus);
-
   if (
     status === "unknown" &&
     rawStatus !== "unknown"
@@ -880,7 +764,6 @@ function parseQuery(
       "The requested payment status is invalid.",
     );
   }
-
   const rawPlan =
     readAlias(params, [
       "planCode",
@@ -888,12 +771,10 @@ function parseQuery(
       "plan",
       "internshipPlan",
     ]) || "all";
-
   const planCode =
     rawPlan.toLowerCase() === "all"
       ? "all"
       : normalizePlan(rawPlan);
-
   if (!planCode) {
     throw new RouteError(
       400,
@@ -901,14 +782,12 @@ function parseQuery(
       "Select a valid internship plan.",
     );
   }
-
   const rawDomain =
     readAlias(params, [
       "domain",
       "internshipDomain",
       "internship",
     ]) || "";
-
   if (rawDomain.length > 150) {
     throw new RouteError(
       400,
@@ -916,16 +795,13 @@ function parseQuery(
       "The internship domain is invalid.",
     );
   }
-
   const domain =
     rawDomain.toLowerCase() === "all"
       ? ""
       : cleanString(rawDomain, 150);
-
   const currency = (
     params.get("currency") || "all"
   ).toUpperCase();
-
   if (
     currency !== "ALL" &&
     currency !== CURRENCY
@@ -936,18 +812,15 @@ function parseQuery(
       "Only INR payment filtering is supported.",
     );
   }
-
   const from = parseDateFilter(
     readAlias(params, ["from", "startDate"]),
     "from",
   );
-
   const to = parseDateFilter(
     readAlias(params, ["to", "endDate"]),
     "to",
     true,
   );
-
   if (
     from &&
     to &&
@@ -959,11 +832,9 @@ function parseQuery(
       "The start date cannot be after the end date.",
     );
   }
-
   const sort = normalizeKey(
     params.get("sort") || "newest",
   );
-
   if (
     ![
       "newest",
@@ -980,11 +851,9 @@ function parseQuery(
       "The requested sorting option is invalid.",
     );
   }
-
   const reconciliation = normalizeKey(
     params.get("reconciliation") || "all",
   );
-
   if (
     reconciliation !== "all" &&
     reconciliation !== "required" &&
@@ -996,7 +865,6 @@ function parseQuery(
       "The reconciliation filter is invalid.",
     );
   }
-
   return {
     page,
     limit,
@@ -1011,7 +879,6 @@ function parseQuery(
     reconciliation,
   };
 }
-
 function buildPaymentFilter(
   query: PaymentQuery,
   includeStatus = true,
@@ -1019,7 +886,6 @@ function buildPaymentFilter(
   const conditions: QueryFilter[] = [
     { archivedAt: null },
   ];
-
   if (
     includeStatus &&
     query.status !== "all"
@@ -1040,13 +906,11 @@ function buildPaymentFilter(
       });
     }
   }
-
   if (query.search) {
     const regex = new RegExp(
       escapeRegex(query.search),
       "i",
     );
-
     conditions.push({
       $or: [
         { studentName: regex },
@@ -1062,7 +926,6 @@ function buildPaymentFilter(
       ],
     });
   }
-
   if (query.planCode !== "all") {
     conditions.push({
       $or: [
@@ -1079,7 +942,6 @@ function buildPaymentFilter(
       ],
     });
   }
-
   if (query.domain) {
     conditions.push({
       internship: new RegExp(
@@ -1088,33 +950,28 @@ function buildPaymentFilter(
       ),
     });
   }
-
   if (query.currency !== "ALL") {
     conditions.push({
       currency: query.currency,
     });
   }
-
   if (query.from || query.to) {
     const range: QueryFilter = {};
-
     if (query.from) {
       range.$gte = query.from;
     }
-
     if (query.to) {
       range.$lte = query.to;
     }
-
     conditions.push({
       createdAt: range,
     });
   }
-
   if (query.reconciliation === "required") {
     conditions.push({
       $or: [
         { reconciliationRequired: true },
+          { paymentReconciliationRequired: true },
         {
           reconciliationStatus: {
             $in: RECONCILIATION_STATUSES,
@@ -1123,23 +980,21 @@ function buildPaymentFilter(
       ],
     });
   }
-
   if (query.reconciliation === "clear") {
     conditions.push({
       reconciliationRequired: {
         $ne: true,
       },
+      paymentReconciliationRequired: { $ne: true },
       reconciliationStatus: {
         $nin: RECONCILIATION_STATUSES,
       },
     });
   }
-
   return {
     $and: conditions,
   };
 }
-
 function buildSort(
   sort: string,
 ): Record<string, 1 | -1> {
@@ -1149,7 +1004,6 @@ function buildSort(
         createdAt: 1,
         _id: 1,
       };
-
     case "amount_high":
     case "amount_desc":
       return {
@@ -1157,7 +1011,6 @@ function buildSort(
         createdAt: -1,
         _id: -1,
       };
-
     case "amount_low":
     case "amount_asc":
       return {
@@ -1165,7 +1018,6 @@ function buildSort(
         createdAt: -1,
         _id: -1,
       };
-
     default:
       return {
         createdAt: -1,
@@ -1173,70 +1025,56 @@ function buildSort(
       };
   }
 }
-
 function inspectPayment(
   payment: DataRecord,
   now: number,
 ) {
   const status = normalizeStatus(payment.status);
   const planCode = resolvePlan(payment);
-
   const plan = planCode
     ? PLAN_CONFIG[planCode]
     : null;
-
   const amountInPaise =
     resolveAmountInPaise(payment);
-
   const refundInPaise =
     resolveRefundInPaise(payment);
-
   const currency = cleanString(
     payment.currency,
     10,
   ).toUpperCase();
-
   const paymentId = firstString(
     payment.paymentId,
     payment.razorpayPaymentId,
   );
-
   const orderId = firstString(
     payment.orderId,
     payment.razorpayOrderId,
   );
-
   const verificationSource = normalizeKey(
     firstString(
       payment.verificationSource,
       payment.paymentVerificationSource,
     ),
   );
-
   const gatewayPaymentStatus = normalizeKey(
     payment.gatewayPaymentStatus,
   );
-
   const gatewayOrderStatus = normalizeKey(
     payment.gatewayOrderStatus,
   );
-
   const verifiedAt = isoDate(
     payment.verifiedAt,
     payment.paymentVerifiedAt,
   );
-
   const capturedAt = isoDate(
     payment.gatewayPaymentCapturedAt,
     payment.capturedAt,
   );
-
   const attempts = Array.isArray(
     payment.paymentAttempts,
   )
     ? payment.paymentAttempts.map(asRecord)
     : [];
-
   const capturedAttempts = attempts.filter(
     (attempt) =>
       [
@@ -1245,7 +1083,6 @@ function inspectPayment(
         "partially_refunded",
       ].includes(normalizeKey(attempt.status)),
   );
-
   const matchingAttempts =
     capturedAttempts.filter(
       (attempt) =>
@@ -1263,25 +1100,20 @@ function inspectPayment(
           now,
         ),
     );
-
   const reasons = new Set<string>();
-
   const financiallyCompleted = [
     "success",
     "refunded",
     "partially_refunded",
   ].includes(status);
-
   const validReferences =
     /^pay_[A-Za-z0-9]+$/.test(paymentId) &&
     /^order_[A-Za-z0-9]+$/.test(orderId);
-
   const trustedSource = [
     "razorpay_checkout",
     "razorpay_webhook",
     "admin_reconciliation",
   ].includes(verificationSource);
-
   const adminReviewValid =
     verificationSource !==
       "admin_reconciliation" ||
@@ -1297,7 +1129,6 @@ function inspectPayment(
         now,
       )
     );
-
   const gatewayStatusValid =
     gatewayOrderStatus === "paid" &&
     (
@@ -1307,16 +1138,13 @@ function inspectPayment(
         gatewayPaymentStatus === "refunded"
       )
     );
-
   const verifiedDate = dateValue(verifiedAt);
   const capturedDate = dateValue(capturedAt);
-
   const chronologicalEvidence =
     verifiedDate !== null &&
     capturedDate !== null &&
     capturedDate.getTime() <=
       verifiedDate.getTime();
-
   const providerVerified =
     validReferences &&
     trustedSource &&
@@ -1326,41 +1154,38 @@ function inspectPayment(
     validPastDate(capturedAt, now) &&
     chronologicalEvidence &&
     capturedAttempts.length === 1 &&
-    matchingAttempts.length === 1;
-
+    matchingAttempts.length === 1 &&
+    dateValue(matchingAttempts[0]?.capturedAt)?.getTime() === capturedDate?.getTime() &&
+    validPastDate(payment.gatewayOrderCreatedAt, now) &&
+    dateValue(payment.gatewayOrderCreatedAt)!.getTime() <= capturedDate!.getTime() &&
+    (status !== "success" || hasVerifiedPaymentEvidence(payment as unknown as IPayment));
   if (!plan) {
     reasons.add("PLAN_NOT_RECORDED");
   }
-
   if (
     amountInPaise === null ||
     amountInPaise <= 0
   ) {
     reasons.add("INVALID_PAYMENT_AMOUNT");
   }
-
   if (
     plan &&
     amountInPaise !== plan.amountInPaise
   ) {
     reasons.add("PLAN_AMOUNT_MISMATCH");
   }
-
   if (currency !== CURRENCY) {
     reasons.add("CURRENCY_MISMATCH");
   }
-
   const storedDurationDays =
     integerValue(payment.planDurationDays) ??
     integerValue(payment.durationDays) ??
     integerValue(payment.internshipDurationDays);
-
   const storedDurationMonths =
     integerValue(payment.durationMonths) ??
     integerValue(
       payment.internshipDurationMonths,
     );
-
   if (
     plan &&
     (
@@ -1374,7 +1199,6 @@ function inspectPayment(
   ) {
     reasons.add("PLAN_DURATION_MISMATCH");
   }
-
   if (
     financiallyCompleted &&
     !providerVerified
@@ -1383,7 +1207,6 @@ function inspectPayment(
       "PROVIDER_VERIFICATION_REQUIRED",
     );
   }
-
   if (
     capturedAttempts.length > 1
   ) {
@@ -1391,7 +1214,6 @@ function inspectPayment(
       "MULTIPLE_CAPTURED_PAYMENT_ATTEMPTS",
     );
   }
-
   if (
     !financiallyCompleted &&
     (
@@ -1403,7 +1225,6 @@ function inspectPayment(
       "CAPTURED_PAYMENT_STATUS_MISMATCH",
     );
   }
-
   if (
     refundInPaise === null ||
     (
@@ -1413,14 +1234,12 @@ function inspectPayment(
   ) {
     reasons.add("INVALID_REFUND_AMOUNT");
   }
-
   if (
     status === "success" &&
     refundInPaise !== 0
   ) {
     reasons.add("REFUND_STATUS_MISMATCH");
   }
-
   if (
     status === "refunded" &&
     (
@@ -1431,7 +1250,6 @@ function inspectPayment(
   ) {
     reasons.add("REFUND_STATUS_MISMATCH");
   }
-
   if (
     status === "partially_refunded" &&
     (
@@ -1443,12 +1261,11 @@ function inspectPayment(
   ) {
     reasons.add("REFUND_STATUS_MISMATCH");
   }
-
   if (
     refundInPaise !== null &&
     refundInPaise > 0 &&
     (
-      !identifier(payment.refundId) ||
+      !/^rfnd_[A-Za-z0-9]{1,80}$/.test(identifier(payment.refundId)) ||
       !validPastDate(payment.refundedAt, now) ||
       ![
         "processed",
@@ -1461,7 +1278,6 @@ function inspectPayment(
   ) {
     reasons.add("REFUND_EVIDENCE_REQUIRED");
   }
-
   const ledgerReconciliationRequired =
     payment.reconciliationRequired === true ||
     payment.paymentReconciliationRequired ===
@@ -1471,13 +1287,11 @@ function inspectPayment(
     ).includes(
       normalizeKey(payment.reconciliationStatus),
     );
-
   if (ledgerReconciliationRequired) {
     reasons.add(
       "LEDGER_RECONCILIATION_REQUIRED",
     );
   }
-
   if (
     normalizeKey(
       payment.adminReviewStatus,
@@ -1485,46 +1299,36 @@ function inspectPayment(
   ) {
     reasons.add("ADMIN_REVIEW_REJECTED");
   }
-
   if (status === "unknown") {
     reasons.add("UNKNOWN_PAYMENT_STATUS");
   }
-
   const reconciliationRequired =
     reasons.size > 0;
-
   const financiallyRecognized =
     financiallyCompleted &&
     providerVerified &&
     !reconciliationRequired;
-
   const verified =
     status === "success" &&
     financiallyRecognized &&
     refundInPaise === 0;
-
   const grossInPaise =
     financiallyRecognized
       ? amountInPaise ?? 0
       : 0;
-
   const recognizedRefundInPaise =
     financiallyRecognized
       ? refundInPaise ?? 0
       : 0;
-
   const netInPaise =
     grossInPaise -
     recognizedRefundInPaise;
-
   const expiresAt = isoDate(
     payment.checkoutExpiresAt,
     payment.orderExpiresAt,
     payment.expiresAt,
   );
-
   const expiryDate = dateValue(expiresAt);
-
   const checkoutExpired =
     (
       status === "pending" ||
@@ -1532,7 +1336,6 @@ function inspectPayment(
     ) &&
     expiryDate !== null &&
     expiryDate.getTime() <= now;
-
   return {
     status,
     planCode,
@@ -1561,49 +1364,39 @@ function inspectPayment(
     checkoutExpired,
   };
 }
-
 async function loadStudentRecords(
   payments: DataRecord[],
 ): Promise<Map<string, DataRecord>> {
   const studentIds = new Set<string>();
   const applicationIds = new Set<string>();
   const objectIds = new Set<string>();
-
   for (const payment of payments) {
     const studentId = identifier(
       payment.studentId,
     );
-
     const objectId = identifier(
       payment.studentObjectId,
     );
-
     const applicationId = identifier(
       payment.applicationId,
     );
-
     if (studentId) {
       studentIds.add(studentId);
       studentIds.add(studentId.toUpperCase());
-
       if (/^[a-fA-F0-9]{24}$/.test(studentId)) {
         objectIds.add(studentId);
       }
     }
-
     if (
       /^[a-fA-F0-9]{24}$/.test(objectId)
     ) {
       objectIds.add(objectId);
     }
-
     if (applicationId) {
       applicationIds.add(applicationId);
     }
   }
-
   const conditions: QueryFilter[] = [];
-
   if (studentIds.size) {
     conditions.push({
       studentId: {
@@ -1611,7 +1404,6 @@ async function loadStudentRecords(
       },
     });
   }
-
   if (objectIds.size) {
     conditions.push({
       _id: {
@@ -1619,7 +1411,6 @@ async function loadStudentRecords(
       },
     });
   }
-
   if (applicationIds.size) {
     conditions.push({
       applicationId: {
@@ -1627,11 +1418,9 @@ async function loadStudentRecords(
       },
     });
   }
-
   if (!conditions.length) {
     return new Map();
   }
-
   const records = await Student.find({
     $or: conditions,
   } as never)
@@ -1639,14 +1428,11 @@ async function loadStudentRecords(
     .maxTimeMS(QUERY_TIMEOUT)
     .lean()
     .exec();
-
   const students = new Map<
     string,
     DataRecord
   >();
-
   const ambiguous = new Set<string>();
-
   function register(
     key: string,
     student: DataRecord,
@@ -1654,9 +1440,7 @@ async function loadStudentRecords(
     if (ambiguous.has(key)) {
       return;
     }
-
     const previous = students.get(key);
-
     if (
       previous &&
       identifier(previous._id) !==
@@ -1666,37 +1450,30 @@ async function loadStudentRecords(
       ambiguous.add(key);
       return;
     }
-
     students.set(key, student);
   }
-
   for (
     const student of records as unknown as DataRecord[]
   ) {
     const objectId = identifier(student._id);
-
     const studentId = identifier(
       student.studentId,
     ).toUpperCase();
-
     const applicationId = identifier(
       student.applicationId,
     );
-
     if (objectId) {
       register(
         `object:${objectId}`,
         student,
       );
     }
-
     if (studentId) {
       register(
         `student:${studentId}`,
         student,
       );
     }
-
     if (applicationId) {
       register(
         `application:${applicationId}`,
@@ -1704,10 +1481,8 @@ async function loadStudentRecords(
       );
     }
   }
-
   return students;
 }
-
 function findStudent(
   payment: DataRecord,
   students: Map<string, DataRecord>,
@@ -1715,63 +1490,47 @@ function findStudent(
   const studentId = identifier(
     payment.studentId,
   );
-
   const objectId = identifier(
     payment.studentObjectId,
   );
-
   const applicationId = identifier(
     payment.applicationId,
   );
-
   const email = normalizeEmail(payment.email);
-
   const candidates: DataRecord[] = [];
-
   if (studentId) {
     const student =
       students.get(
         `student:${studentId.toUpperCase()}`,
       ) ||
       students.get(`object:${studentId}`);
-
     if (!student) {
       return undefined;
     }
-
     candidates.push(student);
   }
-
   if (objectId) {
     const student = students.get(
       `object:${objectId}`,
     );
-
     if (!student) {
       return undefined;
     }
-
     candidates.push(student);
   }
-
   if (applicationId) {
     const student = students.get(
       `application:${applicationId}`,
     );
-
     if (!student) {
       return undefined;
     }
-
     candidates.push(student);
   }
-
   if (!candidates.length) {
     return undefined;
   }
-
   const student = candidates[0];
-
   if (
     candidates.some(
       (candidate) =>
@@ -1781,17 +1540,14 @@ function findStudent(
   ) {
     return undefined;
   }
-
   if (
     !validEmail(email) ||
     normalizeEmail(student.email) !== email
   ) {
     return undefined;
   }
-
   return student;
 }
-
 function serializePayment(
   payment: DataRecord,
   student: DataRecord | undefined,
@@ -1801,7 +1557,6 @@ function serializePayment(
     payment,
     now,
   );
-
   const {
     status,
     planCode,
@@ -1812,29 +1567,24 @@ function serializePayment(
     paymentId,
     orderId,
   } = inspected;
-
   const reasons = new Set(
     inspected.reconciliationReasons,
   );
-
   const studentPlanCode =
     normalizePlan(
       student?.internshipPlanCode,
     ) ||
     normalizePlan(student?.internshipPlan);
-
   const domain = firstString(
     payment.internship,
     payment.internshipDomain,
     payment.domain,
   );
-
   const studentDomain = firstString(
     student?.selectedInternshipDomain,
     student?.internshipDomain,
     student?.internshipTrack,
   );
-
   const matchesStudentPayment =
     Boolean(student) &&
     Boolean(paymentId) &&
@@ -1843,11 +1593,9 @@ function serializePayment(
       paymentId &&
     cleanString(student?.razorpayOrderId) ===
       orderId;
-
   if (!student) {
     reasons.add("STUDENT_RECORD_NOT_LINKED");
   }
-
   if (
     status === "success" &&
     student &&
@@ -1857,14 +1605,12 @@ function serializePayment(
       "STUDENT_PAYMENT_REFERENCE_MISMATCH",
     );
   }
-
   if (
     matchesStudentPayment &&
     studentPlanCode !== planCode
   ) {
     reasons.add("STUDENT_PLAN_MISMATCH");
   }
-
   if (
     matchesStudentPayment &&
     (
@@ -1876,7 +1622,6 @@ function serializePayment(
   ) {
     reasons.add("STUDENT_DOMAIN_MISMATCH");
   }
-
   if (
     matchesStudentPayment &&
     plan &&
@@ -1888,7 +1633,6 @@ function serializePayment(
       "STUDENT_DURATION_MISMATCH",
     );
   }
-
   if (
     matchesStudentPayment &&
     (
@@ -1904,50 +1648,40 @@ function serializePayment(
       "STUDENT_PAYMENT_AMOUNT_MISMATCH",
     );
   }
-
   const reconciliationRequired =
     reasons.size > 0;
-
   const verified =
     inspected.verified &&
     !reconciliationRequired;
-
   const paymentCompletedAt =
     inspected.providerVerified
       ? inspected.capturedAt
       : null;
-
   const fullName = firstString(
     payment.studentName,
     student?.fullName,
     "Student",
   );
-
   const studentId = firstString(
     identifier(payment.studentId),
     identifier(student?.studentId),
   );
-
   const internId = firstString(
     student?.dashboardStudentId,
     student?.internId,
   );
-
   const amount =
     amountInPaise === null
       ? null
       : amountInPaise / 100;
-
   const refundedAmount =
     refundInPaise === null
       ? null
       : refundInPaise / 100;
-
   const mainAdminApproved =
     normalizeKey(
       student?.adminApprovalStatus,
     ) === "approved";
-
   const assessmentPassed =
     normalizeKey(
       student?.assessmentStatus,
@@ -1955,20 +1689,18 @@ function serializePayment(
     normalizeKey(
       student?.resultStatus,
     ) === "passed";
-
   const operationsApprovalStatus =
     normalizeKey(
       student?.studentOpsApprovalStatus,
     );
-
   const paymentReviewEligible =
+      normalizeStatus(student?.paymentStatus) === "success" &&
     verified &&
     matchesStudentPayment &&
     Boolean(planCode) &&
     mainAdminApproved &&
     assessmentPassed &&
     operationsApprovalStatus === "pending";
-
   return {
     id: identifier(payment._id),
     studentObjectId: identifier(student?._id),
@@ -2147,7 +1879,6 @@ function serializePayment(
     canInitiateRefund: false,
   };
 }
-
 function createAccumulator() {
   return {
     total: 0,
@@ -2170,79 +1901,60 @@ function createAccumulator() {
     unrecognizedAmountInPaise: 0,
   };
 }
-
 type Accumulator = ReturnType<
   typeof createAccumulator
 >;
-
 function addToSummary(
   accumulator: Accumulator,
   payment: ReturnType<typeof inspectPayment>,
 ): void {
   accumulator.total += 1;
-
   switch (payment.status) {
     case "success":
       accumulator.successful += 1;
       break;
-
     case "pending":
       accumulator.pending += 1;
       break;
-
     case "failed":
       accumulator.failed += 1;
       break;
-
     case "refunded":
       accumulator.refunded += 1;
       break;
-
     case "partially_refunded":
       accumulator.partiallyRefunded += 1;
       break;
-
     case "expired":
       accumulator.expired += 1;
       break;
-
     case "cancelled":
       accumulator.cancelled += 1;
       break;
-
     case "processing":
       accumulator.processing += 1;
       break;
-
     default:
       accumulator.unknown += 1;
   }
-
   if (payment.verified) {
     accumulator.verified += 1;
   }
-
   if (payment.financiallyRecognized) {
     accumulator.recognizedPayments += 1;
   }
-
   if (payment.reconciliationRequired) {
     accumulator.reconciliationRequired += 1;
   }
-
   if (payment.checkoutExpired) {
     accumulator.expiredCheckouts += 1;
   }
-
   accumulator.grossInPaise +=
     payment.grossInPaise;
-
   accumulator.refundedInPaise +=
     payment.recognizedRefundInPaise;
-
   accumulator.netInPaise +=
     payment.netInPaise;
-
   if (
     !payment.financiallyRecognized &&
     [
@@ -2254,7 +1966,6 @@ function addToSummary(
     accumulator.unrecognizedAmountInPaise +=
       payment.amountInPaise ?? 0;
   }
-
   for (const value of [
     accumulator.grossInPaise,
     accumulator.refundedInPaise,
@@ -2270,7 +1981,6 @@ function addToSummary(
     }
   }
 }
-
 function finalizeSummary(
   accumulator: Accumulator,
 ) {
@@ -2309,7 +2019,6 @@ function finalizeSummary(
     currency: CURRENCY,
   };
 }
-
 async function getPaymentSummary(
   filter: QueryFilter,
   selectedStatus: PaymentStatus | "all",
@@ -2318,12 +2027,10 @@ async function getPaymentSummary(
   const summary = createAccumulator();
   const filtered = createAccumulator();
   const unknownPlan = createAccumulator();
-
   const plans = new Map<
     PlanCode,
     Accumulator
   >();
-
   const domains = new Map<
     string,
     {
@@ -2331,7 +2038,6 @@ async function getPaymentSummary(
       accumulator: Accumulator;
     }
   >();
-
   for (
     const code of Object.keys(
       PLAN_CONFIG,
@@ -2339,18 +2045,15 @@ async function getPaymentSummary(
   ) {
     plans.set(code, createAccumulator());
   }
-
-  const cursor = Payment.find(filter)
+  const cursor = Payment.find(filter).setOptions({ strictQuery: false })
     .select(PAYMENT_PROJECTION)
     .maxTimeMS(QUERY_TIMEOUT)
     .lean()
     .cursor({
       batchSize: 250,
     });
-
   const deadline =
     Date.now() + QUERY_TIMEOUT;
-
   try {
     for await (const record of cursor) {
       if (Date.now() > deadline) {
@@ -2360,45 +2063,35 @@ async function getPaymentSummary(
           "Payment statistics are temporarily unavailable. Please retry.",
         );
       }
-
       const payment =
         record as unknown as DataRecord;
-
       const inspected = inspectPayment(
         payment,
         now,
       );
-
       addToSummary(summary, inspected);
-
       if (
         selectedStatus === "all" ||
         selectedStatus === inspected.status
       ) {
         addToSummary(filtered, inspected);
       }
-
       const planAccumulator =
         inspected.planCode
           ? plans.get(inspected.planCode)
           : undefined;
-
       addToSummary(
         planAccumulator ?? unknownPlan,
         inspected,
       );
-
       const domain = firstString(
         payment.internship,
         payment.internshipDomain,
         payment.domain,
         "Unclassified",
       );
-
       const key = domain.toLowerCase();
-
       let entry = domains.get(key);
-
       if (!entry) {
         if (domains.size >= 10000) {
           throw new RouteError(
@@ -2407,15 +2100,12 @@ async function getPaymentSummary(
             "Select a narrower reporting period.",
           );
         }
-
         entry = {
           domain,
           accumulator: createAccumulator(),
         };
-
         domains.set(key, entry);
       }
-
       addToSummary(
         entry.accumulator,
         inspected,
@@ -2424,7 +2114,6 @@ async function getPaymentSummary(
   } finally {
     await cursor.close();
   }
-
   const planStats = (
     Object.keys(PLAN_CONFIG) as PlanCode[]
   ).map((code) => ({
@@ -2435,7 +2124,6 @@ async function getPaymentSummary(
         createAccumulator(),
     ),
   }));
-
   const domainStats = Array.from(
     domains.values(),
   )
@@ -2451,7 +2139,6 @@ async function getPaymentSummary(
         b.total - a.total ||
         a.domain.localeCompare(b.domain),
     );
-
   return {
     stats: finalizeSummary(summary),
     filteredStats: finalizeSummary(filtered),
@@ -2461,7 +2148,6 @@ async function getPaymentSummary(
       finalizeSummary(unknownPlan),
   };
 }
-
 function normalizeError(
   error: unknown,
   requestId: string,
@@ -2475,7 +2161,6 @@ function normalizeError(
       requestId,
     );
   }
-
   if (error instanceof RouteError) {
     return failure(
       requestId,
@@ -2484,16 +2169,12 @@ function normalizeError(
       error.message,
     );
   }
-
   const record = asRecord(error);
-
   const name = cleanString(
     record.name,
     100,
   );
-
   const code = record.code;
-
   if (
     code === 50 ||
     code === 89 ||
@@ -2518,7 +2199,6 @@ function normalizeError(
       "Payment records are temporarily unavailable. Please try again.",
     );
   }
-
   console.error(
     "[STUDENT_ADMIN_PAYMENTS]",
     {
@@ -2530,7 +2210,6 @@ function normalizeError(
           : undefined,
     },
   );
-
   return failure(
     requestId,
     500,
@@ -2538,44 +2217,34 @@ function normalizeError(
     "Unable to load Student Operations payment records.",
   );
 }
-
 export async function GET(
   request: NextRequest,
 ): Promise<NextResponse> {
   const requestId = randomUUID();
-
   try {
     assertRequestContext(request);
-
     const admin =
       await requireStudentAdminPermissions(
         request,
         REQUIRED_PERMISSIONS,
       );
-
     const query = parseQuery(request);
-
     await connectDB();
-
     const now = Date.now();
-
     const filter = buildPaymentFilter(
       query,
       true,
     );
-
     const summaryFilter =
       buildPaymentFilter(query, false);
-
     const skip =
       (query.page - 1) * query.limit;
-
     const [
       records,
       total,
       summary,
     ] = await Promise.all([
-      Payment.find(filter)
+      Payment.find(filter).setOptions({ strictQuery: false })
         .select(PAYMENT_PROJECTION)
         .sort(buildSort(query.sort))
         .skip(skip)
@@ -2583,26 +2252,21 @@ export async function GET(
         .maxTimeMS(QUERY_TIMEOUT)
         .lean()
         .exec(),
-
-      Payment.countDocuments(filter)
+      Payment.countDocuments(filter).setOptions({ strictQuery: false })
         .maxTimeMS(QUERY_TIMEOUT)
         .exec(),
-
       getPaymentSummary(
         summaryFilter,
         query.status,
         now,
       ),
     ]);
-
     const paymentRecords =
       records as unknown as DataRecord[];
-
     const students =
       await loadStudentRecords(
         paymentRecords,
       );
-
     const payments = paymentRecords.map(
       (payment) =>
         serializePayment(
@@ -2611,13 +2275,11 @@ export async function GET(
           now,
         ),
     );
-
     const confirmedAdmin =
       await requireStudentAdminPermissions(
         request,
         REQUIRED_PERMISSIONS,
       );
-
     if (
       confirmedAdmin.id !== admin.id
     ) {
@@ -2627,11 +2289,9 @@ export async function GET(
         "Your administrative session has changed.",
       );
     }
-
     const totalPages = Math.ceil(
       total / query.limit,
     );
-
     const effectivePermissions = {
       ...confirmedAdmin.effectivePermissions,
       payments: true,
@@ -2642,10 +2302,8 @@ export async function GET(
       manuallyVerifyPayment: false,
       initiateRefund: false,
     };
-
     const generatedAt =
       new Date().toISOString();
-
     return json(
       requestId,
       {
@@ -2788,7 +2446,6 @@ export async function GET(
     );
   }
 }
-
 export async function OPTIONS(): Promise<NextResponse> {
   return secure(
     new NextResponse(null, {
@@ -2800,7 +2457,6 @@ export async function OPTIONS(): Promise<NextResponse> {
     randomUUID(),
   );
 }
-
 function methodNotAllowed(
   message: string,
 ): NextResponse {
@@ -2810,33 +2466,27 @@ function methodNotAllowed(
     "METHOD_NOT_ALLOWED",
     message,
   );
-
   response.headers.set(
     "Allow",
     "GET, HEAD, OPTIONS",
   );
-
   return response;
 }
-
 export async function POST(): Promise<NextResponse> {
   return methodNotAllowed(
     "Payment creation is restricted to the authorized Razorpay checkout workflow.",
   );
 }
-
 export async function PUT(): Promise<NextResponse> {
   return methodNotAllowed(
     "Payment verification is restricted to the authorized payment-provider workflow.",
   );
 }
-
 export async function PATCH(): Promise<NextResponse> {
   return methodNotAllowed(
     "Payment records cannot be manually modified through Student Operations.",
   );
 }
-
 export async function DELETE(): Promise<NextResponse> {
   return methodNotAllowed(
     "Financial ledger records cannot be deleted through Student Operations.",

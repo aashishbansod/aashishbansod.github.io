@@ -31,10 +31,13 @@ interface ReviewEligibility {
   paymentEvidencePresent?: boolean;
   pendingReview?: boolean;
   reasons?: string[];
+  reconciliationRequired?: boolean;
+  requiresServerPaymentValidation?: boolean;
 }
 
 interface Provisioning {
   credentialsGenerated?: boolean;
+  dashboardActivated?: boolean;
   permanentIdAvailable?: boolean;
   credentialEmailConfirmed?: boolean;
   requiresAttention?: boolean;
@@ -64,6 +67,9 @@ interface Student {
   assessmentScore?: number | null;
   assessmentPassingScore?: number | null;
   internshipTrack?: string;
+  selectedInternshipDomain?: string;
+  internshipDomain?: string;
+  internshipStatus?: string;
   internshipPlanCode?: string;
   internshipPlan?: string;
   internshipDurationMonths?: number;
@@ -164,6 +170,10 @@ function getPlan(student: Student) {
   return PLANS[code as PlanCode];
 }
 
+function domainName(student: Student): string {
+  return student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain || "Not selected";
+}
+
 function studentName(student: Student): string {
   return student.fullName || student.name || "Unnamed student";
 }
@@ -201,20 +211,22 @@ async function request(
   url: string,
   options: RequestInit = {},
 ): Promise<ApiResponse> {
+  const headers = new Headers(options.headers);
+  headers.set("Accept", "application/json");
   const response = await fetch(url, {
     ...options,
     credentials: "same-origin",
     cache: "no-store",
-    headers: {
-      Accept: "application/json",
-      ...options.headers,
-    },
+    headers,
+    redirect: "error",
   });
 
   let result: ApiResponse;
 
   try {
-    result = (await response.json()) as ApiResponse;
+    const payload: unknown = await response.json();
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid response");
+    result = payload as ApiResponse;
   } catch {
     throw new Error(`Invalid server response (${response.status}).`);
   }
@@ -228,11 +240,7 @@ async function request(
           ? "Main Admin authorization is required."
           : `Request failed (${response.status}).`);
 
-    throw new Error(
-      result.requestId
-        ? `${message} Reference: ${result.requestId}`
-        : message,
-    );
+    throw new Error([message, result.code ? `Code: ${result.code}` : "", result.requestId ? `Reference: ${result.requestId}` : ""].filter(Boolean).join(" · "));
   }
 
   return result;
@@ -369,7 +377,7 @@ export default function StudentAdminApplicationsPage() {
         if (
           !Array.isArray(data.students) ||
           typeof data.total !== "number" ||
-          !Number.isFinite(data.total) ||
+          !Number.isSafeInteger(data.total) ||
           data.total < 0
         ) {
           throw new Error("The applications API returned invalid data.");
@@ -571,7 +579,7 @@ export default function StudentAdminApplicationsPage() {
       });
 
       const provisioning = result.data?.provisioning;
-      const attention = Boolean(result.warning) || provisioning?.requiresAttention === true || (action === "approve" && (!provisioning || provisioning.credentialEmailConfirmed !== true || provisioning.permanentIdAvailable !== true || provisioning.credentialsGenerated !== true));
+      const attention = Boolean(result.warning) || provisioning?.requiresAttention === true || (action === "approve" && (!provisioning || provisioning.credentialEmailConfirmed !== true || provisioning.permanentIdAvailable !== true || provisioning.credentialsGenerated !== true || provisioning.dashboardActivated !== true));
       setNoticeWarning(attention);
       const assignedId = provisioning?.dashboardStudentId || provisioning?.internId;
       setNotice(
@@ -624,7 +632,7 @@ export default function StudentAdminApplicationsPage() {
         student.dashboardStudentId || student.internId,
         studentName(student),
         student.email,
-        student.internshipTrack,
+        domainName(student),
         getPlan(student)?.name,
         getPlan(student)?.days,
         student.paymentAmount,
@@ -660,10 +668,11 @@ export default function StudentAdminApplicationsPage() {
 
   const checks = selected ? getChecks(selected) : [];
   const eligible = selected !== null && canReview(selected, "approve") && checks.every((check) => check.passed);
+  const busy = loading || refreshing || submitting;
 
   return (
     <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
-      <div className="mx-auto max-w-[1600px] space-y-6">
+      <div className="mx-auto max-w-[1600px] space-y-5">
         <header className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <p className="text-xs font-bold uppercase tracking-widest text-blue-600">
@@ -689,7 +698,7 @@ export default function StudentAdminApplicationsPage() {
             <button
               type="button"
               className={buttonClass}
-              disabled={loading || !students.length || Boolean(error)}
+              disabled={busy || !students.length || Boolean(error)}
               onClick={exportCsv}
             >
               Export current page
@@ -704,7 +713,7 @@ export default function StudentAdminApplicationsPage() {
           {Object.entries(PLANS).map(([code, plan]) => (
             <div
               key={code}
-              className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+              className="rounded-2xl border border-slate-200 border-t-4 border-t-blue-600 bg-white p-5 shadow-sm"
             >
               <p className="text-sm font-medium text-slate-500">
                 {plan.name} Internship
@@ -821,6 +830,7 @@ export default function StudentAdminApplicationsPage() {
                 aria-label="Search applications"
                 value={search}
                 maxLength={120}
+                disabled={submitting}
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder="Search name, email or student ID"
                 className="w-full rounded-lg border border-slate-200 px-4 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 lg:max-w-sm"
@@ -834,6 +844,7 @@ export default function StudentAdminApplicationsPage() {
                     key={item}
                     type="button"
                     aria-pressed={filter === item}
+                    disabled={submitting}
                     onClick={() => {
                       setFilter(item);
                       setPage(1);
@@ -920,7 +931,7 @@ export default function StudentAdminApplicationsPage() {
 
                         <td className="px-4 py-4">
                           <p className="font-medium">
-                            {student.internshipTrack || "Not selected"}
+                            {domainName(student)}
                           </p>
                           <p className="mt-1 text-xs text-slate-500">
                             {plan
@@ -957,7 +968,7 @@ export default function StudentAdminApplicationsPage() {
                           <button
                             type="button"
                             className={buttonClass}
-                            disabled={refreshing || submitting || Boolean(error)}
+                            disabled={busy || Boolean(error)}
                             onClick={() => openStudent(student)}
                           >
                             Review
@@ -980,7 +991,7 @@ export default function StudentAdminApplicationsPage() {
               <button
                 type="button"
                 className={buttonClass}
-                disabled={page <= 1 || loading}
+                disabled={page <= 1 || busy}
                 onClick={() => setPage((current) => Math.max(1, current - 1))}
               >
                 Previous
@@ -989,7 +1000,7 @@ export default function StudentAdminApplicationsPage() {
               <button
                 type="button"
                 className={buttonClass}
-                disabled={page >= totalPages || loading}
+                disabled={page >= totalPages || busy}
                 onClick={() =>
                   setPage((current) => Math.min(totalPages, current + 1))
                 }
@@ -1016,7 +1027,7 @@ export default function StudentAdminApplicationsPage() {
       >
         {selected && (
           <div>
-            <header className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white p-5">
+            <header className="sticky top-0 z-10 flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 bg-white p-5">
               <div>
                 <h2 id="application-review-title" className="text-xl font-bold">
                   Application review
@@ -1084,7 +1095,9 @@ export default function StudentAdminApplicationsPage() {
                 <h3 className="mb-4 font-bold">Internship plan</h3>
 
                 <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
-                  <Field label="Internship domain" value={selected.internshipTrack} />
+                  <Field label="Internship domain" value={domainName(selected)} />
+                  <Field label="Internship status" value={selected.internshipStatus} />
+                  <Field label="Plan code" value={selected.internshipPlanCode} />
                   <Field label="Internship record ID" value={selected.internshipId} />
                   <Field label="Selected plan" value={getPlan(selected)?.name} />
                   <Field label="Duration in days" value={selected.internshipDurationDays} />
@@ -1112,6 +1125,8 @@ export default function StudentAdminApplicationsPage() {
 
                 <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
                   <Field label="Payment status" value={selected.paymentStatus} />
+                  <Field label="Server ledger evidence" value={selected.reviewEligibility?.paymentEvidencePresent === true ? "Validated" : "Not validated"} />
+                  <Field label="Currency" value={selected.paymentCurrency} />
                   <Field
                     label="Amount received"
                     value={
@@ -1146,7 +1161,7 @@ export default function StudentAdminApplicationsPage() {
               </section>
 
               <section>
-                <h3 className="mb-4 font-bold">Review eligibility</h3>
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold">Server review eligibility</h3><span className={`rounded-full px-3 py-1 text-xs font-semibold ${eligible ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>{eligible ? "Eligible for approval" : "Approval unavailable"}</span></div>
 
                 <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
                   {checks.map((check) => (
@@ -1170,7 +1185,7 @@ export default function StudentAdminApplicationsPage() {
 
                 {selected.reviewEligibility?.reasons?.length ? (
                   <div className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
-                    {selected.reviewEligibility.reasons.map((reason) => <p key={reason}>{reason.replace(/_/g, " ")}</p>)}
+                    {Array.from(new Set(selected.reviewEligibility.reasons.filter((reason) => typeof reason === "string"))).map((reason) => <p key={reason} className="break-words font-mono text-xs">{reason}</p>)}
                     <p className="mt-2 font-medium">Resolve the reported evidence with Main Admin, then recheck eligibility. A paid label alone does not authorize onboarding. Do not request a second payment while verification is pending.</p>
                   </div>
                 ) : null}
@@ -1322,6 +1337,7 @@ export default function StudentAdminApplicationsPage() {
                           disabled={
                             submitting || loading || refreshing || Boolean(error) ||
                             !confirmed ||
+                            (action === "approve" ? !canApprove || !eligible : !canReject || !canReview(selected, "reject")) ||
                             (action === "reject" && reason.trim().length < 10)
                           }
                           className={`rounded-lg px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50 ${

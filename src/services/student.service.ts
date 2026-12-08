@@ -570,10 +570,10 @@ async function syncStudentOperationsRecord(
   if (student.paymentStatus !== "paid" && !(await OperationsModel.exists({ mainStudentId }))) return;
   const orderId = cleanString(student.razorpayOrderId);
   const paymentId = cleanString(student.razorpayPaymentId);
-  const records = orderId && paymentId ? await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).lean().exec() : [];
+  const records = orderId && paymentId ? await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).maxTimeMS(8000).lean().exec() : [];
   const ledger = records[0];
   const valid = /^[a-f0-9]{24}$/.test(cleanString(student.internshipId)) && ledger?.internshipId === student.internshipId && student.paymentReconciliationRequired !== true && records.length === 1 && !!ledger && ledger.orderId === orderId && ledger.paymentId === paymentId && ledger.applicationId === applicationId && (ledger.studentId === studentId || ledger.studentId === mainStudentId) && normalizeEmail(ledger.email) === normalizeEmail(student.email) && hasVerifiedPaymentEvidence(ledger);
-  const accessAllowed = valid && student.paymentStatus === "paid" && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && student.assessmentStatus === "passed" && student.resultStatus === "passed" && student.studentOpsApprovalStatus === "approved";
+  const accessAllowed = valid && student.paymentStatus === "paid" && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && isStatus(student.assessmentStatus, "passed", "evaluated") && student.resultStatus === "passed" && student.studentOpsApprovalStatus === "approved";
   const now = new Date();
   const rawProjectStatus = cleanString(student.projectStatus);
   const projectStatus =
@@ -2649,9 +2649,9 @@ export async function abandonInternshipSelection(input: { studentId: string }): 
     const groupId = cleanString(student.paymentAttemptGroupId);
     if (orderId || groupId) {
       if (!orderId || !groupId) throw new StudentServiceError("PAYMENT_ORDER_CONFLICT", "Checkout identity requires reconciliation.", 409);
-      const records = await Payment.find({ orderId }).limit(2).lean().exec();
+      const records = await Payment.find({ orderId }).limit(2).maxTimeMS(8000).lean().exec();
       const ledger = records[0];
-      if (records.length !== 1 || !ledger || ledger.studentId !== student.studentId || ledger.applicationId !== student.applicationId || ledger.internshipId !== student.internshipId || !hasClosedUnpaidCheckoutEvidence(ledger, now)) {
+      if (records.length !== 1 || !ledger || (ledger.studentId !== student.studentId && ledger.studentId !== objectIdString(student._id)) || ledger.applicationId !== student.applicationId || ledger.internshipId !== student.internshipId || !hasClosedUnpaidCheckoutEvidence(ledger, now)) {
         throw new StudentServiceError("PAYMENT_ORDER_ALREADY_CREATED", "Verified unpaid checkout closure is required before selecting another plan.", 409);
       }
     }
@@ -2714,7 +2714,7 @@ export async function markPaymentPending(
     if (
       !isStatus(student.applicationStatus, "approved") ||
       !isStatus(student.adminApprovalStatus, "approved") ||
-      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.assessmentStatus, "passed", "evaluated") ||
       !isStatus(student.resultStatus, "passed") ||
       student.internshipApplicationAllowed !== true ||
       student.loginEnabled !== true ||
@@ -2813,7 +2813,7 @@ export async function markPaymentPending(
         internshipStatus: "payment-pending",
         applicationStatus: "approved",
         adminApprovalStatus: "approved",
-        assessmentStatus: "passed",
+        assessmentStatus: { $in: ["passed", "evaluated"] },
         resultStatus: "passed",
         internshipApplicationAllowed: true,
         loginEnabled: true,
@@ -2988,7 +2988,7 @@ export async function recordVerifiedPayment(
     if (
       !isStatus(student.applicationStatus, "approved") ||
       !isStatus(student.adminApprovalStatus, "approved") ||
-      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.assessmentStatus, "passed", "evaluated") ||
       !isStatus(student.resultStatus, "passed")
     ) {
       return {
@@ -3086,13 +3086,13 @@ export async function recordVerifiedPayment(
     }
 
     const selectionDeadline = ensureInternshipSelectionDeadline(student);
-    const ledgerRecords = await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).lean().exec();
+    const ledgerRecords = await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).maxTimeMS(8000).lean().exec();
     const ledger = ledgerRecords[0];
     const capture = ledger?.paymentAttempts?.find(attempt => attempt.paymentId === paymentId && attempt.status === "captured");
     const capturedAt = dateOrNull(capture?.capturedAt);
     const ledgerDeadline = dateOrNull(ledger?.selectionWindowExpiresAt);
     if (
-      ledgerRecords.length !== 1 || !ledger || ledger.internshipId !== student.internshipId || ledger.studentId !== student.studentId || ledger.applicationId !== student.applicationId || ledger.orderId !== orderId || ledger.paymentId !== paymentId || !hasVerifiedPaymentEvidence(ledger) ||
+      ledgerRecords.length !== 1 || !ledger || ledger.internshipId !== student.internshipId || (ledger.studentId !== student.studentId && ledger.studentId !== objectIdString(student._id)) || ledger.applicationId !== student.applicationId || ledger.orderId !== orderId || ledger.paymentId !== paymentId || !hasVerifiedPaymentEvidence(ledger) ||
       !capturedAt || !ledgerDeadline || ledgerDeadline.getTime() !== selectionDeadline.getTime() ||
       capturedAt.getTime() >= selectionDeadline.getTime() ||
       student.internshipSelectionWindowExpired === true
@@ -3121,7 +3121,7 @@ export async function recordVerifiedPayment(
       paymentReconciliationRequired: false,
       internshipSelectionWindowExpired: false,
       journeyExpired: false,
-      paymentCompletedAt: verifiedAt,
+      paymentCompletedAt: capturedAt,
       paymentVerifiedAt: verifiedAt,
       paymentVerificationSource: ledger.verificationSource,
       operationsSyncStatus: "pending",
@@ -3150,7 +3150,7 @@ export async function recordVerifiedPayment(
         razorpayOrderId: orderId,
         applicationStatus: "approved",
         adminApprovalStatus: "approved",
-        assessmentStatus: "passed",
+        assessmentStatus: { $in: ["passed", "evaluated"] },
         resultStatus: "passed",
         paymentStatus: { $nin: ["paid", "refunded"] },
         paymentAmount: officialPlan.amount,
@@ -3271,6 +3271,7 @@ export async function recordVerifiedPayment(
 
 async function assertOperationsPaymentEvidence(student: StudentDocument): Promise<void> {
   const planKey = normalizeInternshipPlan(student.internshipPlanCode || student.internshipPlan);
+  if (student.internshipPlanCode && student.internshipPlan && normalizeInternshipPlan(student.internshipPlanCode) !== normalizeInternshipPlan(student.internshipPlan)) throw new StudentServiceError("PAYMENT_PLAN_MISMATCH", "Conflicting internship plan records require reconciliation.", 409);
   const now = Date.now();
   const approvedAt = dateOrNull(student.adminApprovedAt);
   const verifiedAt = dateOrNull(student.paymentVerifiedAt);
@@ -3278,7 +3279,7 @@ async function assertOperationsPaymentEvidence(student: StudentDocument): Promis
   const passingScore = numberValue((student.toObject() as DatabaseRecord).assessmentPassingScore, DEFAULT_PASSING_SCORE);
   if (!planKey || student.applicationStatus !== "approved" || student.adminApprovalStatus !== "approved" ||
       !student.adminApprovedBy || !approvedAt || approvedAt.getTime() > now ||
-      student.assessmentStatus !== "passed" || student.resultStatus !== "passed" ||
+      !isStatus(student.assessmentStatus, "passed", "evaluated") || student.resultStatus !== "passed" ||
       typeof score !== "number" || !Number.isSafeInteger(score) || passingScore !== DEFAULT_PASSING_SCORE || score < passingScore || score > ASSESSMENT_CONSTANTS.TOTAL_MARKS ||
       student.paymentStatus !== "paid" || !verifiedAt || verifiedAt.getTime() > now) {
     throw new StudentServiceError("STUDENT_NOT_ELIGIBLE", "Main Admin approval, passed assessment and verified payment are required.", 409);
@@ -3288,7 +3289,7 @@ async function assertOperationsPaymentEvidence(student: StudentDocument): Promis
   const normalizeDomain = (value: unknown) => cleanString(value).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
   const selectedAt = dateOrNull(student.internshipSelectionAt);
   const deadline = ensureInternshipSelectionDeadline(student);
-  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.totalScore !== score || !attempt.resultDeclaredAt || dateOrNull(student.resultDeclaredAt)?.getTime() !== attempt.resultDeclaredAt.getTime() || !selectedAt || selectedAt < attempt.resultDeclaredAt || selectedAt >= deadline || normalizeDomain(attempt.domain) !== normalizeDomain(student.internshipTrack) || student.paymentReconciliationRequired) {
+  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.passed !== true || attempt.totalScore !== score || !attempt.resultDeclaredAt || dateOrNull(student.resultDeclaredAt)?.getTime() !== attempt.resultDeclaredAt.getTime() || !selectedAt || selectedAt < attempt.resultDeclaredAt || selectedAt >= deadline || normalizeDomain(attempt.domain) !== normalizeDomain(student.internshipTrack) || student.paymentReconciliationRequired) {
     throw new StudentServiceError("ASSESSMENT_EVIDENCE_INVALID", "Official enrollment evidence requires reconciliation.", 409);
   }
   const plan = INTERNSHIP_PLANS[planKey];
@@ -3299,7 +3300,7 @@ async function assertOperationsPaymentEvidence(student: StudentDocument): Promis
       student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths || !cleanString(student.internshipTrack)) {
     throw new StudentServiceError("PAYMENT_PLAN_MISMATCH", "Payment and internship plan details do not match.", 409);
   }
-  const records = await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).lean().exec();
+  const records = await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).maxTimeMS(8000).lean().exec();
   const payment = records[0];
   const source = cleanString(payment?.verificationSource);
   const ledgerVerifiedAt = dateOrNull(payment?.verifiedAt);
@@ -3310,11 +3311,11 @@ async function assertOperationsPaymentEvidence(student: StudentDocument): Promis
   const validSource = source === "razorpay_checkout" || source === "razorpay_webhook" ||
     (source === "admin_reconciliation" && evidence?.adminReviewStatus === "approved" && Boolean(evidence.adminReviewedBy) && Boolean(dateOrNull(evidence.adminReviewedAt)) && Boolean(cleanString(evidence.adminReviewReason)));
   if (records.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || normalizeEmail(payment.email) !== normalizeEmail(student.email) || payment.status !== "success" || payment.archivedAt ||
-      evidence?.reconciliationRequired === true || payment.studentId !== student.studentId ||
+      evidence?.reconciliationRequired === true || (payment.studentId !== student.studentId && payment.studentId !== objectIdString(student._id)) ||
       payment.applicationId !== student.applicationId || !student.applicationId ||
       payment.orderId !== orderId || payment.paymentId !== paymentId || payment.internshipId !== student.internshipId || !/^[a-f0-9]{24}$/.test(student.internshipId || "") ||
       payment.planCode !== getInternshipPlanCode(planKey) || payment.planDurationDays !== plan.durationDays ||
-      payment.amount !== plan.amount || payment.currency !== plan.currency ||
+      payment.amount !== plan.amount || payment.currency !== plan.currency || normalizeDomain(payment.internship) !== normalizeDomain(student.internshipTrack) ||
       !ledgerVerifiedAt || ledgerVerifiedAt.getTime() > now || !validSource || source !== student.paymentVerificationSource ||
       payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured" ||
       numberValue(payment.totalRefundedAmount) > 0 || numberValue(payment.totalRefundedAmountInPaise) > 0 || payment.refundedAt ||
@@ -3375,7 +3376,7 @@ export async function approveStudentOperations(
     if (
       !isStatus(student.applicationStatus, "approved") ||
       !isStatus(student.adminApprovalStatus, "approved") ||
-      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.assessmentStatus, "passed", "evaluated") ||
       !isStatus(student.resultStatus, "passed")
     ) {
       return {
@@ -3896,7 +3897,7 @@ export async function generateDashboardCredentials(
     if (
       !isStatus(student.applicationStatus, "approved") ||
       !isStatus(student.adminApprovalStatus, "approved") ||
-      !isStatus(student.assessmentStatus, "passed") ||
+      !isStatus(student.assessmentStatus, "passed", "evaluated") ||
       !isStatus(student.resultStatus, "passed")
     ) {
       return {
@@ -4342,7 +4343,7 @@ export async function canAccessDashboard(
         "Main Admin approval is not complete.",
       ],
       [
-        isStatus(student.assessmentStatus, "passed") &&
+        isStatus(student.assessmentStatus, "passed", "evaluated") &&
           isStatus(student.resultStatus, "passed"),
         "ASSESSMENT_NOT_PASSED",
         "Assessment has not been passed.",

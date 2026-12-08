@@ -5,6 +5,7 @@ import { requireStudentAdminAuth, StudentAdminAuthError } from "@/lib/student-ad
 import connectDB from "@/lib/db";
 import StudentModel, { STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import { getAssessmentAttemptModel, hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
 import {
   approveStudentOperations,
   listStudents,
@@ -631,6 +632,8 @@ const PUBLIC_STUDENT_FIELDS = [
   "id",
   "isActive",
   "accountLocked",
+  "lockedUntil",
+  "paymentRefundedAt",
   "internshipDomain",
   "selectedInternshipDomain",
   "studentId",
@@ -796,7 +799,7 @@ function getReviewEligibility(
   reviewer: Reviewer
 ): JsonObject {
   const reasons: string[] = [];
-  if (student.isActive !== true || student.accountLocked === true) reasons.push("STUDENT_ACCOUNT_RESTRICTED");
+  if (student.isActive !== true || student.accountLocked === true || (timestamp(student.lockedUntil) ?? 0) > Date.now()) reasons.push("STUDENT_ACCOUNT_RESTRICTED");
   const planCode = normalizePlanCode(
     student.internshipPlanCode ||
       student.internshipPlan
@@ -811,9 +814,7 @@ function getReviewEligibility(
     normalizeStatus(
       student.applicationStatus
     ) === "approved" &&
-    Boolean(
-      cleanString(student.adminApprovedBy)
-    ) &&
+    /^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) &&
     historicalDate(
       student.adminApprovedAt
     );
@@ -832,9 +833,7 @@ function getReviewEligibility(
       ? student.assessmentPassingScore
       : 36;
   const assessmentPassed =
-    normalizeStatus(
-      student.assessmentStatus
-    ) === "passed" &&
+    ["passed", "evaluated"].includes(normalizeStatus(student.assessmentStatus)) &&
     normalizeStatus(
       student.resultStatus
     ) === "passed" &&
@@ -851,8 +850,9 @@ function getReviewEligibility(
   }
   const validPlan =
     plan !== null &&
+    (!student.internshipPlanCode || !student.internshipPlan || normalizePlanCode(student.internshipPlanCode) === normalizePlanCode(student.internshipPlan)) &&
     Boolean(
-      cleanString(student.internshipTrack)
+      cleanString(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain)
     ) &&
     student.internshipDurationMonths ===
       plan.durationMonths &&
@@ -869,6 +869,7 @@ function getReviewEligibility(
     source === "razorpay-webhook" ||
     source === "admin-reconciliation";
   const refunded =
+    Boolean(student.paymentRefundedAt) ||
     positiveAmount(student.paymentRefundAmount) ||
     positiveAmount(student.totalRefundedAmount) ||
     positiveAmount(
@@ -1010,7 +1011,7 @@ async function publicListData(
       const raw = await loadReviewStudent(cleanString(listed.id));
       const record = publicStudent({ ...raw, id: listed.id });
       if (!record) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
-      const eligibility = getReviewEligibility(record, reviewer);
+      const eligibility = getReviewEligibility(raw, reviewer);
       const reasons = eligibility.reasons as string[];
       if (eligibility.paymentEvidencePresent === true && eligibility.validPlan === true) {
         try { await validateLedger(raw); }
@@ -1020,7 +1021,15 @@ async function publicListData(
           eligibility.paymentEvidencePresent = false;
         }
       }
-      if (raw.internshipApplicationAllowed !== true) reasons.push("INTERNSHIP_APPLICATION_NOT_ALLOWED");
+      if (eligibility.assessmentPassed === true && eligibility.validPlan === true && eligibility.pendingReview === true) {
+        try { await validateAssessment(raw); }
+        catch (error) {
+          if (!(error instanceof RouteError)) throw error;
+          reasons.push(error.code);
+          eligibility.assessmentPassed = false;
+        }
+      }
+      if (!["approved", "active"].includes(normalizeStatus(raw.internshipStatus))) reasons.push("INTERNSHIP_NOT_APPROVED");
       eligibility.eligible = reasons.length === 0;
       eligibility.canApprove = eligibility.eligible && reviewer.permissions.approveInternships;
       eligibility.canReject = eligibility.eligible && reviewer.permissions.rejectInternships;
@@ -1150,6 +1159,10 @@ function serviceStatus(code: unknown): number {
     case "INVALID_TRANSITION":
     case "INVALID_STATUS":
     case "DASHBOARD_CREDENTIALS_ALREADY_GENERATED":
+    case "ASSESSMENT_RECORD_CONFLICT":
+    case "ASSESSMENT_EVIDENCE_INVALID":
+    case "PAYMENT_LEDGER_EVIDENCE_INVALID":
+    case "PAYMENT_CAPTURE_WINDOW_INVALID":
     case "PAYMENT_RECONCILIATION_REQUIRED":
       return 409;
     case "PAYMENT_NOT_VERIFIED":
@@ -1352,13 +1365,32 @@ async function validateReviewEvidence(body: ReviewBody, reviewer: Reviewer): Pro
   await connectDB();
   const student = await loadReviewStudent(body.studentId);
   const eligibility = getReviewEligibility(student, reviewer);
-  if (eligibility.eligible !== true || student.internshipApplicationAllowed !== true) {
-    throw new RouteError("STUDENT_NOT_ELIGIBLE", `Review blocked: ${(eligibility.reasons as string[]).join(", ") || "INTERNSHIP_APPLICATION_NOT_ALLOWED"}.`, 422);
+  if (eligibility.eligible !== true || !["approved", "active"].includes(normalizeStatus(student.internshipStatus))) {
+    throw new RouteError("STUDENT_NOT_ELIGIBLE", `Review blocked: ${(eligibility.reasons as string[]).join(", ") || "INTERNSHIP_NOT_APPROVED"}.`, 422);
   }
+  await validateAssessment(student);
   await validateLedger(student);
+}
+function normalizedDomain(value: unknown): string {
+  return cleanString(value).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+}
+async function validateAssessment(student: JsonObject): Promise<void> {
+  const declared = timestamp(student.resultDeclaredAt);
+  const started = timestamp(student.internshipSelectionWindowStartedAt);
+  const deadline = timestamp(student.internshipSelectionDeadlineAt);
+  const selected = timestamp(student.internshipSelectionAt);
+  if (declared === null || declared > Date.now() || started !== declared || deadline !== declared + FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600000 || selected === null || selected < declared || selected >= deadline) {
+    throw new RouteError("ASSESSMENT_RECORD_CONFLICT", "Official assessment selection dates require reconciliation.", 409);
+  }
+  const Attempt = await getAssessmentAttemptModel();
+  const attempt = await Attempt.findOne({ studentId: String(student._id ?? "") }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.passed !== true || attempt.totalScore !== student.assessmentScore || timestamp(attempt.resultDeclaredAt) !== declared || !normalizedDomain(student.internshipTrack) || normalizedDomain(attempt.domain) !== normalizedDomain(student.internshipTrack)) {
+    throw new RouteError("ASSESSMENT_EVIDENCE_INVALID", "Official assessment evidence does not match the enrollment.", 409);
+  }
 }
 async function validateLedger(student: JsonObject): Promise<void> {
   const planCode = normalizePlanCode(student.internshipPlanCode || student.internshipPlan);
+  if (student.internshipPlanCode && student.internshipPlan && normalizePlanCode(student.internshipPlanCode) !== normalizePlanCode(student.internshipPlan)) throw new RouteError("INVALID_INTERNSHIP_PLAN", "Conflicting internship plan evidence.", 422);
   if (!planCode) {
     throw new RouteError("INVALID_INTERNSHIP_PLAN", "Invalid internship plan.", 422);
   }
@@ -1376,24 +1408,34 @@ async function validateLedger(student: JsonObject): Promise<void> {
   const attempts = Array.isArray(payment.paymentAttempts) ? payment.paymentAttempts.filter(isObject) : [];
   const captures = attempts.filter(attempt => attempt.status === "captured");
   const capture = captures[0];
+  const capturedAt = timestamp(capture?.capturedAt);
+  const selectedAt = timestamp(student.internshipSelectionAt);
+  const deadline = timestamp(student.internshipSelectionDeadlineAt);
   const source = normalizeStatus(payment.verificationSource);
   const sourceValid = source === "razorpay-checkout" || source === "razorpay-webhook" || (
     source === "admin-reconciliation" && payment.adminReviewStatus === "approved" &&
     Boolean(cleanString(payment.adminReviewedBy)) && historicalDate(payment.adminReviewedAt) && Boolean(cleanString(payment.adminReviewReason))
   );
+  if (!hasVerifiedPaymentEvidence(payment as unknown as Parameters<typeof hasVerifiedPaymentEvidence>[0])) {
+    throw new RouteError("PAYMENT_LEDGER_EVIDENCE_INVALID", "Payment ledger evidence requires reconciliation.", 409);
+  }
+  if (capturedAt === null || selectedAt === null || deadline === null || capturedAt < selectedAt || (source !== "admin-reconciliation" && capturedAt >= deadline)) {
+    throw new RouteError("PAYMENT_CAPTURE_WINDOW_INVALID", "Payment capture chronology requires reconciliation.", 409);
+  }
   if (
-    payment.status !== "success" || !hasVerifiedPaymentEvidence(payment as unknown as Parameters<typeof hasVerifiedPaymentEvidence>[0]) || payment.archivedAt || payment.reconciliationRequired === true ||
-    payment.studentId !== student.studentId || !cleanString(student.applicationId) || payment.applicationId !== student.applicationId ||
+    payment.status !== "success" || payment.archivedAt || payment.reconciliationRequired === true ||
+    ![cleanString(student.studentId), String(student._id ?? "")].filter(Boolean).includes(cleanString(payment.studentId)) || !cleanString(student.applicationId) || payment.applicationId !== student.applicationId ||
     payment.orderId !== student.razorpayOrderId || payment.paymentId !== student.razorpayPaymentId ||
     payment.internshipId !== student.internshipId || !/^[a-f0-9]{24}$/.test(cleanString(student.internshipId)) ||
     cleanString(payment.email).toLowerCase() !== cleanString(student.email).toLowerCase() ||
+    normalizedDomain(payment.internship) !== normalizedDomain(student.internshipTrack) ||
     payment.planCode !== planCode || payment.planDurationDays !== plan.durationDays ||
-    payment.amount !== plan.amount || payment.amountInPaise !== plan.amountInPaise || payment.currency !== plan.currency ||
+    payment.amount !== plan.amount || payment.currency !== plan.currency ||
     !historicalDate(payment.verifiedAt) || !sourceValid || source !== normalizeStatus(student.paymentVerificationSource) ||
     payment.gatewayOrderStatus !== "paid" || payment.gatewayPaymentStatus !== "captured" ||
     positiveAmount(payment.totalRefundedAmount) || positiveAmount(payment.totalRefundedAmountInPaise) || payment.refundedAt ||
     captures.length !== 1 || !capture || capture.paymentId !== payment.paymentId ||
-    capture.amountInPaise !== plan.amountInPaise || capture.currency !== plan.currency || !historicalDate(capture.capturedAt)
+    capture.amount !== plan.amount || capture.amountInPaise !== plan.amountInPaise || capture.currency !== plan.currency || !historicalDate(capture.capturedAt)
   ) {
     throw new RouteError("PAYMENT_EVIDENCE_INVALID", "Verified payment ledger does not match the student application.", 422);
   }
@@ -1433,6 +1475,7 @@ export async function POST(
       currentAdministrator,
       body.action
     );
+    await validateReviewEvidence(body, currentAdministrator.reviewer);
     const actor: StudentActor = {
       id: currentAdministrator.id,
       role: currentAdministrator.role,
@@ -1488,9 +1531,11 @@ export async function POST(
       data.credentialsSent === false ||
       data.dashboardCredentialsEmailSent === false ||
       student.dashboardCredentialsEmailSent === false;
+    const dashboardActivated = data.dashboardLoginEnabled === true || student.dashboardLoginEnabled === true;
     const provisioningPending =
       approval &&
       (
+        !dashboardActivated ||
         !credentialsGenerated ||
         !permanentIdAvailable ||
         !credentialEmailConfirmed ||
@@ -1525,6 +1570,7 @@ export async function POST(
             ? {
                 provisioning: {
                   credentialsGenerated,
+                dashboardActivated,
                   permanentIdAvailable,
                   credentialEmailConfirmed,
                   requiresAttention:

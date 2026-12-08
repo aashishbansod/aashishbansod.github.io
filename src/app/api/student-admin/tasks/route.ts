@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import { randomUUID } from "node:crypto";
 import connectDB from "@/lib/db";
 import { connectStudentDB } from "@/lib/db";
+import { getStudentOperationsModel } from "@/models/StudentOperations";
 import Student from "@/models/Student";
 import Internship from "@/models/Internship";
 import Payment, {
@@ -453,6 +454,7 @@ async function readBody(
   } finally {
     reader.releaseLock();
   }
+  if (declaredLength !== null && Number(declaredLength) !== total) fail("INVALID_CONTENT_LENGTH", "Request body length differs.");
   const bytes = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -986,6 +988,7 @@ async function loadEnrollment(
         "studentId",
         "applicationId",
         "email",
+        "emailVerified", "adminApprovedBy", "adminApprovedAt", "studentOpsApprovedBy", "studentOpsApprovedAt", "operationsSyncStatus",
         "applicationStatus",
         "adminApprovalStatus",
         "assessmentStatus",
@@ -1024,7 +1027,7 @@ async function loadEnrollment(
   const permanentId =
     student.dashboardStudentId ??
     student.internId;
-  if (permanentId !== internId) {
+  if (!/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(internId) || permanentId !== internId) {
     fail(
       "INTERN_ID_MISMATCH",
       "Permanent Intern ID requires verification.",
@@ -1079,6 +1082,23 @@ async function loadEnrollment(
       403,
     );
   }
+  if (student.emailVerified !== true || student.operationsSyncStatus !== "synced") {
+    fail("ENROLLMENT_SYNC_REQUIRED", "Verified synchronized enrollment is required.", 409);
+  }
+  for (const [actor, at] of [[student.adminApprovedBy, student.adminApprovedAt], [student.studentOpsApprovedBy, student.studentOpsApprovedAt]]) {
+    if (!/^[a-f0-9]{24}$/i.test(String(actor ?? "")) || dateValue(at, "approvalDate").getTime() > Date.now()) fail("ENROLLMENT_APPROVAL_REQUIRED", "Verified approval evidence is required.", 403);
+  }
+  const operations = await getStudentOperationsModel();
+  const mirrors = await operations.find({ mainStudentId: studentId }).limit(2).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  if (mirrors.length !== 1) fail("ENROLLMENT_SYNC_REQUIRED", "Unique operations enrollment is required.", 409);
+  const mirror = mirrors[0] as unknown as JsonRecord;
+  for (const field of ["studentId", "applicationId", "dashboardStudentId", "internshipPlanCode", "internshipDurationDays", "razorpayOrderId", "razorpayPaymentId", "studentOpsApprovedBy"]) {
+    if (String(mirror[field] ?? "") !== String(student[field] ?? "")) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment records differ.", 409);
+  }
+  for (const field of ["internshipStartedAt", "internshipEndsAt", "studentOpsApprovedAt"]) {
+    if (dateValue(mirror[field], field).getTime() !== dateValue(student[field], field).getTime()) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment dates differ.", 409);
+  }
+  if (mirror.studentOpsApprovalStatus !== "approved" || mirror.operationsApprovalStatus !== "approved" || mirror.dashboardAccountLocked === true || String(mirror.email).toLowerCase() !== String(student.email).toLowerCase() || normalizeStudentTaskDomain(String(mirror.internshipTrack ?? "")) !== normalizeStudentTaskDomain(String(student.selectedInternshipDomain ?? student.internshipDomain ?? ""))) fail("ENROLLMENT_SYNC_REQUIRED", "Operations enrollment requires review.", 409);
   const orderId = stringValue(
     student.razorpayOrderId,
     "paymentOrderId",
@@ -1388,6 +1408,9 @@ export async function GET(
           `Unsupported or duplicate query parameter: ${key}`,
         );
       }
+    }
+    for (const [first, second] of [["view", "section"], ["domain", "track"]]) {
+      if (params.has(first) && params.has(second) && params.get(first) !== params.get(second)) fail("CONFLICTING_QUERY", "Conflicting query parameters.");
     }
     const view = enumValue(
       params.get("view") ??
@@ -2033,12 +2056,12 @@ async function mutate(
         enrollment,
         input,
       );
+    const safeSubmission = serializeAdminStudentSubmission(
+      submission,
+      refreshedActor,
+    );
     return success(requestId, {
-      submission:
-        serializeAdminStudentSubmission(
-          submission,
-          refreshedActor,
-        ),
+      submission: safeSubmission,
       message:
         "Submission review saved successfully.",
       progressSynchronization: {

@@ -1021,6 +1021,10 @@ studentTaskSchema.pre(
     }
 
     if (this.status === "published") {
+      if (!this.topic.trim()) this.invalidate("topic", "Published tasks require a topic.");
+      if (this.submissionType === "file") {
+        this.invalidate("submissionType", "File-only tasks require secure upload infrastructure.");
+      }
       if (
         !this.publishedBy ||
         !this.publishedByRole ||
@@ -1678,7 +1682,7 @@ export async function createStudentTask(
     input.domain,
   );
 
-  if (!domain) {
+  if (!domain || typeof input.domain !== "string" || input.domain.normalize("NFKC").trim().length > 160) {
     throw new StudentTaskModelError(
       "TASK_DOMAIN_REQUIRED",
       "Internship domain is required.",
@@ -1740,7 +1744,7 @@ async function loadTaskForMutation(
     100,
   );
 
-  if (!identifier) {
+  if (!identifier || identifier !== taskId) {
     throw new StudentTaskModelError(
       "INVALID_TASK_ID",
       "A valid task identifier is required.",
@@ -2021,8 +2025,10 @@ export function assertStudentTaskEnrollment(
 ): void {
   if (
     !enrollment ||
-    !cleanString(enrollment.studentId) ||
-    !cleanString(enrollment.internId) ||
+    typeof enrollment.studentId !== "string" ||
+    !/^[a-fA-F0-9]{24}$/.test(enrollment.studentId) ||
+    typeof enrollment.internId !== "string" ||
+    !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(enrollment.internId) ||
     !normalizeStudentTaskDomain(
       enrollment.domain,
     )
@@ -2061,6 +2067,7 @@ export function assertStudentTaskEnrollment(
   }
 
   if (
+    enrollment.dashboardStatus !== enrollment.internshipStatus ||
     enrollment.dashboardLoginEnabled !== true ||
     enrollment.dashboardAccountLocked !==
       false ||
@@ -2149,6 +2156,7 @@ export function evaluateStudentTaskAccess(
   }
 
   if (
+    task.domainKey !== normalizeStudentTaskDomain(task.domain) ||
     task.domainKey !==
       normalizeStudentTaskDomain(
         enrollment.domain,
@@ -2205,7 +2213,7 @@ export function evaluateStudentTaskAccess(
 
   const dueTime = Math.min(
     end,
-    scheduledUnlock +
+    unlockTime +
       task.submissionWindowDays *
         DAY_MS,
   );
@@ -2228,6 +2236,7 @@ export function evaluateStudentTaskAccess(
     unlocked &&
     task.submissionRequired === true &&
     task.submissionType !== "none" &&
+    task.submissionType !== "file" &&
     (
       !overdue ||
       task.allowLateSubmission === true
@@ -2342,6 +2351,8 @@ export function serializeStudentTask(
     submissionType:
       task.submissionType,
 
+    submissionWindowDays: task.submissionWindowDays,
+
     submissionRequired:
       task.submissionRequired,
 
@@ -2448,6 +2459,9 @@ export async function listAvailableStudentTasks(
       totalPages: 0,
       currentDay,
       generatedAt: now.toISOString(),
+      durationDays: enrollment.durationDays,
+      planCode: enrollment.planCode,
+      timeZone: STUDENT_TASK_TIME_ZONE,
     };
   }
 

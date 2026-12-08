@@ -3,10 +3,10 @@ import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { isValidObjectId } from "mongoose";
 import { randomUUID } from "node:crypto";
-import connectDB from "@/lib/db";
+import connectDB, { connectStudentDB } from "@/lib/db";
 import { getVerifiedStudentProgress, type VerifiedStudentProgress } from "@/services/student-progress.service";
 import { getCertificateModel, CERTIFICATE_VALIDATION_SELECT, canAccessCertificateWithLiveProgress, serializeStudentCertificate } from "@/models/Certificate";
-import { normalizeStudentTaskDomain } from "@/models/StudentTask";
+import { normalizeStudentTaskDomain, listAvailableStudentTasks, type StudentTaskEnrollment } from "@/models/StudentTask";
 import StudentModel from "@/models/Student";
 import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/models/StudentOperations";
 import Payment, {
@@ -91,6 +91,7 @@ const STUDENT_PROJECTION = [
   "dashboardLoginEnabled",
   "dashboardCredentialsGenerated",
   "dashboardCredentialsGeneratedAt",
+  "dashboardCredentialsExpiresAt",
   "dashboardCredentialsEmailSent",
   "dashboardCredentialsEmailSentAt",
   "operationsSyncStatus",
@@ -755,7 +756,7 @@ async function authenticateDashboardStudent() {
   if (now < internshipStart || now >= internshipEnd) {
     throw new DashboardError(403, "INTERNSHIP_NOT_ACTIVE", "Your internship access period is not active.");
   }
-  if (generatedAt === null || generatedAt > now || generatedAt >= internshipEnd) {
+  if (generatedAt === null || generatedAt > now || generatedAt >= internshipEnd || timestamp(record.dashboardCredentialsExpiresAt) !== internshipEnd) {
     throw new DashboardError(409, "ENROLLMENT_SYNC_REQUIRED", "Your dashboard credential generation requires verification.");
   }
   if (record.dashboardMustChangePassword === true) {
@@ -797,6 +798,9 @@ async function authenticateDashboardStudent() {
     timestamp(operations.dashboardCredentialsEmailSentAt) !== deliveredAt ||
     !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(safeString(record.dashboardStudentId)) ||
     timestamp(operations.dashboardCredentialsGeneratedAt) !== generatedAt ||
+    timestamp(operations.dashboardCredentialsExpiresAt) !== internshipEnd ||
+    String(operations.studentOpsApprovedBy ?? "") !== String(record.studentOpsApprovedBy ?? "") ||
+    timestamp(operations.studentOpsApprovedAt) !== timestamp(record.studentOpsApprovedAt) ||
     timestamp(operations.dashboardPasswordChangedAt) !== changedAt ||
     timestamp(operations.dashboardPasswordChangedAt) === null ||
     (timestamp(operations.dashboardPasswordChangedAt) ?? Infinity) > issuedAt * 1000 + 999 ||
@@ -1197,7 +1201,7 @@ function buildAttendance(student: SafeRecord, workspace: Workspace, now: Date) {
   const validCounts = totalDays !== null && totalDays <= workspace.plan.durationDays &&
     presentDays !== null && dates.length <= presentDays &&
     new Set(dates).size === dates.length &&
-    dates.every((value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && value <= date);
+    dates.every((value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && value >= istDate(workspace.start) && value <= date && value <= istDate(new Date(workspace.end.getTime() - 1)));
   const markedToday = validCounts && dates.includes(date) &&
     student.lastAttendanceDate === date && lastMarkedAt !== null &&
     lastMarkedAt.getTime() <= now.getTime() && istDate(lastMarkedAt) === date;
@@ -1248,22 +1252,21 @@ function buildPermissions(
       workspace.active &&
       stored.attendance !== false,
     coding:
-      readable &&
-      stored.coding === true &&
-      capabilities.codingWorkspace === true,
+      workspace.active &&
+      stored.coding !== false &&
+      capabilities.codingWorkspace !== false,
     assessments:
-      readable &&
-      stored.assessments === true &&
-      capabilities.weeklyAssessmentWorkspace ===
-        true,
+      workspace.active &&
+      stored.assessments !== false &&
+      capabilities.weeklyAssessmentWorkspace !== false,
     projects:
-      readable &&
-      stored.projects === true &&
-      capabilities.projectWorkspace === true,
+      workspace.active &&
+      stored.projects !== false &&
+      capabilities.projectWorkspace !== false,
     placement:
-      readable &&
-      stored.placement === true &&
-      capabilities.placementWorkspace === true,
+      workspace.active &&
+      stored.placement !== false &&
+      capabilities.placementWorkspace !== false,
     certificates:
       certificateUnlocked &&
       stored.certificates !== false,
@@ -1815,8 +1818,33 @@ function buildProfile(
       TIME_ZONE,
   };
 }
+async function loadTodayTaskFeed(student: SafeRecord, workspace: Workspace, now: Date) {
+  const enrollment: StudentTaskEnrollment = {
+    studentId: String(student._id), internId: workspace.internId, domain: workspace.domain,
+    planCode: workspace.plan.code, durationDays: workspace.plan.durationDays,
+    internshipStartedAt: workspace.start, internshipEndsAt: workspace.end,
+    internshipStatus: workspace.internshipStatus, dashboardStatus: workspace.dashboardStatus,
+    dashboardLoginEnabled: true, dashboardAccountLocked: false, mainAdminApproved: true,
+    assessmentPassed: true, paymentVerified: true, paymentReconciliationRequired: false,
+    paymentRefundAmount: 0, studentOperationsApproved: true,
+  };
+  const connection = await connectStudentDB();
+  if (!connection || connection.readyState !== 1) throw new Error("Student database unavailable");
+  const result = await listAvailableStudentTasks(connection, enrollment, { page: 1, limit: 20, dayNumber: workspace.currentDay }, now);
+  return {
+    total: result.total,
+    records: result.tasks.filter(task => task.access.unlocked).map(task => ({
+      id: task.id, title: task.title, description: task.description, domain: task.domain,
+      planCode: task.planCode, dayNumber: task.dayNumber, status: task.status,
+      difficulty: task.difficulty, estimatedMinutes: task.estimatedMinutes, dueAt: task.access.dueAt,
+    })),
+  };
+}
 async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, now: Date, sessionExpiresAt: string) {
   const profile = buildProfile(student, workspace, now, sessionExpiresAt);
+  const feedPromise = profile.permissions.tasks && workspace.active
+    ? loadTodayTaskFeed(student, workspace, now).catch(() => null)
+    : Promise.resolve(null);
   let live: VerifiedStudentProgress | null = null;
   try {
     const result = await getVerifiedStudentProgress(String(student._id));
@@ -1827,6 +1855,7 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
   } catch (error) {
     if (error instanceof DashboardError) throw error;
   }
+  const feed = await feedPromise;
   const verified = live?.progressVerified === true;
   const overall = verified ? percentage(live?.overallProgressPercentage) : null;
   let certificate: ReturnType<typeof serializeStudentCertificate> | null = null;
@@ -1841,13 +1870,14 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
   const weekly = live?.weeklyAssessments.progressVerified ? live.weeklyAssessments : null;
   const coding = live && !live.coding.blockers.length ? live.coding : null;
   const tasks = live?.tasks.progressVerified ? live.tasks : null;
-  const upcoming = weekly?.records.filter(item => item.status === "upcoming" || item.status === "available").sort((a,b) => (timestamp(a.startAt) ?? Infinity) - (timestamp(b.startAt) ?? Infinity))[0];
+  const upcoming = profile.permissions.assessments ? weekly?.records.filter(item => item.status === "upcoming" || item.status === "available" || item.status === "in-progress").sort((a,b) => (timestamp(a.startAt) ?? Infinity) - (timestamp(b.startAt) ?? Infinity))[0] : undefined;
   const latest = await authenticateDashboardStudent();
   const latestWorkspace = await authorizeWorkspace(latest.student, new Date());
   if (latest.userId !== String(student._id) || latestWorkspace.internId !== workspace.internId || latestWorkspace.plan.code !== workspace.plan.code || latestWorkspace.start.getTime() !== workspace.start.getTime() || latestWorkspace.end.getTime() !== workspace.end.getTime() || latestWorkspace.active !== workspace.active || latestWorkspace.completed !== workspace.completed || timestamp(student.updatedAt) === null || student.operationsRevisionAt === null || timestamp(latest.student.updatedAt) !== timestamp(student.updatedAt) || latest.student.operationsRevisionAt !== student.operationsRevisionAt) throw new DashboardError(409, "ENROLLMENT_CHANGED", "Your enrollment changed. Refresh your dashboard.");
   return {
     ...profile,
     overallProgressPercentage: overall,
+    learningProgressPercentage: overall,
     taskCompletionPercentage: taskProgress,
     projectCompletionPercentage: projectProgress,
     totalTasksAssigned: tasks?.totalTasksAssigned ?? null,
@@ -1857,17 +1887,18 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
     totalCodingProblemsApproved: coding?.solved ?? null,
     totalRequiredWeeklyAssessments: weekly?.scheduledAssessments ?? null,
     totalPassedWeeklyAssessments: weekly?.passedAssessments ?? null,
-    progress: { ...profile.progress, overall, overallProgressPercentage: overall, tasks: taskProgress, taskCompletionPercentage: taskProgress, projects: projectProgress, projectCompletionPercentage: projectProgress, totalTasksAssigned: tasks?.totalTasksAssigned ?? null, totalTasksSubmitted: tasks?.totalTasksSubmitted ?? null, totalTasksApproved: tasks?.totalTasksApproved ?? null, verified, source: verified ? "verified-module-records" : "unavailable", blockers: live?.blockers ?? ["PROGRESS_UNAVAILABLE"], completionEligible: live?.completionEligible === true, certificateEligible: live?.certificateEligible === true },
-    tasks: { ...profile.tasks, assigned: tasks?.totalTasksAssigned ?? null, submitted: tasks?.totalTasksSubmitted ?? null, approved: tasks?.totalTasksApproved ?? null, pendingReview: tasks?.totalTasksPendingReview ?? null, today: null, records: null, feedAvailable: false },
-    todayTasks: null,
+    progress: { ...profile.progress, overall, learning: overall, learningProgressPercentage: overall, overallProgressPercentage: overall, tasks: taskProgress, taskCompletionPercentage: taskProgress, projects: projectProgress, projectCompletionPercentage: projectProgress, totalTasksAssigned: tasks?.totalTasksAssigned ?? null, totalTasksSubmitted: tasks?.totalTasksSubmitted ?? null, totalTasksApproved: tasks?.totalTasksApproved ?? null, verified, source: verified ? "verified-module-records" : "unavailable", blockers: live?.blockers ?? ["PROGRESS_UNAVAILABLE"], completionEligible: live?.completionEligible === true, certificateEligible: live?.certificateEligible === true },
+    tasks: { ...profile.tasks, assigned: tasks?.totalTasksAssigned ?? null, submitted: tasks?.totalTasksSubmitted ?? null, approved: tasks?.totalTasksApproved ?? null, pendingReview: tasks?.totalTasksPendingReview ?? null, today: feed?.records ?? null, records: feed?.records ?? null, feedAvailable: feed !== null, todayTotal: feed?.total ?? null, feedTruncated: feed !== null && feed.total > feed.records.length },
+    todayTasks: feed?.records ?? null,
     coding: { ...profile.coding, assigned: coding?.required ?? null, approved: coding?.solved ?? null },
-    weeklyAssessments: { ...profile.weeklyAssessments, assigned: weekly?.scheduledAssessments ?? null, passed: weekly?.passedAssessments ?? null, nextAssessmentDate: upcoming?.startAt ? istDate(new Date(timestamp(upcoming.startAt) ?? 0)) : null, schedule: upcoming ? { date: upcoming.startAt ? istDate(new Date(timestamp(upcoming.startAt) ?? 0)) : null, startsAt: iso(upcoming.startAt), endsAt: iso(upcoming.dueAt), timeZone: TIME_ZONE } : null, records: weekly?.records ?? null },
+    weeklyAssessments: { ...profile.weeklyAssessments, assigned: weekly?.scheduledAssessments ?? null, passed: weekly?.passedAssessments ?? null, nextAssessmentDate: upcoming?.startAt ? istDate(new Date(timestamp(upcoming.startAt) ?? 0)) : null, schedule: upcoming ? { date: upcoming.startAt ? istDate(new Date(timestamp(upcoming.startAt) ?? 0)) : null, startsAt: iso(upcoming.startAt), endsAt: iso(upcoming.dueAt), timeZone: TIME_ZONE } : null, records: profile.permissions.assessments ? weekly?.records ?? null : null, attemptAvailable: false },
     project: { ...profile.project, progressPercentage: projectProgress, required: live?.projects.required ?? null, approved: live?.projects.approved ?? null },
     certificateStatus: certificate?.status ?? "not-eligible",
     dashboardCertificateUnlocked: unlocked,
     certificate: { status: certificate?.status ?? "not-eligible", unlocked, certificateId: certificate?.certificateId ?? null, generatedAt: certificate?.issueDate ?? null, requiredProgressPercentage: 100, mainAdminApprovalRequired: true },
     permissions: { ...profile.permissions, certificates: unlocked },
-    capabilities: { ...profile.capabilities, liveProgress: verified, certificateWorkspace: unlocked, taskFeedAvailable: false },
+    capabilities: { ...profile.capabilities, liveProgress: verified, certificateWorkspace: unlocked, taskFeedAvailable: feed !== null },
+    training: { source: "student-admin-published-records", tasks: { available: profile.permissions.tasks, endpoint: "/api/student/tasks", feedAvailable: feed !== null }, assessments: { available: profile.permissions.assessments, scheduleVerified: weekly !== null }, coding: { available: profile.permissions.coding, executionAvailable: false }, projects: { available: profile.permissions.projects }, placement: { available: profile.permissions.placement }, certificates: { available: unlocked } },
   };
 }
 async function readAction(

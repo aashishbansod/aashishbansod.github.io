@@ -7,7 +7,7 @@ import { getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnroll
 import { calculateStudentTaskProgress } from "@/models/StudentSubmission";
 import { getWeeklyAssessmentModel, getWeeklyAssessmentPlanConfig, normalizeWeeklyAssessmentDomain, calculateWeeklyAssessmentScore, type WeeklyAssessmentScoringQuestion } from "@/models/WeeklyAssessment";
 import { getWeeklyAssessmentAttemptModel } from "@/models/WeeklyAssessmentAttempt";
-import { getStudentOperationsModel, getStudentOperationsAttendanceDate, hasStudentOperationsVerifiedCompletion, hasStudentOperationsMainAdminApproval, hasStudentOperationsVerifiedPayment, hasStudentOperationsApproval } from "@/models/StudentOperations";
+import { getStudentOperationsModel, getStudentOperationsAttendanceDate, hasStudentOperationsVerifiedCompletion, hasStudentOperationsMainAdminApproval, hasStudentOperationsPassedAssessment, hasStudentOperationsVerifiedPayment, hasStudentOperationsApproval } from "@/models/StudentOperations";
 import { getCodingQuestionModel } from "@/models/CodingQuestion";
 import { getCodingSubmissionModel } from "@/models/CodingSubmission";
 import { getStudentProjectModel } from "@/models/StudentProject";
@@ -97,7 +97,7 @@ async function database() {
 }
 async function loadEnrollment(
   studentId: string,
-): Promise<StudentTaskEnrollment> {
+) {
   if (!/^[a-fA-F0-9]{24}$/.test(studentId)) {
     fail(
       "INVALID_STUDENT_REFERENCE",
@@ -114,9 +114,23 @@ async function loadEnrollment(
         "isActive",
         "accountLocked",
         "lockedUntil",
-        "journeyExpired",
-        "journeyExpiresAt",
-        "credentialsExpiresAt",
+        "emailVerified",
+        "adminApprovedBy",
+        "adminApprovedAt",
+        "assessmentScore",
+        "resultDeclaredAt",
+        "studentOpsApprovedBy",
+        "studentOpsApprovedAt",
+        "internshipId",
+        "internshipTrack",
+        "paymentStatus",
+        "operationsSyncStatus",
+        "dashboardDeactivatedAt",
+        "dashboardCredentialsGenerated",
+        "dashboardCredentialsExpiresAt",
+        "dashboardCredentialsEmailSent",
+        "dashboardSessionVersion",
+        "updatedAt",
         "applicationId",
         "email",
         "applicationStatus",
@@ -157,7 +171,7 @@ async function loadEnrollment(
   const permanentId =
     student.dashboardStudentId ??
     student.internId;
-  if (typeof permanentId !== "string" || !permanentId.trim() || (student.dashboardStudentId && student.internId && student.dashboardStudentId !== student.internId)) {
+  if (typeof permanentId !== "string" || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(permanentId) || (student.dashboardStudentId && student.internId && student.dashboardStudentId !== student.internId)) {
     fail(
       "INTERN_ID_MISMATCH",
       "Permanent Intern ID requires verification.",
@@ -199,7 +213,19 @@ async function loadEnrollment(
   if (
     student.isActive !== true ||
     student.accountLocked === true ||
-    student.journeyExpired === true ||
+    student.emailVerified !== true ||
+    student.paymentStatus !== "paid" ||
+    student.operationsSyncStatus !== "synced" ||
+    student.dashboardDeactivatedAt != null ||
+    student.dashboardCredentialsGenerated !== true ||
+    student.dashboardCredentialsEmailSent !== true ||
+    !Number.isSafeInteger(student.dashboardSessionVersion) ||
+    Number(student.dashboardSessionVersion) < 0 ||
+    !/^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) ||
+    !/^[a-f0-9]{24}$/i.test(String(student.studentOpsApprovedBy ?? "")) ||
+    !/^[a-f0-9]{24}$/i.test(String(student.internshipId ?? "")) ||
+    !Number.isSafeInteger(student.assessmentScore) ||
+    Number(student.assessmentScore) < 36 || Number(student.assessmentScore) > 90 ||
     student.applicationStatus !== "approved" ||
     student.adminApprovalStatus !== "approved" ||
     (
@@ -216,9 +242,11 @@ async function loadEnrollment(
     );
   }
   if (student.lockedUntil != null && dateValue(student.lockedUntil, "lockedUntil").getTime() > Date.now()) fail("ACCOUNT_LOCKED", "Student account is locked.", 403);
-  for (const value of [student.journeyExpiresAt, student.credentialsExpiresAt]) {
-    if (value != null && dateValue(value, "accessExpiry").getTime() <= Date.now()) fail("ACCESS_EXPIRED", "Student access has expired.", 403);
+  const checkedAt = Date.now();
+  for (const field of ["adminApprovedAt", "studentOpsApprovedAt", "resultDeclaredAt"] as const) {
+    if (dateValue(student[field], field).getTime() > checkedAt) fail("INVALID_APPROVAL_EVIDENCE", "Approval evidence requires verification.", 409);
   }
+  if (dateValue(student.dashboardCredentialsExpiresAt, "dashboardCredentialsExpiresAt").getTime() !== endsAt.getTime()) fail("ENROLLMENT_SYNC_REQUIRED", "Dashboard credential validity requires synchronization.", 409);
   const orderId = stringValue(
     student.razorpayOrderId,
     "paymentOrderId",
@@ -230,8 +258,7 @@ async function loadEnrollment(
     128,
   );
   const payments = await Payment.find({
-    orderId,
-    paymentId,
+    $or: [{ orderId }, { paymentId }],
   })
     .limit(2)
     .maxTimeMS(QUERY_TIMEOUT)
@@ -259,7 +286,9 @@ async function loadEnrollment(
       String(paymentData.applicationId) !==
         String(student.applicationId)
     ) ||
-    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.selectedInternshipDomain ?? student.internshipDomain, "internshipDomain", 160)) ||
+    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain, "internshipDomain", 160)) ||
+    payment.orderId !== orderId || payment.paymentId !== paymentId ||
+    String(paymentData.internshipId ?? "") !== String(student.internshipId) ||
     payment.planCode !== plan.code ||
     payment.planDurationDays !== plan.durationDays ||
     payment.amount !== plan.amount ||
@@ -290,8 +319,7 @@ async function loadEnrollment(
     studentId,
     internId: permanentId,
     domain: stringValue(
-      student.selectedInternshipDomain ??
-        student.internshipDomain,
+      student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain,
       "internshipDomain",
       160,
     ),
@@ -314,7 +342,8 @@ async function loadEnrollment(
     paymentReconciliationRequired: false,
     paymentRefundAmount: 0,
     studentOperationsApproved: true,
-  };
+    evidence: { revision: dateValue(student.updatedAt, "updatedAt").getTime(), orderId, paymentId, internshipId: String(student.internshipId), applicationId: String(student.applicationId), email: String(student.email).trim().toLowerCase(), adminApprovedBy: String(student.adminApprovedBy), studentOpsApprovedBy: String(student.studentOpsApprovedBy), sessionVersion: Number(student.dashboardSessionVersion), paymentRevision: dateValue(paymentData.updatedAt, "paymentUpdatedAt").getTime() },
+  } satisfies StudentTaskEnrollment & { evidence: Record<string, string | number> };
 }
 
 
@@ -387,7 +416,7 @@ async function weeklyProgress(enrollment: StudentTaskEnrollment, now: Date) {
     const startAt = assessment.startAt instanceof Date && Number.isFinite(assessment.startAt.getTime()) ? assessment.startAt : null;
     const dueAt = assessment.dueAt instanceof Date && Number.isFinite(assessment.dueAt.getTime()) ? assessment.dueAt : null;
     const publishedAt = assessment.publishedAt instanceof Date && Number.isFinite(assessment.publishedAt.getTime()) ? assessment.publishedAt : null;
-    if (!publishedAt || !startAt || !dueAt || publishedAt > startAt) blockers.add("INVALID_ASSESSMENT_PUBLICATION");
+    if (!publishedAt || !startAt || !dueAt || publishedAt > startAt || publishedAt > now || dueAt <= startAt) blockers.add("INVALID_ASSESSMENT_PUBLICATION");
     let verified = false;
     let passed = false;
     let marks: number | null = null;
@@ -415,12 +444,14 @@ function percent(done: number, total: number): number {
   return total > 0 ? Math.min(100, Math.floor(done / total * 10000) / 100) : 0;
 }
 
-async function operationsProgress(enrollment: StudentTaskEnrollment, now: Date) {
+async function operationsProgress(enrollment: Awaited<ReturnType<typeof loadEnrollment>>, now: Date) {
   const model = await getStudentOperationsModel();
   const rows = await model.find({ mainStudentId: enrollment.studentId }).limit(2).maxTimeMS(QUERY_TIMEOUT).lean().exec();
   if (rows.length !== 1) fail("OPERATIONS_RECONCILIATION_REQUIRED", "Unique operations record required.", 409);
   const record = rows[0];
   if (record.dashboardStudentId !== enrollment.internId || record.internshipPlanCode !== enrollment.planCode || record.internshipDurationDays !== enrollment.durationDays || normalizeStudentTaskDomain(record.internshipTrack) !== normalizeStudentTaskDomain(enrollment.domain) || !(record.internshipStartedAt instanceof Date) || record.internshipStartedAt.getTime() !== enrollment.internshipStartedAt.getTime() || !(record.internshipEndsAt instanceof Date) || record.internshipEndsAt.getTime() !== enrollment.internshipEndsAt.getTime() || !hasStudentOperationsMainAdminApproval(record, now) || !hasStudentOperationsVerifiedPayment(record, now) || !hasStudentOperationsApproval(record, now) || record.syncStatus !== "synced") fail("OPERATIONS_ENROLLMENT_MISMATCH", "Operations enrollment requires reconciliation.", 409);
+  const evidence = enrollment.evidence;
+  if (record.isEmailVerified !== true || String(record.email).trim().toLowerCase() !== evidence.email || String(record.applicationId) !== evidence.applicationId || String(record.internshipId) !== evidence.internshipId || record.razorpayOrderId !== evidence.orderId || record.razorpayPaymentId !== evidence.paymentId || record.adminApprovedBy !== evidence.adminApprovedBy || record.operationsApprovedBy !== evidence.studentOpsApprovedBy || record.dashboardSessionVersion !== evidence.sessionVersion || !hasStudentOperationsPassedAssessment(record) || record.dashboardAccountLocked === true || record.dashboardDeactivatedAt != null || !(record.lastSyncedAt instanceof Date) || !Number.isFinite(record.lastSyncedAt.getTime()) || record.lastSyncedAt > now) fail("OPERATIONS_ENROLLMENT_MISMATCH", "Operations authorization requires reconciliation.", 409);
   const dates = record.attendanceLoginDates ?? [];
   if (!Array.isArray(dates)) fail("ATTENDANCE_RECONCILIATION_REQUIRED", "Attendance evidence is invalid.", 409);
   const first = getStudentOperationsAttendanceDate(enrollment.internshipStartedAt);
@@ -480,7 +511,7 @@ async function projectProgress(connection: Awaited<ReturnType<typeof database>>,
     const last = a?.attempts?.[a.attempts.length - 1];
     if (!a || !last || a.status !== "approved" || last.status !== "approved") continue;
     const rubric = project.evaluationRubric;
-    if (String(a.projectObjectId) !== String(project._id) || a.projectVersion !== project.__v || a.maximumPoints !== project.maximumPoints || a.passingPoints !== project.passingPoints || !(project.publishedAt instanceof Date) || !Number.isFinite(project.publishedAt.getTime()) || project.publishedAt > now || !last.reviewerId || !(last.reviewedAt instanceof Date) || !(last.submittedAt instanceof Date) || !(a.unlockAt instanceof Date) || !(a.dueAt instanceof Date) || last.submittedAt < project.publishedAt || last.submittedAt < a.unlockAt || last.submittedAt >= a.dueAt || last.reviewedAt < last.submittedAt || last.reviewedAt > now || typeof last.score !== "number" || last.score < project.passingPoints || last.score > project.maximumPoints || !Array.isArray(last.rubricScores) || !Array.isArray(rubric) || last.rubricScores.length !== rubric.length || !last.rubricScores.every((r: { criterion: string; points: number }, i: number) => r.criterion === rubric[i].criterion && Number.isFinite(r.points) && r.points >= 0 && r.points <= rubric[i].maximumPoints) || last.rubricScores.reduce((sum: number, r: { criterion: string; points: number }) => sum + r.points, 0) !== last.score) { blockers.push("UNVERIFIED_PROJECT_APPROVAL"); continue; }
+    if (String(a.projectObjectId) !== String(project._id) || a.projectVersion !== project.__v || a.maximumPoints !== project.maximumPoints || a.passingPoints !== project.passingPoints || !(project.publishedAt instanceof Date) || !Number.isFinite(project.publishedAt.getTime()) || project.publishedAt > now || !last.reviewerId || !(last.reviewedAt instanceof Date) || !(last.submittedAt instanceof Date) || !(a.unlockAt instanceof Date) || !(a.dueAt instanceof Date) || last.submittedAt < project.publishedAt || last.submittedAt < a.unlockAt || last.submittedAt >= a.dueAt || last.reviewedAt < last.submittedAt || last.reviewedAt > now || typeof last.score !== "number" || !Number.isFinite(last.score) || last.score < project.passingPoints || last.score > project.maximumPoints || !Array.isArray(last.rubricScores) || !Array.isArray(rubric) || last.rubricScores.length !== rubric.length || !last.rubricScores.every((r: { criterion: string; points: number }, i: number) => r.criterion === rubric[i].criterion && Number.isFinite(r.points) && r.points >= 0 && r.points <= rubric[i].maximumPoints) || last.rubricScores.reduce((sum: number, r: { criterion: string; points: number }) => sum + r.points, 0) !== last.score) { blockers.push("UNVERIFIED_PROJECT_APPROVAL"); continue; }
     approved++;
   }
   return { required: catalog.length, approved, percentage: percent(approved, catalog.length), completed: catalog.length > 0 && approved === catalog.length && !blockers.length, blockers };
@@ -498,7 +529,7 @@ export async function getVerifiedStudentProgress(studentId: string) {
   const latest = await loadEnrollment(studentId);
   assertStudentTaskEnrollment(latest);
   const current = await operationsProgress(latest, new Date());
-  if (JSON.stringify(enrollment) !== JSON.stringify(latest) || !current.record.updatedAt || !operations.record.updatedAt || current.record.updatedAt.getTime() !== operations.record.updatedAt.getTime()) fail("ENROLLMENT_CHANGED", "Enrollment changed. Refresh your progress.", 409);
+  if (JSON.stringify(enrollment) !== JSON.stringify(latest) || !(current.record.updatedAt instanceof Date) || !(operations.record.updatedAt instanceof Date) || current.record.updatedAt.getTime() !== operations.record.updatedAt.getTime()) fail("ENROLLMENT_CHANGED", "Enrollment changed. Refresh your progress.", 409);
   const elapsedDays = Math.min(enrollment.durationDays, Math.max(0, Math.floor((now.getTime() - enrollment.internshipStartedAt.getTime()) / DAY_MS)));
   const durationCompleted = now >= enrollment.internshipEndsAt;
   const expectedWeeks = Math.floor(enrollment.durationDays / 7);

@@ -86,6 +86,13 @@ type StudentProfile = {
   capabilities: DataRecord;
   todayTasks: TaskItem[];
   taskFeedAvailable: boolean;
+  taskFeedTruncated: boolean;
+  taskFeedTotal: number | null;
+  assessmentScheduleVerified: boolean;
+  assessmentStartsAt: string;
+  assessmentEndsAt: string;
+  codeExecutionAvailable: boolean;
+  assessmentAttemptAvailable: boolean;
 };
 
 type TaskItem = {
@@ -493,6 +500,9 @@ function normalizeProfile(
     source.capabilities ?? data.capabilities,
   );
 
+  const training = asObject(source.training);
+  const taskFeed = asObject(source.tasks);
+  const schedule = asObject(assessments.schedule);
   const authorization = asObject(source.authorization);
   const account = asObject(source.account);
   const sessionExpiresAt = text(account.sessionExpiresAt);
@@ -536,7 +546,7 @@ function normalizeProfile(
     source.permanentInternId,
   );
 
-  if (!fullName || !internId) {
+  if (!fullName || !studentId || !internId) {
     throw new Error(
       "Your student profile is incomplete.",
     );
@@ -662,6 +672,11 @@ function normalizeProfile(
       coding.assigned,
     ),
     nextAssessmentDate: text(assessments.nextAssessmentDate),
+    assessmentScheduleVerified: asObject(training.assessments).scheduleVerified === true,
+    assessmentStartsAt: text(schedule.startsAt),
+    assessmentEndsAt: text(schedule.endsAt),
+    codeExecutionAvailable: capabilities.codeExecution === true && asObject(training.coding).executionAvailable === true,
+    assessmentAttemptAvailable: capabilities.weeklyAssessmentAttempts === true && assessments.attemptAvailable === true,
     weeklyAssessmentsPassed: integer(
       assessments.passed,
     ),
@@ -684,8 +699,10 @@ function normalizeProfile(
       certificate.unlocked === true,
     permissions,
     capabilities,
-    todayTasks: capabilities.taskFeedAvailable === true ? normalizeTasks(rawTasks) : [],
-    taskFeedAvailable: capabilities.taskFeedAvailable === true && Array.isArray(rawTasks),
+    todayTasks: capabilities.taskFeedAvailable === true && taskFeed.feedAvailable === true && permissions.tasks === true ? normalizeTasks(rawTasks) : [],
+    taskFeedAvailable: capabilities.taskFeedAvailable === true && taskFeed.feedAvailable === true && Array.isArray(rawTasks),
+    taskFeedTruncated: taskFeed.feedTruncated === true,
+    taskFeedTotal: integer(taskFeed.todayTotal),
   };
 }
 
@@ -795,7 +812,7 @@ function deriveWorkspace(
     attendanceConfirmed,
     attendanceToday,
     canOpenTasks:
-      !restricted && (active || completed) &&
+      !restricted && active &&
       profile.permissions.tasks === true &&
       profile.capabilities.dailyTaskWorkspace === true,
     canOpenProgress:
@@ -1203,6 +1220,7 @@ function TrainingCard({
 
       {enabled && href ? (
         <Link
+                  prefetch={false}
           href={href}
           className="mt-4 inline-flex min-h-10 items-center justify-between gap-2 rounded-xl bg-blue-50 px-3.5 py-2.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-100"
         >
@@ -1472,7 +1490,7 @@ export default function StudentDashboardPage() {
 
           retryAfterRef.current =
             Date.now() +
-            Math.max(1000, wait);
+            Math.min(86_400_000, Math.max(1000, wait));
 
           throw new Error(
             "Please wait before refreshing again.",
@@ -1681,6 +1699,7 @@ export default function StudentDashboardPage() {
           </button>
 
           <Link
+                  prefetch={false}
             href="/login"
             className="mt-4 inline-flex text-sm font-semibold text-blue-700 hover:underline"
           >
@@ -1722,7 +1741,7 @@ export default function StudentDashboardPage() {
             onClick={() => void loadProfile(true)} className={`${PRIMARY_BUTTON} mt-5 w-full`}>
             Refresh workspace
           </button>
-          <Link href="/login" className="mt-4 inline-block text-sm font-semibold text-blue-700">
+          <Link prefetch={false} href="/login" className="mt-4 inline-block text-sm font-semibold text-blue-700">
             Return to sign in
           </Link>
         </section>
@@ -1752,7 +1771,9 @@ export default function StudentDashboardPage() {
         profile.approvedTasks
       : null;
 
-  const saturday = timestamp(profile.nextAssessmentDate);
+  const scheduleStart = timestamp(profile.assessmentStartsAt);
+  const scheduleEnd = timestamp(profile.assessmentEndsAt);
+  const saturday = profile.assessmentScheduleVerified && scheduleStart !== null && scheduleEnd !== null && scheduleEnd > scheduleStart && formatWeekday(scheduleStart) === "Saturday" && scheduleStart < (timestamp(profile.endsAt) ?? 0) && scheduleEnd > now ? scheduleStart : null;
 
   const saturdayToday =
     saturday !== null && istDate(saturday) === istDate(now);
@@ -2047,6 +2068,7 @@ export default function StudentDashboardPage() {
               {workspace.canOpenTasks &&
               actionsEnabled ? (
                 <Link
+                  prefetch={false}
                   href="/student/tasks"
                   className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-bold text-blue-950 shadow-lg transition hover:bg-blue-50 active:scale-[0.98]"
                 >
@@ -2065,6 +2087,7 @@ export default function StudentDashboardPage() {
               {workspace.canOpenProgress &&
                 actionsEnabled && (
                   <Link
+                  prefetch={false}
                     href="/student/progress"
                     className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-white/20 bg-white/5 px-4 py-3 text-sm font-semibold text-white transition hover:bg-white/10"
                   >
@@ -2142,7 +2165,7 @@ export default function StudentDashboardPage() {
       </section>
 
       <section aria-label="Internship plan" className={`${PANEL} p-5 sm:p-6`}>
-        <SectionHeading title="Your internship plan" description="Verified enrollment and internship timeline" icon={Layers3} />
+        <SectionHeading title="Your internship plan" description="Verified enrollment and internship timeline · Dashboard credentials remain valid until the internship ends." icon={Layers3} />
         <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
           {[
             { label: "Selected plan", value: profile.planCode ? PLANS[profile.planCode].name : "Unavailable" },
@@ -2225,13 +2248,14 @@ export default function StudentDashboardPage() {
           <div className="flex flex-wrap items-start justify-between gap-4">
             <SectionHeading
               title="Today's work"
-              description="Focus on your assigned practical activities."
+              description="Published domain and plan-specific activities for your current internship day."
               icon={Target}
             />
 
             {workspace.canOpenTasks &&
               actionsEnabled && (
                 <Link
+                  prefetch={false}
                   href="/student/tasks"
                   className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 hover:underline"
                 >
@@ -2307,12 +2331,13 @@ export default function StudentDashboardPage() {
                 <p className="mx-auto mt-2 max-w-sm text-xs leading-6 text-slate-500">
                   {profile.taskFeedAvailable
                     ? "Check your task workspace for existing assignments and submission updates."
-                    : "Open your task workspace to check assigned work and review updates."}
+                    : "The published task feed could not be verified. Refresh or open your task workspace to check assignments."}
                 </p>
 
                 {workspace.canOpenTasks &&
                   actionsEnabled && (
                     <Link
+                  prefetch={false}
                       href="/student/tasks"
                       className={`${PRIMARY_BUTTON} mt-4`}
                     >
@@ -2325,6 +2350,9 @@ export default function StudentDashboardPage() {
             )}
           </div>
 
+          {profile.taskFeedAvailable && (profile.taskFeedTruncated || profile.todayTasks.length > 4) && (
+            <p className="mt-3 text-xs text-slate-500">Showing {Math.min(4, profile.todayTasks.length)} published tasks{profile.taskFeedTotal !== null ? ` of ${profile.taskFeedTotal}` : ""}. Open daily tasks for the full list.</p>
+          )}
           {pendingTasks !== null && (
             <div className="mt-4 flex items-center gap-2 rounded-xl bg-blue-50 px-3.5 py-3">
               <Activity className="h-4 w-4 shrink-0 text-blue-600" />
@@ -2401,6 +2429,7 @@ export default function StudentDashboardPage() {
           {workspace.canOpenProgress &&
             actionsEnabled && (
               <Link
+                  prefetch={false}
                 href="/student/progress"
                 className={`${SECONDARY_BUTTON} mt-5 w-full`}
               >
@@ -2452,7 +2481,7 @@ export default function StudentDashboardPage() {
 
           <TrainingCard
             title="Coding practice"
-            description="Improve problem-solving skills with structured programming challenges."
+            description={profile.codeExecutionAvailable ? "Improve problem-solving skills with structured programming challenges." : "Browse programming challenges. Secure code execution is not currently available."}
             value={
               profile.codingCompleted !== null
                 ? `${profile.codingCompleted} evaluated challenges`
@@ -2580,7 +2609,7 @@ export default function StudentDashboardPage() {
               </p>
 
               <p className="mt-2 text-xs leading-5 text-slate-500">
-                Your assigned assessment and attempt window will be confirmed by the assessment service.
+                {saturday !== null && scheduleEnd !== null ? `${formatTime(saturday)} – ${formatTime(scheduleEnd)} IST. ` : ""}{profile.assessmentAttemptAvailable ? "Attempt eligibility is verified by the assessment service." : "Assessment attempts are not currently enabled from this dashboard."}
               </p>
             </div>
           </div>
@@ -2621,6 +2650,7 @@ export default function StudentDashboardPage() {
             true &&
           assessmentHref ? (
             <Link
+                  prefetch={false}
               href={assessmentHref}
               className={`${PRIMARY_BUTTON} mt-5 w-full`}
             >
@@ -2746,7 +2776,7 @@ export default function StudentDashboardPage() {
                     : "Locked"
                 }
                 positive={
-                  workspace.canOpenCertificate
+                  workspace.canOpenCertificate && actionsEnabled
                 }
               />
             </div>
@@ -2770,6 +2800,7 @@ export default function StudentDashboardPage() {
             {workspace.canOpenCertificate &&
             actionsEnabled ? (
               <Link
+                  prefetch={false}
                 href="/student/certificates"
                 className={`${PRIMARY_BUTTON} mt-5`}
               >
@@ -2781,7 +2812,7 @@ export default function StudentDashboardPage() {
               <div className="mt-5 flex items-center gap-2 text-xs text-slate-500">
                 <LockKeyhole className="h-4 w-4 shrink-0" />
 
-                Certificate access requires 100% verified progress, completed duration and Main Admin approval.
+                Certificate access requires 100% verified progress, completed duration and Main Admin approval. Post-internship access depends on server authorization.
               </div>
             )}
           </div>
@@ -2866,6 +2897,7 @@ export default function StudentDashboardPage() {
 
               return item.enabled ? (
                 <Link
+                  prefetch={false}
                   key={item.title}
                   href={item.href}
                   className={`${className} hover:border-blue-100 hover:bg-blue-50`}

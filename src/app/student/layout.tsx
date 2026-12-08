@@ -381,32 +381,6 @@ function getIndiaWeekday(date: Date): string {
     weekday: "long",
   }).format(date);
 }
-function getNextSaturday(date: Date): string {
-  const weekdays = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-  ];
-  const weekday = weekdays.indexOf(
-    getIndiaWeekday(date),
-  );
-  const daysUntilSaturday =
-    (6 - weekday + 7) % 7;
-  const next = new Date(
-    date.getTime() +
-      daysUntilSaturday * 24 * 60 * 60 * 1000,
-  );
-  return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    weekday: "long",
-    day: "2-digit",
-    month: "short",
-  }).format(next);
-}
 function useWorkspaceClock() {
   const [now, setNow] = useState<Date | null>(
     null,
@@ -850,10 +824,10 @@ function WorkspaceHeader({
 }
 function WorkspaceInformation({
   pathname,
-  now,
+  access,
 }: {
   pathname: string;
-  now: Date | null;
+  access: WorkspaceProfile;
 }) {
   return (
     <section
@@ -875,15 +849,15 @@ function WorkspaceInformation({
           </p>
         </div>
       </div>
-      {now && (
+      {access.permissions.assessments === true && (
         <div className="cn-student-assessment-date">
           <Icon name="calendar" size={19} />
           <div>
             <small>
-              Weekly assessment day
+              Published weekly assessment
             </small>
             <strong>
-              {getNextSaturday(now)}
+              {access.assessmentStartsAt === null ? "Not scheduled" : formatIndiaTime(new Date(access.assessmentStartsAt)) + " IST"}
             </strong>
           </div>
         </div>
@@ -945,6 +919,7 @@ type WorkspaceProfile = {
   plan: (typeof PLAN_CONFIG)[keyof typeof PLAN_CONFIG];
   permissions: Record<string, unknown>;
   completed: boolean;
+  assessmentStartsAt: number | null;
   validUntil: number;
   certificateUnlocked: boolean;
 };
@@ -960,8 +935,8 @@ const MODULE_PERMISSIONS: Record<string, string> = {
 };
 function moduleAllowed(path: string, access: WorkspaceProfile): boolean {
   const root = Object.keys(MODULE_PERMISSIONS).find(value => isWithin(path, value));
-  if (!root) return path === "/student/internships" || path === "/student/profile";
-  if (root === "/student/certificates") return access.certificateUnlocked;
+  if (!root) return path === "/student/internships" || (path === "/student/profile" && access.permissions.profile === true);
+  if (root === "/student/certificates") return access.certificateUnlocked && access.permissions.certificates === true;
   return access.permissions[MODULE_PERMISSIONS[root]] === true;
 }
 function record(value: unknown): Record<string, unknown> {
@@ -974,6 +949,9 @@ function parseWorkspace(value: unknown): WorkspaceProfile | null {
   const flow = record(data.flow);
   const permissions = record(data.permissions);
   const progress = record(data.progress);
+  const training = record(data.training);
+  const weekly = record(data.weeklyAssessments);
+  const schedule = record(weekly.schedule);
   const certificate = record(data.certificate);
   const code = data.internshipPlanCode;
   const plan = code === "ONE_MONTH" || code === "THREE_MONTHS" || code === "SIX_MONTHS" ? PLAN_CONFIG[code] : null;
@@ -982,9 +960,13 @@ function parseWorkspace(value: unknown): WorkspaceProfile | null {
   const end = typeof data.internshipEndsAt === "string" ? Date.parse(data.internshipEndsAt) : NaN;
   const serverTime = typeof data.serverTime === "string" ? Date.parse(data.serverTime) : NaN;
   const meta = record(result.meta);
+  if (meta.planCode !== plan.code || meta.durationDays !== plan.durationDays || meta.internshipEndsAt !== data.internshipEndsAt || meta.timeZone !== "Asia/Kolkata") return null;
   const sessionEnd = typeof meta.accessExpiresAt === "string" ? Date.parse(meta.accessExpiresAt) : NaN;
   if (![start, end, serverTime, sessionEnd].every(Number.isFinite) || end - start !== plan.durationDays * 86400000 || serverTime < start || serverTime >= end || sessionEnd <= serverTime || sessionEnd > end || auth.active !== true || auth.completed === true || data.dashboardMustChangePassword !== false || !Array.isArray(auth.blockers) || auth.blockers.length !== 0) return null;
-  return { plan, permissions, validUntil: Date.now() + Math.min(end, sessionEnd) - serverTime, completed: auth.completed === true, certificateUnlocked: auth.completed === true && progress.verified === true && progress.overallProgressPercentage === 100 && progress.completionEligible === true && data.dashboardCertificateUnlocked === true && certificate.unlocked === true && permissions.certificates === true };
+  const assessmentStart = typeof schedule.startsAt === "string" ? Date.parse(schedule.startsAt) : NaN;
+  const assessmentEnd = typeof schedule.endsAt === "string" ? Date.parse(schedule.endsAt) : NaN;
+  const assessmentStartsAt = permissions.assessments === true && record(training.assessments).scheduleVerified === true && Number.isFinite(assessmentStart) && Number.isFinite(assessmentEnd) && assessmentStart >= start && assessmentStart < end && assessmentEnd > assessmentStart && assessmentEnd <= end && assessmentEnd > serverTime && getIndiaWeekday(new Date(assessmentStart)) === "Saturday" ? assessmentStart : null;
+  return { plan, permissions, assessmentStartsAt, validUntil: Date.now() + Math.min(end, sessionEnd) - serverTime, completed: auth.completed === true, certificateUnlocked: auth.completed === true && progress.verified === true && progress.overallProgressPercentage === 100 && progress.completionEligible === true && data.dashboardCertificateUnlocked === true && certificate.unlocked === true && permissions.certificates === true };
 }
 function StudentWorkspace({
   children,
@@ -1159,7 +1141,7 @@ function StudentWorkspace({
           )}
           <WorkspaceInformation
             pathname={pathname}
-            now={now}
+            access={access}
           />
           <div className="cn-student-page-content">
             {access.completed && <p role="status" className="cn-student-completed">Internship completed. Access is subject to verified account permissions.</p>}
@@ -1173,13 +1155,14 @@ function StudentWorkspace({
   );
 }
 function WorkspaceAccess({ children, pathname }: { children: ReactNode; pathname: string }) {
-  const [state, setState] = useState<{ status: "loading" | "allowed" | "locked" | "error"; profile: WorkspaceProfile | null }>({ status: "loading", profile: null });
+  const [state, setState] = useState<{ status: "loading" | "allowed" | "locked" | "error"; profile: WorkspaceProfile | null; reason?: string }>({ status: "loading", profile: null });
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     let disposed = false;
     let controller: AbortController | null = null;
     async function check() {
       if (disposed || controller) return;
+      const requestedAt = Date.now();
       const current = new AbortController();
       controller = current;
       const timeout = window.setTimeout(() => current.abort(), 20000);
@@ -1187,11 +1170,13 @@ function WorkspaceAccess({ children, pathname }: { children: ReactNode; pathname
         const response = await fetch("/api/student/dashboard", { redirect: "error", headers: { Accept: "application/json" }, credentials: "same-origin", cache: "no-store", signal: current.signal });
         if (disposed) return;
         if (response.status === 401 || response.status === 403 || response.status === 409) {
-          setState({ status: "locked", profile: null });
+          const failure = record(await response.json().catch(() => null));
+          if (!disposed) setState({ status: "locked", profile: null, reason: typeof failure.code === "string" ? failure.code : undefined });
           return;
         }
         if (!response.ok) throw new Error("Profile unavailable");
         const profile = parseWorkspace(await response.json());
+        if (profile) profile.validUntil -= Math.max(0, Date.now() - requestedAt);
         if (!disposed) setState({ status: profile ? "allowed" : "locked", profile });
       } catch {
         if (!disposed) setState({ status: "error", profile: null });
@@ -1218,11 +1203,11 @@ function WorkspaceAccess({ children, pathname }: { children: ReactNode; pathname
   const deadline = state.profile?.validUntil;
   useEffect(() => {
     if (deadline === undefined) return;
-    const timer = window.setTimeout(() => setState({ status: "locked", profile: null }), Math.max(0, deadline - Date.now()));
+    const timer = window.setTimeout(() => setState({ status: "locked", profile: null }), Math.min(2147483647, Math.max(0, deadline - Date.now())));
     return () => window.clearTimeout(timer);
   }, [deadline]);
   if (state.status === "allowed" && state.profile) return <StudentWorkspace pathname={pathname} access={state.profile}>{children}</StudentWorkspace>;
-  return <main className="cn-student-access" aria-live="polite"><div><Icon name="shield" size={36} /><h1>{state.status === "loading" ? "Checking workspace access" : state.status === "error" ? "Unable to verify access" : "Workspace locked"}</h1><p>{state.status === "loading" ? "Verifying your enrollment and permissions." : state.status === "error" ? "Reconnect and try again." : "Workspace access requires an active internship, Main Admin approval, a passed assessment, verified payment and Student Operations approval. If your password was regenerated or your session ended, sign in again."}</p>{state.status !== "loading" && <><button type="button" onClick={() => { setState({ status: "loading", profile: null }); setRevision(value => value + 1); }}>Check again</button><Link href="/student/internships" prefetch={false}>Internship status</Link><Link href="/student/profile" prefetch={false}>My profile</Link><Link href="/login?mode=student-dashboard" prefetch={false}>Sign in again</Link></>}</div><style>{STUDENT_LAYOUT_STYLES}</style></main>;
+  return <main className="cn-student-access" aria-live="polite"><div><Icon name="shield" size={36} /><h1>{state.status === "loading" ? "Checking workspace access" : state.status === "error" ? "Unable to verify access" : "Workspace locked"}</h1><p>{state.status === "loading" ? "Verifying your enrollment and permissions." : state.status === "error" ? "Reconnect and try again." : state.reason === "PASSWORD_CHANGE_REQUIRED" ? "Your initial dashboard password must be changed before accessing training. Open your profile or contact support if password change is unavailable." : state.reason === "ENROLLMENT_SYNC_REQUIRED" ? "Your enrollment requires synchronization by Student Operations. Contact support without repeating payment." : "Workspace access requires an active internship, Main Admin approval, a passed assessment, verified payment and Student Operations approval. If your password was regenerated or your session ended, sign in again."}</p>{state.status !== "loading" && <><button type="button" onClick={() => { setState({ status: "loading", profile: null }); setRevision(value => value + 1); }}>Check again</button><Link href="/student/internships" prefetch={false}>Internship status</Link><Link href="/student/profile" prefetch={false}>My profile</Link><Link href="/login?mode=student-dashboard" prefetch={false}>Sign in again</Link></>}</div><style>{STUDENT_LAYOUT_STYLES}</style></main>;
 }
 export default function StudentLayout({
   children,

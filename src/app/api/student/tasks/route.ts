@@ -3,7 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import mongoose from "mongoose";
 import connectDB, { connectStudentDB } from "@/lib/db";
-import { STUDENT_AUTH_COOKIE_NAME, verifyAuthToken } from "@/lib/auth";
+import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken, isStudentDashboardSession } from "@/lib/auth";
+import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/models/StudentOperations";
 import Student from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { getStudentTaskModel, getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, listAvailableStudentTasks, serializeStudentTask, StudentTaskModelError, type StudentTaskEnrollment } from "@/models/StudentTask";
@@ -291,6 +292,7 @@ async function readBody(
   } finally {
     reader.releaseLock();
   }
+  if (declaredLength !== null && Number(declaredLength) !== total) fail("INVALID_BODY_LENGTH", "Request body length differs.");
   const bytes = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -331,8 +333,9 @@ async function database() {
   return connection;
 }
 async function loadEnrollment(
-  studentId: string,
+  session: NonNullable<ReturnType<typeof verifyAccessToken>>,
 ): Promise<StudentTaskEnrollment> {
+  const studentId = session.sub;
   if (!/^[a-fA-F0-9]{24}$/.test(studentId)) {
     fail(
       "INVALID_STUDENT_REFERENCE",
@@ -349,9 +352,11 @@ async function loadEnrollment(
         "isActive",
         "accountLocked",
         "lockedUntil",
-        "journeyExpired",
-        "journeyExpiresAt",
-        "credentialsExpiresAt",
+        "emailVerified", "adminApprovedBy", "adminApprovedAt", "studentOpsApprovedBy", "studentOpsApprovedAt",
+        "internshipId", "internshipTrack", "operationsSyncStatus", "dashboardSessionVersion",
+        "dashboardCredentialsGenerated", "dashboardCredentialsGeneratedAt", "dashboardCredentialsExpiresAt",
+        "dashboardCredentialsEmailSent", "dashboardCredentialsEmailSentAt", "dashboardMustChangePassword",
+        "dashboardPasswordChangedAt", "dashboardDeactivatedAt", "dashboardSessionsRevokedAt", "paymentStatus",
         "applicationId",
         "email",
         "applicationStatus",
@@ -434,11 +439,13 @@ async function loadEnrollment(
   if (
     student.isActive !== true ||
     student.accountLocked === true ||
-    student.journeyExpired === true ||
+    student.emailVerified !== true ||
+    student.dashboardDeactivatedAt != null ||
+    student.paymentStatus !== "paid" ||
     student.applicationStatus !== "approved" ||
     student.adminApprovalStatus !== "approved" ||
     (
-      student.assessmentStatus !== "passed" ||
+      !["passed", "evaluated"].includes(String(student.assessmentStatus)) ||
       student.resultStatus !== "passed"
     ) ||
     student.studentOpsApprovalStatus !== "approved" ||
@@ -451,9 +458,33 @@ async function loadEnrollment(
     );
   }
   if (student.lockedUntil != null && dateValue(student.lockedUntil, "lockedUntil").getTime() > Date.now()) fail("ACCOUNT_LOCKED", "Student account is locked.", 403);
-  for (const value of [student.journeyExpiresAt, student.credentialsExpiresAt]) {
-    if (value != null && dateValue(value, "accessExpiry").getTime() <= Date.now()) fail("ACCESS_EXPIRED", "Student access has expired.", 403);
+  const now = new Date();
+  const time = (value: unknown) => value == null ? null : dateValue(value, "enrollment evidence").getTime();
+  const generated = time(student.dashboardCredentialsGeneratedAt);
+  const delivered = time(student.dashboardCredentialsEmailSentAt);
+  const changed = time(student.dashboardPasswordChangedAt);
+  const revoked = time(student.dashboardSessionsRevokedAt);
+  const issued = session.iat * 1000;
+  const version = session.sessionVersion;
+  if (!Number.isSafeInteger(version) || typeof version !== "number" || version < 0 || version !== student.dashboardSessionVersion || !Number.isSafeInteger(session.iat) || !Number.isSafeInteger(session.exp) || issued > now.getTime() || session.exp * 1000 <= now.getTime() || session.exp * 1000 > endsAt.getTime() || (revoked !== null && issued <= revoked)) fail("SESSION_REVOKED", "Please sign in again.", 401);
+  if (startedAt > now || endsAt <= now || student.internshipStatus !== "active" || student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true) fail("ACCESS_EXPIRED", "Active internship access is required.", 403);
+  if (student.dashboardMustChangePassword !== false) fail("PASSWORD_CHANGE_REQUIRED", "Change your initial dashboard password first.", 403);
+  if (!/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(permanentId) || session.identifier !== permanentId || student.operationsSyncStatus !== "synced" || student.dashboardCredentialsGenerated !== true || generated === null || generated > now.getTime() || time(student.dashboardCredentialsExpiresAt) !== endsAt.getTime() || student.dashboardCredentialsEmailSent !== true || delivered === null || delivered < generated || delivered > now.getTime() || changed === null || changed < generated || changed > issued + 999) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment requires Student Operations review.", 409);
+  for (const [actor, at] of [[student.adminApprovedBy, student.adminApprovedAt], [student.studentOpsApprovedBy, student.studentOpsApprovedAt]]) {
+    const approvedAt = time(at);
+    if (!/^[a-f0-9]{24}$/i.test(String(actor ?? "")) || approvedAt === null || approvedAt > now.getTime()) fail("ENROLLMENT_APPROVAL_REQUIRED", "Verified administrator approval is required.", 403);
   }
+  const operations = await getStudentOperationsModel();
+  const mirrors = await operations.find({ mainStudentId: studentId }).limit(2).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  if (mirrors.length !== 1 || !isStudentOperationsSessionValid(mirrors[0], version, new Date(issued), now)) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment requires Student Operations review.", 409);
+  const mirror = mirrors[0] as unknown as JsonRecord;
+  for (const field of ["studentId", "applicationId", "internshipId", "dashboardStudentId", "internshipPlanCode", "internshipDurationDays", "razorpayOrderId", "razorpayPaymentId", "studentOpsApprovedBy", "dashboardSessionVersion", "dashboardMustChangePassword"]) {
+    if (String(mirror[field] ?? "") !== String(student[field] ?? "")) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment records differ.", 409);
+  }
+  for (const field of ["internshipStartedAt", "internshipEndsAt", "dashboardCredentialsGeneratedAt", "dashboardCredentialsExpiresAt", "dashboardCredentialsEmailSentAt", "dashboardPasswordChangedAt", "studentOpsApprovedAt"]) {
+    if (time(mirror[field]) !== time(student[field])) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment dates differ.", 409);
+  }
+  if (mirror.dashboardCredentialsEmailSent !== true || String(mirror.email).toLowerCase() !== String(student.email).toLowerCase() || normalizeStudentTaskDomain(String(mirror.internshipTrack ?? "")) !== normalizeStudentTaskDomain(String(student.internshipTrack ?? student.selectedInternshipDomain ?? student.internshipDomain ?? ""))) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment identity differs.", 409);
   const orderId = stringValue(
     student.razorpayOrderId,
     "paymentOrderId",
@@ -465,8 +496,7 @@ async function loadEnrollment(
     128,
   );
   const payments = await Payment.find({
-    orderId,
-    paymentId,
+    $or: [{ orderId }, { paymentId }],
   })
     .limit(2)
     .maxTimeMS(QUERY_TIMEOUT)
@@ -487,6 +517,8 @@ async function loadEnrollment(
       owner !== studentId &&
       owner !== String(student.studentId)
     ) ||
+    payment.orderId !== orderId || payment.paymentId !== paymentId ||
+    String(paymentData.internshipId ?? "") !== String(student.internshipId ?? "") ||
     String(payment.email).toLowerCase() !==
       String(student.email).toLowerCase() ||
     (
@@ -494,7 +526,7 @@ async function loadEnrollment(
       String(paymentData.applicationId) !==
         String(student.applicationId)
     ) ||
-    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.selectedInternshipDomain ?? student.internshipDomain, "internshipDomain", 160)) ||
+    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.internshipTrack ?? student.selectedInternshipDomain ?? student.internshipDomain, "internshipDomain", 160)) ||
     payment.planCode !== plan.code ||
     payment.planDurationDays !== plan.durationDays ||
     payment.amount !== plan.amount ||
@@ -525,7 +557,7 @@ async function loadEnrollment(
     studentId,
     internId: permanentId,
     domain: stringValue(
-      student.selectedInternshipDomain ??
+      student.internshipTrack ?? student.selectedInternshipDomain ??
         student.internshipDomain,
       "internshipDomain",
       160,
@@ -580,11 +612,12 @@ function assertOrigin(request: NextRequest, mutation = false) {
   if (!origin || !allowed.has(origin)) fail("INVALID_ORIGIN", "Request origin rejected.", 403);
 }
 async function authenticate(request: NextRequest) {
-  const cookies = request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME);
-  if (cookies.length !== 1 || !cookies[0].value) fail("UNAUTHORIZED", "Student login required.", 401);
-  const user = await verifyAuthToken(cookies[0].value);
-  if (!user || user.role !== "student" || user.sessionType !== "student" || typeof user.id !== "string" || !/^[a-f0-9]{24}$/i.test(user.id)) fail("INVALID_SESSION", "Invalid student session.", 401);
-  return user.id;
+  const cookies = request.cookies.getAll(STUDENT_DASHBOARD_AUTH_COOKIE_NAME);
+  if (cookies.length !== 1 || !cookies[0].value) fail("UNAUTHORIZED", "Student dashboard login required.", 401);
+  let user: ReturnType<typeof verifyAccessToken>;
+  try { user = verifyAccessToken(cookies[0].value); } catch { fail("INVALID_SESSION", "Invalid student session.", 401); }
+  if (!user || !/^[a-f0-9]{24}$/i.test(user.sub) || !isStudentDashboardSession({ id: user.sub, identifier: user.identifier, role: user.role, adminRole: user.adminRole, sessionType: user.sessionType, sessionId: user.jti })) fail("INVALID_SESSION", "Invalid student dashboard session.", 401);
+  return user;
 }
 function enrollmentMetadata(enrollment: StudentTaskEnrollment) {
   return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false } };
@@ -593,7 +626,7 @@ export async function GET(request: NextRequest) {
   const requestId = randomUUID();
   try {
     assertOrigin(request);
-    const studentId = await authenticate(request);
+    const session = await authenticate(request);
     const params = request.nextUrl.searchParams;
     for (const key of params.keys()) if (!["view", "page", "limit", "dayNumber", "taskId", "submissionId", "status"].includes(key) || params.getAll(key).length !== 1) fail("INVALID_QUERY", "Unsupported or duplicate query parameter.");
     const view = enumValue(params.get("view") ?? "overview", ["overview", "tasks", "submissions", "progress"] as const, "view");
@@ -603,7 +636,7 @@ export async function GET(request: NextRequest) {
     const submissionId = queryString(params, "submissionId", 100);
     if (submissionId && taskId) fail("INVALID_QUERY", "Select one record identifier.");
     const connection = await database();
-    const enrollment = await loadEnrollment(studentId);
+    const enrollment = await loadEnrollment(session);
     assertStudentTaskEnrollment(enrollment);
     const meta = enrollmentMetadata(enrollment);
     if (submissionId) return success(requestId, { ...meta, submission: await getStudentSubmissionById(connection, enrollment, submissionId) });
@@ -631,11 +664,13 @@ export async function POST(request: NextRequest) {
   const requestId = randomUUID();
   try {
     assertOrigin(request, true);
-    const studentId = await authenticate(request);
+    const session = await authenticate(request);
+    if (request.nextUrl.search) fail("INVALID_QUERY", "Submission query parameters are not supported.");
     const body = await readBody(request);
     allowedFields(body, ["action", "taskId", "idempotencyKey", "text", "links", "repositoryUrl"]);
     if (body.action !== "submit-task") fail("INVALID_ACTION", "Only submit-task is supported.");
     const input: CreateStudentSubmissionInput = { taskId: stringValue(body.taskId, "taskId", 100), idempotencyKey: stringValue(body.idempotencyKey, "idempotencyKey", 128, 16) };
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(input.taskId)) fail("INVALID_TASK_ID", "Invalid task identifier.");
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(input.idempotencyKey)) fail("INVALID_IDEMPOTENCY_KEY", "Invalid submission request identifier.");
     if (body.text !== undefined) input.text = stringValue(body.text, "text", 30000, 0);
     if (body.repositoryUrl !== undefined) input.repositoryUrl = stringValue(body.repositoryUrl, "repositoryUrl", 2048);
@@ -644,7 +679,7 @@ export async function POST(request: NextRequest) {
       input.links = body.links.map(value => stringValue(value, "link", 2048));
     }
     const connection = await database();
-    const enrollment = await loadEnrollment(studentId);
+    const enrollment = await loadEnrollment(session);
     assertStudentTaskEnrollment(enrollment);
     const submission = await submitStudentTask(connection, enrollment, input);
     return success(requestId, { submission: serializeStudentSubmission(submission, enrollment), message: "Submission saved successfully.", ...enrollmentMetadata(enrollment) });

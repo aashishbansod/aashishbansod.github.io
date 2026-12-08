@@ -16,6 +16,7 @@ import {
 import {
   getStudentTaskModel,
   getStudentTaskPlan,
+  getStudentTaskCurrentDay,
   normalizeStudentTaskDomain,
   assertStudentTaskActor,
   assertStudentTaskEnrollment,
@@ -1048,6 +1049,7 @@ studentSubmissionSchema.index(
 studentSubmissionSchema.pre(
   "validate",
   function () {
+    if (!/^[a-fA-F0-9]{24}$/.test(this.studentId) || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(this.internId)) this.invalidate("internId", "Invalid enrollment identity.");
     const plan =
       getStudentTaskPlan(
         this.planCode,
@@ -1118,12 +1120,14 @@ studentSubmissionSchema.pre(
     }
 
     if (
+      !validDate(this.internshipStartedAt) ||
+      !validDate(this.internshipEndsAt) ||
       !validDate(this.unlockAt) ||
       !validDate(this.dueAt) ||
       !validDate(this.taskPublishedAt) ||
       this.unlockAt.getTime() < this.internshipStartedAt.getTime() ||
       this.unlockAt.getTime() < this.taskPublishedAt.getTime() ||
-      (this.dueAt.getTime() <= this.unlockAt.getTime() && !this.allowLateSubmission) ||
+      this.dueAt.getTime() <= this.unlockAt.getTime() ||
       this.unlockAt.getTime() >=
         this.internshipEndsAt.getTime() ||
       this.dueAt.getTime() >
@@ -2784,6 +2788,12 @@ function normalizeReviewScores(
   };
 }
 
+function assertHistoricalEnrollment(enrollment: StudentTaskEnrollment, now = new Date()): void {
+  if (!enrollment || !/^[a-fA-F0-9]{24}$/.test(enrollment.studentId) || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(enrollment.internId) || !normalizeStudentTaskDomain(enrollment.domain) || getStudentTaskCurrentDay(enrollment, now) === null || enrollment.mainAdminApproved !== true || enrollment.assessmentPassed !== true || enrollment.paymentVerified !== true || enrollment.paymentReconciliationRequired !== false || enrollment.paymentRefundAmount !== 0 || enrollment.studentOperationsApproved !== true || enrollment.dashboardAccountLocked !== false || !["active", "completed", "expired"].includes(enrollment.internshipStatus) || (enrollment.internshipStatus !== "active" && now.getTime() < enrollment.internshipEndsAt.getTime())) {
+    throw new StudentSubmissionModelError("ENROLLMENT_REVIEW_RESTRICTED", "Verified enrollment evidence is required.", 403);
+  }
+}
+
 export async function reviewStudentSubmission(
   connection: Connection,
   actor: StudentTaskActor,
@@ -2814,6 +2824,7 @@ export async function reviewStudentSubmission(
     );
   }
 
+  assertHistoricalEnrollment(enrollment);
   if (
     enrollment.mainAdminApproved !==
       true ||
@@ -3203,7 +3214,10 @@ export function serializeStudentSubmission(
 
   const now = Date.now();
 
+  let enrollmentAccessible = false;
+  try { assertStudentTaskEnrollment(enrollment, new Date(now)); enrollmentAccessible = true; } catch {}
   const canResubmit =
+    enrollmentAccessible &&
     [
       "rejected",
       "revision-required",
@@ -3967,10 +3981,7 @@ export async function calculateStudentTaskProgress(
   const now =
     new Date();
 
-  assertStudentTaskEnrollment(
-    enrollment,
-    now,
-  );
+  assertHistoricalEnrollment(enrollment, now);
 
   const taskModel =
     getStudentTaskModel(
@@ -4216,6 +4227,9 @@ export async function calculateStudentTaskProgress(
     }
 
     const approvalValid =
+      validDate(submission.lastSubmittedAt) &&
+      submission.lastSubmittedAt.getTime() >= enrollment.internshipStartedAt.getTime() + (task.dayNumber - 1) * 86_400_000 &&
+      submission.lastSubmittedAt.getTime() < enrollment.internshipEndsAt.getTime() &&
       String(
         submission.taskObjectId,
       ) ===
@@ -4476,7 +4490,7 @@ export async function calculateStudentTaskProgress(
 
     completedTaskDayPercentage,
 
-    taskCompletionPercentage,
+    taskCompletionPercentage: blockers.size > 0 ? Math.min(99.99, taskCompletionPercentage) : taskCompletionPercentage,
 
     completedTaskDays,
 

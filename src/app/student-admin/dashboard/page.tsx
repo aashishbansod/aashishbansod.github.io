@@ -111,6 +111,7 @@ type DashboardData = {
   generatedAt: string | null;
   permissions: RecordData;
   policyConflict: boolean;
+  liveProgressAvailable: boolean;
   catalogStatus: "verified" | "unavailable" | "mismatch";
 };
 type Snapshot = {
@@ -289,7 +290,7 @@ const WORKFLOW = [
   },
   {
     title: "Dashboard activation",
-    description: "Permanent Intern ID and secure credentials",
+    description: "Permanent Intern ID; login through internship end",
     icon: LockKeyhole,
   },
   {
@@ -632,14 +633,18 @@ function normalizeDashboard(value: unknown): DashboardData {
     limits.checkoutMinutes,
   );
   const credentialsDays = integer(
-    limits.initialCredentialsDays,
+    limits.assessmentCredentialsDays,
   );
   const policyConflict =
     workflow.dashboardAccessRequiresMainAdminApproval !== true ||
     workflow.dashboardAccessRequiresAssessmentPass !== true ||
     workflow.planSelectionWindowSeconds !== 259200 ||
     workflow.checkoutSessionSeconds !== 600 ||
-    workflow.initialCredentialValiditySeconds !== 259200 ||
+    workflow.assessmentCredentialValiditySeconds !== 259200 ||
+    workflow.dashboardCredentialValidity !== "internship-end" ||
+    workflow.dashboardCredentialCountdownRequired !== false ||
+    workflow.certificateRequiresVerifiedProgressPercentage !== 100 ||
+    workflow.certificateRequiresMainAdminApproval !== true ||
     workflow.dashboardAccessRequiresVerifiedPayment !==
       true ||
     workflow.dashboardAccessRequiresOperationsApproval !==
@@ -704,6 +709,7 @@ function normalizeDashboard(value: unknown): DashboardData {
         record(value.administrator).permissions,
     ),
     policyConflict,
+    liveProgressAvailable: record(value.capabilities).liveProgressVerification === true && record(value.capabilities).liveProgressScope === "student_detail",
     catalogStatus: validateCatalog(
       value.internshipPlans ?? value.plans,
     ),
@@ -782,7 +788,7 @@ function EnrollmentTiming({ student }: { student: Student }) {
     <p>Synced attendance: {student.attendance === null ? "Unavailable" : `${student.attendance}%`}</p>
     <p>Certificate: {student.certificateStatus.replace(/_/g, " ")}</p>
     {student.endsAt && <p>Ends {formatDate(student.endsAt)} · {formatNumber(student.remainingDays)} days remaining at sync</p>}
-    {[["Plan selection", "planSelection"], ["Checkout", "checkout"], ["Credentials", "initialCredentials"]].map(([label, key]) => {
+    {[["Plan selection", "planSelection"], ["Checkout", "checkout"], ["Dashboard validity", "initialCredentials"]].map(([label, key]) => {
       const deadline = record(student.deadlines[key]);
       const expires = date(deadline.expiresAt);
       return expires ? <p key={key}>{label}: {status(deadline.status).replace(/_/g, " ")} · {formatTime(expires)}</p> : null;
@@ -944,9 +950,10 @@ function StudentIdentity({
   );
 }
 function StudentTable({
-  students,
+  students, onDetail,
 }: {
   students: Student[];
+  onDetail?: (student: Student) => void;
 }) {
   return (
     <>
@@ -983,6 +990,7 @@ function StudentTable({
                 >
                   <td className="max-w-[260px] px-5 py-4">
                     <StudentIdentity student={student} />
+                    {onDetail && <button type="button" className="mt-3 text-xs font-semibold text-blue-700 hover:underline" onClick={() => onDetail(student)}>View training details</button>}
                   </td>
                   <td className="max-w-[200px] px-5 py-4">
                     <p className="text-sm font-semibold text-slate-800">
@@ -1050,6 +1058,7 @@ function StudentTable({
             className="rounded-xl border border-slate-200 p-4"
           >
             <StudentIdentity student={student} />
+                    {onDetail && <button type="button" className="mt-3 text-xs font-semibold text-blue-700 hover:underline" onClick={() => onDetail(student)}>View training details</button>}
             <div className="mt-4 rounded-xl bg-slate-50 p-3">
               <p className="text-sm font-semibold text-slate-900">
                 {getPlan(student.planCode)?.name ??
@@ -1096,7 +1105,49 @@ function StudentTable({
     </>
   );
 }
+function TrainingDetail({ student, onClose }: { student: Student; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [result, setResult] = useState<RecordData | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => { element?.close(); };
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    async function load() {
+      try {
+        const response = await fetch(`${API_URL}?${new URLSearchParams({ id: student.id })}`, { credentials: "same-origin", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" } });
+        if (response.status === 401) { window.location.replace(LOGIN_URL); return; }
+        if (!response.ok) throw new Error("Training verification is unavailable or access has changed.");
+        const body = record(await response.json());
+        const data = record(body.data);
+        const live = record(data.liveProgress);
+        if (body.success !== true || record(data.viewer).mainAdminApproved !== true || text(record(data.student).id) !== student.id || !["verified", "verification-required", "restricted", "unavailable"].includes(text(live.status))) throw new Error("Invalid training verification response.");
+        if (active) setResult(live);
+      } catch {
+        if (active) setError("Unable to verify training records. Refresh or contact Main Admin.");
+      } finally { window.clearTimeout(timer); }
+    }
+    void load();
+    return () => { active = false; controller.abort(); window.clearTimeout(timer); };
+  }, [student.id, attempt]);
+  const live = record(result?.data);
+  const verified = result?.status === "verified" && live.progressVerified === true;
+  const modules = [["Overall progress", live.overallProgressPercentage], ["Daily tasks", live.taskCompletionPercentage], ["Attendance", record(live.attendance).percentage], ["Weekly assessments", record(live.weeklyAssessments).percentage], ["Coding", record(live.coding).percentage], ["Projects", record(live.projects).percentage]] as const;
+  return <dialog ref={dialog} onCancel={onClose} className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-none w-full max-w-[680px] overflow-hidden bg-white p-0 text-slate-900 shadow-2xl backdrop:bg-slate-950/50">
+    <div className="flex h-full flex-col"><header className="flex items-center justify-between gap-4 border-b border-slate-200 p-5"><div><h2 className="text-lg font-bold">Training &amp; Evaluation</h2><p className="text-sm text-slate-500">{student.fullName}</p></div><button type="button" aria-label="Close training details" className={BUTTON} onClick={onClose}><X size={20}/></button></header>
+    <div className="flex-1 space-y-5 overflow-y-auto p-5"><StudentIdentity student={student}/><EnrollmentTiming student={student}/>
+    {error ? <p role="alert" className="text-sm text-rose-700">{error}</p> : !result ? <p role="status">Verifying training records…</p> : <><div className="rounded-xl border border-slate-200 p-4"><StatusBadge value={verified ? "verified" : status(result.status)}/><p className="mt-2 text-xs text-slate-500">{verified ? `Verified ${formatTime(date(live.generatedAt))}` : "Live verification is incomplete. No completion or certificate eligibility is inferred."}</p></div><div className="grid gap-3 sm:grid-cols-2">{modules.map(([label, raw]) => { const value = verified ? boundedPercentage(raw) : null; return <article key={label} className={`${PANEL} p-4`}><p className="text-sm text-slate-600">{label}</p><p className="mt-2 text-2xl font-bold">{value === null ? "—" : `${value}%`}</p></article>; })}</div><div className={`${PANEL} p-4`}><h3 className="font-bold">Completion &amp; certification</h3><p className="mt-2 text-sm">Completion: {verified && live.completionEligible === true ? "Eligible for review" : "Not confirmed"}</p><p className="mt-2 text-sm">Certificate: {verified && live.certificateEligible === true ? "Eligibility verified" : "Locked or unverified"}</p><p className="mt-2 text-xs text-slate-500">Issuance requires 100% verified progress and Main Admin approval.</p>{Array.isArray(live.blockers) && live.blockers.length > 0 && <ul className="mt-3 space-y-1 text-xs text-amber-800">{live.blockers.filter((v): v is string => typeof v === "string").slice(0, 30).map((v, i) => <li key={`${i}-${v}`}>{v.replace(/_/g, " ")}</li>)}</ul>}</div></>}
+    </div><footer className="border-t border-slate-200 p-4"><button type="button" className={BUTTON} disabled={!result && !error} onClick={() => { setResult(null); setError(""); setAttempt(v => v + 1); }}><RefreshCw size={16}/> Recheck training</button></footer></div></dialog>;
+}
+
 export default function StudentAdminDashboardPage() {
+  const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
   const [snapshot, setSnapshot] =
     useState<Snapshot | null>(null);
   const [failure, setFailure] =
@@ -1646,7 +1697,7 @@ export default function StudentAdminDashboardPage() {
         <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-bold">Main Admin governance</h2><span className="text-sm font-semibold text-emerald-700">Approval confirmed at synchronization</span></div>
         <p className="mt-2 text-sm text-slate-500">Permission version: {formatNumber(data.permissionsVersion)} · {Object.values(data.permissions).filter(v => v === true).length} of {Object.keys(data.permissions).length} permissions granted.</p>
         {!data.statisticsComplete && <p role="status" className="mt-3 text-sm text-amber-700">Some enrollment statistics are unavailable.</p>}
-        <p className="mt-3 text-xs text-slate-500">Enrollment counts are synchronized records. Authoritative revenue, live progress verification and weekly assessment totals are not available in this dashboard API.</p>
+        <p className="mt-3 text-xs text-slate-500">Enrollment counts are synchronized records. Live training verification is available per student with authorized permissions. Global verified training totals and authoritative revenue are not provided.</p>
       </section>}
       <section className="space-y-4">
         <div><h2 className="text-lg font-bold">Operational review queues</h2><p className="mt-1 text-sm text-slate-500">Global module record counts, independent of enrollment filters.</p></div>
@@ -1728,7 +1779,7 @@ export default function StudentAdminDashboardPage() {
               value: `${FLOW_LIMITS.checkoutMinutes} minutes`,
             },
             {
-              label: "Initial credential validity",
+              label: "Assessment credential validity",
               value: `${FLOW_LIMITS.credentialsDays} days`,
             },
           ].map((item) => (
@@ -2025,7 +2076,7 @@ export default function StudentAdminDashboardPage() {
             ))}
           </div>
         ) : students.length > 0 ? (
-          <StudentTable students={students} />
+          <StudentTable students={students} onDetail={data?.liveProgressAvailable && !permissionDenied(permissions, "students") ? setSelectedStudent : undefined} />
         ) : (
           <div className="flex flex-col items-center px-5 py-12 text-center">
             <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
@@ -2129,6 +2180,7 @@ export default function StudentAdminDashboardPage() {
           </div>
         )}
       </section>
+      {selectedStudent && data?.liveProgressAvailable && !permissionDenied(permissions, "students") && <TrainingDetail key={selectedStudent.id} student={selectedStudent} onClose={() => setSelectedStudent(null)} />}
       <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 py-5 text-xs text-slate-500">
         <span>CyberNet Technology — Student Operations</span>
         <span className="inline-flex items-center gap-2">

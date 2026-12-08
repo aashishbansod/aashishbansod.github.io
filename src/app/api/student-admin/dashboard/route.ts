@@ -1,4 +1,5 @@
 import "server-only";
+import { getVerifiedStudentProgress, StudentProgressServiceError } from "@/services/student-progress.service";
 
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
@@ -49,7 +50,7 @@ const MAX_FILTER_LENGTH = 80;
 const DAY_MS = 86400000;
 const PLAN_SELECTION_WINDOW_SECONDS = STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600;
 const CHECKOUT_SESSION_SECONDS = STUDENT_OPERATIONS_FLOW_LIMITS.CHECKOUT_EXPIRY_MINUTES * 60;
-const INITIAL_CREDENTIAL_VALIDITY_SECONDS = STUDENT_OPERATIONS_FLOW_LIMITS.INITIAL_CREDENTIALS_EXPIRY_DAYS * 86400;
+const ASSESSMENT_CREDENTIAL_VALIDITY_SECONDS = 72 * 3600;
 
 type JsonObject = Record<string, unknown>;
 
@@ -800,7 +801,7 @@ function deadlineState(
 }
 
 const EVIDENCE_PROJECTION = [
-  "mainStudentId", "lastSyncedAt", "internshipStatus", "learningStatus", "currentLearningDay", "completedLearningDays", "totalTasksAssigned", "totalTasksSubmitted", "totalTasksApproved", "attendanceDaysPresent", "attendanceDaysAbsent", "weeklyAssessmentScore", "saturdayAssessmentScore", "projectCompletionPercentage", "projectSubmittedAt", "projectReviewedAt", "certificateGeneratedAt",
+  "mainStudentId", "isEmailVerified", "dashboardSessionVersion", "dashboardCredentialsEmailSentAt", "dashboardSessionRevokedAt", "overallProgressPercentage", "lastSyncedAt", "internshipStatus", "learningStatus", "currentLearningDay", "completedLearningDays", "totalTasksAssigned", "totalTasksSubmitted", "totalTasksApproved", "attendanceDaysPresent", "attendanceDaysAbsent", "weeklyAssessmentScore", "saturdayAssessmentScore", "projectCompletionPercentage", "projectSubmittedAt", "projectReviewedAt", "certificateGeneratedAt",
   "_id", "updatedAt", "applicationStatus", "adminApprovalStatus", "adminApprovedBy", "adminApprovedAt",
   "assessmentStatus", "assessmentScore", "assessmentPassingScore", "resultStatus", "resultDeclaredAt",
   "internshipId", "internshipTrack", "internshipPlan", "internshipPlanCode", "internshipDurationDays", "internshipDurationMonths",
@@ -1050,13 +1051,12 @@ function normalizeStudent(
     record.dashboardMustChangePassword === false &&
     isPastDate(dashboardPasswordChangedAt, now);
 
-  const initialCredentialsValid =
-    credentialsGenerated &&
-    initialCredentialsExpiresAt !== null &&
-    Date.parse(initialCredentialsExpiresAt) > now;
-
-  const credentialsValid =
-    passwordChanged || initialCredentialsValid;
+  const generatedAt = safeDate(record.dashboardCredentialsGeneratedAt);
+  const credentialsValid = credentialsGenerated && generatedAt !== null &&
+    Date.parse(generatedAt) <= now && internshipEndsAt !== null &&
+    initialCredentialsExpiresAt === internshipEndsAt &&
+    Date.parse(internshipEndsAt) > now && Date.parse(generatedAt) < Date.parse(internshipEndsAt) &&
+    (record.dashboardMustChangePassword === true || (passwordChanged && dashboardPasswordChangedAt !== null && Date.parse(dashboardPasswordChangedAt) >= Date.parse(generatedAt)));
 
   const startMs = internshipStartedAt
     ? Date.parse(internshipStartedAt)
@@ -1207,11 +1207,12 @@ function normalizeStudent(
     paymentVerificationRecorded,
   );
 
-  const initialCredentials = deadlineState(
-    initialCredentialsExpiresAt,
-    now,
-    passwordChanged,
-  );
+  const initialCredentials = {
+    expiresAt: internshipEndsAt,
+    remainingSeconds: null,
+    status: internshipPeriodEnded ? "expired" : credentialsValid ? "active" : "unavailable",
+    countdownRequired: false,
+  };
 
   let workflowStage = "application_pending";
 
@@ -1408,6 +1409,10 @@ function normalizeStudent(
       record.dashboardCredentialsEmailSent === true,
     dashboardCredentialsExpiresAt:
       initialCredentialsExpiresAt,
+    dashboardCredentialValidity: "internship-end",
+    dashboardCredentialCountdownRequired: false,
+    progressSource: "synchronized_student_operations_records",
+    liveProgressVerified: false,
     dashboardMustChangePassword:
       typeof record.dashboardMustChangePassword ===
       "boolean"
@@ -1685,6 +1690,40 @@ async function loadGlobalPlanStatistics() {
   return results.map((result, index) => result.status === "fulfilled" ? result.value : { ...Object.values(INTERNSHIP_PLANS)[index], totalStudents: null, scope: "global" });
 }
 
+function canReadLiveProgress(admin: AuthenticatedStudentAdmin): boolean {
+  const p = admin.effectivePermissions;
+  return admin.mainAdminApproved === true && p.students === true &&
+    p.manageInternshipTasks === true && p.manageInternshipAssessments === true &&
+    p.manageInternshipCoding === true && p.manageInternshipProjects === true;
+}
+
+async function loadLiveProgress(admin: AuthenticatedStudentAdmin, student: StudentOperationsDashboardStudent, evidence: StudentOperationsAccessRecord) {
+  if (!canReadLiveProgress(admin)) return { status: "restricted", data: null };
+  const mainId = cleanString(student.mainStudentId, 24);
+  if (!/^[a-f0-9]{24}$/i.test(mainId) || String(evidence.mainStudentId) !== mainId) return { status: "verification-required", data: null };
+  try {
+    const progress = await getVerifiedStudentProgress(mainId);
+    if (progress.studentId !== mainId || progress.internId !== evidence.dashboardStudentId || progress.planCode !== evidence.internshipPlanCode || progress.durationDays !== evidence.internshipDurationDays || safeDate(progress.internshipStartedAt) !== safeDate(evidence.internshipStartedAt) || safeDate(progress.internshipEndsAt) !== safeDate(evidence.internshipEndsAt)) return { status: "verification-required", data: null };
+    return { status: progress.progressVerified ? "verified" : "verification-required", data: {
+      overallProgressPercentage: progress.overallProgressPercentage,
+      taskCompletionPercentage: progress.taskCompletionPercentage,
+      progressVerified: progress.progressVerified,
+      completionEligible: progress.completionEligible,
+      certificateEligible: progress.certificateEligible,
+      durationCompleted: progress.durationCompleted,
+      blockers: progress.blockers,
+      attendance: progress.attendance,
+      coding: progress.coding,
+      projects: progress.projects,
+      weeklyAssessments: { scheduledAssessments: progress.weeklyAssessments.scheduledAssessments, verifiedAssessments: progress.weeklyAssessments.verifiedAssessments, passedAssessments: progress.weeklyAssessments.passedAssessments, percentage: progress.weeklyAssessments.percentage, completionPolicyVerified: progress.weeklyAssessments.completionPolicyVerified },
+      source: "live_verified_training_records",
+      generatedAt: new Date().toISOString(),
+    } };
+  } catch (error) {
+    return { status: error instanceof StudentProgressServiceError && error.statusCode < 500 ? "verification-required" : "unavailable", data: null };
+  }
+}
+
 function getWorkflow() {
   return {
     source: "STUDENT_OPERATIONS_DATABASE",
@@ -1701,8 +1740,10 @@ function getWorkflow() {
       PLAN_SELECTION_WINDOW_SECONDS,
     checkoutSessionSeconds:
       CHECKOUT_SESSION_SECONDS,
-    initialCredentialValiditySeconds:
-      INITIAL_CREDENTIAL_VALIDITY_SECONDS,
+    initialCredentialValiditySeconds: null,
+    assessmentCredentialValiditySeconds: ASSESSMENT_CREDENTIAL_VALIDITY_SECONDS,
+    dashboardCredentialValidity: "internship-end",
+    dashboardCredentialCountdownRequired: false,
     supportedPlanCodes: Object.keys(
       INTERNSHIP_PLANS,
     ),
@@ -1941,6 +1982,8 @@ export async function GET(
       }
 
       const evidence = await loadEvidence([result.data]);
+      const liveProgress = await loadLiveProgress(admin, result.data, evidence.get(result.data.id)!);
+      await loadEvidence([result.data]);
       await revalidateViewer(request, admin);
       return reply(requestId, 200, {
         success: true,
@@ -1951,6 +1994,8 @@ export async function GET(
             now,
             evidence.get(result.data.id)!,
           ),
+          liveProgress,
+          progressMetadata: { source: "live_verified_training_records", liveVerified: liveProgress.status === "verified", requiredProgressPercentage: 100 },
           internshipPlans: Object.values(
             INTERNSHIP_PLANS,
           ),
@@ -2159,7 +2204,7 @@ export async function GET(
         currentPagePlanStatistics,
         globalPlanStatistics,
         moduleStatistics,
-        progressMetadata: { source: "synchronized_student_operations_records", liveVerified: false, certificateUnlockRequiresLiveProgress: true, requiredProgressPercentage: 100 },
+        progressMetadata: { source: "synchronized_student_operations_records", liveVerified: false, liveDetailAvailable: canReadLiveProgress(admin), certificateUnlockRequiresLiveProgress: true, requiredProgressPercentage: 100 },
         internshipPlans: Object.values(
           INTERNSHIP_PLANS,
         ),
@@ -2199,7 +2244,8 @@ export async function GET(
           certificateApproval: false,
           globalPlanStatistics: true,
           moduleStatistics: true,
-          liveProgressVerification: false,
+          liveProgressVerification: canReadLiveProgress(admin),
+          liveProgressScope: "student_detail",
           currentPagePlanStatistics: true,
           emailCenter: viewer.emailCenter.canAccess,
           sendInternshipInvitations: viewer.emailCenter.canSendInvitations,

@@ -39,6 +39,10 @@ type PlanCode =
   | "SIX_MONTHS";
 
 type StudentProfile = {
+  progressVerified: boolean;
+  completionEligible: boolean;
+  certificateEligible: boolean;
+  progressBlockers: string[];
   sessionExpiresAt: string;
   workspaceActive: boolean;
   workspaceCompleted: boolean;
@@ -542,7 +546,13 @@ function normalizeProfile(
     source.todayTasks ??
     data.todayTasks;
 
+  const progressVerified = progress.verified === true && capabilities.liveProgress === true;
+  const progressBlockers = Array.isArray(progress.blockers) ? progress.blockers.filter((item): item is string => typeof item === "string").slice(0, 50) : ["PROGRESS_UNAVAILABLE"];
   return {
+    progressVerified,
+    completionEligible: progress.completionEligible === true,
+    certificateEligible: progress.certificateEligible === true,
+    progressBlockers,
     sessionExpiresAt,
     workspaceActive: source.workspaceActive === true,
     workspaceCompleted: source.workspaceCompleted === true,
@@ -603,24 +613,20 @@ function normalizeProfile(
         progress.learningProgressPercentage,
     ),
     overallProgress: percentage(
-      source.overallProgressPercentage ??
-        progress.overallProgressPercentage,
+      progressVerified ? progress.overallProgressPercentage : null,
     ),
     taskProgress: percentage(
       source.taskCompletionPercentage ??
         progress.taskCompletionPercentage,
     ),
     assignedTasks: integer(
-      source.totalTasksAssigned ??
-        progress.totalTasksAssigned,
+      progress.totalTasksAssigned,
     ),
     approvedTasks: integer(
-      source.totalTasksApproved ??
-        progress.totalTasksApproved,
+      progress.totalTasksApproved,
     ),
     submittedTasks: integer(
-      source.totalTasksSubmitted ??
-        progress.totalTasksSubmitted,
+      progress.totalTasksSubmitted,
     ),
     attendancePercentage: percentage(
       source.attendancePercentage ??
@@ -650,26 +656,20 @@ function normalizeProfile(
       source.lastAttendanceMarkedAt,
     ),
     codingCompleted: integer(
-      source.totalCodingProblemsApproved ??
-        coding.approved ??
-        coding.completed,
+      coding.approved,
     ),
     codingAssigned: integer(
-      source.totalCodingProblemsAssigned ??
-        coding.assigned,
+      coding.assigned,
     ),
     nextAssessmentDate: text(assessments.nextAssessmentDate),
     weeklyAssessmentsPassed: integer(
-      source.totalPassedWeeklyAssessments ??
-        assessments.passed,
+      assessments.passed,
     ),
     weeklyAssessmentsAssigned: integer(
-      source.totalRequiredWeeklyAssessments ??
-        assessments.assigned,
+      assessments.assigned,
     ),
     projectStatus: normalizeStatus(
-      source.projectStatus ??
-        project.status,
+      project.status,
     ),
     projectProgress: percentage(
       source.projectCompletionPercentage ??
@@ -680,12 +680,12 @@ function normalizeProfile(
         certificate.status,
     ),
     certificateUnlocked:
-      source.dashboardCertificateUnlocked === true ||
+      source.dashboardCertificateUnlocked === true &&
       certificate.unlocked === true,
     permissions,
     capabilities,
-    todayTasks: normalizeTasks(rawTasks),
-    taskFeedAvailable: Array.isArray(rawTasks),
+    todayTasks: capabilities.taskFeedAvailable === true ? normalizeTasks(rawTasks) : [],
+    taskFeedAvailable: capabilities.taskFeedAvailable === true && Array.isArray(rawTasks),
   };
 }
 
@@ -716,6 +716,7 @@ function deriveWorkspace(
     (timestamp(profile.sessionExpiresAt) ?? 0) <= now ||
     !validDuration ||
     start === null || end === null || end <= start ||
+    duration === null || end - start !== duration * DAY_MS ||
     !profile.loginEnabled ||
     profile.operationsStatus !== "approved" ||
     (!profile.workspaceActive && !profile.workspaceCompleted) ||
@@ -803,6 +804,8 @@ function deriveWorkspace(
     canOpenCertificate:
       !restricted && completed &&
       profile.overallProgress === 100 &&
+      profile.progressVerified && profile.completionEligible &&
+      profile.certificateEligible && profile.progressBlockers.length === 0 &&
       profile.certificateUnlocked &&
       profile.permissions.certificates === true &&
       profile.capabilities.certificateWorkspace === true,
@@ -1701,11 +1704,12 @@ export default function StudentDashboardPage() {
     online &&
     !stale &&
     !state.error &&
+    !state.refreshing &&
     !state.restricted &&
     !workspace.restricted &&
     (workspace.active || workspace.completed);
 
-  if (workspace.restricted || (!workspace.active && !workspace.completed) || stale) {
+  if (workspace.restricted || (!workspace.active && !workspace.completed) || stale || state.restricted) {
     return (
       <main className="flex min-h-[60vh] items-center justify-center p-4">
         <section className={`${PANEL} w-full max-w-md p-7 text-center`}>
@@ -1726,6 +1730,7 @@ export default function StudentDashboardPage() {
     );
   }
 
+  const remainingDays = Math.max(0, Math.ceil(((timestamp(profile.endsAt) ?? now) - now) / DAY_MS));
   const firstName =
     profile.fullName.split(/\s+/)[0];
 
@@ -2136,6 +2141,18 @@ export default function StudentDashboardPage() {
         </div>
       </section>
 
+      <section aria-label="Internship plan" className={`${PANEL} p-5 sm:p-6`}>
+        <SectionHeading title="Your internship plan" description="Verified enrollment and internship timeline" icon={Layers3} />
+        <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {[
+            { label: "Selected plan", value: profile.planCode ? PLANS[profile.planCode].name : "Unavailable" },
+            { label: "Start date", value: formatDate(profile.startedAt) },
+            { label: "End date", value: formatDate(profile.endsAt) },
+            { label: "Remaining days", value: String(remainingDays) },
+          ].map(item => <div key={item.label} className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs text-slate-500">{item.label}</p><p className="mt-2 text-lg font-bold text-slate-900">{item.value}</p></div>)}
+        </div>
+        <div className="mt-5 flex flex-wrap gap-2"><StatusTag value="Main Admin approved" positive /><StatusTag value="Payment verified" positive /><StatusTag value="Assessment passed" positive /><StatusTag value="Student Operations approved" positive /><StatusTag value={workspace.completed ? "Completed" : "Active internship"} positive /></div>
+      </section>
       <section
         aria-label="Performance metrics"
         className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4"
@@ -2146,7 +2163,7 @@ export default function StudentDashboardPage() {
             profile.learningProgress,
             "%",
           )}
-          detail="Your recorded learning performance"
+          detail="Synchronized learning record"
           icon={TrendingUp}
           tone="blue"
           progress={profile.learningProgress}
@@ -2329,7 +2346,7 @@ export default function StudentDashboardPage() {
         >
           <SectionHeading
             title="My performance"
-            description="Progress based on your recorded work."
+            description={profile.progressVerified ? "Verified module records; learning and attendance reflect synchronized records." : "Verified overall progress is currently unavailable."}
             icon={Activity}
           />
 
@@ -2499,8 +2516,8 @@ export default function StudentDashboardPage() {
           />
           <TrainingCard
             title="Placement preparation"
-            description="Practice interview questions and prepare for career opportunities."
-            value="Interview preparation"
+            description="Explore eligible opportunities and track applications in your placement workspace."
+            value="Placement opportunities"
             icon={BriefcaseBusiness}
             tone="blue"
             href="/student/placement"
@@ -2724,9 +2741,9 @@ export default function StudentDashboardPage() {
 
               <StatusTag
                 value={
-                  workspace.canOpenCertificate
+                  workspace.canOpenCertificate && actionsEnabled
                     ? "Available"
-                    : "In progress"
+                    : "Locked"
                 }
                 positive={
                   workspace.canOpenCertificate
@@ -2764,7 +2781,7 @@ export default function StudentDashboardPage() {
               <div className="mt-5 flex items-center gap-2 text-xs text-slate-500">
                 <LockKeyhole className="h-4 w-4 shrink-0" />
 
-                Certificate access requires verified completion and approval.
+                Certificate access requires 100% verified progress, completed duration and Main Admin approval.
               </div>
             )}
           </div>

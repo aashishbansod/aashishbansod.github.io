@@ -507,6 +507,17 @@ const StudentSchema = new Schema(
     checkoutClosedAt: nullableDate,
     checkoutCloseReason: textField(120),
     paymentReconciliationRequired: booleanField,
+    paymentRefundAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: (value: number) => Number.isFinite(value) && Number.isSafeInteger(Math.round(value * 100)) && Math.abs(value * 100 - Math.round(value * 100)) < 0.000001,
+        message: "Invalid refund amount.",
+      },
+    },
+    paymentGatewayOrderStatus: textField(40),
+    paymentGatewayPaymentStatus: textField(40),
     initialCredentialsRevokedAt: nullableDate,
     razorpayCheckoutCreatedAt: nullableDate,
     razorpayCheckoutExpiresAt: nullableDate,
@@ -928,21 +939,25 @@ export function hasStudentMainAdminApproval(
   student: StudentFlowRecord,
 ): boolean {
   return (
-    student.isActive !== false &&
+    student.isActive === true &&
     Boolean(student.applicationId) &&
     student.applicationStatus === "approved" &&
-    student.adminApprovalStatus === "approved"
+    student.adminApprovalStatus === "approved" &&
+    Boolean(student.adminApprovedBy) &&
+    validDate(student.adminApprovedAt) &&
+    student.adminApprovedAt.getTime() <= Date.now()
   );
 }
 export function hasStudentPassedAssessment(
   student: StudentFlowRecord,
 ): boolean {
   return (
-    student.assessmentStatus === "passed" &&
+    (student.assessmentStatus === "passed" || student.assessmentStatus === "evaluated") &&
     student.resultStatus === "passed" &&
     typeof student.assessmentScore === "number" &&
     Number.isSafeInteger(student.assessmentScore) &&
     student.assessmentScore >= 36 &&
+    (student.assessmentPassingScore == null || student.assessmentPassingScore === 36) &&
     student.assessmentScore <= 90 &&
     validDate(student.resultDeclaredAt) &&
     student.resultDeclaredAt.getTime() <= Date.now()
@@ -959,13 +974,17 @@ export function hasStudentVerifiedPayment(
     plan &&
       student.paymentStatus === "paid" &&
       !student.paymentRefundedAt &&
+      student.paymentReconciliationRequired !== true &&
+      (student.paymentRefundAmount ?? 0) === 0 &&
+      (!student.paymentGatewayOrderStatus || student.paymentGatewayOrderStatus === "paid") &&
+      (!student.paymentGatewayPaymentStatus || student.paymentGatewayPaymentStatus === "captured") &&
       student.paymentCurrency === "INR" &&
       student.paymentAmount === plan.amount &&
       (!student.internshipPlan || normalizeStudentInternshipPlan(student.internshipPlan) === plan.code) &&
       student.internshipDurationMonths === plan.months &&
       student.internshipDurationDays === plan.days &&
-      student.razorpayOrderId &&
-      student.razorpayPaymentId &&
+      /^order_[A-Za-z0-9]+$/.test(student.razorpayOrderId ?? "") &&
+      /^pay_[A-Za-z0-9]+$/.test(student.razorpayPaymentId ?? "") &&
       validDate(student.paymentCompletedAt) &&
       validDate(student.paymentVerifiedAt) &&
       student.paymentVerifiedAt.getTime() >=
@@ -1093,6 +1112,7 @@ export function canStudentOperationsApprove(
     hasStudentMainAdminApproval(student) &&
     hasStudentPassedAssessment(student) &&
     hasStudentVerifiedPayment(student) &&
+    student.accountLocked !== true &&
     student.studentOpsApprovalStatus === "pending" &&
     student.studentOpsStatus === "pending-review"
   );
@@ -1107,6 +1127,7 @@ export function canStudentActivateDashboard(
     student.studentOpsApprovalStatus === "approved" &&
     Boolean(student.studentOpsApprovedBy) &&
     validDate(student.studentOpsApprovedAt) &&
+    student.studentOpsApprovedAt.getTime() <= Date.now() &&
     student.studentOpsStatus !== "suspended" &&
     student.studentOpsStatus !== "completed" &&
     student.studentOpsStatus !== "expired" &&
@@ -1126,11 +1147,13 @@ export function canStudentAccessDashboard(
     student.dashboardStatus === "active" &&
     student.dashboardLoginEnabled === true &&
     student.dashboardCredentialsGenerated === true &&
-    Boolean(student.dashboardStudentId) &&
+    /^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(student.dashboardStudentId ?? "") &&
     student.studentOpsStatus === "active" &&
     student.internshipStatus === "active" &&
     validDate(student.internshipStartedAt) &&
     student.internshipStartedAt.getTime() <= now.getTime() &&
+    validDate(student.internshipEndsAt) &&
+    student.internshipEndsAt.getTime() - student.internshipStartedAt.getTime() === (getStudentInternshipPlan(student.internshipPlanCode || student.internshipPlan)?.days ?? 0) * STUDENT_FLOW_LIMITS.DAY_MS &&
     isFutureDate(student.internshipEndsAt, now) &&
     isFutureDate(
       student.dashboardCredentialsExpiresAt,
@@ -1189,6 +1212,8 @@ StudentSchema.pre(
     this.isModified("paymentVerifiedAt") ||
     this.isModified("paymentCompletedAt") ||
     this.isModified("paymentVerificationSource") ||
+    this.isModified("paymentGatewayOrderStatus") ||
+    this.isModified("paymentGatewayPaymentStatus") ||
     this.isModified("paymentAttemptGroupId") ||
     this.isModified("razorpayCheckoutCreatedAt") ||
     this.isModified("razorpayCheckoutExpiresAt");
@@ -1638,6 +1663,9 @@ StudentSchema.pre(
   }
   if (
     this.paymentStatus === "refunded" ||
+    this.paymentReconciliationRequired === true ||
+    this.paymentRefundAmount > 0 ||
+    Boolean(this.paymentRefundedAt) ||
     this.adminApprovalStatus === "rejected" ||
     this.studentOpsApprovalStatus === "rejected" ||
     this.studentOpsStatus === "suspended" ||

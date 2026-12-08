@@ -1048,7 +1048,7 @@ export function hasStudentOperationsPassedAssessment(
 ): boolean {
   return (
     record.resultStatus === "passed" &&
-    record.assessmentStatus === "passed" &&
+    (record.assessmentStatus === "passed" || record.assessmentStatus === "evaluated") &&
     typeof record.assessmentScore === "number" &&
     Number.isSafeInteger(record.assessmentScore) &&
     record.assessmentScore >= ASSESSMENT_CONSTANTS.PASSING_MARKS &&
@@ -1148,7 +1148,9 @@ export function hasStudentOperationsVerifiedPayment(
 
   if (
     record.paymentVerifiedAt.getTime() <
-    record.paymentCompletedAt.getTime()
+    record.paymentCompletedAt.getTime() ||
+    !isValidDate(record.internshipSelectionAt) ||
+    record.paymentCompletedAt.getTime() < record.internshipSelectionAt.getTime()
   ) {
     return false;
   }
@@ -1168,20 +1170,6 @@ export function hasStudentOperationsVerifiedPayment(
     );
   }
 
-  if (
-    hasText(record.paymentGatewayOrderStatus) &&
-    record.paymentGatewayOrderStatus !== "paid"
-  ) {
-    return false;
-  }
-
-  if (
-    hasText(record.paymentGatewayPaymentStatus) &&
-    record.paymentGatewayPaymentStatus !== "captured"
-  ) {
-    return false;
-  }
-
   return true;
 }
 
@@ -1194,7 +1182,7 @@ export function isStudentOperationsSelectionWindowExpired(
     !isHistoricalDate(record.internshipSelectionWindowStartedAt, now) ||
     !isValidDate(record.internshipSelectionDeadlineAt) ||
     record.internshipSelectionDeadlineAt.getTime() <= record.internshipSelectionWindowStartedAt.getTime() ||
-    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() > STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS ||
+    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() !== STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS ||
     record.internshipSelectionWindowExpired === true
   ) {
     return true;
@@ -1416,7 +1404,8 @@ export function canStudentOperationsGenerateCredentials(
     record.studentOpsStatus === "approved" &&
     record.dashboardCredentialsGenerated !== true &&
     !record.dashboardDeactivatedAt &&
-    record.syncStatus === "synced"
+    record.syncStatus === "synced" &&
+    isHistoricalDate(record.lastSyncedAt, now)
   );
 }
 
@@ -1593,6 +1582,7 @@ export function isStudentOperationsDashboardEligible(
     record.dashboardStatus === "suspended" ||
     record.dashboardStatus === "completed" ||
     record.syncStatus !== "synced" ||
+    !isHistoricalDate(record.lastSyncedAt, now) ||
     !isValidDate(start) ||
     !isValidDate(end)
   ) {
@@ -1655,7 +1645,7 @@ export function getStudentOperationsDashboardAccessBlockers(
   if (isStudentOperationsInitialCredentialsExpired(record, now)) blockers.push("INITIAL_CREDENTIALS_EXPIRED");
   if (isStudentOperationsAccountLocked(record, now)) blockers.push("ACCOUNT_LOCKED");
   if (record.dashboardDeactivatedAt) blockers.push("DASHBOARD_DEACTIVATED");
-  if (record.syncStatus !== "synced") blockers.push("OPERATIONS_NOT_SYNCED");
+  if (record.syncStatus !== "synced" || !isHistoricalDate(record.lastSyncedAt, now)) blockers.push("OPERATIONS_NOT_SYNCED");
   if (!plan || !isValidDate(start) || !isValidDate(end) ||
       end.getTime() - start.getTime() !== plan.durationDays * DAY_MS ||
       start.getTime() > now.getTime() || end.getTime() <= now.getTime()) {
@@ -2960,10 +2950,7 @@ StudentOperationsSchema.pre(
 StudentOperationsSchema.pre(
   "updateMany",
   function () {
-    if (Array.isArray(this.getUpdate())) throw new Error("Pipeline updates are not supported for Student Operations records.");
-    this.setOptions({
-      runValidators: true,
-    });
+    throw new Error("Bulk updates are not supported for Student Operations records.");
   },
 );
 
@@ -3509,7 +3496,7 @@ export async function recordStudentOperationsLoginAttendance(
         studentOpsStatus: "active",
         adminApprovalStatus: "approved",
         applicationStatus: "approved",
-        assessmentStatus: "passed",
+        assessmentStatus: { $in: ["passed", "evaluated"] },
         resultStatus: "passed",
         assessmentScore: { $gte: ASSESSMENT_CONSTANTS.PASSING_MARKS, $lte: ASSESSMENT_CONSTANTS.TOTAL_MARKS },
         syncStatus: "synced",

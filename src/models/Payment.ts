@@ -1488,7 +1488,9 @@ paymentSchema.pre(
         );
       }
       if (this.verificationSource === "admin_reconciliation" && this.adminReviewStatus === "approved" && !this.checkoutClosure && capturedAttempts.length <= 1 && refundedPaise === 0 && isValidDate(this.gatewayPaymentCapturedAt) && capturedAttempts.some(attempt => attempt.paymentId === this.paymentId && isValidDate(attempt.capturedAt) && attempt.capturedAt.getTime() === this.gatewayPaymentCapturedAt!.getTime())) {
-        this.reconciliationRequired = false;
+        if (this.reconciliationRequired !== false) {
+        this.invalidate("reconciliationRequired", "Reconciliation must be explicitly cleared by the authorized reconciliation service.");
+      }
       }
     }
     if (
@@ -1529,17 +1531,9 @@ paymentSchema.pre(
     });
   },
 );
-paymentSchema.pre(
-  "updateMany",
-  function () {
-    if (Array.isArray(this.getUpdate())) {
-      throw new Error("Payment aggregation pipeline updates are not permitted.");
-    }
-    this.setOptions({
-      runValidators: true,
-    });
-  },
-);
+paymentSchema.pre("updateMany", function () {
+  throw new Error("Bulk payment ledger updates are not permitted.");
+});
 paymentSchema.pre(
   "findOneAndUpdate",
   function () {
@@ -1628,10 +1622,16 @@ export function isPaymentSelectionWindowExpired(
 export function hasVerifiedPaymentEvidence(
   payment: IPayment,
 ): boolean {
-  const plan = getPaymentPlanConfig(
-    payment.planCode,
-  );
+  if (!payment || typeof payment !== "object") return false;
+  const plan = getPaymentPlanConfig(payment.planCode);
+  const now = Date.now();
   if (
+    !Array.isArray(payment.paymentAttempts) ||
+    !validatePaymentAttempts(payment.paymentAttempts) ||
+    payment.paymentAttempts.some(attempt => attempt.status === "refunded") ||
+    Boolean(payment.refundId || payment.refundedAt) ||
+    !["", "none"].includes(payment.refundStatus || "") ||
+    (payment.adminReviewStatus === "approved" && (!payment.adminReviewedBy?.trim() || !isValidDate(payment.adminReviewedAt) || payment.adminReviewedAt.getTime() > now)) ||
     !plan ||
     payment.status !== "success" ||
     payment.amount !== plan.amount ||
@@ -1683,7 +1683,11 @@ export function hasVerifiedPaymentEvidence(
       isValidDate(payment.reconciledAt) && Boolean(payment.reconciledBy) &&
       Boolean(payment.adminReviewedBy) &&
       Boolean(payment.adminReviewReason) &&
-      isValidDate(payment.adminReviewedAt)
+      isValidDate(payment.adminReviewedAt) &&
+      payment.adminReviewedAt.getTime() <= now &&
+      payment.reconciledAt.getTime() <= now &&
+      payment.reconciledAt.getTime() >= payment.adminReviewedAt.getTime() &&
+      payment.adminReviewedAt.getTime() >= matchingCapture.capturedAt.getTime()
     );
   }
   if (
@@ -1694,7 +1698,7 @@ export function hasVerifiedPaymentEvidence(
   ) {
     return false;
   }
-  if (matchingCapture.capturedAt.getTime() > payment.checkoutExpiresAt.getTime()) {
+  if (matchingCapture.capturedAt.getTime() >= payment.selectionWindowExpiresAt.getTime() || matchingCapture.capturedAt.getTime() > payment.checkoutExpiresAt.getTime()) {
     return false;
   }
   return (

@@ -629,6 +629,10 @@ async function readActionBody(
 }
 const PUBLIC_STUDENT_FIELDS = [
   "id",
+  "isActive",
+  "accountLocked",
+  "internshipDomain",
+  "selectedInternshipDomain",
   "studentId",
   "applicationId",
   "dashboardStudentId",
@@ -792,6 +796,7 @@ function getReviewEligibility(
   reviewer: Reviewer
 ): JsonObject {
   const reasons: string[] = [];
+  if (student.isActive !== true || student.accountLocked === true) reasons.push("STUDENT_ACCOUNT_RESTRICTED");
   const planCode = normalizePlanCode(
     student.internshipPlanCode ||
       student.internshipPlan
@@ -981,11 +986,11 @@ function nonNegativeInteger(
     ? value
     : fallback;
 }
-function publicListData(
+async function publicListData(
   value: unknown,
   query: ListQuery,
   reviewer: Reviewer
-): JsonObject {
+): Promise<JsonObject> {
   if (
     !isObject(value) ||
     !Array.isArray(value.students)
@@ -996,46 +1001,33 @@ function publicListData(
       500
     );
   }
-  const students = value.students.map(
-    (student: unknown) => {
-      const record = publicStudent(student);
-      if (!record) {
-        throw new RouteError(
-          "INVALID_STUDENT_RECORD",
-          "The application list contains an invalid student record.",
-          500
-        );
+  await connectDB();
+  const students: JsonObject[] = [];
+  for (let offset = 0; offset < value.students.length; offset += 8) {
+    const batch = await Promise.all(value.students.slice(offset, offset + 8).map(async (entry: unknown) => {
+      const listed = publicStudent(entry);
+      if (!listed) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
+      const raw = await loadReviewStudent(cleanString(listed.id));
+      const record = publicStudent({ ...raw, id: listed.id });
+      if (!record) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
+      const eligibility = getReviewEligibility(record, reviewer);
+      const reasons = eligibility.reasons as string[];
+      if (eligibility.paymentEvidencePresent === true && eligibility.validPlan === true) {
+        try { await validateLedger(raw); }
+        catch (error) {
+          if (!(error instanceof RouteError)) throw error;
+          reasons.push(error.code);
+          eligibility.paymentEvidencePresent = false;
+        }
       }
-      if (
-        normalizeStatus(record.paymentStatus) !== "paid"
-      ) {
-        throw new RouteError(
-          "INVALID_REVIEW_QUEUE_RECORD",
-          "The review queue contains an unexpected payment state.",
-          500
-        );
-      }
-      if (
-        query.studentOpsApprovalStatus &&
-        normalizeStatus(
-          record.studentOpsApprovalStatus
-        ) !== query.studentOpsApprovalStatus
-      ) {
-        throw new RouteError(
-          "INVALID_REVIEW_QUEUE_STATUS",
-          "The review queue contains an unexpected approval state.",
-          500
-        );
-      }
-      return {
-        ...record,
-        reviewEligibility: getReviewEligibility(
-          record,
-          reviewer
-        ),
-      };
-    }
-  );
+      if (raw.internshipApplicationAllowed !== true) reasons.push("INTERNSHIP_APPLICATION_NOT_ALLOWED");
+      eligibility.eligible = reasons.length === 0;
+      eligibility.canApprove = eligibility.eligible && reviewer.permissions.approveInternships;
+      eligibility.canReject = eligibility.eligible && reviewer.permissions.rejectInternships;
+      return { ...record, reviewEligibility: eligibility };
+    }));
+    students.push(...batch);
+  }
   const total = nonNegativeInteger(
     value.total,
     students.length
@@ -1322,11 +1314,13 @@ export async function GET(
         "Unable to load student applications."
       );
     }
-    const data = publicListData(
+    const data = await publicListData(
       result.data,
       query,
       administrator.reviewer
     );
+    const refreshed = await authenticate(request);
+    if (refreshed.id !== administrator.id || JSON.stringify(refreshed.reviewer.permissions) !== JSON.stringify(administrator.reviewer.permissions)) throw new RouteError("PERMISSIONS_CHANGED", "Refresh the application list.", 409);
     return json(
       {
         success: true,
@@ -1348,21 +1342,22 @@ export async function GET(
     );
   }
 }
+async function loadReviewStudent(identifier: string): Promise<JsonObject> {
+  if (!validIdentifier(identifier)) throw new RouteError("INVALID_STUDENT_ID", "Invalid student ID.");
+  const rows = await StudentModel.find({ $or: [{ studentId: identifier.toUpperCase() }, ...(/^[a-f0-9]{24}$/i.test(identifier) ? [{ _id: identifier }] : [])] }).select(PUBLIC_STUDENT_FIELDS.filter(field => field !== "id").join(" ")).limit(2).maxTimeMS(8000).lean().exec();
+  if (rows.length !== 1 || !isObject(rows[0])) throw new RouteError(rows.length ? "DUPLICATE_RECORD" : "STUDENT_NOT_FOUND", "Student identity requires verification.", rows.length ? 409 : 404);
+  return rows[0];
+}
 async function validateReviewEvidence(body: ReviewBody, reviewer: Reviewer): Promise<void> {
   await connectDB();
-  const student = await StudentModel.findOne({
-    $or: [
-      { studentId: body.studentId.toUpperCase() },
-      ...(/^[a-fA-F0-9]{24}$/.test(body.studentId) ? [{ _id: body.studentId }] : []),
-    ],
-  }).select(PUBLIC_STUDENT_FIELDS.filter(field => field !== "id").join(" ")).lean().exec();
-  if (!isObject(student)) {
-    throw new RouteError("STUDENT_NOT_FOUND", "Student not found.", 404);
-  }
+  const student = await loadReviewStudent(body.studentId);
   const eligibility = getReviewEligibility(student, reviewer);
   if (eligibility.eligible !== true || student.internshipApplicationAllowed !== true) {
-    throw new RouteError("STUDENT_NOT_ELIGIBLE", "Student does not meet the internship review requirements.", 422);
+    throw new RouteError("STUDENT_NOT_ELIGIBLE", `Review blocked: ${(eligibility.reasons as string[]).join(", ") || "INTERNSHIP_APPLICATION_NOT_ALLOWED"}.`, 422);
   }
+  await validateLedger(student);
+}
+async function validateLedger(student: JsonObject): Promise<void> {
   const planCode = normalizePlanCode(student.internshipPlanCode || student.internshipPlan);
   if (!planCode) {
     throw new RouteError("INVALID_INTERNSHIP_PLAN", "Invalid internship plan.", 422);
@@ -1370,10 +1365,10 @@ async function validateReviewEvidence(body: ReviewBody, reviewer: Reviewer): Pro
   const plan = INTERNSHIP_PLANS[planCode];
   const records = await Payment.find({
     $or: [
-      { orderId: student.razorpayOrderId },
-      { paymentId: student.razorpayPaymentId },
+      { orderId: cleanString(student.razorpayOrderId) },
+      { paymentId: cleanString(student.razorpayPaymentId) },
     ],
-  }).limit(2).lean().exec();
+  }).limit(2).maxTimeMS(8000).lean().exec();
   const payment = records[0];
   if (records.length !== 1 || !isObject(payment)) {
     throw new RouteError("PAYMENT_RECONCILIATION_REQUIRED", "Payment ledger requires reconciliation.", 409);
@@ -1387,7 +1382,7 @@ async function validateReviewEvidence(body: ReviewBody, reviewer: Reviewer): Pro
     Boolean(cleanString(payment.adminReviewedBy)) && historicalDate(payment.adminReviewedAt) && Boolean(cleanString(payment.adminReviewReason))
   );
   if (
-    payment.status !== "success" || !hasVerifiedPaymentEvidence(payment) || payment.archivedAt || payment.reconciliationRequired === true ||
+    payment.status !== "success" || !hasVerifiedPaymentEvidence(payment as unknown as Parameters<typeof hasVerifiedPaymentEvidence>[0]) || payment.archivedAt || payment.reconciliationRequired === true ||
     payment.studentId !== student.studentId || !cleanString(student.applicationId) || payment.applicationId !== student.applicationId ||
     payment.orderId !== student.razorpayOrderId || payment.paymentId !== student.razorpayPaymentId ||
     payment.internshipId !== student.internshipId || !/^[a-f0-9]{24}$/.test(cleanString(student.internshipId)) ||

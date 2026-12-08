@@ -65,6 +65,9 @@ interface Student {
   assessmentPassingScore?: number | null;
   internshipTrack?: string;
   internshipPlanCode?: string;
+  internshipPlan?: string;
+  internshipDurationMonths?: number;
+  paymentReconciliationReason?: string;
   internshipDurationDays?: number;
   internshipSelectionAt?: string;
   internshipSelectionDeadlineAt?: string;
@@ -150,7 +153,9 @@ function formatDate(value?: string): string {
 }
 
 function getPlan(student: Student) {
-  const code = student.internshipPlanCode?.trim().toUpperCase();
+  const raw = student.internshipPlanCode || student.internshipPlan;
+  const key = normalize(raw).replace(/[\s-]+/g, "_");
+  const code = ({ "1_month": "ONE_MONTH", "3_months": "THREE_MONTHS", "6_months": "SIX_MONTHS" } as Record<string, string>)[key] ?? key.toUpperCase();
 
   if (!code || !Object.prototype.hasOwnProperty.call(PLANS, code)) {
     return null;
@@ -164,7 +169,7 @@ function studentName(student: Student): string {
 }
 
 function reviewStatus(student: Student): string {
-  return normalize(student.studentOpsApprovalStatus) || "pending";
+  return normalize(student.studentOpsApprovalStatus) || "unknown";
 }
 
 function getChecks(student: Student) {
@@ -316,8 +321,8 @@ export default function StudentAdminApplicationsPage() {
   const permissions =
     reviewer?.effectivePermissions ?? reviewer?.permissions;
 
-  const canApprove = reviewer?.mainAdminApproved === true && permissions?.approveInternships === true;
-  const canReject = reviewer?.mainAdminApproved === true && permissions?.rejectInternships === true;
+  const canApprove = reviewer?.mainAdminApproved === true && reviewer.readOnly !== true && permissions?.applications === true && permissions?.reviewVerifiedPayments === true && permissions?.approveInternships === true;
+  const canReject = reviewer?.mainAdminApproved === true && reviewer.readOnly !== true && permissions?.applications === true && permissions?.reviewVerifiedPayments === true && permissions?.rejectInternships === true;
 
   const load = useCallback(
     async (background = false) => {
@@ -387,7 +392,13 @@ export default function StudentAdminApplicationsPage() {
             ? Math.max(1, Math.floor(data.totalPages))
             : Math.max(1, Math.ceil(data.total / 25));
 
+        if (new Set(validStudents.map((student) => student.id)).size !== validStudents.length) {
+          throw new Error("Duplicate application identifiers returned by the server.");
+        }
         setStudents(validStudents);
+        setSelected((current) => current ? validStudents.find((student) => student.id === current.id) ?? null : null);
+        setAction(null);
+        setConfirmed(false);
         setTotal(data.total);
         setTotalPages(pages);
         setReviewer(data.reviewer ?? data.administrator ?? null);
@@ -405,6 +416,10 @@ export default function StudentAdminApplicationsPage() {
 
         setStudents([]);
         setReviewer(null);
+        setSelected(null);
+        setAction(null);
+        setConfirmed(false);
+        setTotalPages(1);
         setTotal(0);
       } finally {
         window.clearTimeout(timeout);
@@ -490,7 +505,7 @@ export default function StudentAdminApplicationsPage() {
   async function submitReview(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    if (!selected || !action || submissionRef.current) return;
+    if (!selected || !action || submissionRef.current || loading || refreshing || error) return;
 
     setActionError("");
 
@@ -538,10 +553,13 @@ export default function StudentAdminApplicationsPage() {
 
     submissionRef.current = true;
     setSubmitting(true);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 60000);
 
     try {
       const result = await request(API, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
         },
@@ -576,6 +594,7 @@ export default function StudentAdminApplicationsPage() {
       setNotice(`${errorMessage(caught)} Refresh the saved application before retrying.`);
       await load(true);
     } finally {
+      window.clearTimeout(timeout);
       submissionRef.current = false;
       setSubmitting(false);
     }
@@ -654,7 +673,7 @@ export default function StudentAdminApplicationsPage() {
               Internship Applications
             </h1>
             <p className="mt-2 text-sm text-slate-500">
-              Student Operations · Verified payment and internship review
+              Student Operations · Enrollment assurance and secure onboarding
             </p>
           </div>
 
@@ -685,7 +704,7 @@ export default function StudentAdminApplicationsPage() {
           {Object.entries(PLANS).map(([code, plan]) => (
             <div
               key={code}
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
+              className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
             >
               <p className="text-sm font-medium text-slate-500">
                 {plan.name} Internship
@@ -1015,6 +1034,7 @@ export default function StudentAdminApplicationsPage() {
               >
                 Close
               </button>
+              <button type="button" className={buttonClass} disabled={loading || refreshing || submitting} onClick={() => void load(true)}>Recheck eligibility</button>
             </header>
 
             <div className="space-y-6 p-5 sm:p-6">
@@ -1055,7 +1075,7 @@ export default function StudentAdminApplicationsPage() {
                   <Field label="Assessment score" value={selected.assessmentScore} />
                   <Field
                     label="Passing score"
-                    value={selected.assessmentPassingScore ?? 36}
+                    value={selected.assessmentPassingScore}
                   />
                 </dl>
               </section>
@@ -1067,7 +1087,7 @@ export default function StudentAdminApplicationsPage() {
                   <Field label="Internship domain" value={selected.internshipTrack} />
                   <Field label="Internship record ID" value={selected.internshipId} />
                   <Field label="Selected plan" value={getPlan(selected)?.name} />
-                  <Field label="Duration in days" value={getPlan(selected)?.days} />
+                  <Field label="Duration in days" value={selected.internshipDurationDays} />
                   <Field
                     label="Expected payment"
                     value={
@@ -1100,6 +1120,10 @@ export default function StudentAdminApplicationsPage() {
                         : "Not available"
                     }
                   />
+                  <Field label="Gateway order status" value={selected.paymentGatewayOrderStatus} />
+                  <Field label="Gateway payment status" value={selected.paymentGatewayPaymentStatus} />
+                  <Field label="Payment completed" value={formatDate(selected.paymentCompletedAt)} />
+                  <Field label="Reconciliation reason" value={selected.paymentReconciliationReason} />
                   <Field label="Razorpay order ID" value={selected.razorpayOrderId} />
                   <Field label="Razorpay payment ID" value={selected.razorpayPaymentId} />
                   <Field
@@ -1112,11 +1136,11 @@ export default function StudentAdminApplicationsPage() {
                   />
                   <Field
                     label="Reconciliation required"
-                    value={selected.paymentReconciliationRequired ? "Yes" : "No"}
+                    value={selected.paymentReconciliationRequired === true ? "Yes" : selected.paymentReconciliationRequired === false ? "No" : "Not reported"}
                   />
                   <Field
                     label="Refund amount"
-                    value={money.format(selected.paymentRefundAmount ?? 0)}
+                    value={typeof selected.paymentRefundAmount === "number" && Number.isFinite(selected.paymentRefundAmount) ? money.format(selected.paymentRefundAmount) : "Not reported"}
                   />
                 </dl>
               </section>
@@ -1147,6 +1171,7 @@ export default function StudentAdminApplicationsPage() {
                 {selected.reviewEligibility?.reasons?.length ? (
                   <div className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
                     {selected.reviewEligibility.reasons.map((reason) => <p key={reason}>{reason.replace(/_/g, " ")}</p>)}
+                    <p className="mt-2 font-medium">Resolve the reported evidence with Main Admin, then recheck eligibility. A paid label alone does not authorize onboarding. Do not request a second payment while verification is pending.</p>
                   </div>
                 ) : null}
                 <p className="mt-3 text-xs leading-5 text-slate-500">
@@ -1213,7 +1238,7 @@ export default function StudentAdminApplicationsPage() {
                   <div className="mt-4 flex flex-wrap gap-3">
                     <button
                       type="button"
-                      disabled={!canApprove || !eligible || submitting}
+                      disabled={!canApprove || !eligible || submitting || loading || refreshing || Boolean(error)}
                       onClick={() => chooseAction("approve")}
                       className="rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40"
                     >
@@ -1222,7 +1247,7 @@ export default function StudentAdminApplicationsPage() {
 
                     <button
                       type="button"
-                      disabled={!canReject || !canReview(selected, "reject") || submitting}
+                      disabled={!canReject || !canReview(selected, "reject") || submitting || loading || refreshing || Boolean(error)}
                       onClick={() => chooseAction("reject")}
                       className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
                     >
@@ -1295,7 +1320,7 @@ export default function StudentAdminApplicationsPage() {
                         <button
                           type="submit"
                           disabled={
-                            submitting ||
+                            submitting || loading || refreshing || Boolean(error) ||
                             !confirmed ||
                             (action === "reject" && reason.trim().length < 10)
                           }

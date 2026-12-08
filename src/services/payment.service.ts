@@ -197,6 +197,8 @@ interface PaymentLedgerRecord {
   currency?: unknown;
   attemptGroupId?: unknown;
   checkoutExpiresAt?: unknown;
+  gatewayOrderCreatedAt?: unknown;
+  selectionWindowExpiresAt?: unknown;
   verifiedAt?: unknown;
   verificationSource?: unknown;
   receiptEmailStatus?: unknown;
@@ -909,7 +911,9 @@ function getStudentInternship(
 ): string {
   return (
     cleanString(student.internshipTrack, 200) ||
-    cleanString(student.selectedInternship, 200)
+    cleanString(student.selectedInternship, 200) ||
+    cleanString(student.selectedInternshipDomain, 200) ||
+    cleanString(student.internshipDomain, 200)
   );
 }
 
@@ -1464,7 +1468,7 @@ function makePaymentAttempt(
       status === "authorized" ? now : null,
     capturedAt:
       status === "captured"
-        ? fromUnixTimestamp(payment.captured_at) || now
+        ? fromUnixTimestamp(payment.captured_at)
         : null,
     failedAt:
       status === "failed" ? now : null,
@@ -1477,12 +1481,9 @@ function makePaymentAttempt(
 async function getPaymentLedger(
   order: string,
 ): Promise<PaymentLedgerRecord | null> {
-  const ledger = await Payment
-    .findOne({ orderId: order })
-    .lean()
-    .exec();
-
-  return ledger as unknown as PaymentLedgerRecord | null;
+  const records = await Payment.find({ orderId: order }).limit(2).maxTimeMS(8000).lean().exec();
+  if (records.length > 1) fail("PAYMENT_LEDGER_CONFLICT", "Duplicate payment records require Main Admin reconciliation. Do not pay again.", 409);
+  return (records[0] ?? null) as unknown as PaymentLedgerRecord | null;
 }
 
 function assertLedgerOwnership(
@@ -1921,7 +1922,9 @@ async function syncSuccessfulPaymentLedger(
   const verifiedAt = new Date();
   const expiry = toDate(existing.checkoutExpiresAt);
   const capture = fromUnixTimestamp(payment.captured_at);
-  const requiresReview = Boolean(existing.checkoutClosure || existing.checkoutClosedAt) || !expiry || !capture || capture.getTime() > expiry.getTime() || capture.getTime() > verifiedAt.getTime();
+  const created = toDate(existing.gatewayOrderCreatedAt);
+  const selectionExpiry = toDate(existing.selectionWindowExpiresAt);
+  const requiresReview = Boolean(existing.checkoutClosure || existing.checkoutClosedAt) || !expiry || !capture || !created || !selectionExpiry || capture < created || capture >= selectionExpiry || capture > expiry || capture > verifiedAt || attempts.some(item => item.status === "captured" || item.status === "refunded");
   if (existing.reconciliationRequired || ["pending", "processing", "failed"].includes(statusString(existing.reconciliationStatus)) || existing.adminReviewStatus === "rejected") {
     fail("PAYMENT_RECONCILIATION_REQUIRED", "Main Admin reconciliation is required. Do not pay again.", 409);
   }
@@ -1935,6 +1938,10 @@ async function syncSuccessfulPaymentLedger(
         status: {
           $nin: ["success", "refunded"],
         },
+        archivedAt: null,
+        reconciliationRequired: { $ne: true },
+        reconciliationStatus: { $nin: ["pending", "processing", "failed"] },
+        adminReviewStatus: { $ne: "rejected" },
         $or: [
           { paymentId: "" },
           { paymentId: null },
@@ -2527,6 +2534,11 @@ async function commitCapturedPayment(
   const latest = await requireStudent(studentId);
   requireInternshipId(latest, requireInternshipId(student));
 
+  assertStoredPlan(latest, plan);
+  const ledger = await getPaymentLedger(order);
+  if (!ledger || cleanString(ledger.paymentId) !== payment || !hasVerifiedPaymentEvidence(ledger as unknown as IPayment)) fail("PAYMENT_RECONCILIATION_REQUIRED", "Verified ledger evidence is required. Do not pay again.", 409);
+  assertLedgerOwnership(ledger, latest, plan);
+  if (latest.paymentReconciliationRequired === true || toNumber(latest.paymentRefundAmount ?? 0) !== 0) fail("PAYMENT_RECONCILIATION_REQUIRED", "Main Admin reconciliation is required. Do not pay again.", 409);
   const currentStatus = statusString(
     latest.paymentStatus,
   );
@@ -3012,11 +3024,14 @@ export async function getPaymentStatus(
 
     const ledger = plan && ORDER_ID_PATTERN.test(cleanString(student.razorpayOrderId)) ? await getPaymentLedger(cleanString(student.razorpayOrderId)) : null;
     const paymentVerified = Boolean(
-      student.paymentReconciliationRequired !== true && ledger && ledger.reconciliationRequired !== true && ledger.adminReviewStatus !== "rejected" && /^[a-f0-9]{24}$/.test(objectIdString(student.internshipId)) && objectIdString(ledger.internshipId) === objectIdString(student.internshipId) && normalizeInternshipPlanCode(ledger.planCode) === plan?.code && toNumber(ledger.amount) === plan?.amount && cleanString(ledger.currency).toUpperCase() === plan?.currency && !ledger.archivedAt && !["pending", "processing", "failed"].includes(statusString(ledger.reconciliationStatus)) && hasVerifiedPaymentEvidence(ledger as unknown as IPayment) &&
+      student.paymentReconciliationRequired !== true && toNumber(student.paymentRefundAmount ?? 0) === 0 && ledger && ledger.reconciliationRequired !== true && ledger.adminReviewStatus !== "rejected" && /^[a-f0-9]{24}$/.test(objectIdString(student.internshipId)) && objectIdString(ledger.internshipId) === objectIdString(student.internshipId) && normalizeInternshipPlanCode(ledger.planCode) === plan?.code && toNumber(ledger.amount) === plan?.amount && cleanString(ledger.currency).toUpperCase() === plan?.currency && !ledger.archivedAt && !["pending", "processing", "failed"].includes(statusString(ledger.reconciliationStatus)) && hasVerifiedPaymentEvidence(ledger as unknown as IPayment) &&
       cleanString(ledger.studentId) === studentId && cleanString(ledger.applicationId) === cleanString(student.applicationId) &&
       cleanString(ledger.email).toLowerCase() === getStudentEmail(student) && cleanString(ledger.paymentId) === cleanString(student.razorpayPaymentId) &&
       plan &&
       paymentStatus === "paid" &&
+      toNumber(student.internshipDurationDays) === plan.durationDays &&
+      toNumber(student.internshipDurationMonths) === plan.durationMonths &&
+      verificationSource === statusString(ledger.verificationSource) &&
       verifiedAt &&
       verifiedAt.getTime() <= Date.now() &&
       ORDER_ID_PATTERN.test(
@@ -3097,7 +3112,7 @@ export async function getPaymentStatus(
           student.dashboardStatus,
         ),
         dashboardLoginEnabled:
-          paymentVerified && student.isActive !== false && student.accountLocked !== true && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "active" && student.dashboardLoginEnabled === true,
+          paymentVerified && student.isActive !== false && student.accountLocked !== true && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "active" && student.dashboardAccountLocked !== true && student.operationsSyncStatus === "synced" && student.dashboardLoginEnabled === true,
       },
     };
   } catch (error) {

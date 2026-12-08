@@ -157,7 +157,7 @@ async function loadEnrollment(
   const permanentId =
     student.dashboardStudentId ??
     student.internId;
-  if (typeof permanentId !== "string" || !permanentId.trim()) {
+  if (typeof permanentId !== "string" || !permanentId.trim() || (student.dashboardStudentId && student.internId && student.dashboardStudentId !== student.internId)) {
     fail(
       "INTERN_ID_MISMATCH",
       "Permanent Intern ID requires verification.",
@@ -203,7 +203,7 @@ async function loadEnrollment(
     student.applicationStatus !== "approved" ||
     student.adminApprovalStatus !== "approved" ||
     (
-      student.assessmentStatus !== "passed" ||
+      !["passed", "evaluated"].includes(String(student.assessmentStatus)) ||
       student.resultStatus !== "passed"
     ) ||
     student.studentOpsApprovalStatus !== "approved" ||
@@ -211,7 +211,7 @@ async function loadEnrollment(
   ) {
     fail(
       "ENROLLMENT_APPROVAL_REQUIRED",
-      "Student enrollment is not authorized for task review.",
+      "Student enrollment is not authorized for progress review.",
       403,
     );
   }
@@ -250,10 +250,10 @@ async function loadEnrollment(
   if (
     (
       owner !== studentId &&
-      owner !== String(student.studentId)
+      (typeof student.studentId !== "string" || !student.studentId.trim() || owner !== student.studentId)
     ) ||
-    String(payment.email).toLowerCase() !==
-      String(student.email).toLowerCase() ||
+    typeof student.email !== "string" || !student.email.trim() ||
+    String(payment.email).trim().toLowerCase() !== student.email.trim().toLowerCase() ||
     (
       paymentData.applicationId &&
       String(paymentData.applicationId) !==
@@ -422,6 +422,7 @@ async function operationsProgress(enrollment: StudentTaskEnrollment, now: Date) 
   const record = rows[0];
   if (record.dashboardStudentId !== enrollment.internId || record.internshipPlanCode !== enrollment.planCode || record.internshipDurationDays !== enrollment.durationDays || normalizeStudentTaskDomain(record.internshipTrack) !== normalizeStudentTaskDomain(enrollment.domain) || !(record.internshipStartedAt instanceof Date) || record.internshipStartedAt.getTime() !== enrollment.internshipStartedAt.getTime() || !(record.internshipEndsAt instanceof Date) || record.internshipEndsAt.getTime() !== enrollment.internshipEndsAt.getTime() || !hasStudentOperationsMainAdminApproval(record, now) || !hasStudentOperationsVerifiedPayment(record, now) || !hasStudentOperationsApproval(record, now) || record.syncStatus !== "synced") fail("OPERATIONS_ENROLLMENT_MISMATCH", "Operations enrollment requires reconciliation.", 409);
   const dates = record.attendanceLoginDates ?? [];
+  if (!Array.isArray(dates)) fail("ATTENDANCE_RECONCILIATION_REQUIRED", "Attendance evidence is invalid.", 409);
   const first = getStudentOperationsAttendanceDate(enrollment.internshipStartedAt);
   const last = getStudentOperationsAttendanceDate(new Date(enrollment.internshipEndsAt.getTime() - 1));
   const today = getStudentOperationsAttendanceDate(now);
@@ -438,12 +439,19 @@ async function codingProgress(enrollment: StudentTaskEnrollment, operationsId: s
   if (catalog.length > 5000 || attempts.length > 5000) fail("CODING_RECORD_LIMIT", "Coding records require reconciliation.", 409);
   const domain = normalizeStudentTaskDomain(enrollment.domain);
   const required = catalog.filter(q => normalizeStudentTaskDomain(q.track) === domain);
+  const attemptsByQuestion = new Map<string, (typeof attempts)[number][]>();
+  for (const attempt of attempts) {
+    const key = String(attempt.questionId);
+    const group = attemptsByQuestion.get(key) ?? [];
+    group.push(attempt);
+    attemptsByQuestion.set(key, group);
+  }
   const solved = new Set<string>();
   const blockers: string[] = [];
   for (const q of required) {
     const unlock = enrollment.internshipStartedAt.getTime() + (q.dayNumber - 1) * DAY_MS;
-    if (!Number.isSafeInteger(q.dayNumber) || q.dayNumber < 1 || q.dayNumber > enrollment.durationDays || !(q.publishedAt instanceof Date) || q.publishedAt > now || !q.testCases?.length) { blockers.push("INVALID_CODING_CURRICULUM"); continue; }
-    if (attempts.some(a => String(a.questionId) === String(q._id) && a.questionVersion === q.version && normalizeStudentTaskDomain(a.track) === domain && a.dayNumber === q.dayNumber && a.language === q.language && a.submittedAt instanceof Date && a.submittedAt.getTime() >= Math.max(unlock, q.publishedAt!.getTime()) && a.evaluatedAt instanceof Date && a.evaluatedAt >= a.submittedAt && a.evaluatedAt <= now && a.reviewStatus !== "rejected" && a.reviewStatus !== "rework" && a.totalTestCases === q.testCases.length && a.passedTestCases === a.totalTestCases && a.failedTestCases === 0 && a.score === q.points && a.maxScore === q.points && a.testResults?.length === a.totalTestCases && new Set(a.testResults.map(t => t.testCaseIndex)).size === a.totalTestCases && a.testResults.every(t => t.passed === true && Number.isInteger(t.testCaseIndex) && t.testCaseIndex >= 0 && t.testCaseIndex < a.totalTestCases))) solved.add(String(q._id));
+    if (!Number.isSafeInteger(q.dayNumber) || q.dayNumber < 1 || q.dayNumber > enrollment.durationDays || !(q.publishedAt instanceof Date) || !Number.isFinite(q.publishedAt.getTime()) || q.publishedAt > now || !q.testCases?.length || !Number.isSafeInteger(q.points) || q.points <= 0 || q.testCases.reduce((sum, test) => sum + test.points, 0) !== q.points) { blockers.push("INVALID_CODING_CURRICULUM"); continue; }
+    if ((attemptsByQuestion.get(String(q._id)) ?? []).some(a => String(a.questionId) === String(q._id) && a.questionVersion === q.version && normalizeStudentTaskDomain(a.track) === domain && a.dayNumber === q.dayNumber && a.language === q.language && a.submittedAt instanceof Date && a.submittedAt.getTime() >= Math.max(unlock, q.publishedAt!.getTime()) && a.evaluatedAt instanceof Date && a.evaluatedAt >= a.submittedAt && a.evaluatedAt <= now && a.reviewStatus !== "rejected" && a.reviewStatus !== "rework" && a.totalTestCases === q.testCases.length && a.passedTestCases === a.totalTestCases && a.failedTestCases === 0 && a.score === q.points && a.maxScore === q.points && a.testResults?.length === a.totalTestCases && new Set(a.testResults.map(t => t.testCaseIndex)).size === a.totalTestCases && a.testResults.every(t => t.passed === true && Number.isInteger(t.testCaseIndex) && t.testCaseIndex >= 0 && t.testCaseIndex < a.totalTestCases && t.pointsAwarded === q.testCases?.[t.testCaseIndex]?.points))) solved.add(String(q._id));
   }
   return { required: required.length, solved: solved.size, percentage: percent(solved.size, required.length), completed: required.length > 0 && solved.size === required.length && !blockers.length, blockers };
 }
@@ -456,16 +464,23 @@ async function projectProgress(connection: Awaited<ReturnType<typeof database>>,
     submissions.find({ ...owner, studentId: enrollment.studentId, internId: enrollment.internId, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt }).select("+attempts").limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec()
   ]);
   if (catalog.length > 1000 || attempts.length > 1000) fail("PROJECT_RECORD_LIMIT", "Project records require reconciliation.", 409);
+  const attemptsByProject = new Map<string, (typeof attempts)[number][]>();
+  for (const attempt of attempts) {
+    const key = String(attempt.projectId);
+    const group = attemptsByProject.get(key) ?? [];
+    group.push(attempt);
+    attemptsByProject.set(key, group);
+  }
   let approved = 0;
   const blockers: string[] = [];
   for (const project of catalog) {
-    const matches = attempts.filter(a => a.projectId === project.projectId);
+    const matches = attemptsByProject.get(String(project.projectId)) ?? [];
     if (matches.length > 1) { blockers.push("DUPLICATE_PROJECT_SUBMISSION"); continue; }
     const a = matches[0];
     const last = a?.attempts?.[a.attempts.length - 1];
     if (!a || !last || a.status !== "approved" || last.status !== "approved") continue;
     const rubric = project.evaluationRubric;
-    if (String(a.projectObjectId) !== String(project._id) || a.projectVersion !== project.__v || a.maximumPoints !== project.maximumPoints || a.passingPoints !== project.passingPoints || !project.publishedAt || !last.reviewerId || !(last.reviewedAt instanceof Date) || !(last.submittedAt instanceof Date) || !(a.unlockAt instanceof Date) || !(a.dueAt instanceof Date) || last.submittedAt < project.publishedAt || last.submittedAt < a.unlockAt || last.submittedAt >= a.dueAt || last.reviewedAt < last.submittedAt || last.reviewedAt > now || typeof last.score !== "number" || last.score < project.passingPoints || last.score > project.maximumPoints || last.rubricScores.length !== rubric.length || !last.rubricScores.every((r: { criterion: string; points: number }, i: number) => r.criterion === rubric[i].criterion && Number.isFinite(r.points) && r.points >= 0 && r.points <= rubric[i].maximumPoints) || last.rubricScores.reduce((sum: number, r: { criterion: string; points: number }) => sum + r.points, 0) !== last.score) { blockers.push("UNVERIFIED_PROJECT_APPROVAL"); continue; }
+    if (String(a.projectObjectId) !== String(project._id) || a.projectVersion !== project.__v || a.maximumPoints !== project.maximumPoints || a.passingPoints !== project.passingPoints || !(project.publishedAt instanceof Date) || !Number.isFinite(project.publishedAt.getTime()) || project.publishedAt > now || !last.reviewerId || !(last.reviewedAt instanceof Date) || !(last.submittedAt instanceof Date) || !(a.unlockAt instanceof Date) || !(a.dueAt instanceof Date) || last.submittedAt < project.publishedAt || last.submittedAt < a.unlockAt || last.submittedAt >= a.dueAt || last.reviewedAt < last.submittedAt || last.reviewedAt > now || typeof last.score !== "number" || last.score < project.passingPoints || last.score > project.maximumPoints || !Array.isArray(last.rubricScores) || !Array.isArray(rubric) || last.rubricScores.length !== rubric.length || !last.rubricScores.every((r: { criterion: string; points: number }, i: number) => r.criterion === rubric[i].criterion && Number.isFinite(r.points) && r.points >= 0 && r.points <= rubric[i].maximumPoints) || last.rubricScores.reduce((sum: number, r: { criterion: string; points: number }) => sum + r.points, 0) !== last.score) { blockers.push("UNVERIFIED_PROJECT_APPROVAL"); continue; }
     approved++;
   }
   return { required: catalog.length, approved, percentage: percent(approved, catalog.length), completed: catalog.length > 0 && approved === catalog.length && !blockers.length, blockers };
@@ -483,11 +498,11 @@ export async function getVerifiedStudentProgress(studentId: string) {
   const latest = await loadEnrollment(studentId);
   assertStudentTaskEnrollment(latest);
   const current = await operationsProgress(latest, new Date());
-  if (JSON.stringify(enrollment) !== JSON.stringify(latest) || current.record.updatedAt?.getTime() !== operations.record.updatedAt?.getTime()) fail("ENROLLMENT_CHANGED", "Enrollment changed. Refresh your progress.", 409);
+  if (JSON.stringify(enrollment) !== JSON.stringify(latest) || !current.record.updatedAt || !operations.record.updatedAt || current.record.updatedAt.getTime() !== operations.record.updatedAt.getTime()) fail("ENROLLMENT_CHANGED", "Enrollment changed. Refresh your progress.", 409);
   const elapsedDays = Math.min(enrollment.durationDays, Math.max(0, Math.floor((now.getTime() - enrollment.internshipStartedAt.getTime()) / DAY_MS)));
   const durationCompleted = now >= enrollment.internshipEndsAt;
   const expectedWeeks = Math.floor(enrollment.durationDays / 7);
-  const weeklyCompleted = weeklyAssessments.progressVerified && weeklyAssessments.scheduledAssessments >= expectedWeeks && weeklyAssessments.passedAssessments === weeklyAssessments.scheduledAssessments;
+  const weeklyCompleted = weeklyAssessments.progressVerified && weeklyAssessments.scheduledAssessments >= expectedWeeks && weeklyAssessments.passedAssessments === weeklyAssessments.scheduledAssessments && Array.from({ length: expectedWeeks }, (_, index) => index + 1).every(week => weeklyAssessments.passedWeeks.includes(week));
   const blockers = new Set([...tasks.blockers, ...weeklyAssessments.blockers, ...coding.blockers, ...projects.blockers]);
   if (!tasks.tasksCompleted) blockers.add("TASKS_INCOMPLETE");
   if (!weeklyCompleted) blockers.add("WEEKLY_ASSESSMENTS_INCOMPLETE");
@@ -496,8 +511,10 @@ export async function getVerifiedStudentProgress(studentId: string) {
   if (!operations.attendance.completed) blockers.add("ATTENDANCE_INCOMPLETE");
   if (!durationCompleted) blockers.add("INTERNSHIP_DURATION_INCOMPLETE");
   const progressVerified = tasks.progressVerified && weeklyAssessments.progressVerified && !coding.blockers.length && !projects.blockers.length && operations.attendance.verified;
-  const overallProgressPercentage = Math.min(tasks.taskCompletionPercentage, percent(weeklyAssessments.passedAssessments, Math.max(expectedWeeks, weeklyAssessments.scheduledAssessments)), coding.percentage, projects.percentage, operations.attendance.percentage, percent(elapsedDays, enrollment.durationDays), blockers.size ? 99.99 : 100);
-  const completionEligible = progressVerified && blockers.size === 0 && overallProgressPercentage === 100;
+  const rawOverallProgressPercentage = Math.min(tasks.taskCompletionPercentage, percent(weeklyAssessments.passedAssessments, Math.max(expectedWeeks, weeklyAssessments.scheduledAssessments)), coding.percentage, projects.percentage, operations.attendance.percentage, percent(elapsedDays, enrollment.durationDays), blockers.size ? 99.99 : 100);
+  const overallProgressPercentage = Number.isFinite(rawOverallProgressPercentage) ? Math.max(0, Math.min(rawOverallProgressPercentage, progressVerified ? 100 : 99.99)) : 0;
+   if (!progressVerified) blockers.add("PROGRESS_EVIDENCE_UNVERIFIED");
+   const completionEligible = progressVerified && blockers.size === 0 && overallProgressPercentage === 100;
   const evidence = { studentId, internId: enrollment.internId, planCode: enrollment.planCode, durationDays: enrollment.durationDays, overallProgressPercentage, progressVerified, completionEligible, certificateEligible: completionEligible, durationCompleted, blockers: [...blockers] };
   const certificateEligible = completionEligible && hasStudentOperationsVerifiedCompletion(current.record, evidence, now);
   if (completionEligible && !certificateEligible) blockers.add("COMPLETION_APPROVAL_REQUIRED");

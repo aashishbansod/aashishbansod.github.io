@@ -6,7 +6,7 @@ import Admin from "@/models/Admin";
 import { ADMIN_AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_NAME, verifyAuthToken } from "@/lib/auth";
 import { requireStudentAdminCertificateReview } from "@/lib/student-admin-auth";
 import { getStudentOperationsModel } from "@/models/StudentOperations";
-import { getCertificateModel, getCertificatePlan, CERTIFICATE_VALIDATION_SELECT, CERTIFICATE_LIMITS, canAccessCertificateWithLiveProgress, canSubmitCertificateForm, serializeStudentCertificate, evaluateCertificateEligibility, type CertificateEligibilityEvidence } from "@/models/Certificate";
+import { getCertificateModel, getCertificatePlan, CERTIFICATE_VALIDATION_SELECT, CERTIFICATE_LIMITS, canAccessCertificateWithLiveProgress, canSubmitCertificateForm, serializeStudentCertificate, serializePublicCertificate, evaluateCertificateEligibility, type CertificateEligibilityEvidence } from "@/models/Certificate";
 import { getVerifiedStudentProgress } from "@/services/student-progress.service";
 import { getProjectSubmissionModel } from "@/models/ProjectSubmission";
 
@@ -56,6 +56,13 @@ async function certificateFor(studentId: string) {
   if (rows.length > 1) fail("CERTIFICATE_RECONCILIATION_REQUIRED", "Duplicate certificate records require reconciliation.", 409);
   return rows[0] ?? null;
 }
+async function operationsFor(studentId: string) {
+  const model = await getStudentOperationsModel();
+  const rows = await model.find({ mainStudentId: identity(studentId) }).limit(2).maxTimeMS(8000).lean().exec();
+  if (rows.length !== 1) fail("OPERATIONS_RECONCILIATION_REQUIRED", "Unique enrollment evidence required.", 409);
+  return rows[0];
+}
+
 async function live(studentId: string) {
   const progress = await getVerifiedStudentProgress(studentId);
   if (progress.studentId !== studentId || progress.overallProgressPercentage !== 100 || !progress.progressVerified || !progress.completionEligible || !progress.certificateEligible || !progress.durationCompleted || progress.blockers.length) fail("CERTIFICATE_LOCKED", "Verified completion and Main Admin approval are required.", 403);
@@ -73,8 +80,7 @@ export async function requestCertificateReview(request: NextRequest, studentId: 
   const actor = await requireStudentAdminCertificateReview(request);
   studentId = identity(studentId);
   const progress = await live(studentId);
-  const operations = await getStudentOperationsModel();
-  const row = await operations.findOne({ mainStudentId: studentId }).maxTimeMS(8000).lean().exec();
+  const row = await operationsFor(studentId);
   const plan = getCertificatePlan(progress.planCode);
   if (!row || !plan || row.dashboardStudentId !== progress.internId || row.internshipPlanCode !== plan.code || !row.paymentRecordId) fail("ENROLLMENT_RECONCILIATION_REQUIRED", "Enrollment evidence requires reconciliation.", 409);
   const existing = await certificateFor(studentId);
@@ -82,8 +88,17 @@ export async function requestCertificateReview(request: NextRequest, studentId: 
   await requireStudentAdminCertificateReview(request);
   await live(studentId);
   const model = await getCertificateModel();
+  try {
   const record = await model.create({ certificateId: `CN-CERT-${randomUUID().toUpperCase()}`, mainStudentId: studentId, operationsStudentId: String(row._id), applicationId: row.applicationId, studentId: row.studentId, dashboardStudentId: row.dashboardStudentId, studentName: row.fullName, email: row.email, internship: row.internshipTrack, internshipPlan: plan.name, internshipPlanCode: plan.code, internshipDurationDays: plan.durationDays, internshipDurationMonths: plan.durationMonths, internshipStartedAt: row.internshipStartedAt, internshipEndsAt: row.internshipEndsAt, internshipCompletedAt: row.internshipCompletedAt, paymentRecordId: row.paymentRecordId, paymentOrderId: row.razorpayOrderId, paymentTransactionId: row.razorpayPaymentId, paymentAmount: plan.amount, paymentAmountInPaise: plan.amountInPaise, paymentCurrency: plan.currency, overallProgressPercentage: 100, auditTrail: [{ action: "created", actorId: actor.id, actorRole: "Student Operations Admin", occurredAt: new Date() }] });
   return { certificateId: record.certificateId, workflowStatus: record.workflowStatus };
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === 11000) {
+      const concurrent = await certificateFor(studentId);
+      if (concurrent) return { certificateId: concurrent.certificateId, workflowStatus: concurrent.workflowStatus };
+      fail("CERTIFICATE_RECONCILIATION_REQUIRED", "Certificate identity conflict.", 409);
+    }
+    throw error;
+  }
 }
 export async function approveCertificateEligibility(request: NextRequest, studentId: string) {
   const actorId = await mainAdmin(request);
@@ -91,8 +106,7 @@ export async function approveCertificateEligibility(request: NextRequest, studen
   const progress = await live(studentId);
   const certificate = await certificateFor(studentId);
   if (!certificate || certificate.workflowStatus !== "eligibility-review") fail("INVALID_WORKFLOW", "Pending certificate review required.", 409);
-  const operations = await getStudentOperationsModel();
-  const row = await operations.findOne({ mainStudentId: studentId }).lean().exec();
+  const row = await operationsFor(studentId);
   if (!row || row.dashboardStudentId !== progress.internId || certificate.dashboardStudentId !== progress.internId || certificate.internshipPlanCode !== progress.planCode) fail("ENROLLMENT_MISMATCH", "Enrollment requires reconciliation.", 409);
   const submissions = await getProjectSubmissionModel();
   const project = await submissions.findOne({ studentId, internId: progress.internId, planCode: progress.planCode, internshipStartedAt: progress.internshipStartedAt, internshipEndsAt: progress.internshipEndsAt, status: "approved" }).select("+attempts").lean().exec();
@@ -102,7 +116,7 @@ export async function approveCertificateEligibility(request: NextRequest, studen
   const learningProgressPercentage = typeof row.learningProgressPercentage === "number" ? row.learningProgressPercentage : undefined;
   const evidence: CertificateEligibilityEvidence = { mainAdminApproved: true, mainAdminApprovedBy: optionalString(row.adminApprovedBy), mainAdminApprovedAt: optionalDate(row.adminApprovedAt), assessmentPassed: true, paymentVerified: true, paymentVerifiedAt: optionalDate(row.paymentVerifiedAt), paymentReconciliationRequired: false, paymentRefundAmount: 0, studentOperationsApproved: true, studentOperationsApprovedBy: optionalString(row.operationsApprovedBy), studentOperationsApprovedAt: optionalDate(row.operationsApprovedAt), internshipCompleted: true, internshipCompletedAt: optionalDate(row.internshipCompletedAt), overallProgressPercentage: 100, learningCompleted: row.learningStatus === "completed", learningProgressPercentage, attendanceEligible: progress.attendance.completed, attendancePercentage: progress.attendance.percentage, tasksCompleted: progress.tasks.tasksCompleted, taskCompletionPercentage: progress.tasks.taskCompletionPercentage, totalRequiredTasks: progress.tasks.totalRequiredTasks, totalApprovedTasks: progress.tasks.totalApprovedRequiredTasks, weeklyAssessmentsCompleted: progress.weeklyAssessments.completionPolicyVerified, totalRequiredWeeklyAssessments: progress.weeklyAssessments.scheduledAssessments, totalPassedWeeklyAssessments: progress.weeklyAssessments.passedAssessments, codingCompleted: progress.coding.completed, totalRequiredCodingQuestions: progress.coding.required, totalAcceptedCodingQuestions: progress.coding.solved, projectRequired: true, projectApproved: progress.projects.completed, projectAssignmentId: optionalString(project.projectId), projectReviewedBy: optionalString(review.reviewerId), projectReviewedAt: optionalDate(review.reviewedAt), finalAssessmentRequired: true, finalAssessmentPassed: false, certificateEligible: true, eligibilityVerifiedBy: actorId, eligibilityVerifiedAt: now, evidenceVersion: 3 };
   if (!evaluateCertificateEligibility(evidence, now).eligible) fail("ELIGIBILITY_EVIDENCE_INVALID", "Completion evidence requires reconciliation.", 409);
-  await mainAdmin(request);
+  if (await mainAdmin(request) !== actorId) fail("SESSION_CHANGED", "Administrator session changed.", 401);
   await live(studentId);
   certificate.set({ eligibilityEvidence: evidence, overallProgressPercentage: 100, eligibilityApprovalStatus: "approved", eligibilityApprovedBy: actorId, eligibilityApprovedByRole: "Super Admin", eligibilityApprovedAt: now, dashboardCertificateUnlocked: true, dashboardCertificateUnlockedAt: now, dashboardCertificateUnlockedBy: actorId, workflowStatus: "eligibility-approved", formStatus: "available" });
   certificate.auditTrail.push({ action: "eligibility-approved", actorId, actorRole: "Super Admin", occurredAt: now });
@@ -122,8 +136,19 @@ export async function submitCertificateForm(request: NextRequest, input: { certi
   const now = new Date();
   certificate.set({ studentForm: { internId: certificate.dashboardStudentId, fullName: certificate.studentName, certificateName: text(input.certificateName, 150, 2), email: certificate.email, internshipDomain: certificate.internship, planCode: certificate.internshipPlanCode, durationDays: certificate.internshipDurationDays, institutionName: text(input.institutionName ?? "", 200), qualification: text(input.qualification ?? "", 150), studentNote: text(input.studentNote ?? "", 500), declarationAccepted: true, declarationVersion: 1, submittedByStudentId: studentId, submittedAt: now, revision }, formRevision: revision, formSubmittedAt: now, formStatus: "submitted", workflowStatus: "form-submitted" });
   certificate.auditTrail.push({ action: revision === 1 ? "form-submitted" : "form-resubmitted", actorId: studentId, actorRole: "Student", occurredAt: now });
+  if (await session(request) !== studentId) fail("SESSION_CHANGED", "Student session changed.", 401);
   await live(studentId);
   await certificate.save();
   return serializeStudentCertificate(certificate as unknown as Parameters<typeof serializeStudentCertificate>[0], studentId);
 }
-export default Object.freeze({ getStudentCertificate, requestCertificateReview, approveCertificateEligibility, submitCertificateForm });
+export async function verifyPublicCertificate(identifier: string) {
+  const value = text(identifier, 128, 16);
+  if (!/^CN-CERT-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/i.test(value)) fail("INVALID_CERTIFICATE_ID", "Invalid certificate identifier.", 400);
+  const model = await getCertificateModel();
+  const rows = await model.find({ certificateId: value.toUpperCase(), status: { $in: ["issued", "revoked", "expired"] } }).select(CERTIFICATE_VALIDATION_SELECT).limit(2).maxTimeMS(8000).lean().exec();
+  if (rows.length !== 1) return { valid: false, status: "invalid", certificate: null };
+  const result = serializePublicCertificate(rows[0] as unknown as Parameters<typeof serializePublicCertificate>[0]);
+  return { valid: result.valid, status: result.status, certificate: result.valid ? result : null };
+}
+
+export default Object.freeze({ getStudentCertificate, requestCertificateReview, approveCertificateEligibility, submitCertificateForm, verifyPublicCertificate });

@@ -2,6 +2,12 @@ import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
+import { connectStudentDB } from "@/lib/db";
+import { getStudentSubmissionModel } from "@/models/StudentSubmission";
+import { getCodingSubmissionModel } from "@/models/CodingSubmission";
+import { getProjectSubmissionModel } from "@/models/ProjectSubmission";
+import { getPlacementApplicationModel } from "@/models/PlacementApplication";
+import { getCertificateModel } from "@/models/Certificate";
 import { STUDENT_ADMIN_PERMISSION_KEYS } from "@/lib/permissions";
 import {
   requireStudentAdminPermissions,
@@ -465,7 +471,10 @@ async function authenticateStudentAdmin(
     "students",
     "payments",
     "reviewVerifiedPayments",
-  ]);
+  ]).then((admin) => {
+    if (!admin.mainAdminApproved) throw new DashboardError(403, "MAIN_ADMIN_APPROVAL_REQUIRED", "Main Admin approval is required.");
+    return admin;
+  });
 }
 
 function validateQueryParameters(
@@ -791,6 +800,7 @@ function deadlineState(
 }
 
 const EVIDENCE_PROJECTION = [
+  "mainStudentId", "lastSyncedAt", "internshipStatus", "learningStatus", "currentLearningDay", "completedLearningDays", "totalTasksAssigned", "totalTasksSubmitted", "totalTasksApproved", "attendanceDaysPresent", "attendanceDaysAbsent", "weeklyAssessmentScore", "saturdayAssessmentScore", "projectCompletionPercentage", "projectSubmittedAt", "projectReviewedAt", "certificateGeneratedAt",
   "_id", "updatedAt", "applicationStatus", "adminApprovalStatus", "adminApprovedBy", "adminApprovedAt",
   "assessmentStatus", "assessmentScore", "assessmentPassingScore", "resultStatus", "resultDeclaredAt",
   "internshipId", "internshipTrack", "internshipPlan", "internshipPlanCode", "internshipDurationDays", "internshipDurationMonths",
@@ -1633,6 +1643,48 @@ async function loadStats(): Promise<{
   };
 }
 
+async function revalidateViewer(request: NextRequest, original: AuthenticatedStudentAdmin): Promise<void> {
+  const current = await authenticateStudentAdmin(request);
+  if (current.id !== original.id || current.permissionsVersion !== original.permissionsVersion || STUDENT_ADMIN_PERMISSION_KEYS.some(key => current.effectivePermissions[key] !== original.effectivePermissions[key])) {
+    throw new DashboardError(403, "PERMISSIONS_CHANGED", "Your permissions changed. Please refresh the dashboard.");
+  }
+}
+
+async function loadModuleStatistics(admin: AuthenticatedStudentAdmin) {
+  const permissions = admin.effectivePermissions;
+  const jobs = [
+    { key: "tasksPendingReview", allowed: permissions.evaluateInternshipTasks, run: async () => getStudentSubmissionModel(await connectStudentDB()).countDocuments({ status: { $in: ["submitted", "under-review"] } }).maxTimeMS(8000).exec() },
+    { key: "codingPendingEvaluation", allowed: permissions.evaluateInternshipCoding, run: async () => (await getCodingSubmissionModel()).countDocuments({ evaluationStatus: { $in: ["pending", "running"] } }).maxTimeMS(8000).exec() },
+    { key: "projectsPendingReview", allowed: permissions.evaluateInternshipProjects, run: async () => (await getProjectSubmissionModel()).countDocuments({ status: { $in: ["pending", "under-review"] } }).maxTimeMS(8000).exec() },
+    { key: "placementApplicationsPending", allowed: permissions.manageInternshipPlacement, run: async () => (await getPlacementApplicationModel()).countDocuments({ status: "applied" }).maxTimeMS(8000).exec() },
+    { key: "certificateRequestsPending", allowed: permissions.reviewCertificates, run: async () => (await getCertificateModel()).countDocuments({ status: "pending", workflowStatus: { $in: ["eligibility-review", "form-submitted", "form-under-review", "awaiting-pdf"] } }).maxTimeMS(8000).exec() },
+  ];
+  const values: Record<string, number | null> = {};
+  const unavailable: string[] = [];
+  const restricted: string[] = [];
+  for (let offset = 0; offset < jobs.length; offset += 3) {
+    await Promise.all(jobs.slice(offset, offset + 3).map(async job => {
+      values[job.key] = null;
+      if (!job.allowed) { restricted.push(job.key); return; }
+      try {
+        const count = safeInteger(await job.run());
+        if (count === null) throw new Error("Invalid count");
+        values[job.key] = count;
+      } catch { unavailable.push(job.key); }
+    }));
+  }
+  return { values, unavailable, restricted, scope: "global", source: "module_database_records", complete: unavailable.length === 0 };
+}
+
+async function loadGlobalPlanStatistics() {
+  const results = await Promise.allSettled(Object.values(INTERNSHIP_PLANS).map(async plan => ({
+    ...plan,
+    totalStudents: await (await getStudentOperationsModel()).countDocuments({ internshipPlanCode: plan.code }).maxTimeMS(8000).exec(),
+    scope: "global",
+  })));
+  return results.map((result, index) => result.status === "fulfilled" ? result.value : { ...Object.values(INTERNSHIP_PLANS)[index], totalStudents: null, scope: "global" });
+}
+
 function getWorkflow() {
   return {
     source: "STUDENT_OPERATIONS_DATABASE",
@@ -1657,6 +1709,8 @@ function getWorkflow() {
     currency: "INR",
     authoritativePaymentValidationRequired: true,
     authoritativeAccessValidationRequired: true,
+    certificateRequiresVerifiedProgressPercentage: 100,
+    certificateRequiresMainAdminApproval: true,
     readOnly: true,
   };
 }
@@ -1887,6 +1941,7 @@ export async function GET(
       }
 
       const evidence = await loadEvidence([result.data]);
+      await revalidateViewer(request, admin);
       return reply(requestId, 200, {
         success: true,
         message: "Student record loaded successfully.",
@@ -1912,10 +1967,12 @@ export async function GET(
 
     const query = parseQuery(request);
 
-    const [studentsResult, statisticsResult] =
+    const [studentsResult, statisticsResult, moduleStatistics, globalPlanStatistics] =
       await Promise.all([
         listStudentOperationsDashboardRecords(query),
         loadStats(),
+        loadModuleStatistics(admin),
+        loadGlobalPlanStatistics(),
       ]);
 
     if (
@@ -2069,6 +2126,7 @@ export async function GET(
       );
     }
 
+    await revalidateViewer(request, admin);
     return reply(requestId, 200, {
       success: true,
       message: complete
@@ -2099,6 +2157,9 @@ export async function GET(
         },
         currentPageStatistics,
         currentPagePlanStatistics,
+        globalPlanStatistics,
+        moduleStatistics,
+        progressMetadata: { source: "synchronized_student_operations_records", liveVerified: false, certificateUnlockRequiresLiveProgress: true, requiredProgressPercentage: 100 },
         internshipPlans: Object.values(
           INTERNSHIP_PLANS,
         ),
@@ -2136,7 +2197,9 @@ export async function GET(
           authoritativePaymentVerification: false,
           dashboardAccessMutation: false,
           certificateApproval: false,
-          globalPlanStatistics: false,
+          globalPlanStatistics: true,
+          moduleStatistics: true,
+          liveProgressVerification: false,
           currentPagePlanStatistics: true,
           emailCenter: viewer.emailCenter.canAccess,
           sendInternshipInvitations: viewer.emailCenter.canSendInvitations,

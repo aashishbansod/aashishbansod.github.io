@@ -80,9 +80,14 @@ type Student = {
   endsAt: string | null;
   remainingDays: number | null;
   deadlines: RecordData;
+  progress: number | null;
+  attendance: number | null;
+  certificateStatus: string;
   createdAt: string | null;
 };
 type Statistics = {
+  completedStudents: number | null;
+  expiredStudents: number | null;
   totalStudents: number | null;
   activeStudents: number | null;
   pendingApplications: number | null;
@@ -93,6 +98,13 @@ type Statistics = {
 };
 type DashboardData = {
   stats: Statistics;
+  planCounts: RecordData;
+  moduleCounts: RecordData;
+  moduleRestricted: string[];
+  moduleUnavailable: string[];
+  mainAdminApproved: boolean;
+  permissionsVersion: number | null;
+  statisticsComplete: boolean;
   students: Student[];
   total: number;
   totalPages: number;
@@ -163,6 +175,8 @@ const FLOW_LIMITS = {
   credentialsDays: 3,
 } as const;
 const EMPTY_STATS: Statistics = {
+  completedStudents: null,
+  expiredStudents: null,
   totalStudents: null,
   activeStudents: null,
   pendingApplications: null,
@@ -220,6 +234,8 @@ const MODULES: Module[] = [
     icon: ClipboardCheck,
     color: "bg-orange-50 text-orange-700",
   },
+  { title: "Coding practice", description: "Manage coding questions and evaluation queues.", href: "/student-admin/coding", permission: "manageInternshipCoding", icon: Layers3, color: "bg-indigo-50 text-indigo-700" },
+  { title: "Placement", description: "Opportunities and student applications.", href: "/student-admin/placement", permission: "manageInternshipPlacement", icon: BriefcaseBusiness, color: "bg-cyan-50 text-cyan-700" },
   {
     title: "Project reviews",
     description: "Internship project submissions and reviews.",
@@ -283,7 +299,7 @@ const WORKFLOW = [
   },
   {
     title: "Certification",
-    description: "Completion and certificate eligibility",
+    description: "100% live verified progress and required Main Admin approvals",
     icon: Award,
   },
 ];
@@ -343,6 +359,10 @@ function number(value: unknown): number | null {
     parsed <= Number.MAX_SAFE_INTEGER
     ? parsed
     : null;
+}
+function boundedPercentage(value: unknown): number | null {
+  const parsed = number(value);
+  return parsed !== null && parsed <= 100 ? parsed : null;
 }
 function integer(value: unknown): number | null {
   const parsed = number(value);
@@ -524,6 +544,9 @@ function normalizeStudents(value: unknown): Student[] {
       endsAt: date(item.internshipEndsAt),
       remainingDays: integer(item.remainingDays),
       deadlines: record(item.deadlines),
+      progress: boundedPercentage(item.overallProgressPercentage),
+      attendance: boundedPercentage(item.attendancePercentage),
+      certificateStatus: status(item.certificateStatus),
       createdAt: date(item.createdAt),
     });
   }
@@ -627,8 +650,28 @@ function normalizeDashboard(value: unknown): DashboardData {
       checkoutMinutes !== FLOW_LIMITS.checkoutMinutes) ||
     (credentialsDays !== null &&
       credentialsDays !== FLOW_LIMITS.credentialsDays);
+  const viewer = record(value.viewer);
+  if (viewer.mainAdminApproved !== true) throw new Error("Main Admin approval is required.");
+  const moduleStats = record(value.moduleStatistics);
+  const planCounts: RecordData = {};
+  if (Array.isArray(value.globalPlanStatistics)) {
+    for (const item of value.globalPlanStatistics) {
+      const row = record(item);
+      const code = planCode(row.code);
+      if (code && row.scope === "global") planCounts[code] = integer(row.totalStudents);
+    }
+  }
   return {
+    planCounts,
+    moduleCounts: moduleStats.scope === "global" ? record(moduleStats.values) : {},
+    moduleRestricted: Array.isArray(moduleStats.restricted) ? moduleStats.restricted.filter((v): v is string => typeof v === "string") : [],
+    moduleUnavailable: Array.isArray(moduleStats.unavailable) ? moduleStats.unavailable.filter((v): v is string => typeof v === "string") : [],
+    mainAdminApproved: true,
+    permissionsVersion: integer(viewer.permissionsVersion),
+    statisticsComplete: record(value.statisticsMetadata).complete === true,
     stats: {
+      completedStudents: integer(stats.completedStudents),
+      expiredStudents: integer(stats.expiredStudents),
       totalStudents:
         integer(stats.totalStudents) ??
         integer(legacy.totalStudents),
@@ -735,6 +778,9 @@ function getAccessLabel(student: Student): string {
 function EnrollmentTiming({ student }: { student: Student }) {
   return <div className="mt-2 space-y-1 text-xs text-slate-500">
     <p className="font-semibold capitalize">{student.workflowStage.replace(/_/g, " ")}</p>
+    <p>Synced progress: {student.progress === null ? "Unavailable" : `${student.progress}%`}</p>
+    <p>Synced attendance: {student.attendance === null ? "Unavailable" : `${student.attendance}%`}</p>
+    <p>Certificate: {student.certificateStatus.replace(/_/g, " ")}</p>
     {student.endsAt && <p>Ends {formatDate(student.endsAt)} · {formatNumber(student.remainingDays)} days remaining at sync</p>}
     {[["Plan selection", "planSelection"], ["Checkout", "checkout"], ["Credentials", "initialCredentials"]].map(([label, key]) => {
       const deadline = record(student.deadlines[key]);
@@ -761,7 +807,7 @@ function permissionDenied(
   permissions: RecordData,
   permission: string,
 ): boolean {
-  return permissions[permission] !== true;
+  return permissions[permission] !== true || (permission.startsWith("manageInternship") && permissions.internships !== true);
 }
 function MetricCard({
   title,
@@ -1189,6 +1235,7 @@ export default function StudentAdminDashboardPage() {
         if (controller.signal.aborted && !timedOut) {
           return;
         }
+        setSnapshot(null);
         setFailure({
           key: queryKey,
           message: timedOut
@@ -1258,7 +1305,7 @@ export default function StudentAdminDashboardPage() {
   const loading = !data && !error && !accessDenied;
   const stats = data?.stats ?? EMPTY_STATS;
   const students = data?.students ?? [];
-  const permissions = error || data?.policyConflict || data?.catalogStatus !== "verified" ? {} : data.permissions;
+  const permissions = error || !data || !data.mainAdminApproved || data.policyConflict || data.catalogStatus !== "verified" ? {} : data.permissions;
   const total = data?.total ?? 0;
   const totalPages = data?.totalPages ?? 0;
   const lastUpdated =
@@ -1275,6 +1322,8 @@ export default function StudentAdminDashboardPage() {
       getAccessLabel(student) === "review required",
   ).length;
   const metrics = [
+    { title: "Reported completed internships", value: stats.completedStudents, icon: Award, color: "bg-emerald-50 text-emerald-700", href: "/student-admin/internships", permission: "internships" },
+    { title: "Reported expired internships", value: stats.expiredStudents, icon: CalendarDays, color: "bg-slate-100 text-slate-700", href: "/student-admin/internships", permission: "internships" },
     {
       title: "Total students",
       value: stats.totalStudents,
@@ -1593,6 +1642,28 @@ export default function StudentAdminDashboardPage() {
           ))}
         </div>
       </section>
+      {data && <section className={`${PANEL} p-5 sm:p-6`}>
+        <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-bold">Main Admin governance</h2><span className="text-sm font-semibold text-emerald-700">Approval confirmed at synchronization</span></div>
+        <p className="mt-2 text-sm text-slate-500">Permission version: {formatNumber(data.permissionsVersion)} · {Object.values(data.permissions).filter(v => v === true).length} of {Object.keys(data.permissions).length} permissions granted.</p>
+        {!data.statisticsComplete && <p role="status" className="mt-3 text-sm text-amber-700">Some enrollment statistics are unavailable.</p>}
+        <p className="mt-3 text-xs text-slate-500">Enrollment counts are synchronized records. Authoritative revenue, live progress verification and weekly assessment totals are not available in this dashboard API.</p>
+      </section>}
+      <section className="space-y-4">
+        <div><h2 className="text-lg font-bold">Operational review queues</h2><p className="mt-1 text-sm text-slate-500">Global module record counts, independent of enrollment filters.</p></div>
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {[
+            { key: "tasksPendingReview", title: "Tasks pending review", permission: "evaluateInternshipTasks", href: "/student-admin/tasks" },
+            { key: "codingPendingEvaluation", title: "Coding pending evaluation", permission: "evaluateInternshipCoding", href: "/student-admin/coding" },
+            { key: "projectsPendingReview", title: "Projects pending review", permission: "evaluateInternshipProjects", href: "/student-admin/projects" },
+            { key: "placementApplicationsPending", title: "Placement applications pending", permission: "manageInternshipPlacement", href: "/student-admin/placement" },
+            { key: "certificateRequestsPending", title: "Certificate requests pending", permission: "reviewCertificates", href: "/student-admin/certificates" },
+          ].map(item => {
+            const denied = permissionDenied(permissions, item.permission) || data?.moduleRestricted.includes(item.key) === true;
+            const count = denied ? null : integer(data?.moduleCounts[item.key]);
+            return <article key={item.key} className={`${PANEL} p-5`}><p className="text-sm font-semibold text-slate-700">{item.title}</p><p className="mt-2 text-3xl font-bold tabular-nums">{formatNumber(count)}</p><p className="mt-2 text-xs text-slate-500">{loading ? "Synchronizing" : denied ? "Permission required" : count === null || data?.moduleUnavailable.includes(item.key) ? "Unavailable" : "Database record count"}</p>{!denied && <Link href={item.href} className="mt-4 inline-flex items-center gap-2 text-sm font-semibold text-blue-700">Open module <ArrowRight size={15} /></Link>}</article>;
+          })}
+        </div>
+      </section>
       <section className="grid gap-4 md:grid-cols-2">
         <ProgressCard
           title="Reported active enrollment ratio"
@@ -1735,6 +1806,7 @@ export default function StudentAdminDashboardPage() {
                   <CalendarDays size={17} />
                   {plan.days} calendar days
                 </div>
+                <div className="mt-4 rounded-xl bg-slate-50 p-3"><p className="text-xs text-slate-500">Global synchronized enrollments</p><p className="mt-1 text-xl font-bold">{formatNumber(permissionDenied(permissions, "internships") ? null : integer(data?.planCounts[plan.code]))}</p></div>
                 <p className="mt-3 text-xs leading-5 text-slate-500">
                   Learning access begins after verified
                   enrollment and authorized dashboard

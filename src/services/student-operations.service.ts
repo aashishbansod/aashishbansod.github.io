@@ -1060,6 +1060,12 @@ export interface StudentOperationsEligibilityRecord {
   assessmentPassingScore?: number | null;
   internshipTrack?: string;
   internshipPlanCode?: string;
+  internshipPlan?: string;
+  selectedInternship?: string;
+  assessmentDomain?: string;
+  selectedInternshipDomain?: string;
+  internshipDomain?: string;
+  selectedDomain?: string;
   internshipSelectionAt?: Date | null;
   internshipSelectionDeadlineAt?: Date | null;
   paymentStatus?: string;
@@ -1094,7 +1100,7 @@ export function assertStudentOperationsAssessmentPassed(
   student: StudentOperationsEligibilityRecord,
 ): void {
   assertStudentOperationsMainApproval(student);
-  if (student.resultStatus !== "passed" || student.assessmentStatus !== "passed" || typeof student.assessmentScore !== "number" || !Number.isSafeInteger(student.assessmentScore) || student.assessmentScore < ASSESSMENT_CONSTANTS.PASSING_MARKS) {
+  if (student.resultStatus !== "passed" || !(["passed", "evaluated"].includes(student.assessmentStatus ?? "")) || typeof student.assessmentScore !== "number" || !Number.isSafeInteger(student.assessmentScore) || student.assessmentScore < ASSESSMENT_CONSTANTS.PASSING_MARKS) {
     throw new StudentOperationsServiceError(
       "ASSESSMENT_NOT_PASSED",
       "The student must pass the assessment.",
@@ -1145,7 +1151,7 @@ export function assertStudentOperationsPlanSelection(
       "The current date is invalid.",
     );
   }
-  if (!/^[a-f0-9]{24}$/.test(student.internshipId ?? "") || !clean(student.internshipTrack, 150)) {
+  if (!/^[a-f0-9]{24}$/.test(student.internshipId ?? "") || !clean(student.internshipTrack || student.selectedInternship, 150)) {
     throw new StudentOperationsServiceError(
       "INTERNSHIP_TRACK_REQUIRED",
       "An internship track is required.",
@@ -1168,7 +1174,12 @@ export function assertStudentOperationsPlanSelection(
       409,
     );
   }
-  const plan = getStudentOperationsPlan(student.internshipPlanCode);
+  const canonical = normalizeStudentOperationsPlan(student.internshipPlanCode);
+  const legacy = normalizeStudentOperationsPlan(student.internshipPlan);
+  if ((student.internshipPlanCode && !canonical) || (canonical && legacy && canonical !== legacy)) {
+    throw new StudentOperationsServiceError("INVALID_INTERNSHIP_PLAN", "Stored internship plan references conflict.", 409);
+  }
+  const plan = getStudentOperationsPlan(canonical || legacy);
   const startedAt = student.internshipSelectionWindowStartedAt;
   if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || deadline.getTime() - startedAt.getTime() !== STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000 || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
     throw new StudentOperationsServiceError("INVALID_PLAN_SELECTION", "The selected plan or selection window is invalid.", 409);
@@ -1470,7 +1481,7 @@ function requireStudentIdentifier(value: unknown): string {
 async function loadOperationsRecord(studentId: string) {
   const id = requireStudentIdentifier(studentId);
   const model = await getStudentOperationsModel();
-  const records = await model.find({ $or: [{ mainStudentId: id }, { studentId: id }] }).limit(2).lean().exec();
+  const records = await model.find({ $or: [{ mainStudentId: id }, { studentId: id }] }).limit(2).maxTimeMS(8000).lean().exec();
   if (records.length !== 1) {
     throw new StudentOperationsServiceError("STUDENT_RECORD_UNAVAILABLE", "A unique synchronized student record is required.", records.length ? 409 : 404);
   }
@@ -1490,7 +1501,9 @@ async function requireAuthoritativeEnrollment(mainStudentId: string) {
   const attempt = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
   const eligibility = attempt ? getVerifiedAssessmentPlanEligibility(attempt) : null;
   const selectedAt = snapshot.internshipSelectionAt;
-  if (!attempt || !eligibility?.selectionDeadline || attempt.totalScore !== snapshot.assessmentScore || !isValidDate(attempt.resultDeclaredAt) || !isValidDate(selectedAt) || selectedAt < attempt.resultDeclaredAt || selectedAt >= eligibility.selectionDeadline || !normalizeDomain(snapshot.internshipTrack) || normalizeDomain(attempt.domain) !== normalizeDomain(snapshot.internshipTrack)) {
+  const track = normalizeDomain(snapshot.internshipTrack || snapshot.selectedInternship);
+  const assessmentDomain = normalizeDomain(snapshot.assessmentDomain || snapshot.selectedInternshipDomain || snapshot.internshipDomain || snapshot.selectedDomain || snapshot.internshipTrack || snapshot.selectedInternship);
+  if (!attempt || !eligibility?.selectionDeadline || attempt.totalScore !== snapshot.assessmentScore || !isValidDate(attempt.resultDeclaredAt) || !isValidDate(selectedAt) || selectedAt < attempt.resultDeclaredAt || selectedAt >= eligibility.selectionDeadline || !isValidDate(snapshot.resultDeclaredAt) || snapshot.resultDeclaredAt.getTime() !== attempt.resultDeclaredAt.getTime() || !track || track !== assessmentDomain || normalizeDomain(attempt.domain) !== assessmentDomain) {
     throw new StudentOperationsServiceError("ASSESSMENT_EVIDENCE_INVALID", "The official assessment and selection require Main Admin review.", 409);
   }
   const deadline = snapshot.internshipSelectionDeadlineAt;
@@ -1504,10 +1517,13 @@ async function requireAuthoritativeEnrollment(mainStudentId: string) {
   if (!snapshot.applicationId || !snapshot.studentId) throw new StudentOperationsServiceError("PAYMENT_OWNERSHIP_MISMATCH", "Student application ownership is required.", 409);
   const payments = await Payment.find({ $or: [{ orderId }, { paymentId }, { applicationId: snapshot.applicationId, status: "success" }] }).limit(2).maxTimeMS(8000).exec();
   const payment = payments[0];
-  if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || !EMAIL_PATTERN.test(normalizeEmail(snapshot.email)) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || normalizeDomain(payment.internship) !== normalizeDomain(snapshot.internshipTrack)) {
+  if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || !EMAIL_PATTERN.test(normalizeEmail(snapshot.email)) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || normalizeDomain(payment.internship) !== track) {
     throw new StudentOperationsServiceError("PAYMENT_EVIDENCE_INVALID", "Payment requires Main Admin reconciliation.", 409);
   }
-  assertStudentOperationsVerifiedPayment(snapshot, payment);
+  const plan = assertStudentOperationsVerifiedPayment(snapshot, payment);
+  if (payment.amount !== plan.amount || !isValidDate(payment.selectionWindowExpiresAt) || payment.selectionWindowExpiresAt.getTime() !== deadline.getTime()) {
+    throw new StudentOperationsServiceError("PAYMENT_SELECTION_MISMATCH", "Payment amount or selection deadline requires Main Admin reconciliation.", 409);
+  }
   const capture = (payment.paymentAttempts ?? []).find(item => item.status === "captured");
   if (!capture || !isValidDate(capture.capturedAt) || capture.capturedAt < selectedAt || (payment.verificationSource !== "admin_reconciliation" && capture.capturedAt >= deadline)) {
     throw new StudentOperationsServiceError("PAYMENT_WINDOW_MISMATCH", "Payment timing requires Main Admin reconciliation.", 409);
@@ -1516,7 +1532,16 @@ async function requireAuthoritativeEnrollment(mainStudentId: string) {
   if (!current || !isValidDate((current as { updatedAt?: Date }).updatedAt) || !isValidDate(snapshot.updatedAt) || (current as { updatedAt: Date }).updatedAt.getTime() !== snapshot.updatedAt.getTime()) {
     throw new StudentOperationsServiceError("ENROLLMENT_CHANGED", "The enrollment changed. Refresh and retry.", 409);
   }
-  return { student, snapshot, payment };
+  const latestPayment = await Payment.findById(payment._id).maxTimeMS(8000).exec();
+  if (!latestPayment || !hasVerifiedPaymentEvidence(latestPayment) || latestPayment.orderId !== orderId || latestPayment.paymentId !== paymentId || latestPayment.studentId !== snapshot.studentId || latestPayment.applicationId !== snapshot.applicationId || latestPayment.amount !== plan.amount || normalizeEmail(latestPayment.email) !== normalizeEmail(snapshot.email) || normalizeDomain(latestPayment.internship) !== track || !isValidDate(latestPayment.selectionWindowExpiresAt) || latestPayment.selectionWindowExpiresAt.getTime() !== deadline.getTime()) {
+    throw new StudentOperationsServiceError("PAYMENT_EVIDENCE_CHANGED", "Payment evidence changed. Refresh and retry.", 409);
+  }
+  assertStudentOperationsVerifiedPayment(snapshot, latestPayment);
+  const latestCapture = latestPayment.paymentAttempts?.find(item => item.status === "captured");
+  if (!latestCapture || !isValidDate(latestCapture.capturedAt) || latestCapture.capturedAt.getTime() !== capture.capturedAt.getTime() || latestPayment.verificationSource !== payment.verificationSource) {
+    throw new StudentOperationsServiceError("PAYMENT_EVIDENCE_CHANGED", "Payment evidence changed. Refresh and retry.", 409);
+  }
+  return { student, snapshot, payment: latestPayment };
 }
 export interface StudentOperationsTrainingSession {
   mainStudentId: string;
@@ -1532,7 +1557,8 @@ export async function requireStudentOperationsTrainingAccess(
   }
   const id = requireStudentIdentifier(session.mainStudentId);
   const model = await getStudentOperationsModel();
-  const record = await model.findOne({ mainStudentId: id }).lean().exec();
+  const records = await model.find({ mainStudentId: id }).limit(2).maxTimeMS(8000).lean().exec();
+  const record = records.length === 1 ? records[0] : null;
   const now = new Date();
   if (!record || !isStudentOperationsSessionValid(record, session.sessionVersion, session.issuedAt, now)) {
     throw new StudentOperationsServiceError("INVALID_STUDENT_SESSION", "The student session is no longer valid.", 401);
@@ -1541,10 +1567,16 @@ export async function requireStudentOperationsTrainingAccess(
     throw new StudentOperationsServiceError("TRAINING_ACCESS_DENIED", "This training module is not available for the current enrollment.", 403);
   }
   const enrollment = await requireAuthoritativeEnrollment(requireStudentIdentifier(record.mainStudentId));
-  if (record.internshipId !== enrollment.snapshot.internshipId || enrollment.student.dashboardSessionVersion !== session.sessionVersion || enrollment.snapshot.studentId !== record.studentId || enrollment.snapshot.applicationId !== record.applicationId || enrollment.snapshot.studentOpsApprovalStatus !== "approved" || enrollment.student.dashboardLoginEnabled !== true || enrollment.student.dashboardStatus !== "active" || enrollment.snapshot.dashboardAccountLocked === true || !isValidDate(enrollment.snapshot.internshipEndsAt) || enrollment.snapshot.internshipEndsAt <= now) {
+  const plan = assertStudentOperationsPlanSelection(enrollment.snapshot);
+  if (record.internshipPlanCode !== plan.code || record.internshipDurationDays !== plan.durationDays || record.dashboardStudentId !== enrollment.snapshot.dashboardStudentId || !isValidDate(record.internshipStartedAt) || !isValidDate(record.internshipEndsAt) || !isValidDate(enrollment.snapshot.internshipStartedAt) || !isValidDate(enrollment.snapshot.internshipEndsAt) || record.internshipStartedAt.getTime() !== enrollment.snapshot.internshipStartedAt.getTime() || record.internshipEndsAt.getTime() !== enrollment.snapshot.internshipEndsAt.getTime() || record.internshipId !== enrollment.snapshot.internshipId || enrollment.student.dashboardSessionVersion !== session.sessionVersion || enrollment.snapshot.studentId !== record.studentId || enrollment.snapshot.applicationId !== record.applicationId || enrollment.snapshot.studentOpsApprovalStatus !== "approved" || enrollment.student.dashboardLoginEnabled !== true || enrollment.student.dashboardStatus !== "active" || enrollment.snapshot.dashboardAccountLocked === true || !isValidDate(enrollment.snapshot.internshipEndsAt) || enrollment.snapshot.internshipEndsAt <= now) {
     throw new StudentOperationsServiceError("TRAINING_ACCESS_DENIED", "The main enrollment is not active.", 403);
   }
-  return { mainStudentId: record.mainStudentId, studentId: record.studentId, applicationId: record.applicationId, plan: getStudentOperationsPlan(enrollment.snapshot.internshipPlanCode), internshipEndsAt: enrollment.snapshot.internshipEndsAt };
+  const latest = await model.findById(record._id).maxTimeMS(8000).lean().exec();
+  const checkedAt = new Date();
+  if (!latest || !isValidDate(latest.updatedAt) || !isValidDate(record.updatedAt) || latest.updatedAt.getTime() !== record.updatedAt.getTime() || !isStudentOperationsSessionValid(latest, session.sessionVersion, session.issuedAt, checkedAt) || !canStudentOperationsAccessTrainingModule(latest, module, checkedAt)) {
+    throw new StudentOperationsServiceError("ENROLLMENT_CHANGED", "The enrollment changed. Refresh and retry.", 409);
+  }
+  return { mainStudentId: record.mainStudentId, studentId: record.studentId, applicationId: record.applicationId, plan, internshipEndsAt: enrollment.snapshot.internshipEndsAt };
 }
 async function resolveOperationsActor(actor: StudentOperationsActor, permission: StudentAdminPermission) {
   const authorized = await requireStudentOperationsPermission(actor, permission);
@@ -1556,16 +1588,19 @@ async function resolveOperationsActor(actor: StudentOperationsActor, permission:
 }
 export async function getEligibleStudents(actor: StudentOperationsActor, query: StudentOperationsDashboardQuery = {}) {
   await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
-  return listStudentOperationsDashboardRecords({ ...query, paymentStatus: "paid", studentOpsApprovalStatus: "pending", studentOpsStatus: "pending-review" });
+  const result = await listStudentOperationsDashboardRecords({ ...query, paymentStatus: "paid", studentOpsApprovalStatus: "pending", studentOpsStatus: "pending-review" });
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  return result;
 }
 export async function approveStudentInternship(actor: StudentOperationsActor, studentId: string) {
   await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
   await requireStudentOperationsPermission(actor, "generateDashboardCredentials");
+  await requireStudentOperationsPermission(actor, "activateStudentDashboard");
   const administrator = await resolveOperationsActor(actor, "approveInternships");
   requireStudentIdentifier(studentId);
   const record = await loadOperationsRecord(studentId);
-  if (!canStudentOperationsApprove(record) || !canStudentAdminReviewVerifiedEnrollment(await requireStudentOperationsPermission(actor, "approveInternships"), record)) throw new StudentOperationsServiceError("OPERATIONS_STATE_CONFLICT", "The synchronized enrollment is not eligible for this operation.", 409);
   const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (!canStudentOperationsApprove(record) || !canStudentAdminReviewVerifiedEnrollment(await requireStudentOperationsPermission(actor, "approveInternships"), record)) throw new StudentOperationsServiceError("ENROLLMENT_SYNC_REQUIRED", "Verified main enrollment exists, but the synchronized Operations record requires reconciliation.", 409);
   if (record.internshipId !== enrollment.snapshot.internshipId || record.studentId !== enrollment.snapshot.studentId || record.applicationId !== enrollment.snapshot.applicationId) throw new StudentOperationsServiceError("ENROLLMENT_SYNC_REQUIRED", "The synchronized enrollment requires review.", 409);
   await assertStudentOperationsApprovalAllowed(actor, enrollment.snapshot, enrollment.payment);
   await requireStudentOperationsPermission(actor, "approveInternships");

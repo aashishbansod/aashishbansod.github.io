@@ -8,6 +8,7 @@ import mongoose, {
 import crypto from "node:crypto";
 
 import AdminModel from "@/models/Admin";
+import { getStudentAdminModel, hasStudentAdminPermission, type StudentAdminPermission, type StudentAdminAccessRecord } from "@/models/StudentAdmin";
 import StudentModelSource, { canStudentAccessInitialPortal } from "@/models/Student";
 import ApplicationModelSource, { INTERNSHIP_PLAN_PRICES } from "@/models/Application";
 import { getStudentOperationsModel } from "@/models/StudentOperations";
@@ -28,8 +29,6 @@ const ApplicationModel = ApplicationModelSource;
 
 
 const STUDENT_ID_PREFIX = "CN";
-
-const CERTIFICATE_ID_PREFIX = "CN-CERT";
 
 const MAIN_PASSWORD_LENGTH = 14;
 
@@ -426,11 +425,11 @@ function assertScore(
 
   if (
     score < 0 ||
-    score > 100
+    score > ASSESSMENT_CONSTANTS.TOTAL_MARKS || !Number.isSafeInteger(score)
   ) {
     throw new StudentServiceError(
       "INVALID_SCORE",
-      "Score must be between 0 and 100.",
+      "Score must be an integer within the official assessment marks.",
       400,
     );
   }
@@ -533,6 +532,19 @@ function assertStudentOperationsRole(
   }
 }
 
+
+async function assertCurrentOperationsActor(actor: StudentActor, permissions: StudentAdminPermission[]): Promise<void> {
+  assertStudentOperationsRole(actor);
+  if (!/^[a-fA-F0-9]{24}$/.test(actor.id)) throw new StudentServiceError("UNAUTHORIZED", "Invalid administrator identity.", 401);
+  if (actor.role === "Student Operations Admin") {
+    const Model = await getStudentAdminModel();
+    const record = await Model.findById(actor.id).lean().exec();
+    if (!record || record.role !== actor.role || !permissions.every(permission => hasStudentAdminPermission(record as unknown as StudentAdminAccessRecord, permission))) throw new StudentServiceError("FORBIDDEN", "Current Main Admin delegated permissions are required.", 403);
+  } else {
+    const record = await AdminModel.findOne({ _id: actor.id, isActive: true, isEmailVerified: true, role: { $in: ["Super Admin", "Admin"] }, "permissions.students": true }).select("role").lean().exec();
+    if (!record || record.role !== actor.role) throw new StudentServiceError("FORBIDDEN", "Current Main Admin student permission is required.", 403);
+  }
+}
 
 async function ensureDatabase(): Promise<void> {
   await connectDB();
@@ -890,17 +902,6 @@ function generateDashboardStudentId(internshipTrack: unknown): string {
 }
 
 
-function generateCertificateId(): string {
-  const year =
-    new Date().getFullYear();
-
-  return `${CERTIFICATE_ID_PREFIX}-${year}-${crypto.randomInt(
-    100000,
-    1000000,
-  )}`;
-}
-
-
 async function generateUniqueStudentId(
   session?: ClientSession | null,
 ): Promise<string> {
@@ -962,34 +963,6 @@ async function generateUniqueDashboardStudentId(
   throw new StudentServiceError(
     "DASHBOARD_ID_GENERATION_FAILED",
     "Unable to allocate a unique internship dashboard ID. Please retry the approval.",
-    500,
-  );
-}
-
-
-async function generateUniqueCertificateId(): Promise<string> {
-  for (
-    let attempt = 0;
-    attempt < MAX_ID_ATTEMPTS;
-    attempt++
-  ) {
-    const candidate =
-      generateCertificateId();
-
-    const exists =
-      await StudentModel.exists({
-        certificateId:
-          candidate,
-      });
-
-    if (!exists) {
-      return candidate;
-    }
-  }
-
-  throw new StudentServiceError(
-    "CERTIFICATE_ID_GENERATION_FAILED",
-    "Unable to generate a unique certificate ID.",
     500,
   );
 }
@@ -3366,6 +3339,8 @@ export async function approveStudentOperations(
       );
 
     await ensureDatabase();
+    if (typeof input.approved !== "boolean") throw new StudentServiceError("INVALID_INPUT", "An explicit approval decision is required.", 400);
+    await assertCurrentOperationsActor(input.actor, input.approved ? ["reviewVerifiedPayments", "approveInternships", "generateDashboardCredentials", "activateStudentDashboard"] : ["reviewVerifiedPayments", "rejectInternships"]);
 
     const student =
       await findStudentById(
@@ -3401,8 +3376,7 @@ export async function approveStudentOperations(
       !isStatus(student.applicationStatus, "approved") ||
       !isStatus(student.adminApprovalStatus, "approved") ||
       !isStatus(student.assessmentStatus, "passed") ||
-      !isStatus(student.resultStatus, "passed") ||
-      student.internshipApplicationAllowed !== true
+      !isStatus(student.resultStatus, "passed")
     ) {
       return {
         success: false,
@@ -3414,7 +3388,7 @@ export async function approveStudentOperations(
     if (
       !isStatus(
         student.internshipStatus,
-        "approved",
+        "approved", "active",
       )
     ) {
       return {
@@ -3491,10 +3465,14 @@ export async function approveStudentOperations(
       };
     }
 
+    if (input.approved && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "locked" && student.dashboardLoginEnabled !== true) {
+      return generateDashboardCredentials({ studentId: String(student._id), actor: input.actor, sendCredentials: true });
+    }
     if (student.studentOpsApprovalStatus !== "pending") {
       throw new StudentServiceError("STUDENT_OPS_ALREADY_REVIEWED", "This application has already been reviewed. Refresh before taking another action.", 409);
     }
 
+    if (student.isActive === false || student.accountLocked === true || student.dashboardAccountLocked === true) throw new StudentServiceError("STUDENT_ACCOUNT_RESTRICTED", "Student account requires administrator review.", 409);
     const now =
       new Date();
 
@@ -3653,6 +3631,7 @@ export async function approveStudentOperations(
     student.internshipDurationMonths = officialPlan.durationMonths;
     student.internshipDurationDays = internshipDurationDays;
 
+    if (internshipStartedAt > now || internshipEndsAt <= now) throw new StudentServiceError("INTERNSHIP_PERIOD_INVALID", "Internship dates require reconciliation.", 409);
     student.internshipStartedAt =
       internshipStartedAt;
 
@@ -3753,6 +3732,7 @@ export async function approveStudentOperations(
       student.dashboardLoginEnabledAt =
         new Date();
 
+      student.internshipStatus = "active";
       student.dashboardStatus =
         "active";
 
@@ -3856,6 +3836,7 @@ export async function generateDashboardCredentials(
       );
 
     await ensureDatabase();
+    await assertCurrentOperationsActor(input.actor, ["generateDashboardCredentials", "activateStudentDashboard"]);
 
     const student =
       await findStudentById(
@@ -3926,6 +3907,7 @@ export async function generateDashboardCredentials(
     }
 
     await assertOperationsPaymentEvidence(student);
+    if (student.isActive === false || student.accountLocked === true || student.dashboardAccountLocked === true) throw new StudentServiceError("STUDENT_ACCOUNT_RESTRICTED", "Student account requires administrator review.", 409);
 
     const selectedPlan = normalizeInternshipPlan(student.internshipPlanCode || student.internshipPlan);
     if (!selectedPlan) {
@@ -3992,7 +3974,7 @@ export async function generateDashboardCredentials(
       dateOrNull(student.internshipEndsAt) ||
       createExpiryDate(internshipDurationDays, internshipStartedAt);
 
-    if (internshipEndsAt.getTime() <= credentialGeneratedAt.getTime()) {
+    if (internshipStartedAt > credentialGeneratedAt || internshipEndsAt.getTime() !== createExpiryDate(internshipDurationDays, internshipStartedAt).getTime() || internshipEndsAt.getTime() <= credentialGeneratedAt.getTime()) {
       return {
         success: false,
         message: "The internship period has expired. Dashboard credentials cannot be generated.",
@@ -4044,11 +4026,8 @@ export async function generateDashboardCredentials(
 
     try {
       await syncStudentOperationsRecord(student.toObject());
-    } catch (syncError) {
-      console.error(
-        "[StudentService] Student Operations mirror sync failed after dashboard credential generation:",
-        syncError,
-      );
+    } catch {
+      throw new StudentServiceError("STUDENT_OPERATIONS_SYNC_FAILED", "Credentials remain locked until synchronization succeeds.", 503);
     }
 
     if (
@@ -4090,6 +4069,7 @@ export async function generateDashboardCredentials(
         student.dashboardLoginEnabledAt =
           new Date();
 
+        student.internshipStatus = "active";
         student.dashboardStatus =
           "active";
 
@@ -4930,130 +4910,14 @@ export async function updateProjectStatus(
 }
 
 
-export async function completeInternship(
-  input: CompleteInternshipInput,
-): Promise<ServiceResult> {
+export async function completeInternship(input: CompleteInternshipInput): Promise<ServiceResult> {
   try {
-    if (input.actor) {
-      assertStudentOperationsRole(
-        input.actor,
-      );
-    }
-
-    await ensureDatabase();
-
-    const student =
-      await findStudentById(
-        assertNonEmpty(
-          input.studentId,
-          "Student ID",
-        ),
-      );
-
-    if (!student) {
-      return {
-        success: false,
-        message:
-          "Student account was not found.",
-        code:
-          "STUDENT_NOT_FOUND",
-      };
-    }
-
-    if (
-      !isStatus(
-        student.paymentStatus,
-        "paid",
-      )
-    ) {
-      return {
-        success: false,
-        message:
-          "Verified payment is required.",
-        code:
-          "PAYMENT_NOT_VERIFIED",
-      };
-    }
-
-    if (
-      numberValue(
-        student.projectCompletionPercentage,
-      ) < 100
-    ) {
-      return {
-        success: false,
-        message:
-          "Project must be completed before internship completion.",
-        code:
-          "PROJECT_NOT_COMPLETED",
-      };
-    }
-
-    student.internshipStatus =
-      "completed";
-
-    student.internshipCompletedAt =
-      new Date();
-
-    student.studentOpsStatus =
-      "completed";
-
-    student.dashboardStatus =
-      "completed";
-
-    student.dashboardLoginEnabled =
-      false;
-
-    student.learningStatus =
-      "completed";
-
-    student.certificateStatus =
-      "eligible";
-
-    if (!cleanString(student.certificateId)) {
-      student.certificateId =
-        await generateUniqueCertificateId();
-    }
-
-    await student.save();
-
-    try {
-      await syncStudentOperationsRecord(student.toObject());
-    } catch (syncError) {
-      console.error("[StudentService] Internship completion mirror sync failed:", syncError);
-    }
-
-    return {
-      success: true,
-      message:
-        "Internship completed successfully. Student is now eligible for certificate generation.",
-      code:
-        "INTERNSHIP_COMPLETED",
-      data: {
-        studentId:
-          student.studentId,
-
-        internshipStatus:
-          student.internshipStatus,
-
-        studentOpsStatus:
-          student.studentOpsStatus,
-
-        dashboardStatus:
-          student.dashboardStatus,
-
-        certificateStatus:
-          student.certificateStatus,
-      },
-    };
+    assertNonEmpty(input.studentId, "Student ID");
+    return { success: false, code: "VERIFIED_COMPLETION_REQUIRED", message: "Internship completion requires verified progress and Main Admin completion approval through the authorized completion workflow." };
   } catch (error) {
-    return handleServiceError(
-      "[StudentService] completeInternship",
-      error,
-    );
+    return handleServiceError("[StudentService] completeInternship", error);
   }
 }
-
 
 export async function verifyCertificate(
   certificateId: string,

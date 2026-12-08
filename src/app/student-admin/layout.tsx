@@ -143,9 +143,9 @@ const LOGOUT_STORAGE_KEY =
 
 const SESSION_TIMEOUT_MS = 20000;
 
-const SESSION_REFRESH_MS = 60000;
+const SESSION_REFRESH_MS = 30000;
 
-const SESSION_MIN_REFRESH_MS = 15000;
+const SESSION_MIN_REFRESH_MS = 10000;
 
 const SESSION_GRACE_MS = 180000;
 
@@ -244,7 +244,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Internships",
         href: "/student-admin/internships",
         icon: BriefcaseBusiness,
-        description: "Internship plans and enrollment lifecycle",
+        description: "30, 90 and 180-day plans and verified enrollment",
         keywords:
           "plans domains one month three months six months 30 90 180 499 999 1699",
         permissions: ["internships"],
@@ -256,7 +256,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         description: "Payment verification and transaction records",
         keywords:
           "razorpay checkout payment ledger refund reconciliation receipt",
-        permissions: ["payments"],
+        permissions: ["payments", "reviewVerifiedPayments"],
       },
     ],
   },
@@ -270,10 +270,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         description: "Weekly assessments and student evaluation",
         keywords:
           "saturday mcq examination assessment qualification results",
-        permissions: [
-          "internships",
-          "manageInternshipTasks",
-        ],
+        permissions: ["internships", "manageInternshipAssessments"],
       },
       {
         label: "Tasks",
@@ -294,10 +291,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         description: "Domain-wise coding challenges",
         keywords:
           "programming questions coding challenges practice",
-        permissions: [
-          "internships",
-          "manageInternshipTasks",
-        ],
+        permissions: ["internships", "manageInternshipCoding"],
       },
       {
         label: "Projects",
@@ -315,19 +309,16 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Placement",
         href: "/student-admin/placement",
         icon: GraduationCap,
-        description: "Interview preparation and career readiness",
+        description: "Plan-wise opportunities, applications and interview preparation",
         keywords:
           "placement personal technical interview hr questions answers",
-        permissions: [
-          "internships",
-          "manageInternshipTasks",
-        ],
+        permissions: ["students", "internships", "manageInternshipTasks", "manageInternshipPlacement"],
       },
       {
         label: "Certificates",
         href: "/student-admin/certificates",
         icon: Award,
-        description: "Certificate eligibility and issuance",
+        description: "100% verified progress and Main Admin certificate approval",
         keywords:
           "completion certificate form pdf verification delivery",
         permissions: [
@@ -495,7 +486,6 @@ function parseViewer(
   );
 
   if (
-    sessionType &&
     sessionType !== "student-admin"
   ) {
     return null;
@@ -523,7 +513,7 @@ function parseViewer(
     150,
   );
 
-  if (!id && !adminId && !identifier) {
+  if (!id || !adminId) {
     return null;
   }
 
@@ -556,12 +546,15 @@ function parseViewer(
   const permissions = parsePermissions(
     source.effectivePermissions ??
       data.effectivePermissions ??
-      source.permissions ??
-      data.permissions,
+      undefined,
   );
 
+  const expiresAt = parseExpiry(source.expiresAt ?? data.expiresAt);
+  const permissionsVersion = parseVersion(source.permissionsVersion ?? data.permissionsVersion);
+  if (expiresAt === null || permissionsVersion === null || mainAdminApproved === null || PERMISSIONS.some((permission) => typeof permissions[permission] !== "boolean")) return null;
+
   return {
-    id: id || adminId || identifier,
+    id,
     adminId,
     identifier:
       identifier || adminId || "Student Admin",
@@ -569,14 +562,8 @@ function parseViewer(
     role: "Student Operations Admin",
     mainAdminApproved,
     permissions,
-    permissionsVersion: parseVersion(
-      source.permissionsVersion ??
-        data.permissionsVersion,
-    ),
-    expiresAt: parseExpiry(
-      source.expiresAt ??
-        data.expiresAt,
-    ),
+    permissionsVersion,
+    expiresAt,
   };
 }
 
@@ -1753,8 +1740,6 @@ export default function StudentAdminLayout({
 
     const refresh = () => {
       if (
-        document.visibilityState !==
-          "visible" ||
         signedOutRef.current ||
         logoutLockRef.current
       ) {
@@ -1792,6 +1777,8 @@ export default function StudentAdminLayout({
         );
       }
 
+      if (document.visibilityState !== "visible") return;
+
       const latest =
         sessionRef.current;
 
@@ -1813,7 +1800,7 @@ export default function StudentAdminLayout({
         document.visibilityState ===
         "visible"
       ) {
-        void verifySession();
+        void verifySession(true);
       }
     };
 
@@ -2320,7 +2307,7 @@ export default function StudentAdminLayout({
       : "lg:pl-[280px]";
 
   return (
-    <div className="min-h-screen bg-[#f5f7fb] text-slate-900 selection:bg-blue-100 selection:text-blue-900">
+    <div className="min-h-screen bg-slate-50 text-slate-900 selection:bg-blue-100 selection:text-blue-900">
       <a
         href="#student-admin-main"
         className="sr-only rounded-xl bg-blue-600 px-4 py-3 text-white focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[100]"
@@ -2352,7 +2339,7 @@ export default function StudentAdminLayout({
             ? true
             : undefined
         }
-        className={`fixed inset-y-0 left-0 z-50 flex w-[280px] flex-col border-r border-slate-200 bg-white transition-all duration-300 motion-reduce:transition-none ${sidebarWidth} ${
+        className={`fixed inset-y-0 left-0 z-50 flex w-[280px] flex-col border-r border-slate-200 bg-white shadow-sm transition-[width,transform,visibility] duration-300 motion-reduce:transition-none ${sidebarWidth} ${
           sidebarOpen
             ? "visible translate-x-0"
             : "invisible -translate-x-full lg:visible lg:translate-x-0"
@@ -2480,6 +2467,12 @@ export default function StudentAdminLayout({
                         : "Main Admin controlled"}
                   </span>
                 </div>
+
+                {viewer.mainAdminApproved === true && viewer.permissions.internships === true && (
+                  <div className="mt-3 grid grid-cols-3 gap-1 text-center">
+                    {[30, 90, 180].map((days) => <span key={days} className="rounded-lg border border-blue-100 bg-white px-1 py-2 text-[10px] font-semibold text-blue-700">{days} days</span>)}
+                  </div>
+                )}
 
                 {permissionDataAvailable && (
                   <p className="mt-2 pl-[22px] text-[10px] text-slate-500">
@@ -3060,25 +3053,7 @@ export default function StudentAdminLayout({
           {workspaceAvailable &&
           routeAllowed ? (
             <div className="relative min-w-0">
-              {sessionRecovering && (
-                <div
-                  className="absolute inset-0 z-20 cursor-not-allowed rounded-2xl bg-slate-100/40"
-                  aria-hidden="true"
-                />
-              )}
-
-              <div
-                inert={
-                  sessionRecovering ||
-                  searchOpen ||
-                  sidebarOpen
-                }
-                className={
-                  sessionRecovering
-                    ? "pointer-events-none select-none opacity-60"
-                    : ""
-                }
-              >
+              <div inert={searchOpen || sidebarOpen}>
                 {children}
               </div>
             </div>

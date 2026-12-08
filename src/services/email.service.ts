@@ -1,3 +1,4 @@
+import "server-only";
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 export type EmailProvider = "resend";
@@ -142,7 +143,7 @@ const DEFAULT_CURRENCY = "INR";
 const DEFAULT_BRAND_NAME = "CyberNet Careers";
 const DEFAULT_COMPANY_NAME = "CyberNet Technology";
 const DEFAULT_SUPPORT_EMAIL = "support@cybernettechnology.in";
-const DEFAULT_APP_URL = "http://localhost:3000";
+const DEFAULT_APP_URL = process.env.NODE_ENV === "production" ? "https://www.cncareers.me" : "http://localhost:3000";
 function getEnv(key: string): string {
   return process.env[key]?.trim() || "";
 }
@@ -178,7 +179,7 @@ function getSupportEmail(): string {
 }
 function cleanString(value: unknown, maxLength = 500): string {
   if (typeof value !== "string") return "";
-  return value.replace(/\u0000/g, "").trim().slice(0, maxLength);
+  return value.trim().slice(0, maxLength);
 }
 function isValidEmail(email: string): boolean {
   return email.length >= 3 && email.length <= MAX_EMAIL_LENGTH &&
@@ -203,19 +204,15 @@ function normalizeSubject(value: string): string {
   return subject;
 }
 function escapeHtml(value: unknown): string {
-  return String(value ?? "")
-    .replace(/&/g, "&")
-    .replace(/</g, "<")
-    .replace(/>/g, ">")
-    .replace(/"/g, "\"")
-    .replace(/'/g, "\'");
+  return String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character] ?? character));
 }
 function safeUrl(value?: string): string {
   const candidate = cleanString(value, 2000);
   if (!candidate) return getAppUrl();
   try {
     const parsed = new URL(candidate);
-    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    const isLocal = process.env.NODE_ENV !== "production" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+    if (parsed.username || parsed.password || parsed.origin !== new URL(getAppUrl()).origin) throw new Error("Invalid portal URL");
     if (parsed.protocol !== "https:" && !(isLocal && parsed.protocol === "http:")) {
       return getAppUrl();
     }
@@ -228,7 +225,8 @@ function requireSafeUrl(value: string, fieldName: string): string {
   const candidate = cleanString(value, 2000);
   try {
     const parsed = new URL(candidate);
-    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    const isLocal = process.env.NODE_ENV !== "production" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+    if (parsed.username || parsed.password || parsed.origin !== new URL(getAppUrl()).origin) throw new Error("Invalid portal URL");
     if (
       !parsed.hostname ||
       (parsed.protocol !== "https:" && !(isLocal && parsed.protocol === "http:"))
@@ -314,7 +312,7 @@ function normalizeAttachments(
     if (!attachment || typeof attachment !== "object") {
       throw new EmailServiceError("INVALID_ATTACHMENT", "An email attachment is invalid.", 400);
     }
-    const filename = cleanString(attachment.filename, 180).replace(/[\u0000-\u001F\u007F\/<>:"|?*\\]/g, "_");
+    const filename = cleanString(attachment.filename, 180).replace(/[\u0000-\u001F\u007F/\\<>:"|?*]/g, "_");
     if (!filename || filename === "." || filename === "..") {
       throw new EmailServiceError("INVALID_ATTACHMENT_FILENAME", "A valid attachment filename is required.", 400);
     }
@@ -372,7 +370,7 @@ function renderLayout(params: {
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#f4f7fb;padding:32px 12px;">
 <tr><td align="center">
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:640px;background:#fff;border-radius:16px;overflow:hidden;border:1px solid #e5eaf2;">
-<tr><td style="text-align:center;padding:28px 32px;background:#173b80;color:#fff;">
+<tr><td style="text-align:center;padding:28px 32px;background:#173b80;background-image:linear-gradient(110deg,#13284e,#2455e6);color:#fff;">
 <div style="font-size:22px;font-weight:700;">${brand}</div>
 <div style="margin-top:6px;font-size:13px;color:#b9c5d8;">${company}</div>
 </td></tr>
@@ -383,7 +381,13 @@ function renderLayout(params: {
 </td></tr></table></td></tr></table></body></html>`;
 }
 function actionButton(label: string, url: string): string {
-  return `<a href="${escapeHtml(safeUrl(url))}" style="display:inline-block;padding:13px 22px;border-radius:10px;background:#173b80;color:#fff;text-decoration:none;font-weight:700;font-size:14px;">${escapeHtml(label)}</a>`;
+  return `<a href="${escapeHtml(safeUrl(url))}" style="display:inline-block;padding:13px 22px;border-radius:10px;background:#173b80;background-image:linear-gradient(110deg,#13284e,#2455e6);color:#fff;text-decoration:none;font-weight:700;font-size:14px;">${escapeHtml(label)}</a>`;
+}
+function detailCard(rows: Array<[string, string]>): string {
+  return `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f1f5fd;border:1px solid #d4e1fa;border-radius:12px;margin:20px 0;">${rows.map(([label,value], index) => `<tr><td style="padding:14px 18px;${index ? "border-top:1px solid #d4e1fa;" : ""}text-align:center;"><div style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:#526b91;font-weight:700;">${escapeHtml(label)}</div><div style="font-size:16px;font-weight:700;color:#173b80;overflow-wrap:anywhere;">${escapeHtml(value)}</div></td></tr>`).join("")}</table>`;
+}
+function heading(title: string, name: string, message: string): string {
+  return `<h1 style="margin:0 0 18px;font-size:26px;line-height:1.3;color:#173b80;">${escapeHtml(title)}</h1><p>Hello <strong>${escapeHtml(name)}</strong>,</p><p style="color:#475467;font-size:15px;">${escapeHtml(message)}</p>`;
 }
 function textLines(...lines: Array<string | undefined>): string {
   return lines.filter((line): line is string => Boolean(line)).join("\n");
@@ -468,11 +472,12 @@ export async function sendEmail(input: SendEmailInput): Promise<EmailResult> {
       }
       if (response.ok) {
         const messageId = typeof responseJson.id === "string" ? responseJson.id : undefined;
+        if (!messageId) throw new EmailServiceError("EMAIL_PROVIDER_RESPONSE_INVALID", "Provider acceptance could not be confirmed.", 502);
         console.info("[EmailService] Email accepted.", { provider: PROVIDER, requestId, messageId });
         return { success: true, messageId, provider: PROVIDER };
       }
       const providerMessage = typeof responseJson.message === "string"
-        ? cleanString(responseJson.message, 300)
+        ? "Email provider rejected the request."
         : `Email provider returned HTTP ${response.status}.`;
       lastError = new EmailServiceError("EMAIL_PROVIDER_ERROR", providerMessage, response.status);
       if (!retryableStatus(response.status) || attempt === MAX_RETRIES) break;
@@ -504,11 +509,11 @@ export async function sendStudentAdminOtpEmail(
   const expiresIn = Number.isInteger(params.expiresInMinutes)
     ? Math.min(30, Math.max(1, params.expiresInMinutes as number))
     : 10;
-  const content = `<h1 style="margin:0 0 12px;font-size:26px;color:#101828;">Verify Student Admin Email</h1>
+  const content = `<h1 style="margin:0 0 12px;font-size:26px;color:#173b80;">Verify Student Admin Email</h1>
 <p style="margin:0 0 20px;font-size:15px;line-height:1.7;color:#475467;">Hello ${escapeHtml(name)}, use this one-time code to verify your CyberNet Student Operations Admin registration.</p>
-<div style="padding:22px;text-align:center;background:#f8fafc;border:1px solid #e4eaf2;border-radius:12px;">
+<div style="padding:22px;text-align:center;background:#f1f5fd;border:1px solid #d4e1fa;border-radius:12px;">
 <div style="font-size:12px;letter-spacing:1px;color:#667085;font-weight:700;">YOUR VERIFICATION CODE</div>
-<div style="margin-top:10px;font-size:34px;letter-spacing:9px;font-weight:800;color:#101828;font-family:monospace;">${escapeHtml(otp)}</div>
+<div style="margin-top:10px;font-size:34px;letter-spacing:9px;font-weight:800;color:#173b80;font-family:monospace;">${escapeHtml(otp)}</div>
 </div>
 <div style="margin-top:22px;padding:14px 16px;background:#fff8e8;border:1px solid #f5d98b;border-radius:10px;color:#795500;font-size:13px;line-height:1.6;">This code expires in ${expiresIn} minutes. Do not share this code with anyone. CyberNet staff will never ask you to disclose it.</div>
 <p style="margin:20px 0 0;font-size:13px;color:#667085;">If you did not start this registration, you can ignore this email.</p>`;
@@ -547,14 +552,14 @@ export async function sendStudentAdminRegistrationConfirmationEmail(
     throw new EmailServiceError("INVALID_USERNAME", "A valid Student Admin username is required.", 400);
   }
   const loginUrl = safeUrl(params.loginUrl || `${getAppUrl()}/login?mode=student-admin`);
-  const content = `<h1 style="margin:0 0 12px;font-size:26px;color:#101828;">Student Admin Registration Confirmed</h1>
+  const content = `<h1 style="margin:0 0 12px;font-size:26px;color:#173b80;">Student Admin Registration Confirmed</h1>
 <p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:#475467;">Hello ${escapeHtml(name)}, your email has been verified and your Student Operations Admin registration is confirmed. Access is subject to Main Admin approval and assigned permissions.</p>
-<div style="padding:20px;background:#eefbf3;border:1px solid #b7e4c7;border-radius:12px;margin-bottom:22px;">
+<div style="padding:20px;background:#eff6ff;border:1px solid #c7d9ff;border-radius:12px;margin-bottom:22px;">
 <div style="font-size:12px;color:#176b35;font-weight:700;margin-bottom:14px;">ACCOUNT DETAILS</div>
 <div style="font-size:12px;color:#667085;margin-bottom:5px;">ADMIN ID</div>
-<div style="font-size:18px;font-weight:800;color:#101828;margin-bottom:16px;">${escapeHtml(adminId)}</div>
+<div style="font-size:18px;font-weight:800;color:#173b80;margin-bottom:16px;">${escapeHtml(adminId)}</div>
 <div style="font-size:12px;color:#667085;margin-bottom:5px;">USERNAME</div>
-<div style="font-size:18px;font-weight:700;color:#101828;">${escapeHtml(username)}</div>
+<div style="font-size:18px;font-weight:700;color:#173b80;">${escapeHtml(username)}</div>
 </div>
 <p style="margin:0 0 22px;font-size:14px;line-height:1.7;color:#475467;">Once authorized, sign in using your Admin ID or username and the password you created during registration.</p>
 ${actionButton("Open Student Admin Login", loginUrl)}
@@ -581,62 +586,32 @@ ${actionButton("Open Student Admin Login", loginUrl)}
     tags: [{ name: "category", value: "student-admin-registration" }],
   });
 }
-export async function sendStudentCredentialsEmail(
-  params: StudentCredentialsEmailInput,
-): Promise<EmailResult> {
+export async function sendStudentCredentialsEmail(params: StudentCredentialsEmailInput): Promise<EmailResult> {
+  if (/^CNT-[A-Z0-9]+-\d{4}-\d{4}$/i.test(params.studentId)) {
+    return sendDashboardCredentialsEmail({ email: params.studentEmail, name: params.studentName, dashboardStudentId: params.studentId, password: params.password, internship: params.internshipName, loginUrl: params.loginUrl });
+  }
   const email = normalizeEmail(params.studentEmail);
   const name = normalizeName(params.studentName);
   const studentId = cleanString(params.studentId, 100);
-  const password = cleanString(params.password, 200);
+  const password = params.password;
+  if (!studentId || typeof password !== "string" || !password || password.length > 128 || /[\u0000-\u001f]/.test(password)) throw new EmailServiceError("CREDENTIALS_MISSING", "Valid assessment credentials are required.", 400);
   const internship = cleanString(params.internshipName, 200) || "CyberNet Careers Internship";
-  const loginUrl = safeUrl(params.loginUrl || `${getAppUrl()}/student`);
-  if (!studentId || !password) {
-    throw new EmailServiceError("CREDENTIALS_MISSING", "Student ID and temporary password are required.", 400);
-  }
-  const content = `<h1 style="margin:0 0 12px;font-size:26px;color:#101828;">Welcome to CyberNet Careers</h1>
-<p>Hello ${escapeHtml(name)}, your student account has been created successfully.</p>
-<div style="padding:20px;background:#f8fafc;border:1px solid #e4eaf2;border-radius:12px;">
-<p><strong>Student ID</strong><br>${escapeHtml(studentId)}</p>
-<p><strong>Temporary Password</strong><br>${escapeHtml(password)}</p>
-<p><strong>Internship</strong><br>${escapeHtml(internship)}</p>
-</div>
-<p style="margin:22px 0;">${actionButton("Open Student Portal", loginUrl)}</p>
-<p style="font-size:13px;color:#795500;">Change your temporary password after your first login.</p>`;
-  return sendEmail({
-    to: { email, name },
-    subject: "Your CyberNet Careers Student Credentials",
-    html: renderLayout({ title: "Student Credentials", content }),
-    text: textLines(`Hello ${name},`, `Student ID: ${studentId}`, `Temporary password: ${password}`, `Internship: ${internship}`, `Login: ${loginUrl}`, "Change your temporary password after your first login."),
-    tags: [{ name: "category", value: "student-credentials" }],
-  });
+  const loginUrl = requireSafeUrl(params.loginUrl || `${getAppUrl()}/login?mode=student`, "Assessment login URL");
+  const notice = "Assessment credentials are valid for 72 hours from issuance. These are separate from internship dashboard credentials.";
+  const content = heading("Your assessment access", name, "You can now sign in to complete the selection assessment.") + detailCard([["Internship domain", internship], ["Student ID", studentId], ["Password", password]]) + actionButton("Open Assessment Login", loginUrl) + `<p>${escapeHtml(notice)}</p><p>Keep your credentials private.</p>`;
+  return sendEmail({to:{email,name},subject:"CyberNet Careers | Assessment access",html:renderLayout({title:"Assessment access",content}),text:textLines(`Hello ${name},`,`Domain: ${internship}`,`Student ID: ${studentId}`,`Password: ${password}`,notice,`Login: ${loginUrl}`,"Keep your credentials private."),tags:[{name:"category",value:"student-credentials"}]});
 }
-export async function sendDashboardCredentialsEmail(
-  params: DashboardCredentialsEmailInput,
-): Promise<EmailResult> {
+export async function sendDashboardCredentialsEmail(params: DashboardCredentialsEmailInput): Promise<EmailResult> {
   const email = normalizeEmail(params.email);
   const name = normalizeName(params.name);
   const studentId = cleanString(params.dashboardStudentId, 100);
-  const password = cleanString(params.password, 200);
+  const password = params.password;
+  if (!/^CNT-[A-Z0-9]+-\d{4}-\d{4}$/i.test(studentId) || typeof password !== "string" || !password || password.length > 128 || /[\u0000-\u001f]/.test(password)) throw new EmailServiceError("CREDENTIALS_MISSING", "Valid internship credentials are required.", 400);
   const internship = cleanString(params.internship, 200) || "CyberNet Careers Internship";
-  const loginUrl = safeUrl(params.loginUrl || `${getAppUrl()}/student/dashboard`);
-  if (!studentId || !password) {
-    throw new EmailServiceError("CREDENTIALS_MISSING", "Dashboard ID and temporary password are required.", 400);
-  }
-  const content = `<h1 style="margin:0 0 12px;font-size:26px;color:#101828;">Your Internship Dashboard Is Ready</h1>
-<p>Hello ${escapeHtml(name)}, your Student Operations account is ready.</p>
-<div style="padding:20px;background:#f8fafc;border:1px solid #e4eaf2;border-radius:12px;">
-<p><strong>Dashboard Student ID</strong><br>${escapeHtml(studentId)}</p>
-<p><strong>Temporary Password</strong><br>${escapeHtml(password)}</p>
-<p><strong>Internship</strong><br>${escapeHtml(internship)}</p>
-</div>
-<p style="margin:22px 0;">${actionButton("Open Internship Dashboard", loginUrl)}</p>`;
-  return sendEmail({
-    to: { email, name },
-    subject: "Your CyberNet Internship Dashboard Is Ready",
-    html: renderLayout({ title: "Dashboard Credentials", content }),
-    text: textLines(`Hello ${name},`, `Dashboard ID: ${studentId}`, `Temporary password: ${password}`, `Internship: ${internship}`, `Login: ${loginUrl}`),
-    tags: [{ name: "category", value: "dashboard-credentials" }],
-  });
+  const loginUrl = requireSafeUrl(params.loginUrl || `${getAppUrl()}/login?mode=dashboard`, "Dashboard login URL");
+  const notice = "Your Intern ID remains unchanged. Dashboard access is available until your internship ends, subject to account authorization. Change the initial password at first login. If credentials were regenerated, use only the latest password.";
+  const content = heading("Your internship login", name, "Use the credentials below to access your internship workspace.") + detailCard([["Internship domain", internship], ["Permanent Intern ID", studentId], ["Initial password", password]]) + actionButton("Open Internship Dashboard", loginUrl) + `<p style="font-size:13px;color:#475467;">${escapeHtml(notice)}</p>`;
+  return sendEmail({to:{email,name},subject:"CyberNet Careers | Internship login credentials",html:renderLayout({title:"Internship login",content}),text:textLines(`Hello ${name},`,`Domain: ${internship}`,`Intern ID: ${studentId}`,`Initial password: ${password}`,`Login: ${loginUrl}`,notice),tags:[{name:"category",value:"dashboard-credentials"}]});
 }
 export async function sendApplicationApprovalEmail(
   params: ApplicationApprovalEmailInput,
@@ -647,7 +622,7 @@ export async function sendApplicationApprovalEmail(
   if (!studentId) throw new EmailServiceError("STUDENT_ID_MISSING", "Student ID is required.", 400);
   const internship = cleanString(params.internship, 200) || "CyberNet Careers Internship";
   const loginUrl = safeUrl(params.loginUrl || `${getAppUrl()}/student`);
-  const content = `<h1 style="color:#101828;">Application Approved</h1><p>Hello ${escapeHtml(name)}, your application has been approved by the Main Admin.</p><p><strong>Student ID:</strong> ${escapeHtml(studentId)}</p><p><strong>Internship:</strong> ${escapeHtml(internship)}</p><p>You can now sign in and complete the required assessment.</p>${actionButton("Open Student Portal", loginUrl)}`;
+  const content = heading("Application approved", name, "You can now complete the selection assessment.") + detailCard([["Student ID", studentId], ["Internship domain", internship]]) + actionButton("Open Student Portal", loginUrl);
   return sendEmail({
     to: { email, name },
     subject: "CyberNet Careers Application Approved",
@@ -673,7 +648,7 @@ export async function sendPaymentReceiptEmail(
   const orderId = cleanString(params.orderId, 150) || "—";
   const paymentDate = formatReceiptDate(params.paymentDate);
   const idempotencyKey = `payment-receipt-${crypto.createHash("sha256").update(paymentId, "utf8").digest("hex")}`;
-  const content = `<h1 style="color:#101828;">Payment Successful</h1><p>Hello ${escapeHtml(name)}, your payment has been verified.</p><div style="padding:20px;background:#eefbf3;border:1px solid #b7e4c7;border-radius:12px;"><strong>Amount Paid</strong><div style="font-size:26px;font-weight:800;">${escapeHtml(amount)}</div></div><p>Student ID: ${escapeHtml(studentId)}</p><p>Plan: ${escapeHtml(plan)}</p><p>Internship: ${escapeHtml(internship)}</p><p>Payment ID: ${escapeHtml(paymentId)}</p><p>Order ID: ${escapeHtml(orderId)}</p><p>Date: ${escapeHtml(paymentDate)}</p><p>Dashboard access is activated separately after Student Operations approval.</p>`;
+  const content = `<h1 style="color:#173b80;">Payment Successful</h1><p>Hello ${escapeHtml(name)}, your payment has been verified.</p><div style="padding:20px;background:#eff6ff;border:1px solid #c7d9ff;border-radius:12px;"><strong>Amount Paid</strong><div style="font-size:26px;font-weight:800;">${escapeHtml(amount)}</div></div><p>Student ID: ${escapeHtml(studentId)}</p><p>Plan: ${escapeHtml(plan)}</p><p>Internship: ${escapeHtml(internship)}</p><p>Payment ID: ${escapeHtml(paymentId)}</p><p>Order ID: ${escapeHtml(orderId)}</p><p>Date: ${escapeHtml(paymentDate)}</p><p>Dashboard access is activated separately after Student Operations approval.</p>`;
   return sendEmail({
     to: { email, name },
     subject: `CyberNet Careers Payment Receipt - ${amount}`,
@@ -693,14 +668,14 @@ export async function sendAssessmentResultEmail(
   }
   const passingScore = Number.isFinite(params.passingScore) && (params.passingScore as number) >= 0
     ? params.passingScore as number
-    : 60;
+    : 36;
   const passed = params.passed === true;
   const assessment = cleanString(params.assessmentName, 200) || "Main Assessment";
   const nextStep = cleanString(params.nextStep, 500) ||
     (passed ? "You can continue to internship selection." : "Please review your result and follow the available assessment instructions.");
   const loginUrl = safeUrl(params.loginUrl || `${getAppUrl()}/student`);
   const status = passed ? "Assessment Passed" : "Assessment Not Passed";
-  const content = `<h1 style="color:#101828;">${escapeHtml(status)}</h1><p>Hello ${escapeHtml(name)}, your result has been recorded.</p><div style="padding:22px;background:${passed ? "#eefbf3" : "#fff5f5"};border-radius:12px;"><div>${escapeHtml(assessment)}</div><div style="font-size:34px;font-weight:800;">${escapeHtml(params.score)}</div><div>Passing score: ${escapeHtml(passingScore)}</div></div><p>${escapeHtml(nextStep)}</p>${actionButton("Open Student Portal", loginUrl)}`;
+  const content = `<h1 style="color:#173b80;">${escapeHtml(status)}</h1><p>Hello ${escapeHtml(name)}, your result has been recorded.</p><div style="padding:22px;background:${passed ? "#eefbf3" : "#fff5f5"};border-radius:12px;"><div>${escapeHtml(assessment)}</div><div style="font-size:34px;font-weight:800;">${escapeHtml(params.score)}</div><div>Passing score: ${escapeHtml(passingScore)}</div></div><p>${escapeHtml(nextStep)}</p>${actionButton("Open Student Portal", loginUrl)}`;
   return sendEmail({
     to: { email, name },
     subject: `CyberNet Careers - ${status}`,
@@ -725,7 +700,7 @@ export async function sendStudentOperationsApprovalEmail(
   const internship = cleanString(params.internship, 200) || "CyberNet Careers Internship";
   const startDate = params.startDate ? formatDate(params.startDate) : "To be announced";
   const loginUrl = safeUrl(params.loginUrl || `${getAppUrl()}/student/dashboard`);
-  const content = `<h1 style="color:#101828;">Internship Account Activated</h1><p>Hello ${escapeHtml(name)}, your Student Operations approval is complete.</p><p><strong>Student ID:</strong> ${escapeHtml(studentId)}</p><p><strong>Dashboard ID:</strong> ${escapeHtml(dashboardStudentId)}</p><p><strong>Internship:</strong> ${escapeHtml(internship)}</p><p><strong>Start:</strong> ${escapeHtml(startDate)}</p>${actionButton("Open Internship Dashboard", loginUrl)}`;
+  const content = heading("Internship account activated", name, "Your internship workspace is available.") + detailCard([["Intern ID", dashboardStudentId], ["Internship domain", internship], ["Start date (IST)", startDate]]) + actionButton("Open Internship Dashboard", loginUrl);
   return sendEmail({
     to: { email, name },
     subject: "CyberNet Careers Internship Account Activated",
@@ -751,7 +726,7 @@ export async function sendCertificateEmail(
   const course = cleanString(params.course, 200);
   const issueDate = params.issueDate ? formatDate(params.issueDate) : "—";
   const filename = cleanString(params.pdfFilename, 150)
-    .replace(/[\u0000-\u001F\u007F\/<>:"|?*\\]/g, "_") || `CyberNet-Certificate-${certificateId}.pdf`;
+    .replace(/[\u0000-\u001F\u007F/\\<>:"|?*]/g, "_") || `CyberNet-Certificate-${certificateId}.pdf`;
   let pdf: Buffer;
   if (params.pdfBuffer instanceof Uint8Array) {
     pdf = Buffer.from(params.pdfBuffer);
@@ -771,21 +746,21 @@ export async function sendCertificateEmail(
     throw new EmailServiceError("CERTIFICATE_PDF_INVALID", "The supplied attachment is not a valid PDF file.", 400);
   }
   const courseLine = course
-    ? `<tr><td style="padding:10px 0;color:#667085;font-size:13px;">Course</td><td style="padding:10px 0;text-align:right;color:#101828;font-weight:700;">${escapeHtml(course)}</td></tr>`
+    ? `<tr><td style="padding:10px 0;color:#667085;font-size:13px;">Course</td><td style="padding:10px 0;text-align:right;color:#173b80;font-weight:700;">${escapeHtml(course)}</td></tr>`
     : "";
   const content = `<div style="text-align:center;">
     <div style="display:inline-block;padding:7px 12px;border-radius:999px;background:#ecfdf3;color:#027a48;font-size:12px;font-weight:700;letter-spacing:.4px;">CERTIFICATE ISSUED</div>
-    <h1 style="margin:18px 0 10px;font-size:28px;line-height:1.25;color:#101828;">Congratulations, ${escapeHtml(name)}!</h1>
+    <h1 style="margin:18px 0 10px;font-size:28px;line-height:1.25;color:#173b80;">Congratulations, ${escapeHtml(name)}!</h1>
     <p style="margin:0 auto 24px;max-width:480px;font-size:15px;line-height:1.8;color:#475467;">Your CyberNet Careers certificate has been issued. Your official certificate PDF is attached to this email.</p>
   </div>
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid #e4eaf2;border-radius:12px;padding:8px 18px;margin:0 0 24px;">
-    <tr><td style="padding:10px 0;color:#667085;font-size:13px;">Certificate ID</td><td style="padding:10px 0;text-align:right;color:#101828;font-weight:700;">${escapeHtml(certificateId)}</td></tr>
-    <tr><td style="padding:10px 0;color:#667085;font-size:13px;">Internship</td><td style="padding:10px 0;text-align:right;color:#101828;font-weight:700;">${escapeHtml(internship)}</td></tr>
+    <tr><td style="padding:10px 0;color:#667085;font-size:13px;">Certificate ID</td><td style="padding:10px 0;text-align:right;color:#173b80;font-weight:700;">${escapeHtml(certificateId)}</td></tr>
+    <tr><td style="padding:10px 0;color:#667085;font-size:13px;">Internship</td><td style="padding:10px 0;text-align:right;color:#173b80;font-weight:700;">${escapeHtml(internship)}</td></tr>
     ${courseLine}
-    <tr><td style="padding:10px 0;color:#667085;font-size:13px;">Issue Date</td><td style="padding:10px 0;text-align:right;color:#101828;font-weight:700;">${escapeHtml(issueDate)}</td></tr>
+    <tr><td style="padding:10px 0;color:#667085;font-size:13px;">Issue Date</td><td style="padding:10px 0;text-align:right;color:#173b80;font-weight:700;">${escapeHtml(issueDate)}</td></tr>
   </table>
   <div style="text-align:center;margin:0 0 20px;">${actionButton("Verify Certificate", verificationUrl)}</div>
-  <div style="padding:14px 16px;background:#f8fafc;border:1px solid #e4eaf2;border-radius:10px;color:#475467;font-size:13px;line-height:1.7;text-align:left;">Keep the attached PDF for your records. Anyone can verify the certificate using the official verification link above. If you believe this email was sent to you by mistake, contact our support team.</div>`;
+  <div style="padding:14px 16px;background:#f1f5fd;border:1px solid #d4e1fa;border-radius:10px;color:#475467;font-size:13px;line-height:1.7;text-align:left;">Keep the attached PDF for your records. Anyone can verify the certificate using the official verification link above. If you believe this email was sent to you by mistake, contact our support team.</div>`;
   return sendEmail({
     to: { email, name },
     subject: `Your CyberNet Careers Certificate - ${certificateId}`,
@@ -833,7 +808,7 @@ export async function sendPasswordResetEmail(params: {
     ? Math.min(1440, Math.max(1, params.expiresInMinutes as number))
     : 30;
   const accountType = params.accountType || "student";
-  const content = `<h1 style="color:#101828;">Password Reset Request</h1><p>Hello ${escapeHtml(name)}, we received a request to reset your ${escapeHtml(accountType)} account password.</p>${actionButton("Reset Password", resetUrl)}<p style="margin-top:20px;">This link expires in ${expiresIn} minutes. If you did not request this reset, ignore this email.</p>`;
+  const content = `<h1 style="color:#173b80;">Password Reset Request</h1><p>Hello ${escapeHtml(name)}, we received a request to reset your ${escapeHtml(accountType)} account password.</p>${actionButton("Reset Password", resetUrl)}<p style="margin-top:20px;">This link expires in ${expiresIn} minutes. If you did not request this reset, ignore this email.</p>`;
   return sendEmail({
     to: { email, name },
     subject: "CyberNet Careers Password Reset",
@@ -857,7 +832,7 @@ export async function sendEmailVerificationEmail(params: {
   const expiresIn = Number.isInteger(params.expiresInMinutes)
     ? Math.min(1440, Math.max(1, params.expiresInMinutes as number))
     : 30;
-  const content = `<h1 style="color:#101828;">Verify Your Email</h1><p>Hello ${escapeHtml(name)}, verify your email address to continue.</p>${actionButton("Verify Email", verificationUrl)}<p style="margin-top:20px;">This verification link expires in ${expiresIn} minutes.</p>`;
+  const content = `<h1 style="color:#173b80;">Verify Your Email</h1><p>Hello ${escapeHtml(name)}, verify your email address to continue.</p>${actionButton("Verify Email", verificationUrl)}<p style="margin-top:20px;">This verification link expires in ${expiresIn} minutes.</p>`;
   return sendEmail({
     to: { email, name },
     subject: "Verify Your CyberNet Careers Email",
@@ -883,7 +858,7 @@ export async function sendNotificationEmail(params: {
   const subject = normalizeSubject(params.subject);
   const actionUrl = params.actionUrl ? requireSafeUrl(params.actionUrl, "Action URL") : "";
   const action = actionUrl ? actionButton(params.actionLabel || "Open", actionUrl) : "";
-  const content = `<h1 style="color:#101828;">${escapeHtml(title)}</h1><p style="font-size:15px;line-height:1.8;white-space:pre-line;">Hello ${escapeHtml(name)},<br><br>${escapeHtml(message)}</p>${action ? `<div style="margin-top:20px;">${action}</div>` : ""}`;
+  const content = `<h1 style="color:#173b80;">${escapeHtml(title)}</h1><p style="font-size:15px;line-height:1.8;white-space:pre-line;">Hello ${escapeHtml(name)},<br><br>${escapeHtml(message)}</p>${action ? `<div style="margin-top:20px;">${action}</div>` : ""}`;
   return sendEmail({
     to: { email, name },
     subject,

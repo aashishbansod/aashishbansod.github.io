@@ -21,6 +21,7 @@ export const STUDENT_OPERATIONS_FLOW_LIMITS = Object.freeze({
   PLAN_SELECTION_HOURS: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
   CHECKOUT_EXPIRY_MINUTES: 10,
   INITIAL_CREDENTIALS_EXPIRY_DAYS: 3,
+  DASHBOARD_CREDENTIALS_FOLLOW_INTERNSHIP: true,
   MAX_LOGIN_ATTEMPTS: 5,
   ACCOUNT_LOCK_MINUTES: 30,
   MAX_AUDIT_ENTRIES: 200,
@@ -173,6 +174,9 @@ const assessmentStatuses = [
   "passed",
   "failed",
 ] as const;
+
+const closedCheckoutStatuses = new Set<string>(["cancelled", "expired", "failed", "superseded", "reconciliation-required"]);
+const permanentInternIdPattern = /^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/;
 
 const verifiedPaymentSources = new Set<string>([
   "razorpay_checkout",
@@ -341,8 +345,9 @@ const StudentOperationsSchema = new Schema(
         "Main database student ID is required.",
       ],
       trim: true,
-      minlength: 1,
-      maxlength: 100,
+      minlength: 24,
+      maxlength: 24,
+      match: /^[a-f0-9]{24}$/i,
       immutable: true,
     },
 
@@ -740,6 +745,10 @@ const StudentOperationsSchema = new Schema(
     dashboardCredentialsGeneratedBy: optionalText(120),
 
     dashboardCredentialsExpiresAt: nullableDate,
+    dashboardCredentialsRegeneratedAt: nullableDate,
+    dashboardCredentialsRegeneratedBy: optionalText(120),
+    dashboardCredentialsRegenerationReason: optionalText(500),
+    dashboardCredentialsRegenerationCount: nonNegativeNumber,
 
     dashboardCredentialsEmailSent: {
       type: Boolean,
@@ -1132,7 +1141,10 @@ export function hasStudentOperationsVerifiedPayment(
         : "",
     ) ||
     record.paymentReconciliationRequired === true ||
-    new Set<string>(["cancelled", "expired", "failed", "superseded", "reconciliation-required"]).has(
+    (record.checkoutLifecycleStatus != null &&
+      (typeof record.checkoutLifecycleStatus !== "string" ||
+        !["none", "created", "pending", "verified", "cancelled", "expired", "failed", "superseded", "reconciliation-required"].includes(record.checkoutLifecycleStatus))) ||
+    closedCheckoutStatuses.has(
       typeof record.checkoutLifecycleStatus === "string"
         ? record.checkoutLifecycleStatus
         : "none",
@@ -1141,7 +1153,8 @@ export function hasStudentOperationsVerifiedPayment(
       (typeof record.paymentRefundAmount !== "number" ||
         !Number.isFinite(record.paymentRefundAmount) ||
         record.paymentRefundAmount !== 0)) ||
-    isValidDate(record.paymentRefundedAt)
+    record.paymentRefundedAt != null ||
+    hasText(record.paymentRefundId)
   ) {
     return false;
   }
@@ -1347,6 +1360,8 @@ export function canStudentOperationsApprove(
 ): boolean {
   return (
     hasText(record.mainStudentId) &&
+    /^[a-f0-9]{24}$/i.test(record.mainStudentId) &&
+    record.isEmailVerified === true &&
     hasText(record.applicationId) &&
     hasText(record.studentId) &&
     hasStudentOperationsMainAdminApproval(
@@ -1484,6 +1499,8 @@ export function isStudentOperationsAccountLocked(
   now = new Date(),
 ): boolean {
   if (!isValidDate(now)) return true;
+  if (record.dashboardLockedUntil != null && !isValidDate(record.dashboardLockedUntil)) return true;
+  if (isValidDate(record.dashboardLockedUntil) && record.dashboardLockedUntil.getTime() > now.getTime()) return true;
   if (record.dashboardAccountLocked !== true) {
     return false;
   }
@@ -1504,42 +1521,48 @@ export function isStudentOperationsInitialCredentialsExpired(
   record: StudentOperationsAccessRecord,
   now = new Date(),
 ): boolean {
-  if (!isValidDate(now)) return true;
-  if (
-    record.dashboardCredentialsGenerated !== true
-  ) {
-    return true;
-  }
+  if (!isValidDate(now) || record.dashboardCredentialsGenerated !== true ||
+      !isHistoricalDate(record.dashboardCredentialsGeneratedAt, now) ||
+      !isValidDate(record.internshipEndsAt) ||
+      !isValidDate(record.dashboardCredentialsExpiresAt) ||
+      record.dashboardCredentialsExpiresAt.getTime() !== record.internshipEndsAt.getTime() ||
+      record.dashboardCredentialsGeneratedAt.getTime() >= record.internshipEndsAt.getTime() ||
+      now.getTime() >= record.internshipEndsAt.getTime()) return true;
+  if (record.dashboardMustChangePassword === true) return false;
+  return record.dashboardMustChangePassword !== false ||
+    !isHistoricalDate(record.dashboardPasswordChangedAt, now) ||
+    record.dashboardPasswordChangedAt.getTime() < record.dashboardCredentialsGeneratedAt.getTime();
+}
 
-  if (
-    record.dashboardMustChangePassword === false &&
-    isHistoricalDate(
-      record.dashboardPasswordChangedAt,
-      now,
-    )
-  ) {
-    return false;
-  }
+export function hasStudentOperationsCredentialDelivery(record: StudentOperationsAccessRecord, now = new Date()): boolean {
+  return record.dashboardCredentialsEmailSent === true &&
+    isHistoricalDate(record.dashboardCredentialsGeneratedAt, now) &&
+    isHistoricalDate(record.dashboardCredentialsEmailSentAt, now) &&
+    record.dashboardCredentialsEmailSentAt.getTime() >= record.dashboardCredentialsGeneratedAt.getTime();
+}
 
-  if (
-    !isValidDate(
-      record.dashboardCredentialsExpiresAt,
-    )
-  ) {
-    return true;
-  }
-
-  return (
-    now.getTime() >=
-    record.dashboardCredentialsExpiresAt.getTime()
-  );
+export function canStudentOperationsRegenerateCredentials(record: StudentOperationsAccessRecord, now = new Date()): boolean {
+  const plan = getStudentOperationsInternshipPlan(record.internshipPlanCode);
+  return Boolean(plan && isValidDate(now) && record.isEmailVerified === true &&
+    hasText(record.mainStudentId) && /^[a-f0-9]{24}$/i.test(record.mainStudentId) &&
+    hasStudentOperationsMainAdminApproval(record, now) && hasStudentOperationsPassedAssessment(record) &&
+    hasStudentOperationsVerifiedPayment(record, now) && hasStudentOperationsApproval(record, now) &&
+    record.syncStatus === "synced" && isHistoricalDate(record.lastSyncedAt, now) &&
+    record.dashboardCredentialsGenerated === true && hasText(record.dashboardStudentId) &&
+    permanentInternIdPattern.test(record.dashboardStudentId) &&
+    record.operationsStatus === "active" && record.studentOpsStatus === "active" &&
+    record.dashboardDeactivatedAt == null && !isStudentOperationsAccountLocked(record, now) &&
+    isHistoricalDate(record.internshipStartedAt, now) && isValidDate(record.internshipEndsAt) &&
+    record.internshipEndsAt.getTime() > now.getTime() &&
+    record.internshipEndsAt.getTime() - record.internshipStartedAt.getTime() === plan.durationDays * DAY_MS &&
+    typeof record.dashboardSessionVersion === "number" && Number.isSafeInteger(record.dashboardSessionVersion) && record.dashboardSessionVersion >= 0);
 }
 
 export function isStudentOperationsDashboardEligible(
   record: StudentOperationsAccessRecord,
   now: Date = new Date(),
 ): boolean {
-  if (!isValidDate(now)) return false;
+  if (!isValidDate(now) || record.isEmailVerified !== true || !hasText(record.mainStudentId) || !/^[a-f0-9]{24}$/i.test(record.mainStudentId) || !hasText(record.studentId) || !hasText(record.applicationId)) return false;
 
   const start = record.internshipStartedAt;
   const end = record.internshipEndsAt;
@@ -1563,7 +1586,10 @@ export function isStudentOperationsDashboardEligible(
     ) ||
     !hasStudentOperationsApproval(record, now) ||
     record.dashboardCredentialsGenerated !== true ||
+    !hasStudentOperationsCredentialDelivery(record, now) ||
     !hasText(record.dashboardStudentId) ||
+    !permanentInternIdPattern.test(record.dashboardStudentId) ||
+    (hasText(record.dashboardStudentIdNormalized) && record.dashboardStudentIdNormalized !== record.dashboardStudentId) ||
     !isHistoricalDate(
       record.dashboardCredentialsGeneratedAt,
       now,
@@ -1635,13 +1661,18 @@ export function getStudentOperationsDashboardAccessBlockers(
   const end = record.internshipEndsAt;
 
   if (!isValidDate(now)) return ["INVALID_EVALUATION_DATE"];
+  if (!hasText(record.mainStudentId) || !/^[a-f0-9]{24}$/i.test(record.mainStudentId) || !hasText(record.studentId) || !hasText(record.applicationId)) blockers.push("ENROLLMENT_IDENTITY_INVALID");
+  if (record.isEmailVerified !== true) blockers.push("EMAIL_NOT_VERIFIED");
   if (!hasStudentOperationsMainAdminApproval(record, now)) blockers.push("MAIN_ADMIN_APPROVAL_REQUIRED");
   if (!hasStudentOperationsPassedAssessment(record)) blockers.push("ASSESSMENT_NOT_VERIFIED");
   if (!hasStudentOperationsValidPlan(record, now)) blockers.push("INVALID_INTERNSHIP_PLAN");
   if (!hasStudentOperationsVerifiedPayment(record, now)) blockers.push("PAYMENT_EVIDENCE_INVALID");
   if (!hasStudentOperationsApproval(record, now)) blockers.push("OPERATIONS_APPROVAL_REQUIRED");
   if (record.dashboardCredentialsGenerated !== true || !hasText(record.dashboardStudentId) ||
+      !permanentInternIdPattern.test(record.dashboardStudentId) ||
+      (hasText(record.dashboardStudentIdNormalized) && record.dashboardStudentIdNormalized !== record.dashboardStudentId) ||
       !isHistoricalDate(record.dashboardCredentialsGeneratedAt, now)) blockers.push("CREDENTIALS_NOT_READY");
+  if (!hasStudentOperationsCredentialDelivery(record, now)) blockers.push("CREDENTIAL_DELIVERY_REQUIRED");
   if (isStudentOperationsInitialCredentialsExpired(record, now)) blockers.push("INITIAL_CREDENTIALS_EXPIRED");
   if (isStudentOperationsAccountLocked(record, now)) blockers.push("ACCOUNT_LOCKED");
   if (record.dashboardDeactivatedAt) blockers.push("DASHBOARD_DEACTIVATED");
@@ -1651,7 +1682,11 @@ export function getStudentOperationsDashboardAccessBlockers(
       start.getTime() > now.getTime() || end.getTime() <= now.getTime()) {
     blockers.push("INTERNSHIP_PERIOD_INVALID");
   }
+  if (record.dashboardMustChangePassword !== true && record.dashboardMustChangePassword !== false) blockers.push("PASSWORD_STATE_INVALID");
+  if (record.dashboardMustChangePassword === false && !isHistoricalDate(record.dashboardPasswordChangedAt, now)) blockers.push("PASSWORD_STATE_INVALID");
   if (record.dashboardLoginEnabled !== true) blockers.push("LOGIN_DISABLED");
+  if (!isHistoricalDate(record.dashboardLoginEnabledAt, now)) blockers.push("DASHBOARD_ACTIVATION_TIMESTAMP_INVALID");
+  if (typeof record.dashboardSessionVersion !== "number" || !Number.isSafeInteger(record.dashboardSessionVersion) || record.dashboardSessionVersion < 0) blockers.push("SESSION_VERSION_INVALID");
   if (record.dashboardStatus !== "active") blockers.push("DASHBOARD_NOT_ACTIVE");
   if (record.operationsStatus !== "active" || record.studentOpsStatus !== "active") {
     blockers.push("OPERATIONS_NOT_ACTIVE");
@@ -1664,15 +1699,7 @@ export function canStudentOperationsAccessDashboard(
   now = new Date(),
 ): boolean {
   return (
-    isStudentOperationsDashboardEligible(
-      record,
-      now,
-    ) &&
-    record.dashboardLoginEnabled === true &&
-    isHistoricalDate(record.dashboardLoginEnabledAt, now) &&
-    record.dashboardStatus === "active" &&
-    record.operationsStatus === "active" &&
-    record.studentOpsStatus === "active"
+    getStudentOperationsDashboardAccessBlockers(record, now).length === 0
   );
 }
 
@@ -1715,6 +1742,8 @@ export function isStudentOperationsSessionValid(
   ) {
     return false;
   }
+
+  if (record.dashboardSessionsRevokedAt != null && !isHistoricalDate(record.dashboardSessionsRevokedAt, now)) return false;
 
   if (
     isValidDate(
@@ -1760,7 +1789,7 @@ export function hasStudentOperationsVerifiedCompletion(
     progress.durationDays === plan.durationDays &&
     progress.overallProgressPercentage === 100 &&
     progress.progressVerified === true && progress.completionEligible === true &&
-    progress.certificateEligible === true && progress.durationCompleted === true &&
+    progress.durationCompleted === true &&
     Array.isArray(progress.blockers) && progress.blockers.length === 0 &&
     hasStudentOperationsMainAdminApproval(record, now) &&
     hasStudentOperationsPassedAssessment(record) &&
@@ -1783,6 +1812,7 @@ export function canStudentOperationsGenerateCertificate(
 ): boolean {
   return (
     hasStudentOperationsVerifiedCompletion(record, progress, now) &&
+    progress?.certificateEligible === true &&
     hasStudentOperationsMainAdminApproval(
       record,
       now,
@@ -2433,6 +2463,7 @@ StudentOperationsSchema.pre(
           now,
         ) ||
         !hasText(this.dashboardStudentId) ||
+        !permanentInternIdPattern.test(this.dashboardStudentId) ||
         !isHistoricalDate(
           this.dashboardCredentialsGeneratedAt,
           now,
@@ -2445,18 +2476,8 @@ StudentOperationsSchema.pre(
       }
 
       if (
-        (
-          this.isNew ||
-          this.isModified(
-            "dashboardPasswordHash",
-          ) ||
-          this.isModified(
-            "dashboardCredentialsGenerated",
-          )
-        ) &&
-        !isSupportedPasswordHash(
-          this.dashboardPasswordHash,
-        )
+        hasText(this.dashboardPasswordHash) &&
+        !isSupportedPasswordHash(this.dashboardPasswordHash)
       ) {
         this.invalidate(
           "dashboardPasswordHash",
@@ -2477,38 +2498,28 @@ StudentOperationsSchema.pre(
       }
     }
 
-    if (
-      isValidDate(
-        this.dashboardCredentialsGeneratedAt,
-      ) &&
-      isValidDate(
-        this.dashboardCredentialsExpiresAt,
-      )
-    ) {
-      const duration =
-        this.dashboardCredentialsExpiresAt.getTime() -
-        this.dashboardCredentialsGeneratedAt.getTime();
-
-      if (
-        duration <= 0 ||
-        duration >
-          STUDENT_OPERATIONS_FLOW_LIMITS
-            .INITIAL_CREDENTIALS_EXPIRY_DAYS *
-            DAY_MS
-      ) {
-        this.invalidate(
-          "dashboardCredentialsExpiresAt",
-          "Initial dashboard credentials cannot remain valid for more than three days.",
-        );
+    if (this.dashboardCredentialsGenerated === true &&
+        (this.isNew || this.isModified("dashboardCredentialsGeneratedAt") || this.isModified("dashboardCredentialsExpiresAt"))) {
+      if (!isHistoricalDate(this.dashboardCredentialsGeneratedAt, now) ||
+          !isValidDate(this.internshipEndsAt) || !isValidDate(this.dashboardCredentialsExpiresAt) ||
+          this.dashboardCredentialsExpiresAt.getTime() !== this.internshipEndsAt.getTime() ||
+          this.dashboardCredentialsGeneratedAt.getTime() >= this.internshipEndsAt.getTime()) {
+        this.invalidate("dashboardCredentialsExpiresAt", "Dashboard credentials must expire at the internship end date.");
       }
+    }
+    const regenerationReason = this.dashboardCredentialsRegenerationReason;
+    if (Number(this.dashboardCredentialsRegenerationCount) > 0 &&
+        (!hasText(this.dashboardCredentialsRegeneratedBy) ||
+         !isHistoricalDate(this.dashboardCredentialsRegeneratedAt, now) ||
+       typeof regenerationReason !== "string" ||
+       !hasText(regenerationReason) ||
+       regenerationReason.trim().length < 10)) {
+      this.invalidate("dashboardCredentialsRegenerationReason", "Credential regeneration requires administrator audit evidence.");
     }
 
     if (
       this.dashboardCredentialsEmailSent === true &&
-      !isHistoricalDate(
-        this.dashboardCredentialsEmailSentAt,
-        now,
-      )
+      !hasStudentOperationsCredentialDelivery(this, now)
     ) {
       this.invalidate(
         "dashboardCredentialsEmailSentAt",
@@ -2941,6 +2952,8 @@ StudentOperationsSchema.pre(
   "updateOne",
   function () {
     if (Array.isArray(this.getUpdate())) throw new Error("Pipeline updates are not supported for Student Operations records.");
+    const update = this.getUpdate();
+    if (update && Object.prototype.hasOwnProperty.call(update, "$rename")) throw new Error("Field renaming is not supported for Student Operations records.");
     this.setOptions({
       runValidators: true,
     });
@@ -2958,6 +2971,8 @@ StudentOperationsSchema.pre(
   "findOneAndUpdate",
   function () {
     if (Array.isArray(this.getUpdate())) throw new Error("Pipeline updates are not supported for Student Operations records.");
+    const update = this.getUpdate();
+    if (update && Object.prototype.hasOwnProperty.call(update, "$rename")) throw new Error("Field renaming is not supported for Student Operations records.");
     this.setOptions({
       runValidators: true,
     });
@@ -3381,7 +3396,7 @@ export async function recordStudentOperationsLoginAttendance(
 ): Promise<StudentOperationsAttendanceResult> {
   if (
     !hasText(mainStudentId) ||
-    mainStudentId.length > 100 ||
+    !/^[a-f0-9]{24}$/i.test(mainStudentId) ||
     !Number.isSafeInteger(sessionVersion) ||
     sessionVersion < 0
   ) {
@@ -3394,7 +3409,8 @@ export async function recordStudentOperationsLoginAttendance(
   const model = await getStudentOperationsModel();
 
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const record = await model.findOne({ mainStudentId }).lean().exec();
+    const records = await model.find({ mainStudentId }).limit(2).maxTimeMS(8000).lean().exec();
+    const record = records.length === 1 ? records[0] : null;
     const now = new Date();
 
     if (
@@ -3506,6 +3522,8 @@ export async function recordStudentOperationsLoginAttendance(
         paymentReconciliationRequired: { $ne: true },
         paymentRefundAmount: { $in: [0, null] },
         dashboardMustChangePassword: false,
+        dashboardDeactivatedAt: null,
+        $or: [{ dashboardAccountLocked: { $ne: true }, dashboardLockedUntil: null }, { dashboardLockedUntil: { $lte: now } }],
         internshipStartedAt: { $lte: now },
         internshipEndsAt: { $gt: now },
         attendanceLoginDates: { $ne: date },
@@ -3520,7 +3538,7 @@ export async function recordStudentOperationsLoginAttendance(
         },
         $addToSet: { attendanceLoginDates: date },
       },
-      { runValidators: true },
+      { runValidators: true, maxTimeMS: 8000 },
     ).exec();
 
     if (result.modifiedCount === 1) {

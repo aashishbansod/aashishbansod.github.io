@@ -18,8 +18,11 @@ import {
 import {
   approveStudentOperations,
   generateDashboardCredentials,
+  reconcileStudentEnrollment,
   type StudentActor,
 } from "@/services/student.service";
+
+import { generateStudentDashboardCredentials, StudentOperationsServiceError } from "@/services/student-operations.service";
 
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import StudentModel from "@/models/Student";
@@ -44,7 +47,7 @@ const QUERY_TIMEOUT = 15_000;
 const DAY_MS = 86_400_000;
 const PLAN_SELECTION_WINDOW_HOURS = 72;
 const CHECKOUT_WINDOW_MINUTES = 10;
-const CREDENTIAL_VALIDITY_DAYS = 3;
+const ASSESSMENT_CREDENTIAL_VALIDITY_DAYS = 3;
 
 const INTERNSHIP_PLANS = {
   ONE_MONTH: {
@@ -87,6 +90,8 @@ const SUPPORTED_ACTIONS = [
   "reject",
   "generate-credentials",
   "resend-credentials",
+  "regenerate-credentials",
+  "sync-enrollment",
 ] as const;
 
 type PostAction = (typeof SUPPORTED_ACTIONS)[number];
@@ -232,6 +237,8 @@ const DATE_FIELDS = [
   "operationsLastSyncedAt",
   "dashboardCredentialsGeneratedAt",
   "dashboardCredentialsExpiresAt",
+  "dashboardCredentialsRegeneratedAt",
+  "dashboardCredentialsEmailSentAt",
   "dashboardLoginEnabledAt",
   "dashboardActivatedAt",
   "dashboardLastLoginAt",
@@ -303,6 +310,8 @@ const STUDENT_FIELDS = Array.from(
     ...NUMBER_FIELDS,
     ...PERCENTAGE_FIELDS,
     ...BOOLEAN_FIELDS,
+    "dashboardSessionVersion",
+    "dashboardCredentialsRegenerationCount",
   ]),
 );
 
@@ -955,15 +964,7 @@ function isCredentialExpired(
   record: JsonObject,
   now: Date,
 ): boolean {
-  if (record.dashboardMustChangePassword === false) {
-    return false;
-  }
-
-  if (toDate(record.dashboardPasswordChangedAt)) {
-    return false;
-  }
-
-  return isExpired(record.dashboardCredentialsExpiresAt, now);
+  return record.dashboardCredentialsGenerated === true && isExpired(record.internshipEndsAt, now);
 }
 
 function isDashboardLoginActive(
@@ -988,7 +989,12 @@ function isDashboardLoginActive(
     record.dashboardCredentialsGenerated === true &&
     normalizeStatus(record.dashboardStatus) === "active" &&
     !isDashboardLocked(record, now) &&
-    !isCredentialExpired(record, now)
+    !isCredentialExpired(record, now) &&
+    record.operationsSyncStatus === "synced" &&
+    record.dashboardCredentialsEmailSent === true &&
+    Boolean(toDate(record.dashboardCredentialsGeneratedAt)) &&
+    record.emailVerified === true &&
+    toDate(record.dashboardCredentialsExpiresAt)?.getTime() === toDate(record.internshipEndsAt)?.getTime()
   );
 }
 
@@ -1123,11 +1129,26 @@ function getEligibility(
         "generateDashboardCredentials",
         "activateStudentDashboard",
       ),
+    canSyncEnrollment:
+      readyForOperations && operationsApproved && !locked &&
+      record.emailVerified === true && record.dashboardCredentialsGenerated === true &&
+      record.dashboardLoginEnabled === true && record.dashboardStatus === "active" &&
+      getInternshipPeriod(record, now).valid && getInternshipPeriod(record, now).hasStarted &&
+      !getInternshipPeriod(record, now).hasEnded &&
+      actionAllowed("reviewVerifiedPayments", "approveInternships", "activateStudentDashboard"),
+    enrollmentSyncRequired: record.dashboardCredentialsGenerated === true &&
+      (record.operationsSyncStatus !== "synced" || toDate(record.dashboardCredentialsExpiresAt)?.getTime() !== toDate(record.internshipEndsAt)?.getTime()),
     canResendCredentials:
       readyForOperations &&
       operationsApproved &&
       !locked &&
       record.dashboardCredentialsGenerated === true &&
+      record.operationsSyncStatus === "synced" &&
+      record.emailVerified === true &&
+      toDate(record.dashboardCredentialsExpiresAt)?.getTime() === toDate(record.internshipEndsAt)?.getTime() &&
+      getInternshipPeriod(record, now).valid &&
+      getInternshipPeriod(record, now).hasStarted &&
+      !getInternshipPeriod(record, now).hasEnded &&
       actionAllowed(
         "reviewVerifiedPayments",
         "generateDashboardCredentials",
@@ -1686,6 +1707,9 @@ function handleError(
   requestId: string,
   method: string,
 ): NextResponse {
+  if (error instanceof StudentOperationsServiceError) {
+    return errorResponse(requestId, error.message, error.code, error.statusCode);
+  }
   if (error instanceof ApiError) {
     return errorResponse(
       requestId,
@@ -1819,6 +1843,8 @@ function validateContentType(request: NextRequest): void {
     .trim()
     .toLowerCase();
 
+  const encoding = request.headers.get("content-encoding");
+  if (encoding !== null && encoding.trim().toLowerCase() !== "identity") throw new ApiError(415, "INVALID_CONTENT_TYPE", "Unsupported request encoding.");
   if (contentType !== "application/json") {
     throw new ApiError(
       415,
@@ -2668,28 +2694,6 @@ function buildActiveLoginFilter(now: Date): JsonObject {
               $ne: true,
             },
             dashboardLockedUntil: null,
-          },
-        ],
-      },
-      {
-        $or: [
-          {
-            dashboardMustChangePassword: false,
-          },
-          {
-            dashboardPasswordChangedAt: {
-              $type: "date",
-              $lte: now,
-            },
-          },
-          {
-            dashboardCredentialsExpiresAt: {
-              $type: "date",
-              $gt: now,
-            },
-          },
-          {
-            dashboardCredentialsExpiresAt: null,
           },
         ],
       },
@@ -3964,7 +3968,7 @@ function assertCredentialsEligibility(
   }
 
   if (
-    action === "resend-credentials" &&
+    (action === "resend-credentials" || action === "regenerate-credentials") &&
     student.dashboardCredentialsGenerated !== true
   ) {
     throw new ApiError(
@@ -4087,6 +4091,12 @@ async function parsePostBody(
     MAX_REASON_LENGTH,
   );
 
+  if ((action === "resend-credentials" || action === "regenerate-credentials") && (reason.length < 10 || rawReason.length > 500)) {
+    throw new ApiError(400, "INVALID_REGENERATION_REASON", "Provide a regeneration reason of 10 to 500 characters.");
+  }
+
+  if (action === "sync-enrollment" && (reason.length < 10 || rawReason.length > 500)) throw new ApiError(400, "INVALID_SYNC_REASON", "Provide a synchronization reason of 10 to 500 characters.");
+
   if (action === "reject" && !reason) {
     throw new ApiError(
       400,
@@ -4140,7 +4150,10 @@ function getActionPermissions(
         "rejectInternships",
       ];
 
+    case "sync-enrollment":
+      return ["students", "reviewVerifiedPayments", "approveInternships", "activateStudentDashboard"];
     case "generate-credentials":
+    case "regenerate-credentials":
     case "resend-credentials":
       return [
         "students",
@@ -4178,6 +4191,11 @@ function getServiceStatus(code: string): number {
     case "operation_in_progress":
     case "payment_reconciliation_required":
     case "internship_expired":
+    case "enrollment_sync_required":
+    case "enrollment_sync_conflict":
+    case "enrollment_review_required":
+    case "credential_evidence_invalid":
+    case "invalid_session_version":
       return 409;
 
     case "payment_not_verified":
@@ -4412,8 +4430,9 @@ export async function GET(
             PLAN_SELECTION_WINDOW_HOURS,
           checkoutWindowMinutes:
             CHECKOUT_WINDOW_MINUTES,
-          initialCredentialValidityDays:
-            CREDENTIAL_VALIDITY_DAYS,
+          assessmentCredentialValidityDays:
+            ASSESSMENT_CREDENTIAL_VALIDITY_DAYS,
+          dashboardCredentialValidity: "internship_end",
           maxPageSize: MAX_PAGE_SIZE,
           internshipPlanOwnership:
             "main_admin",
@@ -4663,6 +4682,17 @@ export async function POST(
         break;
       }
 
+      case "sync-enrollment": {
+        assertCredentialsEligibility(student, now, body.action);
+        await assertAuthoritativePayment(student, now);
+        await requirePermissions(administrator, requiredPermissions);
+        result = await reconcileStudentEnrollment({ studentId: canonicalStudentId, actor });
+        assertServiceSuccess(result);
+        const after = await findStudent(canonicalStudentId);
+        const confirmed = after.operationsSyncStatus === "synced" && after.dashboardStudentId === student.dashboardStudentId && after.dashboardSessionVersion === student.dashboardSessionVersion && toDate(after.internshipStartedAt)?.getTime() === toDate(student.internshipStartedAt)?.getTime() && toDate(after.internshipEndsAt)?.getTime() === toDate(student.internshipEndsAt)?.getTime() && toDate(after.dashboardCredentialsExpiresAt)?.getTime() === toDate(after.internshipEndsAt)?.getTime();
+        return successResponse(requestId, confirmed ? "Enrollment synchronized." : "Enrollment synchronization requires verification.", { student: normalizeStudentRecord(after, new Date(), await loadPermissions(administrator)), synchronized: confirmed }, confirmed ? "ENROLLMENT_SYNCED" : "ENROLLMENT_SYNC_PENDING", confirmed ? 200 : 202);
+      }
+      case "regenerate-credentials":
       case "resend-credentials": {
         assertCredentialsEligibility(
           student,
@@ -4680,13 +4710,12 @@ export async function POST(
           requiredPermissions,
         );
 
-        result = await generateDashboardCredentials({
-          studentId: canonicalStudentId,
-          actor,
-          sendCredentials: true,
-        });
-
-        break;
+        if (student.operationsSyncStatus !== "synced" || toDate(student.dashboardCredentialsExpiresAt)?.getTime() !== toDate(student.internshipEndsAt)?.getTime()) throw new ApiError(409, "ENROLLMENT_SYNC_REQUIRED", "Synchronize the enrollment before regenerating credentials.");
+        result = await generateStudentDashboardCredentials({ authenticatedAdminId: administrator.id, session: administrator.session }, canonicalStudentId, body.reason);
+        assertServiceSuccess(result);
+        const after = await findStudent(canonicalStudentId);
+        const confirmed = after.dashboardStudentId === student.dashboardStudentId && after.dashboardCredentialsEmailSent === true && after.dashboardLoginEnabled === true && after.operationsSyncStatus === "synced" && typeof student.dashboardSessionVersion === "number" && after.dashboardSessionVersion === student.dashboardSessionVersion + 1 && after.dashboardCredentialsRegenerationCount === (Number(student.dashboardCredentialsRegenerationCount ?? 0) + 1) && toDate(after.internshipStartedAt)?.getTime() === toDate(student.internshipStartedAt)?.getTime() && toDate(after.internshipEndsAt)?.getTime() === toDate(student.internshipEndsAt)?.getTime() && toDate(after.dashboardCredentialsExpiresAt)?.getTime() === toDate(after.internshipEndsAt)?.getTime() && after.dashboardMustChangePassword === true;
+        return successResponse(requestId, confirmed ? "Dashboard credentials regenerated and sent." : "Credential recovery requires verification. Refresh before retrying.", { student: normalizeStudentRecord(after, new Date(), await loadPermissions(administrator)), credentialsSent: confirmed }, confirmed ? "CREDENTIALS_REGENERATED" : "CREDENTIAL_RECOVERY_PENDING", confirmed ? 200 : 202);
       }
 
       default: {

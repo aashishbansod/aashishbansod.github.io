@@ -38,7 +38,7 @@ const SECURITY_HEADERS = {
   Expires: "0",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
-  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Referrer-Policy": "no-referrer",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 } as const;
 
@@ -60,12 +60,9 @@ type CookieOptions =
   | typeof STUDENT_AUTH_COOKIE_OPTIONS
   | typeof STUDENT_DASHBOARD_AUTH_COOKIE_OPTIONS;
 
-function createRequestId(request: NextRequest): string {
-  const supplied = request.headers.get("x-request-id")?.trim();
-
-  return supplied && /^[a-zA-Z0-9._:-]{8,128}$/.test(supplied)
-    ? supplied
-    : randomUUID();
+function createRequestId(_request: NextRequest): string {
+  void _request;
+  return randomUUID();
 }
 
 function jsonResponse(
@@ -162,8 +159,7 @@ function getPortalFromSessionType(
   }
 }
 
-function detectPortal(user: AuthUser, token: string): Portal | null {
-  const payload = verifyAccessToken(token);
+function detectPortal(user: AuthUser, payload: ReturnType<typeof verifyAccessToken>): Portal | null {
 
   if (
     !payload ||
@@ -173,7 +169,10 @@ function detectPortal(user: AuthUser, token: string): Portal | null {
     return null;
   }
 
-  if (!Number.isSafeInteger(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(payload.iat) || payload.iat > now ||
+      !Number.isSafeInteger(payload.exp) || payload.exp <= now || payload.exp <= payload.iat ||
+      !/^[a-f0-9]{24}$/i.test(user.id)) return null;
 
   const portal = getPortalFromSessionType(payload.sessionType);
   if (!portal) return null;
@@ -185,6 +184,7 @@ function detectPortal(user: AuthUser, token: string): Portal | null {
 
   if (portal === "admin") {
     if (
+      record.isEmailVerified !== true ||
       payload.role !== "admin" ||
       payload.adminRole === "Student Operations Admin" ||
       userType !== "admin" ||
@@ -229,22 +229,28 @@ function detectPortal(user: AuthUser, token: string): Portal | null {
     payload.sessionVersion !== record.sessionVersion
   )) return null;
 
+  if (portal === "student" && (normalize(record.applicationStatus) !== "approved" || normalize(record.adminApprovalStatus) !== "approved" || record.loginEnabled !== true || record.credentialsGenerated !== true)) return null;
+
   if (portal === "student-dashboard") {
     const plans: Record<string, { months: number; days: number; amount: number }> = {
       "one-month": { months: 1, days: 30, amount: 499 },
       "three-months": { months: 3, days: 90, amount: 999 },
       "six-months": { months: 6, days: 180, amount: 1699 },
     };
-    const plan = plans[normalize(record.internshipPlanCode)];
+    const planKey = normalize(record.internshipPlanCode);
+    const plan = Object.prototype.hasOwnProperty.call(plans, planKey) ? plans[planKey] : undefined;
     if (!plan || !/^[a-f0-9]{24}$/.test(String(record.internshipId ?? "")) ||
         record.internshipDurationMonths !== plan.months || record.internshipDurationDays !== plan.days ||
         record.paymentAmount !== plan.amount || record.paymentCurrency !== "INR" ||
         normalize(record.applicationStatus) !== "approved" || normalize(record.adminApprovalStatus) !== "approved" ||
+        !["passed", "evaluated"].includes(normalize(record.assessmentStatus)) ||
+        record.isEmailVerified !== true || !["approved", "active"].includes(normalize(record.internshipStatus)) ||
         normalize(record.resultStatus) !== "passed" || normalize(record.paymentStatus) !== "paid" ||
-        record.paymentReconciliationRequired === true || normalize(record.studentOpsApprovalStatus) !== "approved" ||
+        record.paymentReconciliationRequired !== false || normalize(record.studentOpsApprovalStatus) !== "approved" ||
         normalize(record.studentOpsStatus) !== "active" || normalize(record.dashboardStatus) !== "active" ||
         record.dashboardLoginEnabled !== true || record.dashboardCredentialsGenerated !== true ||
-        typeof record.dashboardStudentId !== "string" || !record.dashboardStudentId ||
+        typeof record.dashboardStudentId !== "string" || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(record.dashboardStudentId) ||
+        record.dashboardStudentId !== payload.identifier ||
         typeof record.requiresPasswordChange !== "boolean") return null;
   }
   return portal;
@@ -329,7 +335,6 @@ function serializePublicUser(user: AuthUser): JsonRecord {
     "dashboardCredentialsGenerated",
     "credentialsGenerated",
     "credentialsExpiresAt",
-    "dashboardCredentialsExpiresAt",
     "operationsSyncStatus",
     "registrationStatus",
     "permissions",
@@ -374,7 +379,7 @@ function getNextStep(user: AuthUser, portal: Portal): string {
     return "application-status";
   }
 
-  if (status("assessmentStatus") !== "passed" || status("resultStatus") !== "passed") {
+  if (!["passed", "evaluated"].includes(status("assessmentStatus")) || status("resultStatus") !== "passed") {
     return "assessment";
   }
 
@@ -385,7 +390,7 @@ function getNextStep(user: AuthUser, portal: Portal): string {
       status("studentOpsApprovalStatus") === "approved" &&
       record.dashboardLoginEnabled === true &&
       status("dashboardStatus") === "active"
-    ) return "student-dashboard";
+    ) return "internships";
     return "student-admin-review";
   }
 
@@ -405,16 +410,11 @@ function getNextStep(user: AuthUser, portal: Portal): string {
   return "internships";
 }
 
-function clearAuthenticationCookies(response: NextResponse): void {
-  const names = [
-    AUTH_COOKIE_NAME,
-    ADMIN_AUTH_COOKIE_NAME,
-    STUDENT_ADMIN_AUTH_COOKIE_NAME,
-    STUDENT_AUTH_COOKIE_NAME,
-    STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
-  ];
+function clearAuthenticationCookies(response: NextResponse, portal: Portal): void {
+  const activeName = getCookieConfig(portal).name;
+  const names = [ADMIN_AUTH_COOKIE_NAME, STUDENT_ADMIN_AUTH_COOKIE_NAME, STUDENT_AUTH_COOKIE_NAME, STUDENT_DASHBOARD_AUTH_COOKIE_NAME, AUTH_COOKIE_NAME].filter(name => name !== activeName);
 
-  for (const name of names) {
+  for (const name of new Set(names)) {
     response.cookies.set(name, "", {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
@@ -503,12 +503,12 @@ async function readRequestBody(
       : 0;
 
   if (
-    declaredLength > MAX_BODY_BYTES
+    !Number.isSafeInteger(declaredLength) || declaredLength > MAX_BODY_BYTES
   ) {
     return { tooLarge: true };
   }
 
-  if (!request.body) return { body: "" };
+  if (!request.body) return declaredLength > 0 ? { invalidEncoding: true } : { body: "" };
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -533,6 +533,8 @@ async function readRequestBody(
   } finally {
     reader.releaseLock();
   }
+
+  if (declaredLengthHeader !== null && declaredLength !== totalBytes) return { invalidEncoding: true };
 
   const combined = new Uint8Array(totalBytes);
   let offset = 0;
@@ -574,7 +576,7 @@ function statusForError(code: string): number {
 
   if (code === "INVALID_ORIGIN") return 403;
   if (["DATABASE_UNAVAILABLE", "ATTENDANCE_RECORDING_FAILED"].includes(code)) return 503;
-  if (code === "SESSION_CHANGED") return 409;
+  if (["SESSION_CHANGED", "ENROLLMENT_SYNC_REQUIRED", "DASHBOARD_CREDENTIALS_EXPIRED"].includes(code)) return 409;
 
   if (
     [
@@ -604,7 +606,6 @@ function statusForError(code: string): number {
       "STUDENT_OPS_NOT_ACTIVE",
       "DASHBOARD_NOT_ACTIVE",
       "DASHBOARD_CREDENTIALS_NOT_GENERATED",
-      "DASHBOARD_CREDENTIALS_EXPIRED",
       "DASHBOARD_LOGIN_NOT_ENABLED",
     ].includes(code)
   ) {
@@ -639,13 +640,17 @@ function failureResponse(
   result: Extract<LoginResult, { success: false }>,
   requestId: string,
 ): NextResponse {
-  const status = statusForError(result.code);
+  const code = result.code === "DASHBOARD_CREDENTIALS_EXPIRED" ? "ENROLLMENT_SYNC_REQUIRED" : result.code;
+  const status = statusForError(code);
   const response = jsonResponse(
     {
       success: false,
-      message: result.message || "Unable to sign in.",
-      code: result.code,
-      ...(typeof result.retryAfter === "number"
+      message: code === "ENROLLMENT_SYNC_REQUIRED"
+        ? "Enrollment requires secure synchronization by Student Operations. Your existing Intern ID and internship dates remain unchanged."
+        : result.message || "Unable to sign in.",
+      ...(code === "ENROLLMENT_SYNC_REQUIRED" ? { enrollmentSyncRequired: true } : {}),
+      code,
+      ...(typeof result.retryAfter === "number" && Number.isSafeInteger(result.retryAfter) && result.retryAfter > 0
         ? { retryAfter: result.retryAfter }
         : {}),
       requestId,
@@ -685,6 +690,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const requestId = createRequestId(request);
 
   try {
+    if (request.nextUrl.search) {
+      return invalidRequest("Login does not accept query parameters.", "INVALID_REQUEST", 400, requestId);
+    }
     if (!isSameOriginRequest(request)) {
       return invalidRequest(
         "Cross-origin login requests are not allowed.",
@@ -708,6 +716,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    const encoding = request.headers.get("content-encoding");
+    if (encoding !== null && encoding.trim().toLowerCase() !== "identity") {
+      return invalidRequest("Unsupported request encoding.", "INVALID_CONTENT_TYPE", 415, requestId);
+    }
     const bodyResult = await readRequestBody(request);
 
     if ("tooLarge" in bodyResult) {
@@ -769,7 +781,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     if (!identifier) {
       return invalidRequest(
-        "Email, Student ID, or Admin ID is required.",
+        "Email, Student ID, Intern ID, or Admin ID is required.",
         "IDENTIFIER_REQUIRED",
         400,
         requestId,
@@ -819,20 +831,30 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    const authenticationStartedAt = Date.now();
-    const input: LoginInput = { identifier, password, mode };
+    const permanentIdentifier = /^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/i.test(identifier);
+    if (permanentIdentifier && mode !== "auto" && mode !== "student-dashboard") {
+      return invalidRequest("Use the student dashboard portal for your permanent Intern ID.", "AUTH_MODE_MISMATCH", 403, requestId);
+    }
+    if (mode === "student-dashboard" && !permanentIdentifier) {
+      return invalidRequest("Enter your permanent Intern ID to access the student dashboard.", "INVALID_IDENTIFIER", 400, requestId);
+    }
+    const effectiveMode: LoginMode = mode === "auto" && permanentIdentifier ? "student-dashboard" : mode;
+    const input: LoginInput = { identifier: permanentIdentifier && effectiveMode === "student-dashboard" ? identifier.toUpperCase() : identifier, password, mode: effectiveMode };
     const result: LoginResult =
-      mode === "student-dashboard"
+      effectiveMode === "student-dashboard"
         ? await loginStudentDashboard(input)
         : await login(input);
 
     if (!result.success) {
+      console.warn("[CyberNet Careers] Login denied", { requestId, mode: effectiveMode, code: result.code });
       return failureResponse(result, requestId);
     }
 
-    const portal = detectPortal(result.user, result.token);
+    const payload = verifyAccessToken(result.token);
+    const portal = detectPortal(result.user, payload);
 
     if (!portal) {
+      console.warn("[CyberNet Careers] Login session contract rejected.", { requestId, mode: effectiveMode });
       return invalidRequest(
         "Account role or session is not configured correctly. Please contact the administrator.",
         "ACCOUNT_ROLE_NOT_CONFIGURED",
@@ -841,7 +863,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    if (!isModeAllowed(portal, mode)) {
+    if (!isModeAllowed(portal, effectiveMode)) {
       return invalidRequest(
         "This account cannot sign in through the selected portal.",
         "AUTH_MODE_MISMATCH",
@@ -850,14 +872,16 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    const payload = verifyAccessToken(result.token);
-    const remainingSeconds = payload ? payload.exp - Math.floor(Date.now() / 1000) : 0;
+    const remainingSeconds = payload ? Math.floor((payload.exp * 1000 - Date.now()) / 1000) : 0;
     const cookie = getCookieConfig(portal);
-    if (!Number.isSafeInteger(result.expiresIn) || result.expiresIn <= 0) {
+    if (!Number.isSafeInteger(result.expiresIn) || result.expiresIn <= 0 || !Number.isSafeInteger(cookie.options.maxAge) || cookie.options.maxAge <= 0) {
       return invalidRequest("Unable to establish a valid session.", "AUTHENTICATION_ERROR", 500, requestId);
     }
-    const elapsedSeconds = Math.ceil(Math.max(0, Date.now() - authenticationStartedAt) / 1000);
-    let expiresIn = Math.min(result.expiresIn - elapsedSeconds, remainingSeconds, cookie.options.maxAge);
+    const expiresInLimit = Math.min(result.expiresIn, remainingSeconds, cookie.options.maxAge);
+    let expiresIn = expiresInLimit;
+    if (!payload || payload.exp - payload.iat > result.expiresIn || (portal === "student-dashboard" && !permanentIdentifier)) {
+      return invalidRequest("Unable to establish a valid session.", "AUTHENTICATION_ERROR", 500, requestId);
+    }
     if (portal === "student" && normalize(result.user.resultStatus) === "passed" && normalize(result.user.paymentStatus) !== "paid") {
       const deadline = Date.parse(result.user.internshipSelectionDeadlineAt ?? "");
       const windowRemaining = Math.floor((deadline - Date.now()) / 1000);
@@ -879,6 +903,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         sessionType: portal,
         nextStep: getNextStep(result.user, portal),
         expiresIn,
+        ...(portal === "student-dashboard" ? { credentialValidity: "internship-end", credentialCountdownRequired: false, sessionExpiresIn: expiresIn } : {}),
         requiresPasswordChange: result.user.requiresPasswordChange === true,
         requestId,
       },
@@ -886,10 +911,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       requestId,
     );
 
-    clearAuthenticationCookies(response);
+    clearAuthenticationCookies(response, portal);
     setSessionCookie(response, cookie.name, cookie.options, result.token, expiresIn);
 
-    if (portal !== "student-admin") {
+    if (portal !== "student-admin" && cookie.name !== AUTH_COOKIE_NAME) {
       setSessionCookie(
         response,
         AUTH_COOKIE_NAME,
@@ -905,7 +930,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     logLoginApiFailure(requestId, error);
 
     if (isDatabaseConnectionError(error)) {
-      return jsonResponse(
+      const response = jsonResponse(
         {
           success: false,
           message: "The authentication database is temporarily unavailable. Please try again shortly.",
@@ -915,6 +940,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         503,
         requestId,
       );
+      response.headers.set("Retry-After", "5");
+      return response;
     }
 
     return jsonResponse(

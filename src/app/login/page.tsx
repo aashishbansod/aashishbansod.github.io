@@ -45,13 +45,16 @@ function safePath(value: string | null): string | null {
   } catch { return null; }
 }
 
+const WORKSPACE_PATHS = ["/student/dashboard", "/student/tasks", "/student/progress", "/student/certificates", "/student/coding", "/student/assessments", "/student/projects", "/student/placement"] as const;
+const INTERN_ID = /^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/i;
+
 function initialMode(value: string | null, next: string | null): Mode {
   const explicit = portal(value);
   if (explicit) return explicit;
   const path = safePath(next)?.split(/[?#]/)[0] ?? "";
   if (within(path, "/student-admin")) return "student-admin";
   if (within(path, "/admin")) return "admin";
-  if (["/student/dashboard", "/student/tasks", "/student/progress", "/student/certificates"].some(base => within(path, base))) return "student-dashboard";
+  if (WORKSPACE_PATHS.some(base => within(path, base))) return "student-dashboard";
   if (within(path, "/student")) return "student";
   return "auto";
 }
@@ -60,15 +63,24 @@ function destination(account: Portal, next: string | null, result: RecordValue, 
   const path = safePath(next);
   const pathname = path?.split(/[?#]/)[0] ?? "";
   if (account === "admin" && path && within(pathname, "/admin") && !within(pathname, "/admin/login") && !within(pathname, "/admin/setup")) return path;
-  if (account === "student-admin" && path && within(pathname, "/student-admin") && !within(pathname, "/student-admin/register")) return path;
-  if (account === "student-dashboard" && path && ["/student/dashboard", "/student/tasks", "/student/progress", "/student/certificates"].some(base => within(pathname, base))) return path;
+  if (account === "student-admin" && path && within(pathname, "/student-admin") && !within(pathname, "/student-admin/register") && !within(pathname, "/student-admin/login")) return path;
+  if (account === "student-dashboard" && (result.requiresPasswordChange === true || user.requiresPasswordChange === true)) return HOMES[account];
+  if (account === "student-dashboard" && path && WORKSPACE_PATHS.some(base => within(pathname, base))) return path;
   if (account !== "student") return HOMES[account];
-  if (normalize(user.assessmentStatus) !== "passed" || normalize(user.resultStatus) !== "passed") return "/student/assessment";
-  if (normalize(result.nextStep) === "payment" && normalize(user.paymentStatus) !== "paid") return "/student/internships";
+  const step = normalize(result.nextStep);
+  if (step === "application-status" || step === "assessment") return "/student/assessment";
+  if (step === "payment" && normalize(user.paymentStatus) !== "paid" && user.paymentReconciliationRequired !== true) return "/student/payment";
+  if (["internships", "student-admin-review", "student-dashboard", "payment"].includes(step)) return "/student/internships";
+  if (!["passed", "evaluated"].includes(normalize(user.assessmentStatus)) || normalize(user.resultStatus) !== "passed") return "/student/assessment";
   return "/student/internships";
 }
 
 const ERRORS: Record<string, string> = {
+  ENROLLMENT_SYNC_REQUIRED: "Your internship enrollment requires synchronization. Contact Student Operations. Do not submit another payment.",
+  AUTH_MODE_MISMATCH: "Use the login credentials issued for this portal.",
+  ACCOUNT_NOT_ACTIVE: "Your account is not active. Contact support.",
+  ACCOUNT_ROLE_NOT_CONFIGURED: "Your account permissions require administrator verification.",
+  INVALID_ORIGIN: "Reload the official CyberNet login page and try again.",
   INVALID_CREDENTIALS: "Incorrect login ID or password.",
   INVALID_AUTH_MODE: "Unable to identify the account. Please use your registered login link.",
   EMAIL_NOT_VERIFIED: "Verify your email before signing in.",
@@ -81,13 +93,32 @@ const ERRORS: Record<string, string> = {
   APPLICATION_REJECTED: "Your application was rejected.",
   PAYMENT_NOT_VERIFIED: "Verified payment is required for dashboard access.",
   STUDENT_OPS_NOT_APPROVED: "Student Operations approval is pending.",
-  DASHBOARD_NOT_ACTIVE: "Your internship dashboard is not active yet.",
+  DASHBOARD_NOT_ACTIVE: "Your internship dashboard is not currently available. Access is limited to your approved internship period.",
   DASHBOARD_LOGIN_NOT_ENABLED: "Dashboard login is not enabled yet.",
   DASHBOARD_CREDENTIALS_NOT_GENERATED: "Dashboard credentials have not been issued yet.",
-  DASHBOARD_CREDENTIALS_EXPIRED: "Your initial dashboard credentials have expired. Contact support.",
-  CREDENTIALS_EXPIRED: "Your credentials have expired. Contact support.",
+  DASHBOARD_CREDENTIALS_EXPIRED: "Your dashboard credential authorization requires verification. Contact Student Operations for synchronization or secure recovery using your existing Intern ID.",
+  CREDENTIALS_EXPIRED: "Your assessment credentials or internship selection window are no longer valid. Contact Main Admin.",
   ACCOUNT_TEMPORARILY_LOCKED: "Your account is temporarily locked. Try again later.",
   DASHBOARD_ACCOUNT_TEMPORARILY_LOCKED: "Your dashboard account is temporarily locked.",
+  ASSESSMENT_NOT_PASSED: "Pass your official assessment before accessing the internship dashboard.",
+  ASSESSMENT_RESULT_INVALID: "Your assessment result requires verification. Contact support.",
+  INTERNSHIP_PLAN_INVALID: "Your selected internship plan requires verification.",
+  INTERNSHIP_DURATION_MISMATCH: "Your internship duration requires verification. Contact support.",
+  PAYMENT_PLAN_MISMATCH: "Your payment does not match the selected plan. Contact support.",
+  PAYMENT_RECONCILIATION_REQUIRED: "Your payment requires Main Admin verification. Contact support.",
+  INTERNSHIP_NOT_APPROVED: "Your internship approval is pending.",
+  STUDENT_OPS_NOT_ACTIVE: "Your Student Operations record is not active.",
+  OPERATIONS_IDENTITY_OR_SESSION_MISMATCH: "Your internship account requires synchronization. Contact support.",
+  OPERATIONS_RECORD_MISSING_OR_DUPLICATE: "Your internship account requires verification. Contact support.",
+  ATTENDANCE_RECORDING_FAILED: "Unable to confirm login attendance. Please try again later.",
+  SESSION_CHANGED: "Your account session changed. Please sign in again.",
+  LOGIN_DISABLED: "Login is disabled for this account. Contact support.",
+  PORTAL_ACCESS_DENIED: "This account cannot access the requested portal.",
+  CREDENTIALS_NOT_GENERATED: "Your login credentials have not been issued yet.",
+  INVALID_IDENTIFIER: "Enter a valid login ID, username or email.",
+  INVALID_STUDENT_ID: "Enter your registered student or Intern ID.",
+  DATABASE_UNAVAILABLE: "Authentication is temporarily unavailable. Please try again later.",
+  STUDENT_DATABASE_NOT_READY: "The student portal is temporarily unavailable. Please try again later.",
   RATE_LIMITED: "Too many attempts. Try again later.",
 };
 
@@ -134,9 +165,11 @@ function LoginForm({ requestedMode, next }: { requestedMode: Mode; next: string 
     event.preventDefault();
     if (submitting.current || Date.now() < retryUntil) return;
     clearError();
-    const loginId = identifier.trim();
+    const loginId = identifier.normalize("NFKC").trim();
+    const effectiveMode: Mode = mode === "auto" && INTERN_ID.test(loginId) ? "student-dashboard" : mode;
     if (!loginId || loginId.length > 254 || /[\u0000-\u001f\u007f]/.test(loginId)) { setError("Enter a valid login ID, username or email."); return; }
     if (!password || password.length > 128 || password.includes("\u0000")) { setError("Enter a valid password."); return; }
+    if (effectiveMode === "student-dashboard" && !INTERN_ID.test(loginId)) { setError("Enter your registered permanent Intern ID."); return; }
     submitting.current = true;
     setBusy(true);
     setVisible(false);
@@ -152,7 +185,8 @@ function LoginForm({ requestedMode, next }: { requestedMode: Mode; next: string 
         credentials: "same-origin",
         cache: "no-store",
         signal: controller.signal,
-        body: JSON.stringify({ identifier: loginId, password, mode }),
+        body: JSON.stringify({ identifier: INTERN_ID.test(loginId) ? loginId.toUpperCase() : loginId, password, mode: effectiveMode }),
+        redirect: "error",
       });
       const result = record(await response.json().catch(() => null));
       if (!mounted.current) return;
@@ -160,24 +194,27 @@ function LoginForm({ requestedMode, next }: { requestedMode: Mode; next: string 
       if (/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) setReference(requestId);
       if (!response.ok || result.success !== true) {
         setError(errorMessage(result, response.status));
-        if (response.status === 429) {
+        if (response.status === 429 || (response.status === 423 && (result.retryAfter !== undefined || response.headers.has("Retry-After")))) {
           const raw = result.retryAfter ?? response.headers.get("Retry-After");
           const numeric = Number(raw);
-          const seconds = Number.isFinite(numeric) && numeric > 0 ? numeric : 60;
-          const delay = Math.min(3600, Math.ceil(seconds));
+          const dateDelay = typeof raw === "string" ? (Date.parse(raw) - Date.now()) / 1000 : NaN;
+          const seconds = Number.isFinite(numeric) && numeric > 0 ? numeric : Number.isFinite(dateDelay) && dateDelay > 0 ? dateDelay : 60;
+          const delay = Math.min(86400, Math.ceil(seconds));
           setRemaining(delay);
           setRetryUntil(Date.now() + delay * 1000);
         }
+        setPassword("");
         return;
       }
       const data = record(result.data);
       const user = record(result.user ?? data.user);
       const account = portal(result.portal ?? result.sessionType ?? data.portal ?? user.sessionType ?? user.authenticationMode);
-      if (!account || (mode !== "auto" && account !== mode)) {
+      if (!account || (effectiveMode !== "auto" && account !== effectiveMode)) {
         setError("The server returned an unexpected account type. Contact support.");
         return;
       }
       setPassword("");
+      setReference("");
       const target = destination(account, next, result, user);
       window.location.replace(target);
       navigating = true;
@@ -200,14 +237,14 @@ function LoginForm({ requestedMode, next }: { requestedMode: Mode; next: string 
         <div className="rounded-[32px] border border-slate-200/80 bg-white/95 p-7 shadow-[0_24px_80px_rgba(15,23,42,0.10)] backdrop-blur-xl sm:p-10">
           <header className="text-center">
             <div className="inline-flex items-center gap-2 rounded-full bg-blue-50 px-4 py-2 text-xs font-bold text-blue-700"><ShieldCheck className="h-4 w-4" aria-hidden="true" />CyberNet Careers</div>
-            <h1 id="login-title" className="mt-5 text-4xl font-black tracking-tight text-slate-950">Welcome back</h1>
-            <p className="mt-2 text-sm leading-6 text-slate-500">Sign in to your CyberNet account using your registered credentials.</p>
+            <h1 id="login-title" className="mt-5 text-4xl font-black tracking-tight text-slate-950">Welcome Back</h1>
+            <p className="mt-2 text-sm leading-6 text-slate-500">{mode === "student-dashboard" ? "Sign in with your permanent Intern ID. Dashboard access remains available throughout your approved internship." : "Sign in to your CyberNet account using your registered credentials."}</p>
           </header>
           <form onSubmit={submit} className="mt-8 space-y-5" aria-busy={busy}>
             {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-700">{error}{reference && <p className="mt-1 break-all text-xs">Reference: {reference}</p>}</div>}
             <div>
               <label htmlFor="identifier" className="mb-2 flex items-center gap-2 text-sm font-bold text-slate-700"><UserRound className="h-4 w-4 text-blue-600" aria-hidden="true" />{mode === "student-dashboard" ? "Intern ID" : "Student ID / Admin ID / Username / Email"}</label>
-              <input id="identifier" name="identifier" type="text" value={identifier} onChange={event => { setIdentifier(event.target.value); clearError(); }} placeholder="Enter your ID, username or email" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={254} disabled={busy} required className={inputClass} />
+              <input id="identifier" name="identifier" type="text" value={identifier} onChange={event => { setIdentifier(event.target.value); clearError(); }} placeholder={mode === "student-dashboard" ? "Enter your permanent Intern ID" : "Enter your ID, username or email"} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={254} disabled={busy} required className={inputClass} />
             </div>
             <div>
               <label htmlFor="password" className="mb-2 flex items-center gap-2 text-sm font-bold text-slate-700"><LockKeyhole className="h-4 w-4 text-blue-600" aria-hidden="true" />Password</label>

@@ -4,13 +4,14 @@ import { randomUUID } from "node:crypto";
 import { requireStudentAdminAuth, StudentAdminAuthError } from "@/lib/student-admin-auth";
 import connectDB from "@/lib/db";
 import StudentModel, { STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
+import { getStudentOperationsModel, getStudentOperationsDashboardAccessBlockers, hasStudentOperationsApproval, canStudentOperationsRegenerateCredentials } from "@/models/StudentOperations";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { getAssessmentAttemptModel, hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
 import {
-  approveStudentOperations,
   listStudents,
-  type StudentActor,
+  reconcileStudentEnrollment,
 } from "@/services/student.service";
+import { approveStudentInternship, rejectStudentInternship, generateStudentDashboardCredentials, StudentOperationsServiceError, type StudentOperationsActor } from "@/services/student-operations.service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -22,12 +23,13 @@ const LIMITS = Object.freeze({
   MAX_BODY_BYTES: 12000,
   MAX_IDENTIFIER_LENGTH: 150,
   MIN_REASON_LENGTH: 10,
-  MAX_REASON_LENGTH: 1000,
+  MAX_REASON_LENGTH: 500,
 });
 const FLOW_LIMITS = Object.freeze({
   PLAN_SELECTION_HOURS: 72,
   CHECKOUT_MINUTES: 10,
-  INITIAL_CREDENTIALS_DAYS: 3,
+  ASSESSMENT_CREDENTIALS_DAYS: 3,
+  DASHBOARD_CREDENTIAL_VALIDITY: "internship-end",
   CURRENCY: "INR",
 });
 const INTERNSHIP_PLANS = Object.freeze({
@@ -40,13 +42,15 @@ function planConfig(plan: (typeof STUDENT_INTERNSHIP_PLANS)[keyof typeof STUDENT
 }
 type JsonObject = Record<string, unknown>;
 type PlanCode = keyof typeof INTERNSHIP_PLANS;
-type ReviewAction = "approve" | "reject";
+type ReviewAction = "approve" | "reject" | "regenerate-credentials" | "sync-enrollment";
 type ApprovalStatus = "pending" | "approved" | "rejected";
 type Permission =
   | "applications"
   | "reviewVerifiedPayments"
   | "approveInternships"
-  | "rejectInternships";
+  | "rejectInternships"
+  | "generateDashboardCredentials"
+  | "syncEnrollment";
 type Reviewer = {
   adminId: string;
   fullName: string;
@@ -60,8 +64,11 @@ type AuthenticatedAdmin = {
   id: string;
   role: "Student Operations Admin";
   reviewer: Reviewer;
+  operationsActor: StudentOperationsActor;
 };
 type ReviewBody =
+  | { action: "regenerate-credentials"; studentId: string; reason: string }
+  | { action: "sync-enrollment"; studentId: string; reason: string }
   | {
       action: "approve";
       studentId: string;
@@ -291,6 +298,8 @@ function validateContentHeaders(
       415
     );
   }
+  const encoding = request.headers.get("content-encoding");
+  if (encoding !== null && encoding.trim().toLowerCase() !== "identity") throw new RouteError("INVALID_CONTENT_TYPE", "Unsupported request encoding.", 415);
   const header = request.headers.get("content-length");
   if (header === null) {
     return;
@@ -319,14 +328,16 @@ async function authenticate(request: NextRequest): Promise<AuthenticatedAdmin> {
   const effective = administrator.effectivePermissions;
   const permissions: Record<Permission, boolean> = {
     applications: effective.applications,
+    syncEnrollment: effective.reviewVerifiedPayments && effective.approveInternships && effective.activateStudentDashboard,
     reviewVerifiedPayments: effective.reviewVerifiedPayments,
     approveInternships: effective.approveInternships && effective.generateDashboardCredentials && effective.activateStudentDashboard,
     rejectInternships: effective.rejectInternships,
+    generateDashboardCredentials: effective.generateDashboardCredentials && effective.activateStudentDashboard,
   };
-  return { id: administrator.id, role: "Student Operations Admin", reviewer: {
+  return { id: administrator.id, operationsActor: { authenticatedAdminId: administrator.id, session: administrator.session }, role: "Student Operations Admin", reviewer: {
     adminId: administrator.adminId, fullName: administrator.fullName, role: "Student Operations Admin",
     mainAdminApprovalStatus: administrator.mainAdminApprovalStatus, mainAdminApproved: administrator.mainAdminApproved,
-    readOnly: !permissions.approveInternships && !permissions.rejectInternships, permissions,
+    readOnly: !permissions.approveInternships && !permissions.rejectInternships && !permissions.generateDashboardCredentials && !permissions.syncEnrollment, permissions,
   } };
 }
 function requireReviewPermission(
@@ -343,7 +354,7 @@ function requireReviewPermission(
   const permission =
     action === "approve"
       ? "approveInternships"
-      : "rejectInternships";
+      : action === "regenerate-credentials" ? "generateDashboardCredentials" : action === "sync-enrollment" ? "syncEnrollment" : "rejectInternships";
   if (
     administrator.reviewer.permissions[
       permission
@@ -499,6 +510,8 @@ async function readActionBody(
       combined.set(chunk, offset);
       offset += chunk.byteLength;
     }
+    const declaredLength = request.headers.get("content-length");
+    if (declaredLength !== null && Number(declaredLength) !== totalBytes) throw new RouteError("INVALID_CONTENT_LENGTH", "Request content length does not match the body.");
     raw = new TextDecoder("utf-8", {
       fatal: true,
     }).decode(combined);
@@ -554,11 +567,11 @@ async function readActionBody(
   ).toLowerCase();
   if (
     action !== "approve" &&
-    action !== "reject"
+    action !== "reject" && action !== "regenerate-credentials" && action !== "sync-enrollment"
   ) {
     throw new RouteError(
       "INVALID_ACTION",
-      "Only approve and reject actions are supported."
+      "Unsupported application action."
     );
   }
   if (
@@ -597,7 +610,7 @@ async function readActionBody(
   if (typeof parsed.reason !== "string") {
     throw new RouteError(
       "REASON_REQUIRED",
-      "A rejection reason is required."
+      "An action reason is required."
     );
   }
   if (
@@ -607,9 +620,10 @@ async function readActionBody(
   ) {
     throw new RouteError(
       "INVALID_REASON",
-      "The rejection reason contains invalid characters."
+      "The action reason contains invalid characters."
     );
   }
+  if (/[\r\n]/.test(parsed.reason)) throw new RouteError("INVALID_REASON", "Use a single-line review reason.");
   const reason = parsed.reason
     .normalize("NFKC")
     .trim();
@@ -619,7 +633,7 @@ async function readActionBody(
   ) {
     throw new RouteError(
       "INVALID_REASON_LENGTH",
-      `The rejection reason must contain between ${LIMITS.MIN_REASON_LENGTH} and ${LIMITS.MAX_REASON_LENGTH} characters.`
+      `The action reason must contain between ${LIMITS.MIN_REASON_LENGTH} and ${LIMITS.MAX_REASON_LENGTH} characters.`
     );
   }
   return {
@@ -716,12 +730,18 @@ const PUBLIC_STUDENT_FIELDS = [
   "dashboardCredentialsGenerated",
   "dashboardCredentialsGeneratedAt",
   "dashboardCredentialsExpiresAt",
+  "dashboardCredentialsRegeneratedAt",
+  "dashboardCredentialsRegenerationCount",
+  "dashboardCredentialsRegeneratedBy",
   "dashboardCredentialsEmailSent",
   "dashboardCredentialsEmailSentAt",
   "dashboardActivatedAt",
   "dashboardExpiresAt",
   "dashboardAccountLocked",
   "dashboardMustChangePassword",
+  "dashboardPasswordChangedAt",
+  "dashboardSessionVersion",
+  "dashboardDeactivatedAt",
   "credentialEmailStatus",
   "credentialsIssuedAt",
   "offerLetterStatus",
@@ -777,6 +797,8 @@ function publicStudent(
     return null;
   }
   record.id = id;
+  record.dashboardCredentialsValidUntil = publicScalar(record.internshipEndsAt);
+  record.dashboardCredentialValidityPolicy = "internship-end";
   const planCode = normalizePlanCode(
     record.internshipPlanCode ||
       record.planCode ||
@@ -791,7 +813,7 @@ function positiveAmount(value: unknown): boolean {
   return (
     typeof value === "number" &&
     Number.isFinite(value) &&
-    value > 0
+    value !== 0
   );
 }
 function getReviewEligibility(
@@ -822,8 +844,7 @@ function getReviewEligibility(
     reasons.push("MAIN_ADMIN_APPROVAL_REQUIRED");
   }
   const emailVerified =
-    student.emailVerified === true ||
-    student.isEmailVerified === true;
+    student.emailVerified === true;
   if (!emailVerified) {
     reasons.push("EMAIL_NOT_VERIFIED");
   }
@@ -975,6 +996,44 @@ function getReviewEligibility(
     plan,
   };
 }
+async function enrollmentSyncEligibility(student: JsonObject, reviewer: Reviewer, eligibility = getReviewEligibility(student, reviewer)) {
+  const reasons = (eligibility.reasons as string[]).filter(reason => !["APPLICATION_ALREADY_REVIEWED", "DASHBOARD_ALREADY_PROVISIONED"].includes(reason));
+  const id = String(student._id ?? "");
+  const plan = normalizePlanCode(student.internshipPlanCode || student.internshipPlan);
+  const start = timestamp(student.internshipStartedAt);
+  const end = timestamp(student.internshipEndsAt);
+  const version = student.dashboardSessionVersion;
+  if (!/^[a-f0-9]{24}$/i.test(id) || student.emailVerified !== true || student.studentOpsApprovalStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(String(student.studentOpsApprovedBy ?? "")) || !historicalDate(student.studentOpsApprovedAt) || (student.operationsApprovalStatus != null && student.operationsApprovalStatus !== "approved") || student.studentOpsStatus !== "active" || student.internshipStatus !== "active" || student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true || student.dashboardCredentialsGenerated !== true || student.dashboardAccountLocked === true || student.dashboardDeactivatedAt || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(cleanString(student.dashboardStudentId)) || !plan || start === null || end === null || start > Date.now() || end <= Date.now() || end - start !== INTERNSHIP_PLANS[plan].durationDays * 86400000 || typeof version !== "number" || !Number.isSafeInteger(version) || version < 0) reasons.push("ENROLLMENT_REVIEW_REQUIRED");
+  if (!reviewer.permissions.syncEnrollment) reasons.push("INSUFFICIENT_PERMISSIONS");
+  const Model = await getStudentOperationsModel();
+  const mirrors = await Model.find({ mainStudentId: id }).limit(2).maxTimeMS(8000).lean().exec();
+  const mirror = mirrors[0];
+  if (mirrors.length > 1 || (mirror && (mirror.studentId !== student.studentId || mirror.applicationId !== student.applicationId || (mirror.dashboardStudentId && mirror.dashboardStudentId !== student.dashboardStudentId) || (typeof version === "number" && typeof mirror.dashboardSessionVersion === "number" && mirror.dashboardSessionVersion > version) || mirror.dashboardAccountLocked === true || mirror.dashboardDeactivatedAt))) reasons.push("OPERATIONS_STATE_CONFLICT");
+  const blockers = mirror ? getStudentOperationsDashboardAccessBlockers(mirror) : ["OPERATIONS_RECORD_MISSING"];
+  const mismatch = !mirror || mirror.internshipId !== student.internshipId || mirror.internshipPlanCode !== plan || mirror.razorpayOrderId !== student.razorpayOrderId || mirror.razorpayPaymentId !== student.razorpayPaymentId || mirror.dashboardStudentId !== student.dashboardStudentId || mirror.dashboardSessionVersion !== version || mirror.dashboardMustChangePassword !== student.dashboardMustChangePassword || timestamp(mirror.dashboardCredentialsGeneratedAt) !== timestamp(student.dashboardCredentialsGeneratedAt) || timestamp(mirror.dashboardCredentialsExpiresAt) !== timestamp(student.dashboardCredentialsExpiresAt) || mirror.dashboardCredentialsEmailSent !== student.dashboardCredentialsEmailSent || timestamp(mirror.dashboardCredentialsEmailSentAt) !== timestamp(student.dashboardCredentialsEmailSentAt) || timestamp(mirror.internshipStartedAt) !== start || timestamp(mirror.internshipEndsAt) !== end || mirror.operationsApprovedBy !== String(student.studentOpsApprovedBy ?? "") || timestamp(mirror.operationsApprovedAt) !== timestamp(student.studentOpsApprovedAt) || cleanString(mirror.email).toLowerCase() !== cleanString(student.email).toLowerCase();
+  const required = mismatch || blockers.length > 0 || student.operationsSyncStatus !== "synced" || timestamp(student.dashboardCredentialsExpiresAt) !== end;
+  return { eligible: reasons.length === 0 && required, canSync: reasons.length === 0 && required, required, synchronized: !required, reasons: [...new Set(reasons)], blockers, requiresReason: true };
+}
+async function credentialRecoveryEligibility(student: JsonObject, reviewer: Reviewer, eligibility = getReviewEligibility(student, reviewer)): Promise<JsonObject> {
+  const now = Date.now();
+  const generated = timestamp(student.dashboardCredentialsGeneratedAt);
+  const expires = timestamp(student.dashboardCredentialsExpiresAt);
+  const reasons = (eligibility.reasons as string[]).filter(reason => !["APPLICATION_ALREADY_REVIEWED", "DASHBOARD_ALREADY_PROVISIONED"].includes(reason));
+  if (student.studentOpsApprovalStatus !== "approved" || student.dashboardCredentialsGenerated !== true) return { eligible: false, canRegenerate: false, credentialReissueRequired: false, reasons: ["CREDENTIAL_RECOVERY_NOT_REQUIRED"], preservesInternId: true, requiresReason: true };
+  const Model = await getStudentOperationsModel();
+  const mirrors = await Model.find({ mainStudentId: String(student._id ?? "") }).limit(2).maxTimeMS(8000).lean().exec();
+  const mirror = mirrors[0];
+  const approvedBy = String(student.studentOpsApprovedBy ?? "");
+  const approvalDate = timestamp(student.studentOpsApprovedAt);
+  if (student.studentOpsApprovalStatus !== "approved" || (student.operationsApprovalStatus != null && student.operationsApprovalStatus !== "approved") || !/^[a-f0-9]{24}$/i.test(approvedBy) || !historicalDate(student.studentOpsApprovedAt) || mirrors.length !== 1 || !mirror || !hasStudentOperationsApproval(mirror) || mirror.operationsApprovedBy !== approvedBy || timestamp(mirror.operationsApprovedAt) !== approvalDate) reasons.push("OPERATIONS_APPROVAL_REQUIRED");
+  if (!mirror || mirror.studentId !== student.studentId || mirror.applicationId !== student.applicationId || mirror.dashboardStudentId !== student.dashboardStudentId || mirror.internshipId !== student.internshipId || mirror.razorpayPaymentId !== student.razorpayPaymentId || mirror.razorpayOrderId !== student.razorpayOrderId || mirror.dashboardSessionVersion !== student.dashboardSessionVersion || timestamp(mirror.dashboardCredentialsGeneratedAt) !== generated || timestamp(mirror.dashboardCredentialsExpiresAt) !== expires || mirror.dashboardMustChangePassword !== student.dashboardMustChangePassword || mirror.syncStatus !== "synced" || mirror.operationsStatus !== "active" || mirror.studentOpsStatus !== "active" || mirror.dashboardStatus !== student.dashboardStatus || mirror.dashboardLoginEnabled !== student.dashboardLoginEnabled || mirror.dashboardAccountLocked === true || mirror.dashboardDeactivatedAt) reasons.push("ENROLLMENT_SYNC_REQUIRED");
+  if (timestamp(student.dashboardCredentialsExpiresAt) !== timestamp(student.internshipEndsAt)) reasons.push("ENROLLMENT_SYNC_REQUIRED");
+  if (mirror && !canStudentOperationsRegenerateCredentials(mirror)) reasons.push("ENROLLMENT_REVIEW_REQUIRED");
+  if (!/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(cleanString(student.dashboardStudentId))) reasons.push("PERMANENT_ID_REQUIRED");
+  if (student.dashboardStatus === "suspended" || student.dashboardDeactivatedAt || student.emailVerified !== true || student.dashboardAccountLocked === true || student.operationsSyncStatus !== "synced" || student.studentOpsStatus !== "active" || student.internshipStatus !== "active" || (timestamp(student.internshipEndsAt) ?? 0) <= now) reasons.push("ENROLLMENT_REVIEW_REQUIRED");
+  if (!reviewer.permissions.generateDashboardCredentials) reasons.push("INSUFFICIENT_PERMISSIONS");
+  return { eligible: reasons.length === 0, canRegenerate: reasons.length === 0, credentialReissueRequired: student.dashboardCredentialsEmailSent !== true, validityPolicy: "internship-end", validUntil: publicScalar(student.internshipEndsAt), reasons: [...new Set(reasons)], preservesInternId: true, requiresReason: true };
+}
 function nonNegativeInteger(
   value: unknown,
   fallback: number
@@ -1021,7 +1080,7 @@ async function publicListData(
           eligibility.paymentEvidencePresent = false;
         }
       }
-      if (eligibility.assessmentPassed === true && eligibility.validPlan === true && eligibility.pendingReview === true) {
+      if (eligibility.assessmentPassed === true && eligibility.validPlan === true && (eligibility.pendingReview === true || raw.studentOpsApprovalStatus === "approved")) {
         try { await validateAssessment(raw); }
         catch (error) {
           if (!(error instanceof RouteError)) throw error;
@@ -1033,7 +1092,7 @@ async function publicListData(
       eligibility.eligible = reasons.length === 0;
       eligibility.canApprove = eligibility.eligible && reviewer.permissions.approveInternships;
       eligibility.canReject = eligibility.eligible && reviewer.permissions.rejectInternships;
-      return { ...record, reviewEligibility: eligibility };
+      return { ...record, reviewEligibility: eligibility, enrollmentSync: raw.studentOpsApprovalStatus === "approved" ? await enrollmentSyncEligibility(raw, reviewer, eligibility) : null, credentialRecovery: await credentialRecoveryEligibility(raw, reviewer, eligibility) };
     }));
     students.push(...batch);
   }
@@ -1069,6 +1128,8 @@ async function publicListData(
     permissions: reviewer.permissions,
     access: {
       canViewApplications: true,
+      canSyncEnrollment: reviewer.permissions.syncEnrollment,
+      canRegenerateCredentials: reviewer.permissions.generateDashboardCredentials,
       canReviewVerifiedPayments: true,
       canApprove:
         reviewer.permissions.approveInternships,
@@ -1100,6 +1161,9 @@ const PUBLIC_REVIEW_FIELDS = [
   "dashboardCredentialsGenerated",
   "dashboardCredentialsGeneratedAt",
   "dashboardCredentialsExpiresAt",
+  "dashboardCredentialsRegeneratedAt",
+  "dashboardCredentialsRegenerationCount",
+  "dashboardCredentialsRegeneratedBy",
   "dashboardCredentialsEmailSent",
   "dashboardCredentialsEmailSentAt",
   "credentialsGenerated",
@@ -1155,6 +1219,15 @@ function serviceStatus(code: unknown): number {
     case "ALREADY_APPROVED":
     case "ALREADY_REJECTED":
     case "ALREADY_REVIEWED":
+    case "ENROLLMENT_CHANGED":
+    case "ENROLLMENT_SYNC_REQUIRED":
+    case "ENROLLMENT_SYNC_BLOCKED":
+    case "ENROLLMENT_SYNC_CONFLICT":
+    case "CREDENTIAL_EVIDENCE_INVALID":
+    case "INVALID_SESSION_VERSION":
+    case "OPERATIONS_SYNC_CONFLICT":
+    case "ENROLLMENT_REVIEW_REQUIRED":
+    case "OPERATIONS_STATE_CONFLICT":
     case "CONCURRENT_UPDATE":
     case "INVALID_TRANSITION":
     case "INVALID_STATUS":
@@ -1229,6 +1302,7 @@ function handleError(
   requestId: string,
   method: "GET" | "POST"
 ): NextResponse {
+  if (error instanceof StudentOperationsServiceError) return failure(requestId, error.statusCode, error.code, error.statusCode >= 500 ? "Credential recovery could not be confirmed. Refresh the application." : error.message);
   if (error instanceof StudentAdminAuthError) {
     return failure(requestId, error.statusCode, error.code, error.message);
   }
@@ -1365,6 +1439,20 @@ async function validateReviewEvidence(body: ReviewBody, reviewer: Reviewer): Pro
   await connectDB();
   const student = await loadReviewStudent(body.studentId);
   const eligibility = getReviewEligibility(student, reviewer);
+  if (body.action === "sync-enrollment") {
+    const sync = await enrollmentSyncEligibility(student, reviewer, eligibility);
+    if (sync.reasons.length) throw new RouteError("ENROLLMENT_SYNC_BLOCKED", `Synchronization blocked: ${sync.reasons.join(", ")}.`, 409);
+    await validateAssessment(student);
+    await validateLedger(student);
+    return;
+  }
+  if (body.action === "regenerate-credentials") {
+    const recovery = await credentialRecoveryEligibility(student, reviewer, eligibility);
+    if (recovery.eligible !== true) throw new RouteError("CREDENTIAL_RECOVERY_BLOCKED", `Recovery blocked: ${(recovery.reasons as string[]).join(", ")}.`, 409);
+    await validateAssessment(student);
+    await validateLedger(student);
+    return;
+  }
   if (eligibility.eligible !== true || !["approved", "active"].includes(normalizeStatus(student.internshipStatus))) {
     throw new RouteError("STUDENT_NOT_ELIGIBLE", `Review blocked: ${(eligibility.reasons as string[]).join(", ") || "INTERNSHIP_NOT_APPROVED"}.`, 422);
   }
@@ -1384,7 +1472,7 @@ async function validateAssessment(student: JsonObject): Promise<void> {
   }
   const Attempt = await getAssessmentAttemptModel();
   const attempt = await Attempt.findOne({ studentId: String(student._id ?? "") }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
-  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.passed !== true || attempt.totalScore !== student.assessmentScore || timestamp(attempt.resultDeclaredAt) !== declared || !normalizedDomain(student.internshipTrack) || normalizedDomain(attempt.domain) !== normalizedDomain(student.internshipTrack)) {
+  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.passed !== true || attempt.totalScore !== student.assessmentScore || timestamp(attempt.resultDeclaredAt) !== declared || !normalizedDomain(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain) || normalizedDomain(attempt.domain) !== normalizedDomain(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain)) {
     throw new RouteError("ASSESSMENT_EVIDENCE_INVALID", "Official assessment evidence does not match the enrollment.", 409);
   }
 }
@@ -1428,7 +1516,7 @@ async function validateLedger(student: JsonObject): Promise<void> {
     payment.orderId !== student.razorpayOrderId || payment.paymentId !== student.razorpayPaymentId ||
     payment.internshipId !== student.internshipId || !/^[a-f0-9]{24}$/.test(cleanString(student.internshipId)) ||
     cleanString(payment.email).toLowerCase() !== cleanString(student.email).toLowerCase() ||
-    normalizedDomain(payment.internship) !== normalizedDomain(student.internshipTrack) ||
+    normalizedDomain(payment.internship) !== normalizedDomain(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain) ||
     payment.planCode !== planCode || payment.planDurationDays !== plan.durationDays ||
     payment.amount !== plan.amount || payment.currency !== plan.currency ||
     !historicalDate(payment.verifiedAt) || !sourceValid || source !== normalizeStatus(student.paymentVerificationSource) ||
@@ -1447,6 +1535,7 @@ export async function POST(
   try {
     validateOrigin(request, true);
     validateContentHeaders(request);
+    if (request.nextUrl.search) throw new RouteError("UNSUPPORTED_QUERY_PARAMETERS", "Review actions do not accept query parameters.");
     const administrator = await authenticate(
       request
     );
@@ -1462,7 +1551,7 @@ export async function POST(
       request
     );
     if (
-      currentAdministrator.reviewer.adminId !==
+      currentAdministrator.id !== administrator.id || currentAdministrator.reviewer.adminId !==
       administrator.reviewer.adminId
     ) {
       throw new RouteError(
@@ -1476,20 +1565,35 @@ export async function POST(
       body.action
     );
     await validateReviewEvidence(body, currentAdministrator.reviewer);
-    const actor: StudentActor = {
-      id: currentAdministrator.id,
-      role: currentAdministrator.role,
-    };
-    const result = await approveStudentOperations({
-      studentId: body.studentId,
-      actor,
-      approved: body.action === "approve",
-      ...(
-        body.action === "reject"
-          ? { reason: body.reason }
-          : {}
-      ),
-    });
+    if (body.action === "sync-enrollment") {
+      const before = await loadReviewStudent(body.studentId);
+      const targetId = String(before._id);
+      const eligibility = await enrollmentSyncEligibility(before, currentAdministrator.reviewer);
+      if (eligibility.reasons.length) throw new RouteError("ENROLLMENT_SYNC_BLOCKED", "Enrollment requires administrator review.", 409);
+      if (eligibility.required) {
+        const result = await reconcileStudentEnrollment({ studentId: targetId, actor: { id: currentAdministrator.id, role: currentAdministrator.role } });
+        if (!result.success) return serviceFailure(requestId, result.code, result.message, "ENROLLMENT_SYNC_FAILED", "Enrollment synchronization could not be confirmed.");
+      }
+      const after = await loadReviewStudent(targetId);
+      const sync = await enrollmentSyncEligibility(after, currentAdministrator.reviewer);
+      const confirmed = sync.synchronized && after.dashboardStudentId === before.dashboardStudentId && after.dashboardSessionVersion === before.dashboardSessionVersion && timestamp(after.internshipStartedAt) === timestamp(before.internshipStartedAt) && timestamp(after.internshipEndsAt) === timestamp(before.internshipEndsAt);
+      console.info("[StudentAdminApplications] Enrollment synchronization", { requestId, administratorId: currentAdministrator.id, studentId: targetId, confirmed });
+      return json({ success: true, code: confirmed ? "ENROLLMENT_SYNCED" : "ENROLLMENT_SYNC_PENDING", message: confirmed ? "Verified enrollment synchronized. Existing credentials and internship dates are unchanged." : "Synchronization requires further verification.", data: { student: publicStudent({ ...after, id: targetId }), enrollmentSync: sync, credentialRecovery: await credentialRecoveryEligibility(after, currentAdministrator.reviewer) }, requestId }, confirmed ? 200 : 202, requestId);
+    }
+    if (body.action === "regenerate-credentials") {
+      const before = await loadReviewStudent(body.studentId);
+      const result = await generateStudentDashboardCredentials(currentAdministrator.operationsActor, String(before._id), body.reason);
+      if (!result.success) return serviceFailure(requestId, result.code, result.message, "CREDENTIAL_RECOVERY_FAILED", "Credential recovery could not be confirmed. Refresh the application before retrying.");
+      const after = await loadReviewStudent(body.studentId);
+      const confirmed = after.dashboardStudentId === before.dashboardStudentId && after.dashboardCredentialsEmailSent === true && after.dashboardLoginEnabled === true && after.operationsSyncStatus === "synced" && historicalDate(after.dashboardCredentialsGeneratedAt) && timestamp(after.dashboardCredentialsGeneratedAt) !== timestamp(before.dashboardCredentialsGeneratedAt) && typeof before.dashboardSessionVersion === "number" && after.dashboardSessionVersion === before.dashboardSessionVersion + 1 && after.dashboardCredentialsRegenerationCount === ((before.dashboardCredentialsRegenerationCount ?? 0) as number) + 1 && timestamp(after.internshipStartedAt) === timestamp(before.internshipStartedAt) && timestamp(after.internshipEndsAt) === timestamp(before.internshipEndsAt) && timestamp(after.dashboardCredentialsExpiresAt) === timestamp(after.internshipEndsAt) && after.dashboardMustChangePassword === true;
+      console.info("[StudentAdminApplications] Credential recovery", { requestId, administratorId: currentAdministrator.id, studentId: String(before._id), confirmed });
+      return json({ success: true, code: confirmed ? "CREDENTIALS_REGENERATED" : "CREDENTIAL_RECOVERY_PENDING", message: confirmed ? "New dashboard credentials were sent to the registered email. The permanent Intern ID and internship dates are unchanged." : "Credential recovery requires verification. Refresh the application before retrying.", data: { student: publicStudent({ ...after, id: String(after._id) }), credentialRecovery: await credentialRecoveryEligibility(after, currentAdministrator.reviewer), credentialsSent: confirmed }, requestId }, confirmed ? 200 : 202, requestId);
+    }
+    const target = await loadReviewStudent(body.studentId);
+    const targetId = String(target._id);
+    const result = body.action === "approve"
+      ? await approveStudentInternship(currentAdministrator.operationsActor, targetId)
+      : await rejectStudentInternship(currentAdministrator.operationsActor, targetId, body.reason);
     if (!result.success) {
       return serviceFailure(
         requestId,
@@ -1502,9 +1606,9 @@ export async function POST(
     const data = publicReviewData(
       result.data
     );
-    const student = isObject(data.student)
-      ? data.student
-      : {};
+    const persisted = await loadReviewStudent(targetId);
+    const student = publicStudent({ ...persisted, id: targetId }) ?? {};
+    data.student = student;
     const approval =
       body.action === "approve";
     const credentialEmailConfirmed =
@@ -1531,7 +1635,7 @@ export async function POST(
       data.credentialsSent === false ||
       data.dashboardCredentialsEmailSent === false ||
       student.dashboardCredentialsEmailSent === false;
-    const dashboardActivated = data.dashboardLoginEnabled === true || student.dashboardLoginEnabled === true;
+    const dashboardActivated = student.dashboardLoginEnabled === true && student.dashboardStatus === "active" && student.operationsSyncStatus === "synced" && timestamp(student.dashboardCredentialsExpiresAt) !== null && timestamp(student.dashboardCredentialsExpiresAt) === timestamp(student.internshipEndsAt) && (timestamp(student.internshipEndsAt) ?? 0) > Date.now();
     const provisioningPending =
       approval &&
       (

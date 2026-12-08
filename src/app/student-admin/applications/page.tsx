@@ -18,7 +18,28 @@ const PLANS = {
 
 type PlanCode = keyof typeof PLANS;
 type Filter = "all" | "pending" | "approved" | "rejected";
-type Action = "approve" | "reject";
+type Action = "approve" | "reject" | "regenerate-credentials" | "sync-enrollment";
+
+interface EnrollmentSync {
+  eligible?: boolean;
+  canSync?: boolean;
+  required?: boolean;
+  synchronized?: boolean;
+  requiresReason?: boolean;
+  reasons?: string[];
+  blockers?: string[];
+}
+
+interface CredentialRecovery {
+  eligible?: boolean;
+  canRegenerate?: boolean;
+  credentialReissueRequired?: boolean;
+  validityPolicy?: string;
+  validUntil?: string;
+  reasons?: string[];
+  preservesInternId?: boolean;
+  requiresReason?: boolean;
+}
 
 interface ReviewEligibility {
   eligible?: boolean;
@@ -46,10 +67,18 @@ interface Provisioning {
 }
 
 interface Student {
+  enrollmentSync?: EnrollmentSync | null;
+  credentialRecovery?: CredentialRecovery;
   reviewEligibility?: ReviewEligibility;
   internshipApplicationAllowed?: boolean;
   internshipId?: string;
   dashboardCredentialsExpiresAt?: string;
+  dashboardCredentialsGeneratedAt?: string;
+  dashboardCredentialsRegeneratedAt?: string;
+  dashboardCredentialsRegenerationCount?: number;
+  dashboardCredentialsRegeneratedBy?: string;
+  dashboardSessionVersion?: number;
+  dashboardAccountLocked?: boolean;
   paymentCompletedAt?: string;
   id: string;
   studentId?: string;
@@ -92,6 +121,11 @@ interface Student {
   paymentRefundAmount?: number;
   studentOpsApprovalStatus?: string;
   studentOpsApprovedBy?: string;
+  studentOpsApprovedByName?: string;
+  operationsApprovedBy?: string;
+  operationsApprovedAt?: string;
+  operationsSyncStatus?: string;
+  dashboardMustChangePassword?: boolean;
   studentOpsApprovedAt?: string;
   studentOpsRejectionReason?: string;
   dashboardStudentId?: string;
@@ -125,7 +159,7 @@ interface ApiResponse {
   message?: string;
   code?: string;
   requestId?: string;
-  data?: Queue & { provisioning?: Provisioning };
+  data?: Queue & { provisioning?: Provisioning; credentialsSent?: boolean; credentialRecovery?: CredentialRecovery; enrollmentSync?: EnrollmentSync; student?: Student };
   warning?: string;
   students?: Student[];
   total?: number;
@@ -156,6 +190,11 @@ function formatDate(value?: string): string {
   return Number.isFinite(date.getTime())
     ? dateFormatter.format(date)
     : "Not available";
+}
+
+function sameDate(a?: string, b?: string): boolean {
+  const first = Date.parse(a || "");
+  return Number.isFinite(first) && first === Date.parse(b || "");
 }
 
 function getPlan(student: Student) {
@@ -195,10 +234,67 @@ function getChecks(student: Student) {
   ];
 }
 
-function canReview(student: Student, action: Action): boolean {
+function canReview(student: Student, action: "approve" | "reject"): boolean {
   return student.reviewEligibility?.eligible === true &&
     student.internshipApplicationAllowed === true &&
     (action === "approve" ? student.reviewEligibility.canApprove === true : student.reviewEligibility.canReject === true);
+}
+
+function canRecover(student: Student): boolean {
+  return reviewStatus(student) === "approved" && student.credentialRecovery?.eligible === true && student.credentialRecovery.canRegenerate === true && student.credentialRecovery.preservesInternId === true && student.credentialRecovery.requiresReason === true && /^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(student.dashboardStudentId || "");
+}
+
+function canSyncStudent(student: Student): boolean {
+  const sync = student.enrollmentSync;
+  return reviewStatus(student) === "approved" && sync?.eligible === true && sync.canSync === true && sync.required === true && sync.synchronized === false && sync.requiresReason === true;
+}
+
+function blockerMessage(code: string): string {
+  const messages: Record<string, string> = {
+    ENROLLMENT_SYNC_REQUIRED: "Enrollment records do not match. Use authorized synchronization if eligible, or request Main Admin review.",
+    INITIAL_CREDENTIALS_EXPIRED: "Stored dashboard credential validity requires enrollment synchronization.",
+    ENROLLMENT_SYNC_BLOCKED: "Synchronization requires additional administrator review.",
+    OPERATIONS_STATE_CONFLICT: "Conflicting enrollment identity or security state requires Main Admin review.",
+    OPERATIONS_RECORD_MISSING: "The Student Operations record is missing.",
+    OPERATIONS_APPROVAL_REQUIRED: "Student Operations approval evidence is missing or inconsistent.",
+    CREDENTIAL_RECOVERY_NOT_REQUIRED: "Credentials have not been provisioned for this enrollment.",
+    EMAIL_NOT_VERIFIED: "Verified email evidence is required. Ask Main Admin to review the existing verification record.",
+    ENROLLMENT_REVIEW_REQUIRED: "The enrollment or dashboard state requires an authorized review.",
+    PERMANENT_ID_REQUIRED: "A verified permanent Intern ID is required.",
+    INSUFFICIENT_PERMISSIONS: "Your account lacks the required Main Admin delegated permissions.",
+    APPLICATION_ALREADY_REVIEWED: "This application has already been reviewed.",
+    DASHBOARD_ALREADY_PROVISIONED: "Dashboard credentials have already been provisioned.",
+  };
+  return messages[code] ?? code.replace(/_/g, " ");
+}
+
+function CredentialValidity({ student }: { student: Student }) {
+  const end = Date.parse(student.internshipEndsAt || "");
+  const recordedEnd = Date.parse(student.dashboardCredentialsExpiresAt || "");
+  const [now, setNow] = useState<number | null>(null);
+  useEffect(() => {
+    const updateNow = () => setNow(Date.now());
+    const initialUpdate = window.setTimeout(updateNow, 0);
+    const interval = window.setInterval(updateNow, 60_000);
+
+    return () => {
+      window.clearTimeout(initialUpdate);
+      window.clearInterval(interval);
+    };
+  }, []);
+  const active = Number.isFinite(end) && now !== null && end > now;
+  const consistent = Number.isFinite(end) && end === recordedEnd;
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm font-semibold">Dashboard credential lifecycle</p>
+        <Status value={!Number.isFinite(end) || now === null ? "unverified" : !active ? "expired" : !consistent ? "sync_required" : student.dashboardLoginEnabled === true && student.dashboardAccountLocked !== true && student.dashboardCredentialsGenerated === true && student.dashboardCredentialsEmailSent === true && student.dashboardStatus === "active" && student.operationsSyncStatus === "synced" && student.enrollmentSync?.synchronized === true ? "active" : "restricted"} />
+      </div>
+      <p className="mt-2 text-sm text-slate-600">Access ends with the internship on {formatDate(student.internshipEndsAt)} IST. There is no separate three-day dashboard password timer.</p>
+      <p className="mt-2 text-xs text-slate-500">{student.dashboardMustChangePassword === true ? "Password change required on next sign-in." : student.dashboardMustChangePassword === false ? "Initial password change completed." : "Password change status not confirmed."}</p>
+      {Number.isFinite(end) && !consistent && <p className="mt-2 text-xs font-medium text-amber-800">Stored credential validity differs from the internship end. Request authorized enrollment synchronization before relying on access.</p>}
+    </div>
+  );
 }
 
 function errorMessage(error: unknown): string {
@@ -329,8 +425,12 @@ export default function StudentAdminApplicationsPage() {
   const permissions =
     reviewer?.effectivePermissions ?? reviewer?.permissions;
 
-  const canApprove = reviewer?.mainAdminApproved === true && reviewer.readOnly !== true && permissions?.applications === true && permissions?.reviewVerifiedPayments === true && permissions?.approveInternships === true;
+  const canApprove = reviewer?.mainAdminApproved === true && reviewer.readOnly !== true && permissions?.applications === true && permissions?.reviewVerifiedPayments === true && permissions?.approveInternships === true && permissions?.generateDashboardCredentials === true;
   const canReject = reviewer?.mainAdminApproved === true && reviewer.readOnly !== true && permissions?.applications === true && permissions?.reviewVerifiedPayments === true && permissions?.rejectInternships === true;
+
+  const canRegenerate = reviewer?.mainAdminApproved === true && reviewer.readOnly !== true && permissions?.applications === true && permissions?.reviewVerifiedPayments === true && permissions?.generateDashboardCredentials === true;
+
+  const canSync = reviewer?.mainAdminApproved === true && reviewer.readOnly !== true && permissions?.applications === true && permissions?.reviewVerifiedPayments === true && permissions?.syncEnrollment === true;
 
   const load = useCallback(
     async (background = false) => {
@@ -484,6 +584,10 @@ export default function StudentAdminApplicationsPage() {
     }
   }, [selected]);
 
+  useEffect(() => {
+    if (action) dialogRef.current?.querySelector("form")?.scrollIntoView({ block: "nearest" });
+  }, [action]);
+
   function openStudent(student: Student) {
     setSelected(student);
     setAction(null);
@@ -504,6 +608,7 @@ export default function StudentAdminApplicationsPage() {
   }
 
   function chooseAction(next: Action) {
+    if (submissionRef.current || loading || refreshing || error || !selected) return;
     setAction(next);
     setReason("");
     setConfirmed(false);
@@ -522,7 +627,7 @@ export default function StudentAdminApplicationsPage() {
       return;
     }
 
-    if (reviewStatus(selected) !== "pending") {
+    if ((action === "approve" || action === "reject") && reviewStatus(selected) !== "pending") {
       setActionError("This application has already been reviewed.");
       return;
     }
@@ -539,21 +644,31 @@ export default function StudentAdminApplicationsPage() {
       }
     }
 
+    if (action === "regenerate-credentials" && (!canRegenerate || !canRecover(selected))) {
+      setActionError("Credential recovery is not authorized by the latest server eligibility check.");
+      return;
+    }
+
+    if (action === "sync-enrollment" && (!canSync || !canSyncStudent(selected))) {
+      setActionError("Enrollment synchronization is not authorized by the latest server eligibility check.");
+      return;
+    }
+
     const cleanReason = reason.normalize("NFKC").trim();
 
-    if (action === "reject") {
-      if (!canReject || !canReview(selected, "reject")) {
+    if (action !== "approve") {
+      if (action === "reject" && (!canReject || !canReview(selected, "reject"))) {
         setActionError("Internship rejection permission is required.");
         return;
       }
 
       if (
         cleanReason.length < 10 ||
-        cleanReason.length > 1000 ||
+        cleanReason.length > 500 ||
         /[\u0000-\u001F\u007F]/.test(cleanReason)
       ) {
         setActionError(
-          "Enter a valid single-line rejection reason of 10–1000 characters.",
+          "Enter a valid single-line decision reason of 10–500 characters.",
         );
         return;
       }
@@ -574,22 +689,34 @@ export default function StudentAdminApplicationsPage() {
         body: JSON.stringify({
           action,
           studentId: selected.id,
-          ...(action === "reject" ? { reason: cleanReason } : {}),
+          ...(action !== "approve" ? { reason: cleanReason } : {}),
         }),
       });
 
+      if (action === "sync-enrollment") {
+        const sync = result.data?.enrollmentSync;
+        const updated = result.data?.student;
+        const verified = result.code === "ENROLLMENT_SYNCED" && sync?.synchronized === true && sync.required === false && updated?.id === selected.id && updated.dashboardStudentId === selected.dashboardStudentId && updated.dashboardSessionVersion === selected.dashboardSessionVersion && sameDate(updated.internshipStartedAt, selected.internshipStartedAt) && sameDate(updated.internshipEndsAt, selected.internshipEndsAt) && sameDate(updated.dashboardCredentialsExpiresAt, updated.internshipEndsAt);
+        setNoticeWarning(!verified);
+        setNotice(verified ? "Enrollment synchronized. Existing credentials and internship dates are unchanged." : "Synchronization is not fully confirmed. Recheck the saved enrollment before retrying.");
+        setAction(null);
+        setConfirmed(false);
+        setReason("");
+        await load(true);
+        return;
+      }
       const provisioning = result.data?.provisioning;
-      const attention = Boolean(result.warning) || provisioning?.requiresAttention === true || (action === "approve" && (!provisioning || provisioning.credentialEmailConfirmed !== true || provisioning.permanentIdAvailable !== true || provisioning.credentialsGenerated !== true || provisioning.dashboardActivated !== true));
+      const attention = (action === "regenerate-credentials" && (result.code !== "CREDENTIALS_REGENERATED" || result.data?.credentialsSent !== true || result.data?.student?.dashboardStudentId !== selected.dashboardStudentId || !sameDate(result.data?.student?.internshipEndsAt, selected.internshipEndsAt) || !sameDate(result.data?.student?.internshipStartedAt, selected.internshipStartedAt) || !sameDate(result.data?.student?.dashboardCredentialsExpiresAt, selected.internshipEndsAt) || result.data?.student?.dashboardMustChangePassword !== true || result.data?.student?.id !== selected.id || typeof selected.dashboardSessionVersion !== "number" || result.data?.student?.dashboardSessionVersion !== selected.dashboardSessionVersion + 1)) || Boolean(result.warning) || provisioning?.requiresAttention === true || (action === "approve" && (!provisioning || provisioning.credentialEmailConfirmed !== true || provisioning.permanentIdAvailable !== true || provisioning.credentialsGenerated !== true || provisioning.dashboardActivated !== true));
       setNoticeWarning(attention);
       const assignedId = provisioning?.dashboardStudentId || provisioning?.internId;
       setNotice(
-        attention ? `${result.message || "Review saved."} ${result.warning || "Refresh the saved record before taking further action. Do not repeat approval to regenerate credentials."}` : assignedId ? `Internship approved. Permanent Intern ID: ${assignedId}. Credential email confirmed.` : result.message ||
+        action === "regenerate-credentials" ? (attention ? "Credential recovery is not fully confirmed. Refresh the saved record before retrying." : `New dashboard credentials sent to the registered email. Permanent Intern ID unchanged: ${selected.dashboardStudentId}.`) : attention ? `${result.message || "Review saved."} ${result.warning || "Refresh the saved record before taking further action. Do not repeat approval to regenerate credentials."}` : assignedId ? `Internship approved. Permanent Intern ID: ${assignedId}. Credential email confirmed.` : result.message ||
           (action === "approve"
             ? "Internship application approved successfully."
             : "Internship application rejected successfully."),
       );
 
-      setSelected(null);
+      if (action !== "regenerate-credentials") setSelected(null);
       setAction(null);
       setConfirmed(false);
       setReason("");
@@ -609,7 +736,7 @@ export default function StudentAdminApplicationsPage() {
   }
 
   function exportCsv() {
-    if (!students.length || loading || error) return;
+    if (!students.length || loading || refreshing || submitting || error || reviewer?.mainAdminApproved !== true || permissions?.applications !== true) return;
 
     const rows = [
       [
@@ -671,9 +798,9 @@ export default function StudentAdminApplicationsPage() {
   const busy = loading || refreshing || submitting;
 
   return (
-    <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
+    <main className="min-h-screen bg-gradient-to-b from-slate-100 to-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
       <div className="mx-auto max-w-[1600px] space-y-5">
-        <header className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+        <header className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:flex-row lg:items-center lg:justify-between">
           <div>
             <p className="text-xs font-bold uppercase tracking-widest text-blue-600">
               CyberNet Technology Systems
@@ -698,7 +825,7 @@ export default function StudentAdminApplicationsPage() {
             <button
               type="button"
               className={buttonClass}
-              disabled={busy || !students.length || Boolean(error)}
+              disabled={busy || !students.length || Boolean(error) || reviewer?.mainAdminApproved !== true || permissions?.applications !== true}
               onClick={exportCsv}
             >
               Export current page
@@ -752,7 +879,7 @@ export default function StudentAdminApplicationsPage() {
 
           <p className="mt-4 text-xs leading-6 text-slate-500">
             Plan selection: 72 hours · Payment checkout: up to 10 minutes ·
-            Temporary dashboard credentials: server-managed expiry
+            Assessment credentials: 72 hours · Dashboard credentials: valid through internship end
           </p>
         </section>
 
@@ -803,6 +930,8 @@ export default function StudentAdminApplicationsPage() {
                 <span className="rounded-lg bg-slate-100 px-3 py-2">
                   Rejection: {canReject ? "Enabled" : "Restricted"}
                 </span>
+                <span className="rounded-lg bg-slate-100 px-3 py-2">Enrollment sync: {canSync ? "Enabled" : "Restricted"}</span>
+                <span className="rounded-lg bg-slate-100 px-3 py-2">Credential recovery: {canRegenerate ? "Enabled" : "Restricted"}</span>
               </div>
             </div>
 
@@ -971,7 +1100,7 @@ export default function StudentAdminApplicationsPage() {
                             disabled={busy || Boolean(error)}
                             onClick={() => openStudent(student)}
                           >
-                            Review
+                            View details
                           </button>
                         </td>
                       </tr>
@@ -1019,20 +1148,21 @@ export default function StudentAdminApplicationsPage() {
       <dialog
         ref={dialogRef}
         aria-labelledby="application-review-title"
+        aria-describedby="application-review-description"
         onCancel={(event) => {
           event.preventDefault();
           closeStudent();
         }}
-        className="fixed inset-0 m-auto max-h-[92dvh] w-[calc(100%-2rem)] max-w-4xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-0 text-slate-900 shadow-2xl backdrop:bg-slate-950/60"
+        className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-none w-full max-w-[820px] overflow-hidden border-l border-slate-200 bg-white p-0 text-slate-900 shadow-2xl backdrop:bg-slate-950/50"
       >
         {selected && (
-          <div>
-            <header className="sticky top-0 z-10 flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 bg-white p-5">
+          <div className="flex h-full min-h-0 flex-col">
+            <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-slate-200 bg-white p-5">
               <div>
                 <h2 id="application-review-title" className="text-xl font-bold">
                   Application review
                 </h2>
-                <p className="mt-1 text-sm text-slate-500">
+                <p id="application-review-description" className="mt-1 text-sm text-slate-500">
                   {studentName(selected)} · {selected.applicationId || selected.id}
                 </p>
               </div>
@@ -1045,14 +1175,15 @@ export default function StudentAdminApplicationsPage() {
               >
                 Close
               </button>
-              <button type="button" className={buttonClass} disabled={loading || refreshing || submitting} onClick={() => void load(true)}>Recheck eligibility</button>
+              <button type="button" className={buttonClass} disabled={loading || refreshing || submitting} onClick={() => void load(true)}>{refreshing ? "Rechecking…" : "Recheck eligibility"}</button>
             </header>
 
-            <div className="space-y-6 p-5 sm:p-6">
+            <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain bg-slate-50 p-4 sm:p-6">
+              {notice && <p role="status" className={`rounded-xl border p-3 text-sm ${noticeWarning ? "border-amber-200 bg-amber-50 text-amber-900" : "border-emerald-200 bg-emerald-50 text-emerald-800"}`}>{notice}</p>}
               <section>
-                <h3 className="mb-4 font-bold">Student information</h3>
+                <h3 className="mb-3 text-sm font-bold uppercase tracking-wide text-slate-700">Student information</h3>
 
-                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                <dl className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2">
                   <Field label="Full name" value={studentName(selected)} />
                   <Field label="Email" value={selected.email} />
                   <Field label="Phone" value={selected.phone} />
@@ -1070,9 +1201,9 @@ export default function StudentAdminApplicationsPage() {
               </section>
 
               <section>
-                <h3 className="mb-4 font-bold">Main Admin and assessment</h3>
+                <h3 className="mb-3 text-sm font-bold uppercase tracking-wide text-slate-700">Main Admin and assessment</h3>
 
-                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                <dl className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2">
                   <Field
                     label="Main Admin approval"
                     value={selected.adminApprovalStatus}
@@ -1092,9 +1223,9 @@ export default function StudentAdminApplicationsPage() {
               </section>
 
               <section>
-                <h3 className="mb-4 font-bold">Internship plan</h3>
+                <h3 className="mb-3 text-sm font-bold uppercase tracking-wide text-slate-700">Internship plan</h3>
 
-                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                <dl className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2">
                   <Field label="Internship domain" value={domainName(selected)} />
                   <Field label="Internship status" value={selected.internshipStatus} />
                   <Field label="Plan code" value={selected.internshipPlanCode} />
@@ -1121,9 +1252,9 @@ export default function StudentAdminApplicationsPage() {
               </section>
 
               <section>
-                <h3 className="mb-4 font-bold">Payment verification</h3>
+                <h3 className="mb-3 text-sm font-bold uppercase tracking-wide text-slate-700">Payment verification</h3>
 
-                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                <dl className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2">
                   <Field label="Payment status" value={selected.paymentStatus} />
                   <Field label="Server ledger evidence" value={selected.reviewEligibility?.paymentEvidencePresent === true ? "Validated" : "Not validated"} />
                   <Field label="Currency" value={selected.paymentCurrency} />
@@ -1161,9 +1292,9 @@ export default function StudentAdminApplicationsPage() {
               </section>
 
               <section>
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold">Server review eligibility</h3><span className={`rounded-full px-3 py-1 text-xs font-semibold ${eligible ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>{eligible ? "Eligible for approval" : "Approval unavailable"}</span></div>
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold">Server review eligibility</h3><span className={`rounded-full px-3 py-1 text-xs font-semibold ${eligible ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>{reviewStatus(selected) === "approved" ? "Review completed" : eligible ? "Eligible for approval" : "Approval unavailable"}</span></div>
 
-                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white">
                   {checks.map((check) => (
                     <div
                       key={check.label}
@@ -1177,7 +1308,7 @@ export default function StudentAdminApplicationsPage() {
                             : "font-semibold text-red-700"
                         }
                       >
-                        {check.passed ? "Passed" : "Not satisfied"}
+                        {check.passed ? "Passed" : reviewStatus(selected) === "approved" && ["Pending Operations review", "Internship enrollment authorization"].includes(check.label) ? "Review completed" : "Not satisfied"}
                       </span>
                     </div>
                   ))}
@@ -1185,7 +1316,7 @@ export default function StudentAdminApplicationsPage() {
 
                 {selected.reviewEligibility?.reasons?.length ? (
                   <div className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
-                    {Array.from(new Set(selected.reviewEligibility.reasons.filter((reason) => typeof reason === "string"))).map((reason) => <p key={reason} className="break-words font-mono text-xs">{reason}</p>)}
+                    {Array.from(new Set(selected.reviewEligibility.reasons.filter((reason) => typeof reason === "string"))).map((reason) => <p key={reason} className="break-words font-mono text-xs">{blockerMessage(reason)}</p>)}
                     <p className="mt-2 font-medium">Resolve the reported evidence with Main Admin, then recheck eligibility. A paid label alone does not authorize onboarding. Do not request a second payment while verification is pending.</p>
                   </div>
                 ) : null}
@@ -1197,14 +1328,14 @@ export default function StudentAdminApplicationsPage() {
               </section>
 
               <section>
-                <h3 className="mb-4 font-bold">Operations and dashboard</h3>
+                <h3 className="mb-3 text-sm font-bold uppercase tracking-wide text-slate-700">Operations and dashboard</h3>
 
-                <dl className="grid gap-4 rounded-xl border border-slate-200 p-4 sm:grid-cols-2">
+                <dl className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2">
                   <Field label="Review status" value={reviewStatus(selected)} />
-                  <Field label="Reviewed by" value={selected.studentOpsApprovedBy} />
+                  <Field label="Reviewed by" value={selected.studentOpsApprovedByName || selected.studentOpsApprovedBy || selected.operationsApprovedBy} />
                   <Field
                     label="Approval date"
-                    value={formatDate(selected.studentOpsApprovedAt)}
+                    value={formatDate(selected.studentOpsApprovedAt || selected.operationsApprovedAt)}
                   />
                   <Field
                     label="Rejection reason"
@@ -1234,23 +1365,30 @@ export default function StudentAdminApplicationsPage() {
                     label="Dashboard login"
                     value={selected.dashboardLoginEnabled ? "Enabled" : "Disabled"}
                   />
-                  <Field label="Temporary credential expiry" value={formatDate(selected.dashboardCredentialsExpiresAt)} />
+                  <Field label="Stored synchronization status" value={selected.operationsSyncStatus || "Not reported"} />
+                   <Field label="Dashboard access ends" value={formatDate(selected.internshipEndsAt)} />
+                  <Field label="Credentials generated at" value={formatDate(selected.dashboardCredentialsGeneratedAt)} />
+                  <Field label="Last regeneration" value={formatDate(selected.dashboardCredentialsRegeneratedAt)} />
+                  <Field label="Regeneration count" value={selected.dashboardCredentialsRegenerationCount} />
+                  <Field label="Regenerated by" value={selected.dashboardCredentialsRegeneratedBy} />
                   <Field
                     label="Dashboard activated"
                     value={formatDate(selected.dashboardActivatedAt)}
                   />
                 </dl>
+                <div className="mt-4"><CredentialValidity student={selected} /></div>
               </section>
 
-              {reviewStatus(selected) === "pending" && (
-                <section className="rounded-xl border border-slate-200 p-4">
-                  <h3 className="font-bold">Record review decision</h3>
+              {(reviewStatus(selected) === "pending" || reviewStatus(selected) === "approved") && (
+                <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+                  <h3 className="font-bold">{reviewStatus(selected) === "approved" ? "Enrollment and credential actions" : "Record review decision"}</h3>
 
                   <p className="mt-2 text-sm text-slate-500">
                     Approval requests server-authorized onboarding, domain-wise permanent Intern ID assignment and credential delivery. Never repeat approval solely to resend credentials. Rejection does not confirm a refund.
                   </p>
 
                   <div className="mt-4 flex flex-wrap gap-3">
+                    {reviewStatus(selected) === "pending" ? <>
                     <button
                       type="button"
                       disabled={!canApprove || !eligible || submitting || loading || refreshing || Boolean(error)}
@@ -1268,24 +1406,41 @@ export default function StudentAdminApplicationsPage() {
                     >
                       Reject application
                     </button>
+                    </> : <>
+                      <button type="button" className="rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40" disabled={!canSync || !canSyncStudent(selected) || busy || Boolean(error)} onClick={() => chooseAction("sync-enrollment")}>Synchronize enrollment</button>
+                      <button type="button" className={buttonClass} disabled={!canRegenerate || !canRecover(selected) || busy || Boolean(error)} onClick={() => chooseAction("regenerate-credentials")}>Regenerate credentials</button>
+                    </>}
                   </div>
 
+                  {reviewStatus(selected) === "approved" && <div className="mt-4 rounded-lg bg-slate-50 p-4 text-sm text-slate-700">
+                    <p>Authorized regeneration replaces the dashboard password, revokes previous sessions and requires a password change at next sign-in. The permanent Intern ID, payment and internship dates remain unchanged. New credentials are sent only to the registered email.</p>
+                    {selected.credentialRecovery?.reasons?.length ? <p className="mt-2 break-words text-xs">{Array.from(new Set(selected.credentialRecovery.reasons)).map(blockerMessage).join(" · ")}</p> : null}
+                    
+                     <div className="mt-4 border-t border-slate-200 pt-3">
+                       <p className="font-semibold">Enrollment synchronization</p>
+                       <p className="mt-1">{selected.enrollmentSync?.required === true ? (canSyncStudent(selected) && canSync ? "Synchronization available" : "Synchronization required · administrator review needed") : selected.enrollmentSync?.synchronized === true ? "Synchronized" : "Server eligibility unavailable"}</p>
+                       {Array.from(new Set([...(selected.enrollmentSync?.reasons ?? []), ...(selected.enrollmentSync?.blockers ?? [])])).filter((item) => typeof item === "string").map((item) => <p key={item} className="mt-1 break-words text-xs text-amber-800">{blockerMessage(item)}</p>)}
+                       <p className="mt-2 text-xs">Synchronization repairs eligible legacy credential validity without resetting passwords, repeating payment or extending internship dates. If unavailable, request Main Admin review.</p>
+                     </div>
+                     {selected.credentialRecovery?.credentialReissueRequired === true && <p className="mt-2 text-xs font-semibold text-amber-800">Credential delivery requires attention. Recheck eligibility before regeneration.</p>}
+                      {!selected.credentialRecovery && <p className="mt-2">Recovery eligibility unavailable. Recheck the application.</p>}
+                  </div>}
                   {action && (
                     <form
                       onSubmit={submitReview}
                       className="mt-5 space-y-4 border-t border-slate-200 pt-5"
                     >
                       <h4 className="font-semibold capitalize">
-                        Confirm {action === "approve" ? "approval" : "rejection"}
+                        Confirm {action === "approve" ? "approval" : action === "reject" ? "rejection" : action === "sync-enrollment" ? "enrollment synchronization" : "credential regeneration"}
                       </h4>
 
-                      {action === "reject" && (
+                      {action !== "approve" && (
                         <div>
                           <label
                             htmlFor="rejection-reason"
                             className="text-sm font-medium"
                           >
-                            Rejection reason
+                            {action === "reject" ? "Rejection reason" : action === "sync-enrollment" ? "Synchronization reason" : "Credential recovery reason"}
                           </label>
 
                           <input
@@ -1293,15 +1448,15 @@ export default function StudentAdminApplicationsPage() {
                             value={reason}
                             onChange={(event) => setReason(event.target.value)}
                             minLength={10}
-                            maxLength={1000}
+                            maxLength={500}
                             required
                             disabled={submitting}
                             className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3 text-sm outline-none focus:border-blue-500"
-                            placeholder="Enter the reason for rejection"
+                            placeholder="Enter the reason for this action"
                           />
 
                           <p className="mt-1 text-right text-xs text-slate-500">
-                            {reason.length}/1000
+                            {reason.length}/500
                           </p>
                         </div>
                       )}
@@ -1316,9 +1471,7 @@ export default function StudentAdminApplicationsPage() {
                           required
                         />
                         <span>
-                          I have reviewed this application and authorize the
-                          selected decision under my Student Operations Admin
-                          permissions.
+                          {action === "regenerate-credentials" ? "I authorize replacing the dashboard password and revoking previous sessions without changing the Intern ID or internship dates." : "I have reviewed this application and authorize the selected decision under my Student Operations Admin permissions."}
                         </span>
                       </label>
 
@@ -1337,20 +1490,20 @@ export default function StudentAdminApplicationsPage() {
                           disabled={
                             submitting || loading || refreshing || Boolean(error) ||
                             !confirmed ||
-                            (action === "approve" ? !canApprove || !eligible : !canReject || !canReview(selected, "reject")) ||
-                            (action === "reject" && reason.trim().length < 10)
+                            (action === "approve" ? !canApprove || !eligible : action === "reject" ? !canReject || !canReview(selected, "reject") : action === "sync-enrollment" ? !canSync || !canSyncStudent(selected) : !canRegenerate || !canRecover(selected)) ||
+                            (action !== "approve" && (reason.normalize("NFKC").trim().length < 10 || reason.normalize("NFKC").trim().length > 500))
                           }
                           className={`rounded-lg px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50 ${
                             action === "approve"
                               ? "bg-emerald-600 hover:bg-emerald-700"
-                              : "bg-red-600 hover:bg-red-700"
+                              : action === "reject" ? "bg-red-600 hover:bg-red-700" : "bg-blue-600 hover:bg-blue-700"
                           }`}
                         >
                           {submitting
                             ? "Submitting decision…"
                             : action === "approve"
                               ? "Confirm approval"
-                              : "Confirm rejection"}
+                              : action === "reject" ? "Confirm rejection" : action === "sync-enrollment" ? "Confirm synchronization" : "Confirm regeneration"}
                         </button>
 
                         <button

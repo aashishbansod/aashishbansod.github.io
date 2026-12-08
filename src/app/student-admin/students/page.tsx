@@ -104,6 +104,7 @@ const TEXT_FIELDS = [
   "dashboardStatus",
   "dashboardLoginEnabledAt",
   "dashboardCredentialsGeneratedAt",
+  "dashboardCredentialsRegeneratedAt",
   "dashboardCredentialsExpiresAt",
   "dashboardCredentialsEmailSentAt",
   "dashboardPasswordChangedAt",
@@ -159,6 +160,9 @@ const BOOLEAN_FIELDS = [
   "dashboardMustChangePassword",
   "dashboardAccountLocked",
   "mustChangePassword",
+  "canSyncEnrollment",
+  "enrollmentSyncRequired",
+  "canResendCredentials",
 ] as const;
 
 type TextField = (typeof TEXT_FIELDS)[number];
@@ -270,7 +274,6 @@ const DAY_MS = 86400000;
 const FLOW_LIMITS = Object.freeze({
   selectionHours: 72,
   checkoutMinutes: 10,
-  credentialsDays: 3,
 });
 
 const PLAN_DETAILS = Object.freeze({
@@ -748,7 +751,7 @@ function normalizeStudent(
   }
 
   for (const field of BOOLEAN_FIELDS) {
-    const raw = value[field];
+    const raw = ["canSyncEnrollment", "enrollmentSyncRequired", "canResendCredentials"].includes(field) ? asRecord(value.eligibility)[field] : value[field];
 
     if (typeof raw === "boolean") {
       student[field] = raw;
@@ -1388,12 +1391,12 @@ function getAccessState(
     student.internshipStatus,
   );
 
-  const end = timestamp(
+  const internshipEnd = timestamp(
     student.internshipEndsAt,
   );
 
   if (
-    (end !== null && end <= now) ||
+    (internshipEnd !== null && internshipEnd <= now) ||
     operationsStatus === "expired" ||
     internshipStatus === "expired"
   ) {
@@ -1463,15 +1466,10 @@ function getAccessState(
     return "review-required";
   }
 
-  const expiry = timestamp(
-    student.dashboardCredentialsExpiresAt,
-  );
+  const expiry = timestamp(student.dashboardCredentialsExpiresAt);
+  const end = timestamp(student.internshipEndsAt);
 
-  if (
-    student.dashboardMustChangePassword === true &&
-    expiry !== null &&
-    expiry <= now
-  ) {
+  if (expiry === null || end === null || expiry !== end || end <= now) {
     return "review-required";
   }
 
@@ -2401,15 +2399,56 @@ function AccessBadge({
   );
 }
 
-function StudentProfile({ student, permissions, receivedAt, stale, onClose }: {
+function StudentProfile({ student, permissions, receivedAt, stale, onClose, onRefresh }: {
   student: Student;
   permissions: Record<string, boolean>;
   receivedAt: number;
   stale: boolean;
   onClose: () => void;
+  onRefresh: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [now, setNow] = useState(receivedAt);
+  const [reason, setReason] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [attempted, setAttempted] = useState(false);
+  const pendingRef = useRef(false);
+  const [action, setAction] = useState<"sync-enrollment" | "regenerate-credentials">("regenerate-credentials");
+  const canSync = !stale && student.canSyncEnrollment === true && ["students", "reviewVerifiedPayments", "approveInternships", "activateStudentDashboard"].every(key => permissions[key] === true);
+  const canRegenerate = !stale && student.canResendCredentials === true && student.enrollmentSyncRequired === false && ["students", "reviewVerifiedPayments", "generateDashboardCredentials", "activateStudentDashboard"].every(key => permissions[key] === true);
+  const allowed = action === "sync-enrollment" ? canSync : canRegenerate;
+  async function regenerate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!allowed || pendingRef.current || attempted || !confirmed || reason.trim().length < 10 || reason.trim().length > 500) return;
+    pendingRef.current = true;
+    setBusy(true);
+    setAttempted(true);
+    setNotice("");
+    try {
+      const response = await fetch(API_URL, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, studentId: student.id, reason: reason.trim() }), signal: AbortSignal.timeout(30000) });
+      const payload = asRecord(await response.json());
+      const result = asRecord(payload.data);
+      if (action === "sync-enrollment" && response.status === 200 && payload.success === true && payload.code === "ENROLLMENT_SYNCED" && result.synchronized === true && asRecord(result.student).dashboardStudentId === student.dashboardStudentId) {
+        setNotice("Enrollment synchronized. Intern ID and internship dates preserved. Reopen the refreshed record before further actions.");
+        setReason("");
+        setConfirmed(false);
+      } else if (action === "regenerate-credentials" && response.status === 200 && payload.success === true && payload.code === "CREDENTIALS_REGENERATED" && result.credentialsSent === true && asRecord(result.student).dashboardStudentId === student.dashboardStudentId) {
+        setNotice("New credentials sent. Previous credentials and sessions have been revoked.");
+        setReason("");
+        setConfirmed(false);
+      } else {
+        setNotice(response.status === 202 ? "Delivery or synchronization requires verification. Review the refreshed record before retrying." : safeText(payload.message, "Regeneration was not confirmed. Review the refreshed record."));
+      }
+    } catch {
+      setNotice("The result could not be confirmed. Refresh and verify delivery before retrying.");
+    } finally {
+      pendingRef.current = false;
+      setBusy(false);
+      onRefresh();
+    }
+  }
   const plan = resolvePlan(student);
   const payment = getPaymentState(student, now);
   const issues = getEnrollmentIssues(student, now);
@@ -2420,7 +2459,7 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose }: {
     if (!dialog) return;
     const previousFocus = document.activeElement;
     if (!dialog.open) dialog.showModal();
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const timer = window.setInterval(() => setNow(Date.now()), 15000);
     return () => {
       window.clearInterval(timer);
       if (dialog.open) dialog.close();
@@ -2428,11 +2467,11 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose }: {
     };
   }, []);
   return (
-    <dialog ref={dialogRef} aria-labelledby="student-profile-title" onCancel={(event) => { event.preventDefault(); onClose(); }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-2xl overflow-hidden border-0 bg-slate-50 p-0 text-slate-800 shadow-2xl backdrop:bg-slate-950/50">
+    <dialog ref={dialogRef} aria-labelledby="student-profile-title" onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }} onClick={(event) => { if (!busy && event.target === event.currentTarget) onClose(); }} className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-[760px] overflow-hidden border-0 bg-slate-50 p-0 text-slate-800 shadow-2xl backdrop:bg-slate-950/50">
       <div className="flex h-full flex-col">
         <header className="flex items-center justify-between border-b border-slate-200 bg-white p-5">
           <div><p className="text-xs font-semibold text-blue-600">Student Operations</p><h2 id="student-profile-title" className="text-xl font-bold">Student verification</h2></div>
-          <button type="button" autoFocus onClick={onClose} aria-label="Close profile" className={BUTTON}><X size={18} /></button>
+          <button type="button" autoFocus disabled={busy} onClick={onClose} aria-label="Close profile" className={BUTTON}><X size={18} /></button>
         </header>
         <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
           {stale && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-sm text-amber-800">Record may be outdated. Refresh before reviewing.</p>}
@@ -2465,7 +2504,21 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose }: {
           </Section>
           <Section title="Enrollment and dashboard" icon={<BadgeCheck size={18} />}>
             <dl className="grid grid-cols-2 gap-3"><Detail label="Operations approval"><Status value={student.studentOpsApprovalStatus} /></Detail><Detail label="Dashboard access"><AccessBadge student={student} now={now} /></Detail><Detail label="Credentials">{student.dashboardCredentialsGenerated === true ? "Generated" : student.dashboardCredentialsGenerated === false ? "Pending" : "Not confirmed"}</Detail><Detail label="Credential email">{student.dashboardCredentialsEmailSent === true ? "Sent" : student.dashboardCredentialsEmailSent === false ? "Not sent" : "Not confirmed"}</Detail></dl>
+            <dl className="mt-4 grid grid-cols-2 gap-3"><Detail label="Dashboard access until">{dateTime(student.internshipEndsAt)}</Detail><Detail label="Last credential generation">{dateTime(student.dashboardCredentialsGeneratedAt)}</Detail><Detail label="Last regeneration">{dateTime(student.dashboardCredentialsRegeneratedAt)}</Detail><Detail label="Enrollment synchronization"><Status value={student.operationsSyncStatus} /></Detail></dl>
+            <p className="mt-3 text-xs leading-5 text-slate-600">Dashboard credentials remain valid through the internship end date. The separate Main Admin assessment credentials have a 72-hour validity period. Regeneration preserves the Intern ID and internship dates.</p>
             {student.studentOpsRejectionReason && <p className="mt-3 text-xs text-rose-700">{student.studentOpsRejectionReason}</p>}
+          </Section>
+          <Section title="Credential recovery" icon={<LockKeyhole size={18} />}>
+            <form onSubmit={regenerate} className="space-y-3">
+              <div className="flex flex-wrap gap-2"><button type="button" className={BUTTON} disabled={!canSync || busy || attempted} onClick={() => { setAction("sync-enrollment"); setConfirmed(false); setReason(""); }}>Synchronize enrollment</button><button type="button" className={BUTTON} disabled={!canRegenerate || busy || attempted} onClick={() => { setAction("regenerate-credentials"); setConfirmed(false); setReason(""); }}>Credential regeneration</button></div>
+              {student.enrollmentSyncRequired === true && <p className="text-sm text-amber-800">Enrollment synchronization is required before credential regeneration.</p>}
+              <p className="text-sm text-slate-600">{action === "sync-enrollment" ? "Synchronize existing enrollment without replacing credentials or changing internship dates." : "Regeneration replaces the password and revokes existing dashboard sessions."}</p>
+              {!allowed && <p className="text-xs text-amber-800">Active, verified and synchronized enrollment with credential management permissions is required. Review enrollment for unresolved issues.</p>}
+              <label className="block text-sm font-medium">{action === "sync-enrollment" ? "Synchronization reason" : "Regeneration reason"}<textarea value={reason} onChange={event => setReason(event.target.value)} minLength={10} maxLength={500} required disabled={!allowed || busy || attempted} rows={3} className="mt-1 w-full rounded-lg border border-slate-300 p-3" /></label>
+              <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} disabled={!allowed || busy || attempted} className="mt-1" />{action === "sync-enrollment" ? "I confirm synchronization of the existing enrollment." : "I confirm the existing password and sessions will be invalidated."}</label>
+              <button type="submit" disabled={!allowed || busy || attempted || !confirmed || reason.trim().length < 10} className={`${BUTTON} disabled:opacity-50`}>{busy ? "Processing…" : action === "sync-enrollment" ? "Confirm synchronization" : "Regenerate credentials"}</button>
+              {notice && <p role="status" className="rounded-lg bg-slate-100 p-3 text-sm">{notice}</p>}
+            </form>
           </Section>
           <Section title="Verification checklist" icon={<Activity size={18} />}>
             <Progress label="Reported completed stages" value={workflow.filter((stage) => stage.state === "complete").length / workflow.length * 100} />
@@ -2474,7 +2527,7 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose }: {
         </div>
         <footer className="flex flex-wrap justify-end gap-2 border-t border-slate-200 bg-white p-4">
           {!stale && <><PermissionLink href="/student-admin/payments" permission="payments" permissions={permissions}>Payment records</PermissionLink><PermissionLink href="/student-admin/applications" permission="applications" permissions={permissions} primary>Review enrollment</PermissionLink></>}
-          <button type="button" onClick={onClose} className={BUTTON}>Close</button>
+          <button type="button" disabled={busy} onClick={onClose} className={BUTTON}>Close</button>
         </footer>
       </div>
     </dialog>
@@ -4453,6 +4506,7 @@ export default function StudentAdminStudentsPage() {
           permissions={permissions}
           receivedAt={receivedAt}
           stale={stale}
+          onRefresh={() => { void loadStudents(true); }}
           onClose={() =>
             setSelectedId(null)
           }

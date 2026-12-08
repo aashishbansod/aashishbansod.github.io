@@ -139,6 +139,7 @@ export interface ApproveApplicationInput {
   applicationId: string;
   actor: StudentActor;
   sendCredentials?: boolean;
+  reason?: string;
 }
 
 export interface RejectApplicationInput {
@@ -187,6 +188,7 @@ export interface GenerateDashboardCredentialsInput {
   studentId: string;
   actor: StudentActor;
   sendCredentials?: boolean;
+  reason?: string;
 }
 
 export interface DashboardStatusInput {
@@ -564,6 +566,10 @@ async function syncStudentOperationsRecord(
     );
   }
 
+  const persisted = await StudentModel.findById(mainStudentId).maxTimeMS(8000).lean().exec();
+  if (!persisted) throw new StudentServiceError("STUDENT_NOT_FOUND", "Student account was not found.", 404);
+  if (student.updatedAt && dateOrNull(student.updatedAt)?.getTime() !== dateOrNull((persisted as unknown as DatabaseRecord).updatedAt)?.getTime()) throw new StudentServiceError("OPERATIONS_SYNC_CONFLICT", "Main enrollment changed. Retry synchronization.", 409);
+  student = persisted as unknown as DatabaseRecord;
   const studentId = normalizeId(student.studentId);
   const applicationId = normalizeId(student.applicationId);
   const OperationsModel = await getStudentOperationsModel();
@@ -574,6 +580,18 @@ async function syncStudentOperationsRecord(
   const ledger = records[0];
   const valid = /^[a-f0-9]{24}$/.test(cleanString(student.internshipId)) && ledger?.internshipId === student.internshipId && student.paymentReconciliationRequired !== true && records.length === 1 && !!ledger && ledger.orderId === orderId && ledger.paymentId === paymentId && ledger.applicationId === applicationId && (ledger.studentId === studentId || ledger.studentId === mainStudentId) && normalizeEmail(ledger.email) === normalizeEmail(student.email) && hasVerifiedPaymentEvidence(ledger);
   const accessAllowed = valid && student.paymentStatus === "paid" && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && isStatus(student.assessmentStatus, "passed", "evaluated") && student.resultStatus === "passed" && student.studentOpsApprovalStatus === "approved";
+  if (accessAllowed && student.dashboardLoginEnabled === true && student.dashboardSessionVersion == null) {
+    const existing = await OperationsModel.find({ mainStudentId }).limit(2).maxTimeMS(8000).lean().exec();
+    if (existing.length > 1) throw new StudentServiceError("OPERATIONS_IDENTITY_CONFLICT", "Duplicate Operations records require review.", 409);
+    const previous = existing[0];
+    if (previous && (previous.studentId !== studentId || previous.applicationId !== applicationId || previous.dashboardStudentId !== normalizeId(student.dashboardStudentId))) throw new StudentServiceError("OPERATIONS_IDENTITY_CONFLICT", "Operations identity requires review.", 409);
+    const version = Math.max(0, numberValue(previous?.dashboardSessionVersion)) + 1;
+    const initialization = await StudentModel.updateOne({ _id: mainStudentId, updatedAt: student.updatedAt as Date, dashboardSessionVersion: null }, { $set: { dashboardSessionVersion: version } }, { runValidators: true }).maxTimeMS(8000).exec();
+    if (initialization.matchedCount !== 1) throw new StudentServiceError("OPERATIONS_SYNC_CONFLICT", "Student session changed. Retry synchronization.", 409);
+    const initialized = await StudentModel.findById(mainStudentId).maxTimeMS(8000).lean().exec();
+    if (!initialized) throw new StudentServiceError("OPERATIONS_SYNC_CONFLICT", "Student session changed. Retry synchronization.", 409);
+    student = initialized as unknown as DatabaseRecord;
+  }
   const now = new Date();
   const rawProjectStatus = cleanString(student.projectStatus);
   const projectStatus =
@@ -616,6 +634,10 @@ async function syncStudentOperationsRecord(
     paymentReconciledBy: objectIdString(ledger?.adminReviewedBy),
     paymentReconciledAt: dateOrNull(ledger?.adminReviewedAt),
     dashboardSessionVersion: numberValue(student.dashboardSessionVersion),
+    emailVerifiedAt: dateOrNull(student.emailVerifiedAt),
+    dashboardCredentialsEmailSent: student.dashboardCredentialsEmailSent === true,
+    dashboardCredentialsEmailSentAt: dateOrNull(student.dashboardCredentialsEmailSentAt),
+    dashboardActivatedAt: dateOrNull(student.dashboardActivatedAt),
     assessmentStatus: cleanString(student.assessmentStatus) || "not-started",
     assessmentScore:
       student.assessmentScore == null
@@ -624,7 +646,7 @@ async function syncStudentOperationsRecord(
     resultStatus: cleanString(student.resultStatus) || "not-declared",
     internshipStatus: cleanString(student.internshipStatus) || "not-started",
     internshipId: cleanString(student.internshipId),
-    internshipTrack: cleanString(student.internshipTrack),
+    internshipTrack: cleanString(student.internshipTrack) || cleanString(student.selectedInternshipDomain) || cleanString(student.internshipDomain),
     internshipPlan: cleanString(student.internshipPlan),
     internshipPlanCode: getInternshipPlanByCode(student.internshipPlanCode || student.internshipPlan)
       ? getInternshipPlanCode(getInternshipPlanByCode(student.internshipPlanCode || student.internshipPlan) as InternshipPlan)
@@ -640,6 +662,10 @@ async function syncStudentOperationsRecord(
     paymentAmount: numberValue(student.paymentAmount),
     paymentCurrency: cleanString(student.paymentCurrency).toUpperCase() || "INR",
     paymentAttemptGroupId: cleanString(student.paymentAttemptGroupId),
+    checkoutRevision: numberValue(student.checkoutRevision),
+    checkoutLifecycleStatus: cleanString(student.checkoutLifecycleStatus) || "none",
+    checkoutClosedAt: dateOrNull(student.checkoutClosedAt),
+    checkoutCloseReason: cleanString(student.checkoutCloseReason),
     razorpayCheckoutExpiresAt: dateOrNull(student.razorpayCheckoutExpiresAt),
     paymentExpiredAt: dateOrNull(student.paymentExpiredAt),
     paymentVerificationSource: cleanString(student.paymentVerificationSource),
@@ -664,6 +690,10 @@ async function syncStudentOperationsRecord(
       dateOrNull(student.dashboardCredentialsGeneratedAt),
     dashboardCredentialsExpiresAt:
       dateOrNull(student.dashboardCredentialsExpiresAt),
+    dashboardCredentialsRegeneratedAt: dateOrNull(student.dashboardCredentialsRegeneratedAt),
+    dashboardCredentialsRegeneratedBy: student.dashboardCredentialsRegeneratedBy ? String(student.dashboardCredentialsRegeneratedBy) : "",
+    dashboardCredentialsRegenerationReason: cleanString(student.dashboardCredentialsRegenerationReason),
+    dashboardCredentialsRegenerationCount: numberValue(student.dashboardCredentialsRegenerationCount),
     dashboardPasswordChangedAt:
       dateOrNull(student.dashboardPasswordChangedAt),
     dashboardMustChangePassword:
@@ -728,8 +758,12 @@ async function syncStudentOperationsRecord(
   };
 
   try {
-    await OperationsModel.updateOne(
-      { mainStudentId },
+    const existing = await OperationsModel.find({ mainStudentId }).limit(2).maxTimeMS(8000).lean().exec();
+    if (existing.length > 1 || (existing[0] && (existing[0].studentId !== studentId || existing[0].applicationId !== applicationId || (existing[0].dashboardStudentId && existing[0].dashboardStudentId !== fields.dashboardStudentId) || numberValue(existing[0].dashboardSessionVersion) > numberValue(fields.dashboardSessionVersion)))) throw new StudentServiceError("OPERATIONS_SYNC_CONFLICT", "Operations identity or session requires reconciliation.", 409);
+    const currentMain = await StudentModel.exists({ _id: mainStudentId, updatedAt: student.updatedAt as Date }).maxTimeMS(8000).exec();
+    if (!currentMain) throw new StudentServiceError("OPERATIONS_SYNC_CONFLICT", "Main enrollment changed. Retry synchronization.", 409);
+    const mirrorWrite = await OperationsModel.updateOne(
+      { mainStudentId, ...(existing[0] ? { updatedAt: existing[0].updatedAt } : {}) },
       {
         $set: fields,
         $unset: {
@@ -740,14 +774,15 @@ async function syncStudentOperationsRecord(
         $setOnInsert: { createdAt: dateOrNull(student.createdAt) || now },
       },
       {
-        upsert: true,
+        upsert: !existing[0],
         runValidators: true,
         setDefaultsOnInsert: true,
       },
-    ).exec();
+    ).maxTimeMS(8000).exec();
 
-    await StudentModel.updateOne(
-      { _id: student._id },
+    if (mirrorWrite.matchedCount + mirrorWrite.upsertedCount !== 1) throw new StudentServiceError("OPERATIONS_SYNC_CONFLICT", "Operations record changed during synchronization.", 409);
+    const mainWrite = await StudentModel.updateOne(
+      { _id: student._id, updatedAt: student.updatedAt as Date },
       {
         $set: {
           operationsSyncStatus: "synced",
@@ -757,13 +792,14 @@ async function syncStudentOperationsRecord(
         },
       },
     ).exec();
+    if (mainWrite.matchedCount !== 1) throw new StudentServiceError("OPERATIONS_SYNC_CONFLICT", "Main student changed during synchronization.", 409);
   } catch (error) {
     const syncError =
       error instanceof Error ? error.message.slice(0, 500) : "Unknown sync error";
 
     try {
       await StudentModel.updateOne(
-        { _id: student._id },
+        { _id: student._id, updatedAt: student.updatedAt as Date },
         {
           $set: {
             operationsSyncStatus: "failed",
@@ -1797,7 +1833,7 @@ export async function approveApplication(
 
             credentialsExpiresAt:
               createExpiryDate(
-                MAIN_CREDENTIAL_EXPIRY_DAYS,
+                MAIN_CREDENTIAL_EXPIRY_DAYS, now,
               ),
 
             loginEnabled:
@@ -2259,13 +2295,11 @@ export async function resendCredentials(
     student.credentialsGenerated =
       true;
 
-    student.credentialsGeneratedAt =
-      new Date();
+    const credentialGeneratedAt = new Date();
+    student.credentialsGeneratedAt = credentialGeneratedAt;
 
     student.credentialsExpiresAt =
-      createExpiryDate(
-        MAIN_CREDENTIAL_EXPIRY_DAYS,
-      );
+      createExpiryDate(MAIN_CREDENTIAL_EXPIRY_DAYS, credentialGeneratedAt);
 
     student.loginEnabled =
       true;
@@ -3449,6 +3483,7 @@ export async function approveStudentOperations(
       student.dashboardLoginEnabled === true &&
       student.dashboardCredentialsEmailSent === true
     ) {
+      await syncStudentOperationsRecord(student.toObject());
       return {
         success: true,
         message: "Student Operations approval and dashboard activation are already complete.",
@@ -3598,6 +3633,7 @@ export async function approveStudentOperations(
     student.dashboardStudentId =
       dashboardStudentId;
 
+    student.dashboardSessionVersion = numberValue(student.dashboardSessionVersion) + 1;
     student.dashboardPasswordHash =
       await hashPassword(
         temporaryPassword,
@@ -3640,7 +3676,7 @@ export async function approveStudentOperations(
       internshipEndsAt;
 
     student.dashboardCredentialsExpiresAt =
-      createExpiryDate(MAIN_CREDENTIAL_EXPIRY_DAYS, new Date());
+      internshipEndsAt;
 
     student.dashboardLoginEnabled =
       false;
@@ -3822,6 +3858,47 @@ export async function approveStudentOperations(
 }
 
 
+export async function reconcileStudentEnrollment(input: { studentId: string; actor: StudentActor }): Promise<ServiceResult> {
+  try {
+    await ensureDatabase();
+    await assertCurrentOperationsActor(input.actor, ["reviewVerifiedPayments", "approveInternships", "activateStudentDashboard"]);
+    const id = assertNonEmpty(input.studentId, "Student ID");
+    const student = await findStudentById(id);
+    if (!student) throw new StudentServiceError("STUDENT_NOT_FOUND", "Student account was not found.", 404);
+    await assertOperationsPaymentEvidence(student);
+    const now = new Date();
+    const approvedAt = dateOrNull(student.studentOpsApprovedAt);
+    const startedAt = dateOrNull(student.internshipStartedAt);
+    const endsAt = dateOrNull(student.internshipEndsAt);
+    const planKey = normalizeInternshipPlan(student.internshipPlanCode || student.internshipPlan);
+    if (!planKey || student.emailVerified !== true || student.isActive !== true || student.accountLocked === true || student.dashboardAccountLocked === true || student.dashboardDeactivatedAt || student.studentOpsApprovalStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(objectIdString(student.studentOpsApprovedBy)) || !approvedAt || approvedAt > now || !startedAt || !endsAt || startedAt > now || endsAt <= now || endsAt.getTime() - startedAt.getTime() !== INTERNSHIP_PLANS[planKey].durationDays * 86400000 || student.studentOpsStatus !== "active" || student.internshipStatus !== "active" || student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true || student.dashboardCredentialsGenerated !== true || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(cleanString(student.dashboardStudentId))) {
+      throw new StudentServiceError("ENROLLMENT_REVIEW_REQUIRED", "Active verified enrollment evidence is required for synchronization.", 409);
+    }
+    const version = student.dashboardSessionVersion;
+    if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 0) throw new StudentServiceError("INVALID_SESSION_VERSION", "Session state requires administrator review.", 409);
+    const generatedAt = dateOrNull(student.dashboardCredentialsGeneratedAt);
+    const deliveredAt = dateOrNull(student.dashboardCredentialsEmailSentAt);
+    const changedAt = dateOrNull(student.dashboardPasswordChangedAt);
+    if (!generatedAt || generatedAt > now || generatedAt >= endsAt || student.dashboardCredentialsEmailSent !== true || !deliveredAt || deliveredAt < generatedAt || deliveredAt > now || (student.dashboardMustChangePassword !== true && (student.dashboardMustChangePassword !== false || !changedAt || changedAt < generatedAt || changedAt > now))) {
+      throw new StudentServiceError("CREDENTIAL_EVIDENCE_INVALID", "Credential issuance or delivery evidence requires review.", 409);
+    }
+    await assertCurrentOperationsActor(input.actor, ["reviewVerifiedPayments", "approveInternships", "activateStudentDashboard"]);
+    const updatedAt = (student as StudentDocument & { updatedAt?: Date }).updatedAt;
+    if (!updatedAt || !dateOrNull(updatedAt)) throw new StudentServiceError("ENROLLMENT_SYNC_CONFLICT", "Enrollment revision is missing.", 409);
+    if (dateOrNull(student.dashboardCredentialsExpiresAt)?.getTime() !== endsAt.getTime()) {
+      const migration = await StudentModel.updateOne({ _id: student._id, updatedAt, dashboardSessionVersion: version }, { $set: { dashboardCredentialsExpiresAt: endsAt, operationsSyncStatus: "pending" } }, { runValidators: true }).maxTimeMS(8000).exec();
+      if (migration.matchedCount !== 1) throw new StudentServiceError("ENROLLMENT_SYNC_CONFLICT", "Enrollment changed during migration.", 409);
+    }
+    const current = await findStudentById(id);
+    if (!current || current.dashboardSessionVersion !== version || dateOrNull(current.dashboardCredentialsExpiresAt)?.getTime() !== endsAt.getTime() || dateOrNull(current.dashboardCredentialsGeneratedAt)?.getTime() !== generatedAt.getTime()) throw new StudentServiceError("ENROLLMENT_SYNC_CONFLICT", "Credential state changed during migration.", 409);
+    await assertOperationsPaymentEvidence(current);
+    await syncStudentOperationsRecord(current.toObject() as unknown as DatabaseRecord);
+    return { success: true, code: "ENROLLMENT_SYNCED", message: "Verified enrollment synchronized without changing credentials or internship dates." };
+  } catch (error) {
+    return handleServiceError("[StudentService] Enrollment reconciliation failed", error);
+  }
+}
+
 export async function generateDashboardCredentials(
   input: GenerateDashboardCredentialsInput,
 ): Promise<ServiceResult> {
@@ -3837,7 +3914,7 @@ export async function generateDashboardCredentials(
       );
 
     await ensureDatabase();
-    await assertCurrentOperationsActor(input.actor, ["generateDashboardCredentials", "activateStudentDashboard"]);
+    await assertCurrentOperationsActor(input.actor, ["generateDashboardCredentials", "activateStudentDashboard", "reviewVerifiedPayments"]);
 
     const student =
       await findStudentById(
@@ -3933,6 +4010,34 @@ export async function generateDashboardCredentials(
       };
     }
 
+    if (student.emailVerified !== true || student.isActive !== true || student.dashboardDeactivatedAt) {
+      throw new StudentServiceError("STUDENT_ACCOUNT_RESTRICTED", "Student account requires administrator review.", 409);
+    }
+    const previousVersion = student.dashboardSessionVersion;
+    const version = previousVersion == null ? 0 : previousVersion;
+    if (!Number.isSafeInteger(version) || version < 0 || version >= Number.MAX_SAFE_INTEGER) {
+      throw new StudentServiceError("INVALID_SESSION_VERSION", "Session state requires administrator review.", 409);
+    }
+    const previousUpdatedAt = (student as StudentDocument & { updatedAt?: Date }).updatedAt;
+    if (!previousUpdatedAt || !dateOrNull(previousUpdatedAt)) throw new StudentServiceError("ENROLLMENT_SYNC_REQUIRED", "Enrollment state requires review.", 409);
+    const existingId = cleanString(student.dashboardStudentId);
+    const recovering = student.dashboardCredentialsGenerated === true;
+    if (recovering) {
+      const reason = cleanString(input.reason);
+      const start = dateOrNull(student.internshipStartedAt);
+      const end = dateOrNull(student.internshipEndsAt);
+      const count = student.dashboardCredentialsRegenerationCount ?? 0;
+      if (!/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(existingId) || !start || !end || end <= new Date() || student.operationsSyncStatus !== "synced" || student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true || student.internshipStatus !== "active" || start > new Date() || end.getTime() - start.getTime() !== officialPlan.durationDays * 86400000) {
+        throw new StudentServiceError("CREDENTIAL_RECOVERY_NOT_ALLOWED", "Enrollment requires administrator review.", 409);
+      }
+      if (reason.length < 10 || reason.length > 500) throw new StudentServiceError("INVALID_REGENERATION_REASON", "Provide a regeneration reason of 10 to 500 characters.", 400);
+      if (!Number.isSafeInteger(count) || count < 0 || count >= Number.MAX_SAFE_INTEGER) throw new StudentServiceError("INVALID_REGENERATION_COUNT", "Credential audit state requires review.", 409);
+      student.dashboardCredentialsRegeneratedAt = new Date();
+      student.dashboardCredentialsRegeneratedBy = new mongoose.Types.ObjectId(input.actor.id);
+      student.dashboardCredentialsRegenerationReason = reason;
+      student.dashboardCredentialsRegenerationCount = count + 1;
+    }
+
     const dashboardStudentId =
       cleanString(student.dashboardStudentId) ||
       await generateUniqueDashboardStudentId(
@@ -3947,6 +4052,7 @@ export async function generateDashboardCredentials(
     student.dashboardStudentId =
       dashboardStudentId;
 
+    student.dashboardSessionVersion = version + 1;
     student.dashboardPasswordHash =
       await hashPassword(
         temporaryPassword,
@@ -3993,7 +4099,7 @@ export async function generateDashboardCredentials(
       internshipEndsAt;
 
     student.dashboardCredentialsExpiresAt =
-      createExpiryDate(MAIN_CREDENTIAL_EXPIRY_DAYS, new Date());
+      internshipEndsAt;
 
     student.dashboardLoginEnabled =
       false;
@@ -4022,6 +4128,7 @@ export async function generateDashboardCredentials(
     student.dashboardActivatedAt =
       null;
 
+    student.$where = { updatedAt: previousUpdatedAt, dashboardSessionVersion: previousVersion ?? null };
     await student.save();
 
 
@@ -4058,6 +4165,7 @@ export async function generateDashboardCredentials(
             ),
         });
 
+        student.$where = { dashboardSessionVersion: version + 1, dashboardLoginEnabled: false, dashboardStatus: "locked" };
         student.dashboardCredentialsEmailSent =
           true;
 
@@ -4083,7 +4191,7 @@ export async function generateDashboardCredentials(
           await syncStudentOperationsRecord(student.toObject());
         } catch (syncError) {
           console.error("[StudentService] Dashboard synchronization failed:", syncError);
-          await StudentModel.updateOne({ _id: student._id }, { $set: { dashboardLoginEnabled: false, dashboardStatus: "locked" } }).exec();
+          await StudentModel.updateOne({ _id: student._id, dashboardSessionVersion: version + 1 }, { $set: { dashboardLoginEnabled: false, dashboardStatus: "locked" } }).exec();
           throw new StudentServiceError("STUDENT_OPERATIONS_SYNC_FAILED", "Dashboard access remains locked until synchronization succeeds.", 503);
         }
 
@@ -4100,6 +4208,8 @@ export async function generateDashboardCredentials(
           },
         };
       } catch (emailError) {
+        if (emailError instanceof StudentServiceError) throw emailError;
+        if (emailError instanceof Error && emailError.name === "DocumentNotFoundError") throw new StudentServiceError("ENROLLMENT_CHANGED", "Enrollment changed. Refresh and retry.", 409);
         console.error(
           "[StudentService] Dashboard credentials email failed:",
           emailError,
@@ -4133,6 +4243,7 @@ export async function generateDashboardCredentials(
       },
     };
   } catch (error) {
+    if (error instanceof Error && error.name === "DocumentNotFoundError") return { success: false, message: "Enrollment changed. Refresh and retry.", code: "ENROLLMENT_CHANGED" };
     return handleServiceError(
       "[StudentService] generateDashboardCredentials",
       error,
@@ -4156,6 +4267,8 @@ export async function updateDashboardStatus(
       );
 
     await ensureDatabase();
+    await assertCurrentOperationsActor(input.actor, [input.status === "active" ? "activateStudentDashboard" : "suspendStudentDashboard"]);
+    if (input.status === "completed") throw new StudentServiceError("COMPLETION_VERIFICATION_REQUIRED", "Verified completion workflow is required.", 409);
 
     const student =
       await findStudentById(
@@ -4191,13 +4304,13 @@ export async function updateDashboardStatus(
       }
 
       await assertOperationsPaymentEvidence(student);
-      const credentialExpiry = dateOrNull(student.dashboardCredentialsExpiresAt);
+      const credentialGeneratedAt = dateOrNull(student.dashboardCredentialsGeneratedAt);
       const internshipExpiry = dateOrNull(student.internshipEndsAt);
       if (
         student.dashboardCredentialsGenerated !== true ||
         student.dashboardCredentialsEmailSent !== true ||
-        (student.dashboardMustChangePassword !== false && (!credentialExpiry || credentialExpiry.getTime() <= Date.now())) ||
-        (internshipExpiry !== null && internshipExpiry.getTime() <= Date.now())
+        !credentialGeneratedAt || credentialGeneratedAt.getTime() > Date.now() ||
+        !internshipExpiry || internshipExpiry.getTime() <= Date.now()
       ) {
         return {
           success: false,
@@ -4208,6 +4321,7 @@ export async function updateDashboardStatus(
         };
       }
 
+      student.dashboardCredentialsExpiresAt = internshipExpiry;
       student.dashboardStatus =
         "active";
 
@@ -4226,6 +4340,7 @@ export async function updateDashboardStatus(
       student.dashboardDeactivationReason =
         "";
     } else {
+      student.dashboardSessionVersion = numberValue(student.dashboardSessionVersion) + 1;
       student.dashboardStatus =
         input.status;
 
@@ -4249,6 +4364,7 @@ export async function updateDashboardStatus(
         "[StudentService] Student Operations mirror sync failed after dashboard status update:",
         syncError,
       );
+      throw new StudentServiceError("STUDENT_OPERATIONS_SYNC_FAILED", "Dashboard synchronization requires retry.", 503);
     }
 
 
@@ -4421,15 +4537,9 @@ export async function canAccessDashboard(
       }
     }
 
-    const expiry =
-      dateOrNull(
-        student.dashboardCredentialsExpiresAt,
-      );
+    const generatedAt = dateOrNull(student.dashboardCredentialsGeneratedAt);
 
-    if (
-      student.dashboardMustChangePassword !== false &&
-      (!expiry || expiry.getTime() <= Date.now())
-    ) {
+    if (!generatedAt || generatedAt.getTime() > Date.now() || generatedAt >= internshipEnd) {
       return {
         success: true,
         message:
@@ -5167,6 +5277,7 @@ export async function changeDashboardPassword(
       };
     }
 
+    student.dashboardSessionVersion = numberValue(student.dashboardSessionVersion) + 1;
     student.dashboardPasswordHash =
       await hashPassword(
         password,
@@ -5930,6 +6041,7 @@ const studentService = {
   approveStudentOperations,
 
   generateDashboardCredentials,
+  reconcileStudentEnrollment,
   updateDashboardStatus,
   canAccessDashboard,
 

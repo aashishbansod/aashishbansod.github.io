@@ -37,6 +37,7 @@ export const STUDENT_INTERNSHIP_PLANS = {
   },
 } as const;
 export const STUDENT_FLOW_LIMITS = Object.freeze({
+  ASSESSMENT_CREDENTIALS_MS: 72 * 60 * 60 * 1000,
   INITIAL_CREDENTIALS_MS: 72 * 60 * 60 * 1000,
   PLAN_SELECTION_MS: 72 * 60 * 60 * 1000,
   PAYMENT_CHECKOUT_MS: 10 * 60 * 1000,
@@ -218,7 +219,7 @@ const StudentSchema = new Schema(
       maxlength: 254,
       unique: true,
       match: [
-        /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+        /^[^\s@]+@[^\s@]+.[^\s@]+$/,
         "Enter a valid email address.",
       ],
     },
@@ -584,6 +585,10 @@ const StudentSchema = new Schema(
     dashboardCredentialsGenerated: indexedBoolean,
     dashboardCredentialsGeneratedAt: nullableDate,
     dashboardCredentialsExpiresAt: nullableDate,
+    dashboardCredentialsRegeneratedAt: nullableDate,
+    dashboardCredentialsRegeneratedBy: adminReference(),
+    dashboardCredentialsRegenerationReason: textField(500),
+    dashboardCredentialsRegenerationCount: integerField(),
     dashboardLoginEnabled: indexedBoolean,
     dashboardLoginEnabledAt: nullableDate,
     dashboardLastLoginAt: nullableDate,
@@ -851,7 +856,7 @@ StudentSchema.index({
 });
 StudentSchema.index({
   dashboardLoginEnabled: 1,
-  dashboardCredentialsExpiresAt: 1,
+  internshipEndsAt: 1,
 });
 StudentSchema.index({
   internshipStatus: 1,
@@ -1155,10 +1160,8 @@ export function canStudentAccessDashboard(
     validDate(student.internshipEndsAt) &&
     student.internshipEndsAt.getTime() - student.internshipStartedAt.getTime() === (getStudentInternshipPlan(student.internshipPlanCode || student.internshipPlan)?.days ?? 0) * STUDENT_FLOW_LIMITS.DAY_MS &&
     isFutureDate(student.internshipEndsAt, now) &&
-    isFutureDate(
-      student.dashboardCredentialsExpiresAt,
-      now,
-    ) &&
+    validDate(student.dashboardCredentialsGeneratedAt) &&
+    student.dashboardCredentialsGeneratedAt.getTime() <= now.getTime() &&
     !student.dashboardDeactivatedAt &&
     !isFutureDate(student.dashboardLockedUntil, now)
   );
@@ -1523,7 +1526,7 @@ StudentSchema.pre(
   ) {
     this.credentialsExpiresAt = new Date(
       this.credentialsGeneratedAt.getTime() +
-        STUDENT_FLOW_LIMITS.INITIAL_CREDENTIALS_MS,
+        STUDENT_FLOW_LIMITS.ASSESSMENT_CREDENTIALS_MS,
     );
   }
   if (
@@ -1616,14 +1619,27 @@ StudentSchema.pre(
       );
     }
   }
+  if (this.isModified("dashboardCredentialsGeneratedAt") && this.dashboardCredentialsGenerated) {
+    if (!validDate(this.dashboardCredentialsGeneratedAt) || this.dashboardCredentialsGeneratedAt.getTime() > now.getTime()) {
+      this.invalidate("dashboardCredentialsGeneratedAt", "Valid dashboard credential generation timestamp is required.");
+    }
+    if (!validDate(this.internshipEndsAt) || !isFutureDate(this.internshipEndsAt, now)) {
+      this.invalidate("internshipEndsAt", "Dashboard credentials require an unexpired internship.");
+    } else {
+      this.dashboardCredentialsExpiresAt = this.internshipEndsAt;
+    }
+  }
+  if (this.isModified("dashboardCredentialsRegenerationCount") && this.dashboardCredentialsRegenerationCount > 0) {
+    if (!this.dashboardCredentialsRegeneratedBy || !validDate(this.dashboardCredentialsRegeneratedAt) || this.dashboardCredentialsRegeneratedAt.getTime() > now.getTime() || this.dashboardCredentialsRegenerationReason.trim().length < 10) {
+      this.invalidate("dashboardCredentialsRegenerationReason", "Credential regeneration requires administrator audit evidence.");
+    }
+  }
   if (activatingDashboard) {
     if (
       !this.dashboardStudentId ||
       !this.dashboardCredentialsGenerated ||
-      !isFutureDate(
-        this.dashboardCredentialsExpiresAt,
-        now,
-      ) ||
+      !validDate(this.dashboardCredentialsGeneratedAt) ||
+      this.dashboardCredentialsGeneratedAt.getTime() > now.getTime() ||
       this.studentOpsStatus !== "active" ||
       this.internshipStatus !== "active" ||
       this.dashboardDeactivatedAt

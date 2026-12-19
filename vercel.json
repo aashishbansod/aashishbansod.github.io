@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "crons": [
+    {
+      "path": "/api/cron/certificate-email",
+      "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/api/cron/invitation-email",
+      "schedule": "0 3 * * *"
+    }
+  ],
+  "functions": {
+    "src/app/api/cron/certificate-email/route.ts": {
+      "maxDuration": 120
+    },
+    "src/app/api/cron/invitation-email/route.ts": {
+      "maxDuration": 60
+    }
+  }
+}

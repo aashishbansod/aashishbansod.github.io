@@ -1,0 +1,596 @@
+﻿Folder PATH listing
+Volume serial number is 5CCC-1DAB
+C:\USERS\AASHI\ONEDRIVE\DESKTOP\CAREERS\SRC
+|   proxy.ts
+|   
++---app
+|   |   favicon.ico
+|   |   globals.css
+|   |   layout.tsx
+|   |   opengraph-image.tsx
+|   |   page.tsx
+|   |   robots.ts
+|   |   sitemap.ts
+|   |   
+|   +---about
+|   |       page.tsx
+|   |       
+|   +---admin
+|   |   |   layout.tsx
+|   |   |   
+|   |   +---analytics
+|   |   |       page.tsx
+|   |   |       
+|   |   +---applications
+|   |   |       page.tsx
+|   |   |       
+|   |   +---assessments
+|   |   |   |   page.tsx
+|   |   |   |   
+|   |   |   \---configuration
+|   |   +---certificates
+|   |   |       page.tsx
+|   |   |       
+|   |   +---dashboard
+|   |   |       page.tsx
+|   |   |       
+|   |   +---internships
+|   |   |       page.tsx
+|   |   |       
+|   |   +---login
+|   |   |       page.tsx
+|   |   |       
+|   |   +---payments
+|   |   |       page.tsx
+|   |   |       
+|   |   +---questions
+|   |   |       page.tsx
+|   |   |       
+|   |   +---settings
+|   |   |       page.tsx
+|   |   |       
+|   |   +---setup
+|   |   |       page.tsx
+|   |   |       
+|   |   +---student-admin
+|   |   |       page.tsx
+|   |   |       
+|   |   \---students
+|   |           page.tsx
+|   |           
+|   +---api
+|   |   +---admin
+|   |   |   +---applications
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---approval
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---assessments
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---certificates
+|   |   |   |   |   route.ts
+|   |   |   |   |   
+|   |   |   |   \---preview
+|   |   |   |           route.ts
+|   |   |   |           
+|   |   |   +---dashboard
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---internships
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---login
+|   |   |   +---payments
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---questions
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---settings
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---student-admin
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---students
+|   |   |           route.ts
+|   |   |           
+|   |   +---apply
+|   |   |   |   route.ts
+|   |   |   |   
+|   |   |   +---resend
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---verify
+|   |   |           route.ts
+|   |   |           
+|   |   +---assessment
+|   |   |   +---evaluate
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---result
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---start
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---submit
+|   |   |           route.ts
+|   |   |           
+|   |   +---auth
+|   |   |   +---login
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---logout
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---me
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---setup-admin
+|   |   |           route.ts
+|   |   |           
+|   |   +---certificate
+|   |   |   \---verify
+|   |   |           route.ts
+|   |   |           
+|   |   +---cron
+|   |   |   \---certificate-email
+|   |   |           route.ts
+|   |   |           
+|   |   +---internships
+|   |   |   |   route.ts
+|   |   |   |   
+|   |   |   \---select
+|   |   |           route.ts
+|   |   |           
+|   |   +---otp
+|   |   |   +---send
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---verify
+|   |   |           route.ts
+|   |   |           
+|   |   +---payment
+|   |   |   +---cancel
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---create-order
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---verify
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---webhook
+|   |   |           route.ts
+|   |   |           
+|   |   +---student
+|   |   |   +---assessment
+|   |   |   |   |   route.ts
+|   |   |   |   |   
+|   |   |   |   +---answer
+|   |   |   |   |       route.ts
+|   |   |   |   |       
+|   |   |   |   +---attempt
+|   |   |   |   |       route.ts
+|   |   |   |   |       
+|   |   |   |   +---result
+|   |   |   |   |       route.ts
+|   |   |   |   |       
+|   |   |   |   +---start
+|   |   |   |   |       route.ts
+|   |   |   |   |       
+|   |   |   |   \---submit
+|   |   |   |           route.ts
+|   |   |   |           
+|   |   |   +---certificates
+|   |   |   |   |   route.ts
+|   |   |   |   |   
+|   |   |   |   \---download
+|   |   |   |           route.ts
+|   |   |   |           
+|   |   |   +---coding
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---dashboard
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---internships
+|   |   |   |   |   route.ts
+|   |   |   |   |   
+|   |   |   |   \---select
+|   |   |   |           route.ts
+|   |   |   |           
+|   |   |   +---placement
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---profile
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---progress
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---projects
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---tasks
+|   |   |           route.ts
+|   |   |           
+|   |   +---student-admin
+|   |   |   +---applications
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---assessments
+|   |   |   |   |   route.ts
+|   |   |   |   |   
+|   |   |   |   +---configuration
+|   |   |   |   |       route.ts
+|   |   |   |   |       
+|   |   |   |   +---domains
+|   |   |   |   |       route.ts
+|   |   |   |   |       
+|   |   |   |   +---results
+|   |   |   |   |       route.ts
+|   |   |   |   |       
+|   |   |   |   \---[assessmentId]
+|   |   |   |           route.ts
+|   |   |   |           
+|   |   |   +---certificates
+|   |   |   |   |   route.ts
+|   |   |   |   |   
+|   |   |   |   \---preview
+|   |   |   |           route.ts
+|   |   |   |           
+|   |   |   +---coding
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---dashboard
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---internships
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---invitations
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---payments
+|   |   |   |   |   route.ts
+|   |   |   |   |   
+|   |   |   |   \---[studentId]
+|   |   |   |       \---receipt
+|   |   |   |               route.ts
+|   |   |   |               
+|   |   |   +---placement
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---projects
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---register
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---reports
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---resend-otp
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---settings
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---students
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   +---tasks
+|   |   |   |       route.ts
+|   |   |   |       
+|   |   |   \---verify-otp
+|   |   |           route.ts
+|   |   |           
+|   |   \---verify
+|   |           route.ts
+|   |           
+|   +---apply
+|   |   |   page.tsx
+|   |   |   
+|   |   \---success
+|   |           page.tsx
+|   |           
+|   +---certificate
+|   |       page.tsx
+|   |       
+|   +---contact
+|   |       page.tsx
+|   |       
+|   +---founder
+|   |       page.tsx
+|   |       
+|   +---internships
+|   |       page.tsx
+|   |       
+|   +---login
+|   |       page.tsx
+|   |       
+|   +---privacy-policy
+|   |       page.tsx
+|   |       
+|   +---student
+|   |   |   layout.tsx
+|   |   |   
+|   |   +---assessment
+|   |   |   |   page.tsx
+|   |   |   |   
+|   |   |   \---result
+|   |   |           page.tsx
+|   |   |           
+|   |   +---certificates
+|   |   |       page.tsx
+|   |   |       
+|   |   +---coding
+|   |   |   |   page.tsx
+|   |   |   |   
+|   |   |   \---[id]
+|   |   |           page.tsx
+|   |   |           
+|   |   +---dashboard
+|   |   |       page.tsx
+|   |   |       
+|   |   +---internships
+|   |   |       page.tsx
+|   |   |       
+|   |   +---payment
+|   |   |       page.tsx
+|   |   |       
+|   |   +---placement
+|   |   |   |   page.tsx
+|   |   |   |   
+|   |   |   \---[id]
+|   |   |           page.tsx
+|   |   |           
+|   |   +---profile
+|   |   |       page.tsx
+|   |   |       
+|   |   +---progress
+|   |   |       page.tsx
+|   |   |       
+|   |   +---projects
+|   |   |   |   page.tsx
+|   |   |   |   
+|   |   |   \---[id]
+|   |   |           page.tsx
+|   |   |           
+|   |   \---tasks
+|   |       |   page.tsx
+|   |       |   
+|   |       \---[id]
+|   |               page.tsx
+|   |               
+|   +---student-admin
+|   |   |   layout.tsx
+|   |   |   
+|   |   +---applications
+|   |   |       page.tsx
+|   |   |       
+|   |   +---assessments
+|   |   |   |   page.tsx
+|   |   |   |   
+|   |   |   \---create
+|   |   |           page.tsx
+|   |   |           
+|   |   +---certificates
+|   |   |       page.tsx
+|   |   |       
+|   |   +---coding
+|   |   |       page.tsx
+|   |   |       
+|   |   +---dashboard
+|   |   |       page.tsx
+|   |   |       
+|   |   +---internships
+|   |   |       page.tsx
+|   |   |       
+|   |   +---invitations
+|   |   |       page.tsx
+|   |   |       
+|   |   +---payments
+|   |   |   |   page.tsx
+|   |   |   |   
+|   |   |   \---[studentId]
+|   |   |       \---receipt
+|   |   |               page.tsx
+|   |   |               
+|   |   +---placement
+|   |   |       page.tsx
+|   |   |       
+|   |   +---projects
+|   |   |       page.tsx
+|   |   |       
+|   |   +---register
+|   |   |       page.tsx
+|   |   |       
+|   |   +---reports
+|   |   |       page.tsx
+|   |   |       
+|   |   +---settings
+|   |   |       page.tsx
+|   |   |       
+|   |   +---students
+|   |   |       page.tsx
+|   |   |       
+|   |   \---tasks
+|   |           page.tsx
+|   |           
+|   +---terms-and-conditions
+|   |       page.tsx
+|   |       
+|   \---verify
+|       |   page.tsx
+|       |   
+|       \---[id]
+|               page.tsx
+|               
++---components
+|   +---admin
+|   |       AdminHeader.tsx
+|   |       AdminSidebar.tsx
+|   |       ApprovalCard.tsx
+|   |       StatsCard.tsx
+|   |       StudentTable.tsx
+|   |       
+|   +---apply
+|   |       ApplicationForm.tsx
+|   |       CheckboxCard.tsx
+|   |       ConfirmationCard.tsx
+|   |       FileUpload.tsx
+|   |       OTPModal.tsx
+|   |       SuccessDialog.tsx
+|   |       
+|   +---assessment
+|   |       AssessmentCard.tsx
+|   |       AssessmentResult.tsx
+|   |       AssessmentTimer.tsx
+|   |       QuestionCard.tsx
+|   |       
+|   +---home
+|   |       Benefits.tsx
+|   |       Categories.tsx
+|   |       Footer.tsx
+|   |       Hero.tsx
+|   |       HowItWorks.tsx
+|   |       Navbar.tsx
+|   |       
+|   +---internships
+|   |       DurationSelector.tsx
+|   |       InternshipCard.tsx
+|   |       InternshipDetails.tsx
+|   |       
+|   +---layout
+|   |       Footer.tsx
+|   |       Navbar.tsx
+|   |       Sidebar.tsx
+|   |       
+|   +---payment
+|   |       PaymentCard.tsx
+|   |       PaymentSuccess.tsx
+|   |       
+|   +---seo
+|   |       StructuredData.tsx
+|   |       
+|   +---student
+|   |       ProgressCard.tsx
+|   |       StatusCard.tsx
+|   |       StudentHeader.tsx
+|   |       StudentSidebar.tsx
+|   |       
+|   +---student-admin
+|   |       ApprovalDialog.tsx
+|   |       DashboardStatCard.tsx
+|   |       RevenueChart.tsx
+|   |       StudentAdminHeader.tsx
+|   |       StudentAdminSidebar.tsx
+|   |       StudentTable.tsx
+|   |       
+|   \---ui
+|           Badge.tsx
+|           Button.tsx
+|           Card.tsx
+|           Input.tsx
+|           Loader.tsx
+|           Modal.tsx
+|           ProgressBar.tsx
+|           
++---config
+|       seo.ts
+|       
++---context
+|       AuthContext.tsx
+|       
++---hooks
+|       useAssessment.ts
+|       useAuth.ts
+|       useCountdown.ts
+|       usePayment.ts
+|       useStudent.ts
+|       
++---lib
+|       auth.ts
+|       db.ts
+|       email.ts
+|       gridfs.ts
+|       jwt.ts
+|       mongodb.ts
+|       otp.ts
+|       permissions.ts
+|       razorpay.ts
+|       seo.ts
+|       student-admin-auth.ts
+|       student-db.ts
+|       utils.ts
+|       whatsapp.ts
+|       
++---models
+|       Admin.ts
+|       Application.ts
+|       Assessment.ts
+|       AssessmentAttempt.ts
+|       Certificate.ts
+|       CertificateEmailJob.ts
+|       CodingAttendance.ts
+|       CodingQuestion.ts
+|       CodingSubmission.ts
+|       EmailVerification.ts
+|       Internship.ts
+|       Otp.ts
+|       Payment.ts
+|       PaymentReceipt.ts
+|       Placement.ts
+|       PlacementApplication.ts
+|       ProjectSubmission.ts
+|       Question.ts
+|       Student.ts
+|       StudentAdmin.ts
+|       StudentCertificate.ts
+|       StudentOperations.ts
+|       StudentProject.ts
+|       StudentSubmission.ts
+|       StudentTask.ts
+|       WeeklyAssessment.ts
+|       WeeklyAssessmentAttempt.ts
+|       
++---services
+|       admin.service.ts
+|       application.service.ts
+|       assessment.service.ts
+|       auth.service.ts
+|       certificate-email.service.ts
+|       certificate-pdf.service.ts
+|       certificate-storage.service.ts
+|       certificate.service.ts
+|       coding.service.ts
+|       email.service.ts
+|       internship.service.ts
+|       payment.service.ts
+|       placement.service.ts
+|       project.service.ts
+|       student-operations.service.ts
+|       student-progress.service.ts
+|       student.service.ts
+|       weekly-assessment.service.ts
+|       
++---types
+|       api.ts
+|       application.ts
+|       assessment.ts
+|       internship.ts
+|       payment.ts
+|       student.ts
+|       
+\---validations
+        application.schema.ts
+        assessment.schema.ts
+        login.schema.ts
+        otp.schema.ts
+        payment.schema.ts
+        

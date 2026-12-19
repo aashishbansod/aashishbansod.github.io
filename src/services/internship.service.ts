@@ -368,6 +368,7 @@ const STUDENT_PROJECTION = [
   "applicationId",
   "dashboardStudentId",
   "dateOfBirth",
+  "credentialsGeneratedAt",
   "credentialsExpiresAt",
   "journeyExpiresAt",
   "fullName",
@@ -1183,7 +1184,8 @@ function assignedDomain(record: StudentRecord): string {
 
 function isAssessmentPassed(record: VerifiedRecord): boolean {
   const score = numberValue(record.assessmentScore, -1);
-  return record[officialAssessment] === true && normalizeStatus(record.assessmentStatus) === "passed" && normalizeStatus(record.resultStatus) === "passed" && Number.isInteger(score) && score >= (record.flowVersion === 2 ? numberValue(record.assessmentPassingScore, 91) : ASSESSMENT_CONSTANTS.PASSING_MARKS) && score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS;
+  const passing = record.flowVersion === 2 ? numberValue(record.assessmentPassingScore, -1) : ASSESSMENT_CONSTANTS.PASSING_MARKS;
+  return record[officialAssessment] === true && normalizeStatus(record.assessmentStatus) === "passed" && normalizeStatus(record.resultStatus) === "passed" && Number.isSafeInteger(score) && Number.isSafeInteger(passing) && passing > 0 && score >= passing && (record.flowVersion === 2 || score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS);
 }
 
 async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
@@ -1191,24 +1193,47 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
   const Attempt = await getAssessmentAttemptModel();
   const v2 = record.flowVersion === 2;
   const attempt = v2 && !/^[a-f0-9]{24}$/i.test(String(record.selectionAttemptId || "")) ? null : await Attempt.findOne({ studentId: String(record._id), ...(v2 ? { _id: String(record.selectionAttemptId), flowVersion: 2 } : {}) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
-  const domain = normalizeAssessmentDomain(String(record.applicationDomain || ""));
-  const identityMatches = !v2 || Boolean(attempt && domain && record.applicantId && record.applicationId && record.selectionAssessmentId && attempt.flowVersion === 2 && String(attempt.applicantId) === String(record.applicantId) && String(attempt.applicationId) === String(record.applicationId) && String(attempt.assessmentRef) === String(record.selectionAssessmentId) && attempt.domainKey === domain && normalizeAssessmentDomain(String(record.selectionAssessmentDomain || "")) === domain && normalizeAssessmentDomain(String(record.internshipTrack || "")) === domain && Number.isInteger(record.assessmentPassingScore) && attempt.passingMarks === record.assessmentPassingScore);
+  const domain = normalizeAssessmentDomain(String(record.applicationDomain || record.selectionAssessmentDomain || ""));
+  const identityMatches = !v2 || Boolean(attempt && domain && record.applicantId && record.applicationId && record.selectionAssessmentId && attempt.flowVersion === 2 && String(attempt.applicantId) === String(record.applicantId) && String(attempt.applicationId) === String(record.applicationId) && String(attempt.assessmentRef) === String(record.selectionAssessmentId) && attempt.domainKey === domain && normalizeAssessmentDomain(String(record.selectionAssessmentDomain || "")) === domain && (!record.internshipTrack || normalizeAssessmentDomain(String(record.internshipTrack)) === domain) && Number.isInteger(record.assessmentPassingScore) && attempt.passingMarks === record.assessmentPassingScore);
+  const applicationRows = v2 && record.applicationId && domain
+    ? await Application.find({ applicationId: String(record.applicationId), flowVersion: 2 }).limit(2).maxTimeMS(8000).exec()
+    : [];
+  const application = applicationRows[0];
+  const applicationMatches = !v2 || Boolean(applicationRows.length === 1 && application &&
+    application.status === "approved" && application.emailVerified === true &&
+    String(application.applicantId) === String(record.applicantId) &&
+    String(application.studentId) === String(record.studentId) &&
+    normalizeEmail(application.email) === normalizeEmail(record.email) &&
+    normalizeAssessmentDomain(String(application.internshipDomain || application.internshipTrack || "")) === domain &&
+    normalizeAssessmentDomain(String(application.selectionAssessmentDomain || "")) === domain &&
+    String(application.selectionAssessmentId) === String(record.selectionAssessmentId) &&
+    String(application.selectionAttemptId) === String(record.selectionAttemptId) &&
+    String(application.approvedBy) === String(record.adminApprovedBy) &&
+    safeDate(application.approvedAt)?.getTime() === safeDate(record.adminApprovedAt)?.getTime());
+  const originalExpiry = v2 ? getOriginalApplicantDeadline(record) : null;
   const eligibility = attempt ? (v2 ? getVerifiedAssessmentPlanEligibility(attempt, now) : getAssessmentPlanEligibility(attempt, now)) : null;
+  const boundedEligibility = v2 && attempt && originalExpiry
+    ? getVerifiedAssessmentPlanEligibility(attempt, now, originalExpiry)
+    : null;
   const officialDeclared = validPastDate(attempt?.resultDeclaredAt, now);
   const officialDeadline = eligibility?.selectionDeadline;
   const declared = safeDate(record.resultDeclaredAt);
   const deadline = safeDate(record.internshipSelectionDeadlineAt);
   const started = safeDate(record.internshipSelectionWindowStartedAt);
-  const officialEvidence = Boolean(identityMatches && attempt && attempt.passed === true && officialDeclared && officialDeadline &&
+  const officialEvidence = Boolean(applicationMatches && identityMatches && attempt && attempt.passed === true && officialDeclared && officialDeadline &&
     validPastDate(attempt.submittedAt, now) && Array.isArray(attempt.mcqAnswers) &&
-    attempt.mcqAnswers.length <= ASSESSMENT_CONSTANTS.TOTAL_MARKS &&
+    (v2 || attempt.mcqAnswers.length <= ASSESSMENT_CONSTANTS.TOTAL_MARKS) &&
+    Number.isSafeInteger(attempt.totalScore) && attempt.totalScore >= (v2 ? numberValue(record.assessmentPassingScore, -1) : ASSESSMENT_CONSTANTS.PASSING_MARKS) &&
     attempt.mcqAnswers.every(answer => Number.isInteger(answer.marksAwarded) && answer.marksAwarded >= 0 && answer.marksAwarded <= 1) &&
     attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) === attempt.totalScore &&
     assignedDomain(record) && assignedDomain(record) === normalizeDomain(attempt.domain) &&
     normalizeStatus(record.assessmentStatus) === "passed" && normalizeStatus(record.resultStatus) === "passed");
   const matches = officialEvidence && attempt?.totalScore === numberValue(record.assessmentScore, -1);
   record[officialAssessment] = matches && Boolean(officialDeclared && officialDeadline &&
-    declared?.getTime() === officialDeclared.getTime() && deadline?.getTime() === officialDeadline.getTime() &&
+    declared?.getTime() === officialDeclared.getTime() &&
+    (deadline?.getTime() === officialDeadline.getTime() ||
+      (v2 && boundedEligibility?.selectionDeadline != null &&
+        deadline?.getTime() === boundedEligibility.selectionDeadline.getTime())) &&
     (!started || started.getTime() === officialDeclared.getTime()));
   const payments = await Payment.find({ $or: [{ studentId: String(record._id) }, { studentId: String(record.studentId) }] }).limit(101).maxTimeMS(8000).exec();
   const order = cleanString(record.razorpayOrderId, 200);
@@ -1510,6 +1535,13 @@ export function calculateInitialCredentialsExpiry(
   );
 }
 
+function getOriginalApplicantDeadline(record: StudentRecord): Date | null {
+  const issued = safeDate(record.credentialsGeneratedAt);
+  const expires = safeDate(record.credentialsExpiresAt);
+  if (!issued || !expires || expires.getTime() !== issued.getTime() + INTERNSHIP_FLOW_LIMITS.INITIAL_CREDENTIALS_DAYS * 86400000) return null;
+  return expires;
+}
+
 export function getInternshipSelectionWindow(
   record: StudentRecord,
   now = new Date(),
@@ -1564,11 +1596,16 @@ export function getInternshipSelectionWindow(
         )
       : maximumDeadline;
 
+  const originalExpiry = record.flowVersion === 2 ? getOriginalApplicantDeadline(record) : null;
+  const boundedDeadline = originalExpiry
+    ? Math.min(maximumDeadline.getTime(), originalExpiry.getTime())
+    : maximumDeadline.getTime();
   const valid =
-    explicitDeadline.getTime() === maximumDeadline.getTime() &&
+    (explicitDeadline.getTime() === maximumDeadline.getTime() ||
+      (record.flowVersion === 2 && originalExpiry !== null && explicitDeadline.getTime() === boundedDeadline)) &&
     deadlineAt.getTime() > startedAt.getTime();
 
-  const accessDeadline = record.flowVersion === 2 && normalizeStatus(record.paymentStatus) !== "paid" ? safeDate(record.credentialsExpiresAt) : null;
+  const accessDeadline = record.flowVersion === 2 && normalizeStatus(record.paymentStatus) !== "paid" ? getOriginalApplicantDeadline(record) : null;
   const journeyDeadline = record.flowVersion === 2 && normalizeStatus(record.paymentStatus) !== "paid" ? safeDate(record.journeyExpiresAt) : null;
   const accessExpired = record.flowVersion === 2 && normalizeStatus(record.paymentStatus) !== "paid" && (!accessDeadline || accessDeadline <= now || (record.journeyExpiresAt != null && (!journeyDeadline || journeyDeadline <= now)));
   const effectiveDeadline = new Date(Math.min(deadlineAt.getTime(), accessDeadline?.getTime() ?? Infinity, journeyDeadline?.getTime() ?? Infinity));
@@ -1666,6 +1703,7 @@ export function getInternshipCheckoutWindow(
       Math.min(
         storedExpiry.getTime(),
         maximumExpiry.getTime(),
+        ...(record.flowVersion === 2 && normalizeStatus(record.paymentStatus) !== "paid" ? [getOriginalApplicantDeadline(record)?.getTime() ?? 0, safeDate(record.journeyExpiresAt)?.getTime() ?? Infinity] : []),
       ),
     );
 
@@ -2035,11 +2073,13 @@ function buildEligibility(
   } else if (!assessmentPassed) {
     eligible = false;
 
-    reasonCode =
-      "ASSESSMENT_NOT_PASSED";
+    reasonCode = normalizeStatus(record.assessmentStatus) === "passed" && normalizeStatus(record.resultStatus) === "passed"
+      ? "ASSESSMENT_EVIDENCE_CONFLICT"
+      : "ASSESSMENT_NOT_PASSED";
 
-    reason =
-      "Student must pass the assessment before internship selection.";
+    reason = reasonCode === "ASSESSMENT_EVIDENCE_CONFLICT"
+      ? "The recorded assessment result requires official evidence synchronization."
+      : "Student must pass the assessment before internship selection.";
   } else if (
     paymentStatus === "paid"
   ) {
@@ -2433,7 +2473,7 @@ export async function getInternshipEligibility(
 async function synchronizeApplicantPlan(student: StudentRecord, internshipId: string, plan: InternshipPlanDetails, selectedAt: Date, session: ClientSession): Promise<void> {
   if (student.flowVersion !== 2) return;
   assertApplicantSelectionReadiness(student);
-  const domain = normalizeAssessmentDomain(String(student.applicationDomain || ""));
+  const domain = normalizeAssessmentDomain(String(student.applicationDomain || student.selectionAssessmentDomain || ""));
   const applicationId = typeof student.applicationId === "string" ? student.applicationId.trim() : "";
   if (!applicationId) {
     throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant selection evidence requires synchronization.", 409);
@@ -2447,7 +2487,7 @@ async function synchronizeApplicantPlan(student: StudentRecord, internshipId: st
   const completedAt = safeDate(application.selectionCompletedAt);
   const approvedAt = safeDate(application.approvedAt);
   const deadlineAt = safeDate(student.internshipSelectionDeadlineAt);
-  if (application.applicantAccessStatus !== "active" || String(application.studentId) !== String(student.studentId) || !adminReference(application.approvedBy) || String(application.approvedBy) !== String(student.adminApprovedBy) || !approvedAt || approvedAt.getTime() !== safeDate(student.adminApprovedAt)?.getTime() || !declaredAt || !completedAt || completedAt.getTime() !== declaredAt.getTime() || approvedAt > completedAt || !deadlineAt || deadlineAt.getTime() !== declaredAt.getTime() + SELECTION_WINDOW_MS || selectedAt < declaredAt || selectedAt >= deadlineAt || Date.now() >= deadlineAt.getTime()) {
+  if (application.applicantAccessStatus !== "active" || String(application.studentId) !== String(student.studentId) || !adminReference(application.approvedBy) || String(application.approvedBy) !== String(student.adminApprovedBy) || !approvedAt || approvedAt.getTime() !== safeDate(student.adminApprovedAt)?.getTime() || !declaredAt || !completedAt || completedAt.getTime() !== declaredAt.getTime() || approvedAt > completedAt || !deadlineAt || (deadlineAt.getTime() !== declaredAt.getTime() + SELECTION_WINDOW_MS && deadlineAt.getTime() !== Math.min(declaredAt.getTime() + SELECTION_WINDOW_MS, getOriginalApplicantDeadline(student)?.getTime() ?? 0)) || selectedAt < declaredAt || selectedAt >= deadlineAt || Date.now() >= deadlineAt.getTime() || selectedAt.getTime() >= (getOriginalApplicantDeadline(student)?.getTime() ?? 0)) {
     throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant approval or selection window requires synchronization.", 409);
   }
   const result = await Application.updateOne({ _id: application._id, updatedAt: application.updatedAt, status: "approved", applicantAccessStatus: "active", paymentStatus: { $ne: "paid" }, paymentId: { $in: [null, ""] } }, { $set: { internshipId, planCode: plan.planCode, selectedDuration: plan.name, durationMonths: plan.durationMonths, price: plan.amount, priceInPaise: plan.amountInPaise, currency: plan.currency, planSelectedAt: selectedAt, paymentStatus: "pending", enrollmentReviewStatus: "not_ready" } }, { session, runValidators: true }).exec();
@@ -2456,7 +2496,7 @@ async function synchronizeApplicantPlan(student: StudentRecord, internshipId: st
 
 function assertApplicantSelectionReadiness(student: StudentRecord, now = new Date()): void {
   if (student.flowVersion !== 2) return;
-  const credentials = safeDate(student.credentialsExpiresAt);
+  const credentials = getOriginalApplicantDeadline(student);
   const journey = safeDate(student.journeyExpiresAt);
   if (!credentials || credentials <= now || (student.journeyExpiresAt != null && (!journey || journey <= now)) || student.journeyExpired === true || student.loginEnabled !== true || student.accountLocked === true || student.isActive !== true) {
     throw new InternshipServiceError("APPLICANT_ACCESS_EXPIRED", "Applicant access is unavailable or expired.", 409);
@@ -2565,7 +2605,7 @@ export async function selectInternship(
         studentId,
       );
 
-    if (!assignedDomain(student) || (student.flowVersion === 2 ? normalizeAssessmentDomain(String(student.applicationDomain || "")) !== normalizeAssessmentDomain(track) : assignedDomain(student) !== normalizeDomain(track))) {
+    if (!assignedDomain(student) || (student.flowVersion === 2 ? normalizeAssessmentDomain(String(student.applicationDomain || student.selectionAssessmentDomain || "")) !== normalizeAssessmentDomain(track) : assignedDomain(student) !== normalizeDomain(track))) {
       return failure("The selected track must match the assigned assessment domain.", "INTERNSHIP_DOMAIN_MISMATCH");
     }
 
@@ -2577,7 +2617,7 @@ export async function selectInternship(
     if (!program || normalizeStatus(program.status) !== "active" || program.isPublic !== true || program.isSelectable !== true || program.assessmentRequired !== true || program.applicationRequired !== true || (program.startDate != null && (!safeDate(program.startDate) || safeDate(program.startDate)!.getTime() > now.getTime())) || (program.endDate != null && (!safeDate(program.endDate) || safeDate(program.endDate)!.getTime() <= now.getTime()))) {
       return failure("The internship program is unavailable.", "INTERNSHIP_UNAVAILABLE");
     }
-    if (student.flowVersion === 2 ? [program.domain || program.assessmentDomain, program.assessmentDomain || program.domain].some(value => normalizeAssessmentDomain(String(value || "")) !== normalizeAssessmentDomain(String(student.applicationDomain || ""))) : normalizeDomain(program.domain || program.assessmentDomain) !== assignedDomain(student) || normalizeDomain(program.assessmentDomain || program.domain) !== assignedDomain(student)) {
+    if (student.flowVersion === 2 ? [program.domain || program.assessmentDomain, program.assessmentDomain || program.domain].some(value => normalizeAssessmentDomain(String(value || "")) !== normalizeAssessmentDomain(String(student.applicationDomain || student.selectionAssessmentDomain || ""))) : normalizeDomain(program.domain || program.assessmentDomain) !== assignedDomain(student) || normalizeDomain(program.assessmentDomain || program.domain) !== assignedDomain(student)) {
       return failure("The internship program does not match your assessment domain.", "INTERNSHIP_DOMAIN_MISMATCH");
     }
     if (normalizeInternshipPlanCode(program.planCode) !== plan.planCode || numberValue(program.durationMonths, -1) !== plan.durationMonths || (program.durationDays != null && numberValue(program.durationDays, -1) !== plan.durationDays) || normalizeCurrency(program.currency) !== plan.currency || (program.price == null && program.priceInPaise == null) || (program.price != null && numberValue(program.price, -1) !== plan.amount) || (program.priceInPaise != null && numberValue(program.priceInPaise, -1) !== plan.amountInPaise)) {
@@ -2867,7 +2907,8 @@ export async function selectInternship(
 
     filter.updatedAt = updatedAt;
     if (student.flowVersion === 2) {
-      filter.credentialsExpiresAt = { $gt: new Date() };
+      filter.credentialsGeneratedAt = safeDate(student.credentialsGeneratedAt);
+      filter.credentialsExpiresAt = { $eq: getOriginalApplicantDeadline(student), $gt: new Date() };
       filter.dateOfBirth = safeDate(student.dateOfBirth);
       filter.loginEnabled = true;
       filter.isActive = true;

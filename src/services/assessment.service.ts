@@ -318,6 +318,14 @@ function normalizeDomain(value: unknown): string {
   return cleanString(value, 180).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
 }
 
+function originalApplicantExpiry(record: AnyRecord): Date | undefined {
+  const issued = safeDate(record.credentialsGeneratedAt);
+  const expires = safeDate(record.credentialsExpiresAt);
+  if (!issued || !expires || issued.getTime() > Date.now() ||
+      expires.getTime() !== issued.getTime() + SELECTION_WINDOW_MS) return undefined;
+  return expires;
+}
+
 async function synchronizeOfficialResult(studentId: string, attemptId: string): Promise<AnyRecord> {
   const found = await findStudentAndAttempt(studentId, attemptId);
   if (!found) throw new AssessmentServiceError("ATTEMPT_NOT_FOUND", "Assessment evidence was not found.", 404);
@@ -332,18 +340,29 @@ async function synchronizeOfficialResult(studentId: string, attemptId: string): 
   if (!hasOfficialAssessmentEvidence(attempt) || !latest || String(latest._id) !== String(attempt._id) || !["passed", "failed"].includes(status) || !Number.isSafeInteger(score) || score < 0 || score > C.TOTAL_MARKS || passed !== isPassingScore(score) || attempt.passed !== passed || !declared || declared.getTime() > Date.now() || !safeDate(attempt.submittedAt) || attempt.mcqAnswers.reduce((sum, answer) => sum + answer.marksAwarded, 0) !== score) {
     throw new AssessmentServiceError("ASSESSMENT_EVIDENCE_INVALID", "Official assessment evidence requires reconciliation.", 409);
   }
-  const domain = normalizeDomain(record.assessmentDomain || record.selectedInternshipDomain || record.internshipDomain || record.selectedDomain || record.internshipTrack);
+  if (record.flowVersion === 2 && (attempt.flowVersion !== 2 ||
+      !record.selectionAttemptId || String(record.selectionAttemptId) !== String(attempt._id) ||
+      !record.applicationId || String(record.applicationId) !== String(attempt.applicationId) ||
+      !record.applicantId || String(record.applicantId) !== String(attempt.applicantId) ||
+      !record.selectionAssessmentId || String(record.selectionAssessmentId) !== String(attempt.assessmentRef))) {
+    throw new AssessmentServiceError("ASSESSMENT_RECORD_CONFLICT", "Official assessment identity requires reconciliation.", 409);
+  }
+  const domain = normalizeDomain(record.selectionAssessmentDomain || record.applicationDomain || record.assessmentDomain || record.selectedInternshipDomain || record.internshipDomain || record.selectedDomain || record.internshipTrack);
   if (!domain || domain !== normalizeDomain(attempt.domain) || normalizeStatus(record.applicationStatus) !== "approved" || normalizeStatus(record.adminApprovalStatus) !== "approved") {
     throw new AssessmentServiceError("ASSESSMENT_RECORD_CONFLICT", "Assessment domain or application approval does not match the official record.", 409);
   }
+  const originalExpiry = originalApplicantExpiry(record);
   const official = getVerifiedAssessmentPlanEligibility(attempt);
+  const effective = record.flowVersion === 2
+    ? (originalExpiry ? getVerifiedAssessmentPlanEligibility(attempt, new Date(), originalExpiry) : { eligible: false, expired: false, selectionDeadline: null })
+    : official;
   const deadline = official.selectionDeadline;
   if (passed && (!deadline || deadline.getTime() !== declared.getTime() + SELECTION_WINDOW_MS)) {
     throw new AssessmentServiceError("ASSESSMENT_WINDOW_INVALID", "Official plan selection deadline requires Main Admin reconciliation.", 409);
   }
   const currentDeadline = safeDate(record.internshipSelectionDeadlineAt);
   const matches = normalizeStatus(record.assessmentStatus) === status && normalizeStatus(record.resultStatus) === status && record.assessmentScore === score && safeDate(record.resultDeclaredAt)?.getTime() === declared.getTime() && (!passed || (!!deadline && currentDeadline?.getTime() === deadline.getTime() && safeDate(record.internshipSelectionWindowStartedAt)?.getTime() === declared.getTime()));
-  if (matches && (!passed || !official.eligible || record.internshipApplicationAllowed === true || record.paymentStatus === "paid")) return record;
+  if (matches && (!passed || !effective.eligible || record.internshipApplicationAllowed === true || record.paymentStatus === "paid")) return record;
   if (record.internshipSelectionAt || record.internshipPlanCode || record.razorpayOrderId || record.razorpayPaymentId || record.paymentAttemptGroupId || record.paymentVerifiedAt || record.paymentCompletedAt || record.paymentRefundedAt || record.paymentReconciliationRequired === true || record.initialCredentialsRevokedAt || normalizeStatus(record.paymentStatus) !== "unpaid" || record.journeyExpired === true || record.internshipSelectionWindowExpired === true || record.isActive === false || record.accountLocked === true || record.loginEnabled !== true || (passed && currentDeadline && deadline && currentDeadline < deadline)) {
     throw new AssessmentServiceError("ASSESSMENT_RECORD_CONFLICT", "Assessment lifecycle requires reconciliation.", 409);
   }
@@ -355,8 +374,8 @@ async function synchronizeOfficialResult(studentId: string, attemptId: string): 
   if (!refreshed) throw new AssessmentServiceError("STUDENT_NOT_FOUND", "Student account was not found.", 404);
   const snapshot = refreshed.toObject() as unknown as AnyRecord;
   const filter = { _id: student._id, updatedAt: snapshot.updatedAt, applicationStatus: "approved", adminApprovalStatus: "approved", paymentStatus: "unpaid", internshipSelectionAt: null, internshipPlanCode: { $in: [null, ""] }, razorpayOrderId: { $in: [null, ""] }, razorpayPaymentId: { $in: [null, ""] }, paymentAttemptGroupId: { $in: [null, ""] }, paymentVerifiedAt: null, paymentCompletedAt: null, paymentRefundedAt: null, paymentReconciliationRequired: { $ne: true }, initialCredentialsRevokedAt: null, isActive: { $ne: false }, loginEnabled: true, accountLocked: { $ne: true }, journeyExpired: { $ne: true }, internshipSelectionWindowExpired: { $ne: true } };
-  const fields: AnyRecord = { assessmentScore: score, assessmentPassingScore: C.PASSING_MARKS, assessmentStatus: status, resultStatus: status, resultDeclaredAt: declared, resultVisibleAt: declared, assessmentSubmittedAt: attempt.submittedAt, assessmentEvaluatedAt: safeDate(attempt.evaluatedAt) ?? declared, internshipApplicationAllowed: passed && official.eligible };
-  if (passed && deadline) Object.assign(fields, { internshipSelectionWindowStartedAt: declared, internshipSelectionDeadlineAt: deadline, internshipSelectionWindowExpired: official.expired, internshipStatus: official.eligible ? "available" : "expired", internshipSelectionExpiredAt: official.expired ? deadline : null });
+  const fields: AnyRecord = { assessmentScore: score, assessmentPassingScore: C.PASSING_MARKS, assessmentStatus: status, resultStatus: status, resultDeclaredAt: declared, resultVisibleAt: declared, assessmentSubmittedAt: attempt.submittedAt, assessmentEvaluatedAt: safeDate(attempt.evaluatedAt) ?? declared, internshipApplicationAllowed: passed && effective.eligible };
+  if (passed && deadline) Object.assign(fields, { internshipSelectionWindowStartedAt: declared, internshipSelectionDeadlineAt: deadline, internshipSelectionWindowExpired: effective.expired, internshipStatus: effective.expired ? "expired" : "available", internshipSelectionExpiredAt: effective.expired ? effective.selectionDeadline : null });
   const updated = await StudentModel.findOneAndUpdate(filter as unknown as Parameters<typeof StudentModel.findOneAndUpdate>[0], { $set: fields }, { returnDocument: "after", runValidators: true }).exec();
   if (!updated) throw new AssessmentServiceError("ASSESSMENT_FINALIZED_SYNC_PENDING", "Student lifecycle changed during synchronization. Retry safely.", 409);
   return updated.toObject() as unknown as AnyRecord;
@@ -368,11 +387,16 @@ function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
     passed: attempt.passed === true,
     totalScore: typeof attempt.totalScore === "number" ? attempt.totalScore : -1,
     resultDeclaredAt: safeDate(attempt.resultDeclaredAt),
+    passingMarks: typeof attempt.passingMarks === "number" ? attempt.passingMarks : undefined,
   }) : null;
-  const deadline = official?.selectionDeadline ?? undefined;
+  const originalExpiry = originalApplicantExpiry(student);
+  const storedDeadline = official?.selectionDeadline ?? undefined;
+  const deadline = storedDeadline && student.flowVersion === 2
+    ? (originalExpiry ? new Date(Math.min(storedDeadline.getTime(), originalExpiry.getTime())) : undefined)
+    : storedDeadline;
   const remaining = getRemainingSeconds(deadline);
   const declared = safeDate(attempt?.resultDeclaredAt);
-  const exactWindow = !!declared && !!deadline && declared.getTime() <= Date.now() && deadline.getTime() === declared.getTime() + SELECTION_WINDOW_MS && safeDate(student.internshipSelectionDeadlineAt)?.getTime() === deadline.getTime() && safeDate(student.resultDeclaredAt)?.getTime() === declared.getTime();
+  const exactWindow = !!declared && !!storedDeadline && declared.getTime() <= Date.now() && storedDeadline.getTime() === declared.getTime() + SELECTION_WINDOW_MS && safeDate(student.internshipSelectionDeadlineAt)?.getTime() === storedDeadline.getTime() && safeDate(student.resultDeclaredAt)?.getTime() === declared.getTime();
   const expired = student.internshipSelectionWindowExpired === true || (!!deadline && remaining === 0);
   return {
     internshipSelectionUnlocked:
@@ -382,7 +406,7 @@ function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
       student.loginEnabled === true && student.accountLocked !== true &&
       normalizeStatus(student.resultStatus) === "passed" &&
       student.internshipApplicationAllowed === true &&
-      official?.eligible === true && exactWindow && !expired &&
+      official?.eligible === true && !!deadline && deadline.getTime() > Date.now() && exactWindow && !expired &&
       student.paymentReconciliationRequired !== true && !student.paymentRefundedAt && !student.initialCredentialsRevokedAt &&
       canStudentReplaceInternshipPlan(student as Parameters<typeof canStudentReplaceInternshipPlan>[0]),
     internshipSelectionDeadlineAt: deadline,
@@ -392,6 +416,12 @@ function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
 }
 
 function eligibility(student: AnyRecord): { valid: boolean; code?: string; message?: string } {
+  if (student.flowVersion === 2) {
+    const expiry = originalApplicantExpiry(student);
+    if (!expiry || expiry.getTime() <= Date.now()) {
+      return { valid: false, code: "APPLICANT_CREDENTIALS_EXPIRED", message: "Applicant credential validity has expired or requires reconciliation." };
+    }
+  }
   if (normalizeStatus(student.applicationStatus) !== "approved" || normalizeStatus(student.adminApprovalStatus) !== "approved") {
     return { valid: false, code: "APPLICATION_NOT_APPROVED", message: "Student application must be approved before assessment." };
   }
@@ -599,7 +629,6 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
             passed,
             failed: !passed,
             ...planEligibility(record, latestAttempt ?? undefined),
-            internshipSelectionUnlocked: passed && planEligibility(record, latestAttempt ?? undefined).internshipSelectionUnlocked,
           },
         };
       }

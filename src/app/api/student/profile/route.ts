@@ -305,6 +305,19 @@ function firstString(...values: unknown[]): string {
   }
   return "";
 }
+function resolveVerifiedSelectionDomain(student: SafeRecord): string {
+  const applicationDomain = stringValue(student.applicationDomain);
+  const assessmentDomain = stringValue(student.selectionAssessmentDomain);
+  const domain = normalizeAssessmentDomain(applicationDomain || assessmentDomain);
+  if (!domain) return "";
+  if (student.flowVersion === 2) {
+    if (!assessmentDomain) return "";
+    for (const value of [applicationDomain, assessmentDomain, stringValue(student.internshipTrack)]) {
+      if (value && normalizeAssessmentDomain(value) !== domain) return "";
+    }
+  }
+  return domain;
+}
 function statusValue(value: unknown): string {
   return stringValue(value)
     .toLowerCase()
@@ -791,6 +804,8 @@ function assertStudentAccess(
     }
   } else if (student.flowVersion === 2 && (timestamp(student.credentialsExpiresAt) ?? 0) <= now) {
     throw new ProfileError(403, "APPLICANT_CREDENTIALS_EXPIRED", "Your applicant credentials have expired. Contact Main Admin.");
+  } else if (student.flowVersion === 2 && (timestamp(student.credentialsGeneratedAt) === null || timestamp(student.credentialsExpiresAt) !== (timestamp(student.credentialsGeneratedAt) ?? 0) + 3 * DAY_MS || (timestamp(student.credentialsGeneratedAt) ?? Infinity) > now)) {
+    throw new ProfileError(409, "APPLICANT_CREDENTIAL_SYNC_REQUIRED", "Your applicant credential validity requires administrative synchronization.");
   } else if (!canStudentAccessInitialPortal(student as Parameters<typeof canStudentAccessInitialPortal>[0], new Date(now))) {
     throw new ProfileError(403, "PORTAL_ACCESS_DENIED", "Your student portal access is unavailable.");
   }
@@ -976,12 +991,12 @@ async function verifyPaymentLedger(
     (numberValue(student.paymentRefundAmount) ?? 0) > 0 ||
     (numberValue(student.totalRefundedAmount) ?? 0) > 0;
   const verified =
-    hasStudentVerifiedPayment(student as Parameters<typeof hasStudentVerifiedPayment>[0]) &&
+    hasStudentVerifiedPayment((student.flowVersion === 2 && !stringValue(student.applicationDomain) && resolveVerifiedSelectionDomain(student) ? { ...student, applicationDomain: resolveVerifiedSelectionDomain(student) } : student) as Parameters<typeof hasStudentVerifiedPayment>[0]) &&
     ownerMatches &&
     applicationMatches &&
     emailMatches &&
     planMatches &&
-    (student.flowVersion !== 2 || hasPaymentSelectionIdentity(payment) && normalizeAssessmentDomain(firstString(record.internship, record.track, record.internshipTrack, record.domain)) === normalizeAssessmentDomain(stringValue(student.applicationDomain)) && record.applicantId === student.applicantId && String(record.selectionAssessmentId) === String(student.selectionAssessmentId) && String(record.selectionAttemptId) === String(student.selectionAttemptId) && record.selectionScore === student.assessmentScore && record.selectionPassingMarks === student.assessmentPassingScore && timestamp(record.selectionResultDeclaredAt) === timestamp(student.resultDeclaredAt)) &&
+    (student.flowVersion !== 2 || hasPaymentSelectionIdentity(payment) && normalizeAssessmentDomain(firstString(record.internship, record.track, record.internshipTrack, record.domain)) === resolveVerifiedSelectionDomain(student) && record.applicantId === student.applicantId && String(record.selectionAssessmentId) === String(student.selectionAssessmentId) && String(record.selectionAttemptId) === String(student.selectionAttemptId) && record.selectionScore === student.assessmentScore && record.selectionPassingMarks === student.assessmentPassingScore && timestamp(record.selectionResultDeclaredAt) === timestamp(student.resultDeclaredAt)) &&
     (student.flowVersion === 2 || record.flowVersion !== 2) &&
     !reconciliationRequired &&
     !refunded &&
@@ -1424,7 +1439,8 @@ function buildStudentProfile(
   const age = birth === null ? -1 : today.getUTCFullYear() - birth.getUTCFullYear() - (today.getUTCMonth() < birth.getUTCMonth() || (today.getUTCMonth() === birth.getUTCMonth() && today.getUTCDate() < birth.getUTCDate()) ? 1 : 0);
   const dateOfBirthRecorded = age >= 13 && age <= 100;
   const retryWindowOpen = retryDeadline !== null && retryDeadline > now && !journeyExpired && (student.journeyExpiresAt == null || journeyDeadline !== null);
-  const selectionAllowed = retryWindowOpen && officialAssessment && !journeyExpired && !payment.verified && !payment.reconciliationRequired && canStudentReplaceInternshipPlan(flowStudent, clock);
+  const selectionWindowOpen = selectionDeadline !== null && selectionDeadline > now && !journeyExpired;
+  const selectionAllowed = selectionWindowOpen && officialAssessment && !payment.verified && !payment.reconciliationRequired && (canStudentSelectInternshipPlan(flowStudent, clock) || canStudentReplaceInternshipPlan(flowStudent, clock));
   const canResumeCheckout = (student.flowVersion !== 2 || dateOfBirthRecorded) && retryWindowOpen && officialAssessment && !payment.verified && !payment.reconciliationRequired && canStudentUseCheckout(flowStudent, clock);
   const checkoutAllowed = (student.flowVersion !== 2 || dateOfBirthRecorded) && retryWindowOpen && officialAssessment && !payment.verified && !payment.reconciliationRequired && canStudentStartCheckout(flowStudent, clock) && (!stringValue(student.razorpayOrderId) || canResumeCheckout);
   const checkoutExpiry = timestamp(student.razorpayCheckoutExpiresAt);
@@ -1519,7 +1535,7 @@ function buildStudentProfile(
       workspace.domain,
     internshipDomain:
       workspace.domain,
-    internshipId: /^[a-f0-9]{24}$/.test(stringValue(student.internshipId)) ? stringValue(student.internshipId) : "",
+    internshipId: /^[a-f0-9]{24}$/i.test(String(student.internshipId ?? "")) ? String(student.internshipId) : "",
     internshipPlanCode:
       workspace.plan?.code ?? "",
     internshipPlan:
@@ -1751,6 +1767,8 @@ function buildStudentProfile(
       dateOfBirthRecorded,
       dateOfBirthRequired: student.flowVersion === 2 && !dateOfBirthRecorded,
       selectionAllowed,
+      selectionDeadlineAt: selectionDeadline === null ? null : new Date(selectionDeadline).toISOString(),
+      selectionRemainingSeconds: selectionDeadline === null ? 0 : Math.max(0, Math.ceil((selectionDeadline - now) / 1000)),
       checkoutAllowed,
       paymentRetryDeadlineAt: retryDeadline === null ? null : new Date(retryDeadline).toISOString(),
       paymentRetryRemainingSeconds: retryDeadline === null ? 0 : Math.max(0, Math.ceil((retryDeadline - now) / 1000)),
@@ -2136,7 +2154,9 @@ function buildUpdateFilter(
   return filter;
 }
 async function verifyOfficialAssessment(student: SafeRecord): Promise<boolean> {
-  if (!hasStudentPassedAssessment(student as Parameters<typeof hasStudentPassedAssessment>[0])) return false;
+  const verifiedDomain = resolveVerifiedSelectionDomain(student);
+  const assessmentStudent = student.flowVersion === 2 && verifiedDomain && !stringValue(student.applicationDomain) ? { ...student, applicationDomain: verifiedDomain } : student;
+  if (!hasStudentPassedAssessment(assessmentStudent as Parameters<typeof hasStudentPassedAssessment>[0])) return false;
   const Attempt = await getAssessmentAttemptModel();
   const v2 = student.flowVersion === 2;
   const attemptId = String(student.selectionAttemptId ?? "");
@@ -2144,13 +2164,12 @@ async function verifyOfficialAssessment(student: SafeRecord): Promise<boolean> {
   const attempt = await Attempt.findOne({ studentId: student._id as import("mongoose").Types.ObjectId, ...(v2 ? { _id: attemptId, flowVersion: 2 } : {}) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
   if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed") return false;
   const threshold = integerValue(student.assessmentPassingScore);
-  if (threshold === null || threshold < 1 || threshold > 90 || attempt.passingMarks !== threshold || (!v2 && threshold !== 36)) return false;
-  const domain = normalizeAssessmentDomain(firstString(student.applicationDomain, student.assessmentDomain, student.selectedInternshipDomain, student.internshipDomain, student.selectedDomain, student.internshipTrack));
+  if (threshold === null || threshold < 1 || (!v2 && threshold > 90) || attempt.passingMarks !== threshold || (!v2 && threshold !== 36)) return false;
+  const domain = v2 ? resolveVerifiedSelectionDomain(student) : normalizeAssessmentDomain(firstString(student.applicationDomain, student.selectionAssessmentDomain, student.assessmentDomain, student.selectedInternshipDomain, student.internshipDomain, student.selectedDomain, student.internshipTrack));
   if (!domain || domain !== normalizeAssessmentDomain(attempt.domain) || attempt.totalScore !== integerValue(student.assessmentScore) || timestamp(attempt.resultDeclaredAt) !== timestamp(student.resultDeclaredAt)) return false;
   if (v2) {
     if (timestamp(attempt.resultSynchronizedAt) !== timestamp(attempt.resultDeclaredAt) || timestamp(attempt.submittedAt) !== timestamp(student.assessmentSubmittedAt) || timestamp(attempt.evaluatedAt) !== timestamp(student.assessmentEvaluatedAt)) return false;
     if (!stringValue(student.applicantId) || attempt.applicantId !== student.applicantId || String(attempt.applicationId) !== String(student.applicationId) || String(attempt.assessmentRef ?? "") !== String(student.selectionAssessmentId ?? "") || !attempt.assessmentRef || attempt.assessmentKind !== "selection" || attempt.domainKey !== domain) return false;
-    if ([student.applicationDomain, student.selectionAssessmentDomain, student.internshipTrack].some(value => normalizeAssessmentDomain(stringValue(value)) !== domain)) return false;
   }
   return true;
 }
@@ -2166,10 +2185,13 @@ async function createProfileResponse(
     student.flowVersion === 2 ? Application.find({ applicationId: stringValue(student.applicationId), flowVersion: 2 }).limit(2).maxTimeMS(8000).lean().exec() : Promise.resolve([]),
   ]);
   const app = asRecord(application.length === 1 ? application[0] : null);
-  const domain = normalizeAssessmentDomain(stringValue(student.applicationDomain));
+  const domain = resolveVerifiedSelectionDomain(student);
   const applicationApproved = student.flowVersion !== 2 || (app.status === "approved" && app.emailVerified === true && app.applicantId === student.applicantId && app.studentId === student.studentId && stringValue(app.email).toLowerCase() === stringValue(student.email).toLowerCase() && domain !== "" && normalizeAssessmentDomain(firstString(app.internshipDomain, app.internshipTrack)) === domain && String(app.approvedBy ?? "") === String(student.adminApprovedBy ?? "") && timestamp(app.approvedAt) !== null && (timestamp(app.approvedAt) ?? Infinity) <= Date.now());
   if (!applicationApproved) throw new ProfileError(409, "APPLICATION_SYNC_REQUIRED", "Your approved application requires administrative synchronization.");
   const officialAssessment = attemptVerified && (student.flowVersion !== 2 || (app.assessmentStatus === "passed" && String(app.selectionAttemptId) === String(student.selectionAttemptId) && String(app.selectionAssessmentId) === String(student.selectionAssessmentId) && normalizeAssessmentDomain(stringValue(app.selectionAssessmentDomain)) === domain && app.selectionAssessmentMarks === student.assessmentScore && app.selectionPassingMarks === student.assessmentPassingScore && timestamp(app.selectionCompletedAt) === timestamp(student.resultDeclaredAt)));
+  if (student.flowVersion === 2 && officialAssessment && !stringValue(student.applicationDomain)) {
+    student = { ...student, applicationDomain: domain };
+  }
   const plan = resolvePlan(student);
   const applicationPlanMatches = student.flowVersion !== 2 || (plan !== null && app.planCode === plan.code && String(app.internshipId) === String(student.internshipId));
   const applicationPaymentMatches = student.flowVersion !== 2 || (applicationPlanMatches && app.paymentStatus === "paid" && app.paymentId === student.razorpayPaymentId && timestamp(app.paymentPaidAt) !== null && timestamp(app.paymentPaidAt) === timestamp(student.paymentCompletedAt));
@@ -2207,7 +2229,7 @@ async function createProfileResponse(
     }
     const reviewReady = payment.verified && applicationPaymentMatches && mirrorMatches && ["pending", "on-hold", "approved", "rejected"].includes(approvalStatus) && (student.flowVersion !== 2 || statusValue(app.enrollmentReviewStatus) === approvalStatus);
     profile.receiptEmailSent = payment.receiptEmailSent;
-    profile.expectedReviewHours = 48;
+    profile.expectedReviewHours = null;
     const reviewStatus = payment.verified ? (reviewReady ? statusValue(student.studentOpsApprovalStatus) || "pending" : "sync-pending") : "not-eligible";
     profile.enrollmentReviewStatus = reviewStatus;
     profile.operationsSyncStatus = stringValue(student.operationsSyncStatus);
@@ -2215,9 +2237,18 @@ async function createProfileResponse(
     const recoveryRequired = payment.reconciliationRequired || (payment.verified && !reviewReady) || (!payment.verified && app.paymentStatus === "paid");
     const planMismatch = plan !== null && !applicationPlanMatches;
     const blocked = recoveryRequired || planMismatch || payment.verified;
-    profile.flow = { ...flow, enrollmentReviewStatus: reviewStatus, reviewReady, expectedReviewHours: 48, paymentRecoveryRequired: recoveryRequired, checkoutAllowed: !blocked && flow.checkoutAllowed === true, canResumeCheckout: !blocked && flow.canResumeCheckout === true, resumeCheckoutAllowed: !blocked && flow.resumeCheckoutAllowed === true, retryPaymentAllowed: !blocked && flow.retryPaymentAllowed === true, selectionAllowed: !blocked && flow.selectionAllowed === true, canChangePlan: !blocked && flow.canChangePlan === true, dashboardAccessAllowed: false, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment ? (Number(flow.paymentRetryRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : plan ? "/student/payment" : "/student/internships") : "/assessment" };
+    profile.flow = { ...flow, enrollmentReviewStatus: reviewStatus, reviewReady, expectedReviewHours: null, paymentRecoveryRequired: recoveryRequired, checkoutAllowed: !blocked && flow.checkoutAllowed === true, canResumeCheckout: !blocked && flow.canResumeCheckout === true, resumeCheckoutAllowed: !blocked && flow.resumeCheckoutAllowed === true, retryPaymentAllowed: !blocked && flow.retryPaymentAllowed === true, selectionAllowed: !blocked && flow.selectionAllowed === true, canChangePlan: !blocked && flow.canChangePlan === true, dashboardAccessAllowed: false, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment ? (Number(flow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : plan ? "/student/payment" : "/student/internships") : "/assessment" };
+    const finalFlow = asRecord(profile.flow);
+    const eligibilityBlocker = recoveryRequired ? "PAYMENT_RECONCILIATION_REQUIRED" : planMismatch ? "PLAN_SYNC_REQUIRED" : payment.verified ? "PAYMENT_ALREADY_VERIFIED" : !officialAssessment ? "OFFICIAL_ASSESSMENT_REQUIRED" : Number(finalFlow.selectionRemainingSeconds) <= 0 ? "SELECTION_WINDOW_EXPIRED" : finalFlow.selectionAllowed !== true && finalFlow.checkoutAllowed !== true && finalFlow.canResumeCheckout !== true ? "SELECTION_NOT_AVAILABLE" : null;
+    const paymentContinuation = plan !== null && !blocked && (finalFlow.checkoutAllowed === true || finalFlow.canResumeCheckout === true || (officialAssessment && Number(finalFlow.selectionRemainingSeconds) > 0 && finalFlow.dateOfBirthRequired === true));
+    const selectionAvailable = finalFlow.selectionAllowed === true;
+    const applicantJourneyStage = recoveryRequired ? "payment-reconciliation" : planMismatch ? "administrative-review" : payment.verified ? "payment-verified" : !officialAssessment ? (statusValue(student.assessmentStatus) === "failed" ? "assessment-failed" : "assessment") : paymentContinuation ? "payment-required" : selectionAvailable ? "internship-selection" : "administrative-review";
+    const applicantNextPath = recoveryRequired || payment.verified || paymentContinuation ? "/student/payment" : selectionAvailable ? "/student/internships" : "/assessment";
+    profile.applicantJourneyStage = applicantJourneyStage;
+    profile.applicantNextPath = applicantNextPath;
+    profile.flow = { ...finalFlow, eligibilityBlocker, applicantJourneyStage, applicantNextPath, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment && Number(finalFlow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : applicantNextPath };
     profile.internshipApplicationAllowed = asRecord(profile.flow).selectionAllowed === true;
-    profile.adminReview = payment.verified ? { ...asRecord(profile.adminReview), status: reviewStatus, reviewReady, expectedReviewHours: 48 } : null;
+    profile.adminReview = payment.verified ? { ...asRecord(profile.adminReview), status: reviewStatus, reviewReady, expectedReviewHours: null } : null;
     profile.sessionType = "student";
     profile.dashboardLoginEnabled = false;
     profile.dashboardStatus = "locked";
@@ -2283,6 +2314,7 @@ async function createProfileResponse(
       student: profile,
       profile,
       data: profile,
+      ...(auth.dashboard ? {} : { applicantJourneyStage: profile.applicantJourneyStage, applicantNextPath: profile.applicantNextPath }),
     },
     200,
     requestId,

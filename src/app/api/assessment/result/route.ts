@@ -503,7 +503,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const latest = requestedAttemptId ? await AttemptModel.findOne({ studentId: userId, ...(studentDoc.flowVersion === 2 ? { flowVersion: 2 } : { flowVersion: { $ne: 2 } }) }).sort({ createdAt: -1, _id: -1 }).select("_id").maxTimeMS(8000).lean().exec() : attemptDoc;
     const applicationSynchronized = application.assessmentStatus === attemptStatus && application.assessmentScore === score && (studentDoc.flowVersion !== 2 || (application.selectionAssessmentMarks === score && application.selectionPassingMarks === threshold && dateOrNull(application.selectionCompletedAt) === declaredAt && dateOrNull(attemptDoc.resultSynchronizedAt) === declaredAt));
     const synchronized = applicationSynchronized && dateOrNull(attemptDoc.resultSynchronizedAt) === declaredAt && dateOrNull(studentDoc.assessmentSubmittedAt) === dateOrNull(attempt.submittedAt) && dateOrNull(studentDoc.assessmentEvaluatedAt) === dateOrNull(attempt.evaluatedAt) && dateOrNull(studentDoc.resultDeclaredAt) === declaredAt && String(latest?._id) === String(attemptDoc._id) && studentDoc.assessmentStatus === attemptStatus && studentDoc.resultStatus === attemptStatus && studentDoc.assessmentScore === score && (studentDoc.assessmentPassingScore ?? PASSING_MARKS) === threshold;
-    const window = getVerifiedAssessmentPlanEligibility(attemptDoc, now);
+    const window = getVerifiedAssessmentPlanEligibility(attemptDoc, now, studentDoc.flowVersion === 2 ? new Date(credentialExpiry) : undefined);
     const storedDeadline = dateOrNull(studentDoc.internshipSelectionDeadlineAt);
     const credentialDeadline = Date.parse(credentialExpiry);
     const journeyDeadline = dateOrNull(studentDoc.journeyExpiresAt);
@@ -547,9 +547,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const changePlanAllowed = checkoutAllowed && canStudentReplaceInternshipPlan(studentDoc, now);
     const dashboardAllowed = reviewReady && canStudentAccessDashboard(studentDoc, now);
     const internshipStatus = cleanString(student.internshipStatus) || "locked";
+    const applicantJourneyStage = !passed ? "assessment-failed" : !synchronized ? "administrative-review" : verified ? "payment-verified" : paymentEvidencePending ? "payment-reconciliation" : checkoutAllowed ? "payment-required" : selectionAllowed ? "internship-selection" : "administrative-review";
+    const applicantNextPath = passed && synchronized && (verified || paymentEvidencePending || checkoutAllowed) ? "/student/payment" : selectionAllowed ? "/student/internships" : "/assessment";
     const planFlow = {
       eligible: selectionAllowed || checkoutAllowed || verified, selectionAllowed, checkoutAllowed,
       eligibilityBlocker,
+      applicantJourneyStage,
+      applicantNextPath,
       selectionDeadlineAt: deadline?.toISOString() ?? null,
       selectionWindowHours: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
       remainingSeconds: deadline && !selectionExpired ? Math.max(0, Math.ceil((deadline.getTime() - now.getTime()) / 1000)) : 0,
@@ -628,6 +632,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           selectionDeadlineAt: planFlow.selectionDeadlineAt,
           selectionWindowExpired: selectionExpired,
           achievedMarks: score,
+          eligibilityBlocker,
+          applicantJourneyStage,
+          applicantNextPath,
         },
         internship: {
           ...planFlow,
@@ -646,6 +653,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           currency: cleanString(student.paymentCurrency).toUpperCase() || "INR",
         },
         planFlow,
+        applicantJourneyStage,
+        applicantNextPath,
         serverTime: now.toISOString(),
         studentSyncPending: !synchronized,
         resultSynchronized: synchronized,

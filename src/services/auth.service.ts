@@ -39,7 +39,16 @@ export type AuthenticationMode =
   | "student-admin"
   | "student"
   | "student-dashboard";
+export type ApplicantJourneyStage =
+  | "assessment"
+  | "assessment-result"
+  | "internship-selection"
+  | "payment"
+  | "payment-review"
+  | "admission-review";
 export interface AuthUser {
+  applicantJourneyStage?: ApplicantJourneyStage;
+  applicantNextPath?: "/assessment" | "/student/internships" | "/student/payment";
   id: string;
   userType: "student" | "admin";
   identifier: string;
@@ -1068,7 +1077,7 @@ async function validateOfficialResult(student: DatabaseRecord): Promise<LoginFai
   if (v2 && !/^[a-f0-9]{24}$/i.test(idString(student.selectionAttemptId))) return failure("Selection attempt is missing.", "ASSESSMENT_RESULT_INVALID");
   const attempt = await model.findOne(attemptFilter).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
   const domain = normalizeAssessmentDomain(student.selectionAssessmentDomain || student.assessmentDomain || student.selectedInternshipDomain || student.internshipDomain || student.selectedDomain || student.internshipTrack);
-  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || !domain || domain !== normalizeAssessmentDomain(attempt.domain) || attempt.totalScore !== student.assessmentScore || dateValue(attempt.resultDeclaredAt)?.getTime() !== dateValue(student.resultDeclaredAt)?.getTime()) {
+  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || !domain || domain !== normalizeAssessmentDomain(attempt.domain) || attempt.totalScore !== student.assessmentScore || !dateValue(attempt.resultDeclaredAt) || !dateValue(student.resultDeclaredAt) || dateValue(attempt.resultDeclaredAt)!.getTime() > Date.now() || dateValue(attempt.resultDeclaredAt)?.getTime() !== dateValue(student.resultDeclaredAt)?.getTime()) {
     return failure("Official assessment result requires verification.", "ASSESSMENT_RESULT_INVALID");
   }
   if (v2 && (attempt.flowVersion !== 2 || attempt.assessmentKind !== "selection" || attempt.applicationId !== student.applicationId || attempt.applicantId !== student.applicantId || idString(attempt.assessmentRef) !== idString(student.selectionAssessmentId) || attempt.passingMarks !== student.assessmentPassingScore || domain !== normalizeAssessmentDomain(student.applicationDomain))) {
@@ -1175,6 +1184,31 @@ async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<Log
   }
   return null;
 }
+function resolveAuthenticatedApplicantJourney(student: DatabaseRecord): Pick<AuthUser, "applicantJourneyStage" | "applicantNextPath"> {
+  if (isStatus(student.paymentStatus, "paid")) {
+    return { applicantJourneyStage: "admission-review", applicantNextPath: "/student/payment" };
+  }
+  if (student.paymentReconciliationRequired === true) {
+    return { applicantJourneyStage: "payment-review", applicantNextPath: "/student/payment" };
+  }
+  if (hasStudentPassedAssessment(student as Parameters<typeof hasStudentPassedAssessment>[0])) {
+    const planCode = resolveInternshipPlan(student);
+    const plan = planCode ? INTERNSHIP_PLANS[planCode] : null;
+    const selected = plan !== null &&
+      /^[a-f0-9]{24}$/i.test(idString(student.internshipId)) &&
+      numberValue(student.internshipDurationMonths, -1) === plan.months &&
+      numberValue(student.internshipDurationDays, -1) === plan.days &&
+      numberValue(student.paymentAmount, -1) === plan.amount &&
+      stringValue(student.paymentCurrency).toUpperCase() === "INR";
+    return selected
+      ? { applicantJourneyStage: "payment", applicantNextPath: "/student/payment" }
+      : { applicantJourneyStage: "internship-selection", applicantNextPath: "/student/internships" };
+  }
+  if (isStatus(student.resultStatus, "failed") || isStatus(student.assessmentStatus, "failed", "evaluated")) {
+    return { applicantJourneyStage: "assessment-result", applicantNextPath: "/assessment" };
+  }
+  return { applicantJourneyStage: "assessment", applicantNextPath: "/assessment" };
+}
 async function authenticateStudentMain(
   student: DatabaseRecord,
   password: string,
@@ -1228,7 +1262,7 @@ async function authenticateStudentMain(
   if (!current || getStudentMainPasswordHash(currentStudent) !== storedPassword || (currentStudent.applicantSessionVersion ?? 0) !== (student.applicantSessionVersion ?? 0)) return failure("Account authorization changed. Please sign in again.", "SESSION_CHANGED");
   const currentError = await validateMainStudentWorkflow(currentStudent);
   if (currentError) return currentError;
-  const currentUser = sanitizeStudent(currentStudent, "student");
+  const currentUser: AuthUser = { ...sanitizeStudent(currentStudent, "student"), ...resolveAuthenticatedApplicantJourney(currentStudent) };
   const deadline = isStatus(currentStudent.paymentStatus, "paid") ? null : dateValue(isStatus(currentStudent.resultStatus, "passed") ? currentStudent.internshipSelectionDeadlineAt : currentStudent.credentialsExpiresAt);
   const deadlines = isStatus(currentStudent.paymentStatus, "paid") && currentStudent.flowVersion !== 2 ? [] : [deadline, dateValue(currentStudent.credentialsExpiresAt), dateValue(currentStudent.journeyExpiresAt)].filter((value): value is Date => value !== null);
   const expiresIn = deadlines.length ? Math.min(AUTH_SESSION_MAX_AGE, Math.floor((Math.min(...deadlines.map(value => value.getTime())) - Date.now()) / 1000)) : AUTH_SESSION_MAX_AGE;

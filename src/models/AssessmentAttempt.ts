@@ -1234,6 +1234,7 @@ export async function persistSelectionFinalResult(
 export function getAssessmentPlanEligibility(
   attempt: Pick<IAssessmentAttempt, "status" | "passed" | "totalScore" | "resultDeclaredAt"> & Partial<Pick<IAssessmentAttempt, "passingMarks">>,
   now: Date = new Date(),
+  credentialsExpiresAt?: Date,
 ): { eligible: boolean; selectionDeadline: Date | null; expired: boolean } {
   const threshold = attempt.passingMarks ?? C.PASSING_MARKS;
   const passed = safeInteger(threshold) && threshold >= 1 && threshold <= C.TOTAL_MARKS && attempt.status === "passed" && attempt.passed === true &&
@@ -1242,7 +1243,13 @@ export function getAssessmentPlanEligibility(
   if (!passed || !validDate(attempt.resultDeclaredAt) || !validDate(now) || attempt.resultDeclaredAt.getTime() > now.getTime()) {
     return { eligible: false, selectionDeadline: null, expired: false };
   }
-  const selectionDeadline = new Date(attempt.resultDeclaredAt.getTime() + C.PLAN_SELECTION_WINDOW_HOURS * 3600000);
+  if (credentialsExpiresAt !== undefined && !validDate(credentialsExpiresAt)) {
+    return { eligible: false, selectionDeadline: null, expired: false };
+  }
+  const selectionDeadline = new Date(Math.min(
+    attempt.resultDeclaredAt.getTime() + C.PLAN_SELECTION_WINDOW_HOURS * 3600000,
+    credentialsExpiresAt?.getTime() ?? Number.POSITIVE_INFINITY,
+  ));
   if (!validDate(selectionDeadline)) {
     return { eligible: false, selectionDeadline: null, expired: false };
   }
@@ -1251,8 +1258,13 @@ export function getAssessmentPlanEligibility(
 }
 
 export function hasOfficialAssessmentEvidence(attempt: IAssessmentAttempt, now = new Date()): boolean {
-  if (attempt?.flowVersion === 2 && (!nonEmpty(attempt.applicationId) || !nonEmpty(attempt.applicantId) || !attempt.assessmentRef || !safeInteger(attempt.assessmentVersion) || attempt.assessmentKind !== "selection" || !attempt.domainKey || attempt.domainKey !== normalizeAssessmentDomain(attempt.domain) || attempt.domainKey !== normalizeAssessmentDomain(attempt.internshipTrack))) return false;
+  if (attempt?.flowVersion === 2 && (!nonEmpty(attempt.applicationId) || !nonEmpty(attempt.applicantId) || !mongoose.isValidObjectId(attempt.assessmentRef) || !safeInteger(attempt.assessmentVersion) || attempt.assessmentVersion < 1 || attempt.assessmentVersion > 10000 || attempt.assessmentKind !== "selection" || !attempt.domainKey || attempt.domainKey !== normalizeAssessmentDomain(attempt.domain) || attempt.domainKey !== normalizeAssessmentDomain(attempt.internshipTrack))) return false;
   if (!attempt || !validDate(now) || !["passed", "failed"].includes(attempt.status) ||
+      !nonEmpty(attempt.attemptId) || !nonEmpty(attempt.assessmentId) ||
+      !mongoose.isValidObjectId(attempt.studentId) ||
+      (attempt.resultSynchronizedAt != null && (!validDate(attempt.resultSynchronizedAt) ||
+        !validDate(attempt.resultDeclaredAt) || attempt.resultSynchronizedAt < attempt.resultDeclaredAt ||
+        attempt.resultSynchronizedAt > now)) ||
       attempt.currentPhase !== "completed" || !validateQuestionSnapshot(attempt.questions) ||
       !validDate(attempt.startedAt) || !validDate(attempt.mcqStartedAt) ||
       !validDate(attempt.mcqDeadline) || !validDate(attempt.finalDeadline) ||
@@ -1294,21 +1306,21 @@ export function hasOfficialAssessmentEvidence(attempt: IAssessmentAttempt, now =
     attempt.passed === passed && attempt.status === (passed ? "passed" : "failed");
 }
 
-export function getVerifiedAssessmentPlanEligibility(attempt: IAssessmentAttempt, now = new Date()): ReturnType<typeof getAssessmentPlanEligibility> {
+export function getVerifiedAssessmentPlanEligibility(attempt: IAssessmentAttempt, now = new Date(), credentialsExpiresAt?: Date): ReturnType<typeof getAssessmentPlanEligibility> {
   if (!hasOfficialAssessmentEvidence(attempt, now)) {
     return { eligible: false, selectionDeadline: null, expired: false };
   }
-  return getAssessmentPlanEligibility(attempt, now);
+  return getAssessmentPlanEligibility(attempt, now, credentialsExpiresAt);
 }
 
 AssessmentAttemptSchema.index({ applicationId: 1 }, { name: "selection_application_attempt_unique", unique: true, partialFilterExpression: { flowVersion: 2, applicationId: { $type: "string" } } });
 AssessmentAttemptSchema.index({ domainKey: 1, status: 1, resultDeclaredAt: -1 });
 
-export function getDomainSelectionEligibility(attempt: IAssessmentAttempt, identity: { applicationId: string; applicantId: string; studentId: Types.ObjectId | string; domain: string }, now = new Date()): ReturnType<typeof getAssessmentPlanEligibility> {
+export function getDomainSelectionEligibility(attempt: IAssessmentAttempt, identity: { applicationId: string; applicantId: string; studentId: Types.ObjectId | string; domain: string; credentialsExpiresAt?: Date }, now = new Date()): ReturnType<typeof getAssessmentPlanEligibility> {
   if (attempt.flowVersion !== 2 || attempt.applicationId !== identity.applicationId || attempt.applicantId !== identity.applicantId || String(attempt.studentId) !== String(identity.studentId) || attempt.domainKey !== normalizeAssessmentDomain(identity.domain)) {
     return { eligible: false, selectionDeadline: null, expired: false };
   }
-  return getVerifiedAssessmentPlanEligibility(attempt, now);
+  return getVerifiedAssessmentPlanEligibility(attempt, now, identity.credentialsExpiresAt);
 }
 
 AssessmentAttemptSchema.index({ studentId: 1, createdAt: -1, _id: -1 });

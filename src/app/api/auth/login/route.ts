@@ -367,6 +367,8 @@ function serializePublicUser(user: AuthUser): JsonRecord {
     "checkoutLifecycleStatus",
     "internshipSelectionDeadlineAt",
     "paymentReconciliationRequired",
+    "applicantJourneyStage",
+    "applicantNextPath",
   ] as const;
 
   const output: JsonRecord = {};
@@ -419,14 +421,27 @@ function getNextStep(user: AuthUser, portal: Portal): string {
   if (portal === "admin") return "admin-dashboard";
   if (portal === "student-admin") return "student-admin-dashboard";
   if (portal === "student-dashboard") return user.certificateOnly === true ? "certificate-only" : "student-dashboard";
-  const record = user as unknown as JsonRecord;
-  const status = (key: string) => normalize(record[key]);
-  if (status("applicationStatus") !== "approved" || status("adminApprovalStatus") !== "approved") return "application-status";
-  if (!["passed", "evaluated"].includes(status("assessmentStatus")) || status("resultStatus") !== "passed") return "assessment";
-  if (record.paymentReconciliationRequired === true || status("checkoutLifecycleStatus") === "reconciliation-required" || ["refunded", "reconciliation-required"].includes(status("paymentStatus"))) return "internships";
-  if (status("paymentStatus") === "paid") return "student-admin-review";
-  if (["cancelled", "expired", "failed", "superseded", "verified"].includes(status("checkoutLifecycleStatus"))) return "internships";
-  return getSavedSelection(record) ? "payment" : "internships";
+  const journey = getApplicantJourney(user as unknown as JsonRecord);
+  return journey?.nextStep ?? "assessment";
+}
+
+function getApplicantJourney(record: JsonRecord): { stage: string; path: string; nextStep: string } | null {
+  const stage = record.applicantJourneyStage;
+  const path = record.applicantNextPath;
+  switch (stage) {
+    case "assessment":
+    case "assessment-result":
+      return path === "/assessment" ? { stage, path, nextStep: "assessment" } : null;
+    case "internship-selection":
+      return path === "/student/internships" ? { stage, path, nextStep: "internships" } : null;
+    case "payment":
+    case "payment-review":
+      return path === "/student/payment" ? { stage, path, nextStep: "payment" } : null;
+    case "admission-review":
+      return path === "/student/payment" ? { stage, path, nextStep: "student-admin-review" } : null;
+    default:
+      return null;
+  }
 }
 
 function getRedirectPath(step: string, record: JsonRecord): string {
@@ -435,13 +450,15 @@ function getRedirectPath(step: string, record: JsonRecord): string {
     case "student-admin-dashboard": return "/student-admin/dashboard";
     case "student-dashboard": return "/student/dashboard";
     case "certificate-only": return "/student/certificates";
-    case "payment": {
-      const selection = getSavedSelection(record);
-      return selection ? `/student/payment?${new URLSearchParams(selection).toString()}` : "/student/internships";
+    default: {
+      const journey = getApplicantJourney(record);
+      if (!journey) return "/assessment";
+      if (journey.stage === "payment") {
+        const selection = getSavedSelection(record);
+        if (selection) return `${journey.path}?${new URLSearchParams(selection).toString()}`;
+      }
+      return journey.path;
     }
-    case "internships":
-    case "student-admin-review": return "/student/internships";
-    default: return "/assessment";
   }
 }
 
@@ -921,7 +938,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (portal === "student" && accountRecord.flowVersion === 2 && normalize(accountRecord.resultStatus) === "passed") {
       const score = accountRecord.assessmentScore;
       const threshold = accountRecord.assessmentPassingScore;
-      if (typeof score !== "number" || !Number.isInteger(score) || score > 90 || typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 1 || threshold > 90 || score < threshold || normalize(accountRecord.selectionAssessmentDomain) !== normalize(applicantDomain)) {
+      if (typeof score !== "number" || !Number.isInteger(score) || score < 0 || typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 1 || score < threshold || normalize(accountRecord.selectionAssessmentDomain) !== normalize(applicantDomain)) {
         return invalidRequest("Your domain assessment result requires verification by Main Admin.", "ASSESSMENT_RESULT_INVALID", 403, requestId);
       }
     }
@@ -943,6 +960,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             : await getVerifiedStudentDashboardFromToken(result.token);
     if (!verified) {
       return invalidRequest("Account authorization could not be verified. Please sign in again or contact the administrator.", "SESSION_CHANGED", 409, requestId);
+    }
+    const applicantJourney = portal === "student" ? getApplicantJourney(accountRecord) : null;
+    if (portal === "student" && !applicantJourney) {
+      return invalidRequest("Applicant journey requires verification. Please contact Main Admin.", "SESSION_CHANGED", 409, requestId);
     }
     const nextStep = getNextStep(result.user, portal);
 
@@ -990,7 +1011,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         sessionType: portal,
         nextStep,
         redirectTo: getRedirectPath(nextStep, accountRecord),
-        ...(portal === "student" && nextStep === "payment" ? { selectedPlan: getSavedSelection(accountRecord) } : {}),
+        ...(applicantJourney ? { applicantJourneyStage: applicantJourney.stage, applicantNextPath: applicantJourney.path } : {}),
+        ...(applicantJourney?.stage === "payment" ? { selectedPlan: getSavedSelection(accountRecord) } : {}),
         ...(applicantDomain ? { applicantDomain } : {}),
         expiresIn,
         ...(portal === "student-dashboard" ? { credentialValidity: certificateOnly ? "certificate-session" : "internship-end", credentialCountdownRequired: false, sessionExpiresIn: expiresIn, certificateOnly } : {}),

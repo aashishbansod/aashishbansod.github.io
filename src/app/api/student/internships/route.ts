@@ -693,13 +693,14 @@ function getAssessmentState(
 
   const validScore =
     score !== null &&
-    Number.isInteger(score) &&
+    Number.isSafeInteger(score) &&
     score >= 0 &&
-    score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS;
+    (student.flowVersion === 2 || score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS);
 
   const validPassingScore =
     passingScore !== null &&
-    Number.isInteger(passingScore) && passingScore >= 1 && passingScore <= ASSESSMENT_CONSTANTS.TOTAL_MARKS &&
+    Number.isSafeInteger(passingScore) && passingScore >= 1 &&
+    (student.flowVersion === 2 || passingScore <= ASSESSMENT_CONSTANTS.TOTAL_MARKS) &&
     (student.flowVersion === 2 || passingScore === DEFAULT_PASSING_SCORE);
 
   const passed =
@@ -987,7 +988,7 @@ async function verifyLedger(student: StudentRecord, planState: ReturnType<typeof
     if (!hasPaymentSelectionIdentity(payment) || record.applicantId !== student.applicantId ||
       String(record.selectionAssessmentId ?? "") !== String(student.selectionAssessmentId ?? "") ||
       String(record.selectionAttemptId ?? "") !== String(student.selectionAttemptId ?? "") ||
-      normalizeAssessmentDomain(cleanString(record.applicationDomain, 180)) !== normalizeAssessmentDomain(cleanString(student.applicationDomain, 180)) ||
+      normalizeAssessmentDomain(cleanString(record.applicationDomain, 180)) !== normalizeAssessmentDomain(cleanString(student.applicationDomain || student.selectionAssessmentDomain, 180)) ||
       record.selectionScore !== student.assessmentScore || record.selectionPassingMarks !== student.assessmentPassingScore ||
       isoDate(record.selectionResultDeclaredAt) !== isoDate(student.resultDeclaredAt)) return false;
   } else if (record.flowVersion === 2) return false;
@@ -1520,7 +1521,8 @@ function getServiceFailureStatus(
 
   if (
     normalized.includes("AUTH_REQUIRED") ||
-    normalized.includes("INVALID_SESSION")
+    normalized.includes("INVALID_SESSION") ||
+    normalized.includes("INVALID_STUDENT_SESSION")
   ) {
     return 401;
   }
@@ -1545,7 +1547,10 @@ function getServiceFailureStatus(
     normalized.includes("NOT_ELIGIBLE") ||
     normalized.includes("NOT_ALLOWED") ||
     normalized.includes("NOT_APPROVED") ||
-    normalized.includes("LOCKED")
+    normalized.includes("LOCKED") ||
+    normalized.includes("LOGIN_DISABLED") ||
+    normalized.includes("CREDENTIALS_EXPIRED") ||
+    normalized.includes("ACCESS_DENIED")
   ) {
     return 403;
   }
@@ -1749,11 +1754,11 @@ export async function GET(
   try {
     assertTrustedReadOrigin(request);
 
+    await connectDB();
+
     const authenticated = await authenticateStudent(
       request,
     );
-
-    await connectDB();
 
     const initialStudent = await resolveStudent(
       authenticated.userId,
@@ -1867,10 +1872,10 @@ export async function GET(
     const attempt = v2 && !isObjectId(attemptId) ? null : await Attempt.findOne({ studentId: String(student._id), ...(v2 ? { _id: attemptId } : {}) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
     const officialEligibility = attempt ? getVerifiedAssessmentPlanEligibility(attempt, now) : null;
     const normalizeDomain = (value: unknown) => normalizeAssessmentDomain(cleanString(value, 180));
-    const assignedDomainName = cleanString(student.applicationDomain || student.assessmentDomain || student.selectedInternshipDomain || student.internshipDomain || student.selectedDomain || student.internshipTrack, 180);
+    const assignedDomainName = cleanString(student.applicationDomain || student.selectionAssessmentDomain || student.assessmentDomain || student.selectedInternshipDomain || student.internshipDomain || student.selectedDomain || student.internshipTrack, 180);
     const assignedDomain = normalizeDomain(assignedDomainName);
     const domainMatches = Boolean(assignedDomain) && [student.applicationDomain, student.selectionAssessmentDomain, student.assessmentDomain, student.internshipTrack, student.selectedInternshipDomain, student.internshipDomain, student.selectedDomain].filter(hasValue).every(value => normalizeDomain(value) === assignedDomain);
-    const identityMatches = !v2 || Boolean(attempt && attempt.flowVersion === 2 && attempt.assessmentKind === "selection" && student.applicantId && student.applicationDomain && student.selectionAssessmentDomain && attempt.applicantId === student.applicantId && attempt.applicationId === student.applicationId && isObjectId(String(student.selectionAssessmentId ?? "")) && String(attempt.assessmentRef) === String(student.selectionAssessmentId));
+    const identityMatches = !v2 || Boolean(attempt && attempt.flowVersion === 2 && attempt.assessmentKind === "selection" && student.applicantId && assignedDomain && student.selectionAssessmentDomain && attempt.applicantId === student.applicantId && String(attempt.applicationId ?? "") === String(student.applicationId ?? "") && isObjectId(String(student.selectionAssessmentId ?? "")) && String(attempt.assessmentRef) === String(student.selectionAssessmentId));
     let applicationPlanConsistent = true;
     let applicationPaymentOpen = true;
     if (v2) {
@@ -1956,8 +1961,10 @@ export async function GET(
 
     const storedDeadline = safeDate(selectionWindow.deadlineAt);
     const officialDeadline = officialEligibility?.selectionDeadline ?? null;
-    const selectionDeadlineAt = storedDeadline && officialDeadline
-      ? new Date(Math.min(storedDeadline.getTime(), officialDeadline.getTime())) : null;
+    const credentialsDeadline = safeDate(student.credentialsExpiresAt);
+    const journeyDeadline = safeDate(student.journeyExpiresAt);
+    const selectionDeadlineAt = storedDeadline && officialDeadline && (!v2 || credentialsDeadline)
+      ? new Date(Math.min(storedDeadline.getTime(), officialDeadline.getTime(), (v2 ? credentialsDeadline?.getTime() : undefined) ?? Infinity, (v2 ? journeyDeadline?.getTime() : undefined) ?? Infinity)) : null;
 
     const maximumSelectionDuration =
       INTERNSHIP_FLOW_LIMITS.PLAN_SELECTION_HOURS *
@@ -1982,8 +1989,6 @@ export async function GET(
             safeDate(student.credentialsExpiresAt)!.getTime(),
           )));
 
-    const credentialsDeadline = safeDate(student.credentialsExpiresAt);
-    const journeyDeadline = safeDate(student.journeyExpiresAt);
     const retryDeadline = selectionDeadlineAt && (!v2 || credentialsDeadline) && (!hasValue(student.journeyExpiresAt) || journeyDeadline) && (!hasValue(student.credentialsExpiresAt) || credentialsDeadline)
       ? new Date(Math.min(selectionDeadlineAt.getTime(), credentialsDeadline?.getTime() ?? Infinity, journeyDeadline?.getTime() ?? Infinity))
       : null;
@@ -2297,6 +2302,7 @@ export async function GET(
             internshipSelectionWindowExpired:
               selectionExpired,
             selectionRemainingSeconds,
+            selectionDeadlineAt: selectionDeadlineAt?.toISOString() ?? null,
             paymentRetryDeadlineAt: retryDeadline?.toISOString() ?? null,
             paymentRetryRemainingSeconds: selectionRemainingSeconds,
             dateOfBirthRecorded,
@@ -2360,7 +2366,7 @@ export async function GET(
             passingScore: assessment.passingScore,
             internshipApplicationAllowed:
               student.internshipApplicationAllowed === true,
-            reason: canSelectInternship ? "Student is eligible to select an internship." : closureCandidate ? "Close or resume your existing checkout before selecting another plan." : reconciliationRequired ? "Payment requires reconciliation." : !applicationPlanConsistent ? "Your saved plan requires synchronization." : snapshotChanged ? "Your account changed. Refresh to continue." : payment.verified ? "Payment is already verified." : selectionExpired ? "Your selection window has expired." : serviceEligibility.eligible ? "Internship selection is not currently available." : serviceEligibility.reason,
+            reason: canSelectInternship ? "Student is eligible to select an internship." : closureCandidate ? "Close or resume your existing checkout before selecting another plan." : reconciliationRequired ? "Payment requires reconciliation." : payment.verified ? "Payment is already verified." : eligibilityBlocker === "SNAPSHOT_CHANGED" ? "Your account changed. Refresh to continue." : eligibilityBlocker === "EMAIL_NOT_VERIFIED" ? "Your email verification is incomplete." : eligibilityBlocker === "MAIN_ADMIN_APPROVAL_UNVERIFIED" ? "Your Main Admin approval requires verification." : eligibilityBlocker === "ASSESSMENT_EVIDENCE_MISMATCH" ? "Your official assessment result requires synchronization." : eligibilityBlocker === "SELECTION_NOT_AUTHORIZED" ? "Internship selection has not been authorized." : eligibilityBlocker === "SELECTION_WINDOW_INVALID" ? "Your internship selection dates require verification." : eligibilityBlocker === "SELECTION_WINDOW_EXPIRED" ? "Your selection window has expired." : eligibilityBlocker === "APPLICATION_PLAN_MISMATCH" ? "Your saved plan requires synchronization." : eligibilityBlocker === "INTERNSHIP_SERVICE_INELIGIBLE" ? serviceEligibility.reason : "Internship selection is not currently available.",
             eligibilityBlocker,
             eligible: canSelectInternship,
             canCancelCheckout: closureCandidate,
@@ -2371,6 +2377,7 @@ export async function GET(
             selectionWindowValid: selectionValid,
             selectionWindowExpired: selectionExpired || retryExpired,
             dateOfBirthRequired: v2 && !dateOfBirthRecorded,
+            selectionDeadlineAt: selectionDeadlineAt?.toISOString() ?? null,
             paymentRetryDeadlineAt: retryDeadline?.toISOString() ?? null,
             paymentReady,
             canResumeCheckout,
@@ -2393,6 +2400,7 @@ export async function GET(
               retryDeadline?.toISOString() ?? null,
             remainingSeconds: selectionRemainingSeconds,
             expired: selectionExpired || retryExpired,
+            selectionDeadlineAt: selectionDeadlineAt?.toISOString() ?? null,
             paymentRetryDeadlineAt: retryDeadline?.toISOString() ?? null,
             validWindow: selectionValid,
             canSelect: canSelectInternship,
@@ -2457,7 +2465,7 @@ export async function GET(
           },
           operations: {
             approvalRequired: true,
-            expectedReviewHours: 48,
+            expectedReviewHours: null,
             dateOfBirthRecorded,
             enrollmentReviewStatus: effectivePaymentVerified ? (operations.rejected ? "rejected" : operations.approved ? "approved" : operations.synchronized ? "pending" : "awaiting-sync") : "not-ready",
             approvalStatus: operations.approvalStatus,

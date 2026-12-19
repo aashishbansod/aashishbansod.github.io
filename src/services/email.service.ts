@@ -146,7 +146,7 @@ const MAX_ATTACHMENTS = 5;
 const DEFAULT_CURRENCY = "INR";
 const DEFAULT_BRAND_NAME = "CyberNet Careers";
 const DEFAULT_COMPANY_NAME = "CyberNet Technology";
-const DEFAULT_SUPPORT_EMAIL = "hr@cncareers.me";
+const DEFAULT_SUPPORT_EMAIL = "hr\@cncareers.me";
 const DEFAULT_APP_URL = "https://www.cncareers.me";
 function getEnv(key: string): string {
   return process.env[key]?.trim() || "";
@@ -216,7 +216,7 @@ function normalizeSubject(value: string): string {
   return subject;
 }
 function escapeHtml(value: unknown): string {
-  return String(value ?? "").replace(/[&<>"\']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\'": "&#39;" }[character] ?? character));
+  return String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\'": "&#39;" }[character] ?? character));
 }
 function safeUrl(value?: string): string {
   const candidate = cleanString(value, 2000);
@@ -394,13 +394,13 @@ function renderLayout(params: {
 <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">${preview}</div>
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#edf2f9;">
 <tr><td align="center" style="padding:32px 12px;">
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:600px;background:#fff;border-radius:16px;overflow:hidden;border:1px solid #e5eaf2;">
-<tr><td style="text-align:center;padding:32px 24px;background:${accent};color:#fff;">
+<table role="presentation" align="center" width="600" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:600px;margin:0 auto;background:#fff;border-radius:16px;overflow:hidden;border:1px solid #e5eaf2;">
+<tr><td align="center" style="text-align:center;padding:32px 24px;background:${accent};color:#fff;">
 <div style="font-size:22px;font-weight:700;">${brand}</div>
 <div style="margin-top:6px;font-size:13px;color:#b9c5d8;">${section}</div>
 </td></tr>
-<tr><td style="padding:32px 24px;text-align:center;line-height:1.7;font-size:15px;"><div style="font-size:11px;letter-spacing:2px;color:#526b91;font-weight:700;margin-bottom:18px;">${section}</div>${params.content}</td></tr>
-<tr><td style="text-align:center;padding:24px 24px;background:#f8fafc;border-top:1px solid #e9eef5;color:#667085;font-size:12px;line-height:1.7;">
+<tr><td align="center" style="padding:32px 24px;text-align:center;line-height:1.7;font-size:15px;"><div style="font-size:11px;letter-spacing:2px;color:#526b91;font-weight:700;margin-bottom:18px;">${section}</div>${params.content}</td></tr>
+<tr><td align="center" style="text-align:center;padding:24px 24px;background:#f8fafc;border-top:1px solid #e9eef5;color:#667085;font-size:12px;line-height:1.7;">
 <div>${footer}</div><div style="margin-top:8px;">Support: <a href="mailto:${support}" style="color:#3448c5;text-decoration:none;">${support}</a></div>
 <div style="margin-top:8px;">© ${new Date().getFullYear()} ${company}. All rights reserved.</div>
 </td></tr></table></td></tr></table></body></html>`;
@@ -542,10 +542,11 @@ export async function sendStudentAdminOtpEmail(
     : 10;
   const content = `<h1 style="margin:0 0 12px;font-size:26px;color:#173b80;">Verify Student Admin Email</h1>
 <p style="margin:0 0 20px;font-size:15px;line-height:1.7;color:#475467;">Hello ${escapeHtml(name)}, use this one-time code to verify your CyberNet Student Operations Admin registration.</p>
-<div style="padding:22px;text-align:center;background:#f1f5fd;border:1px solid #d4e1fa;border-radius:12px;">
+<table role="presentation" align="center" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:420px;margin:0 auto;background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;"><tr><td align="center" style="padding:24px 12px;text-align:center;">
 <div style="font-size:12px;letter-spacing:1px;color:#667085;font-weight:700;">YOUR VERIFICATION CODE</div>
 <div style="margin-top:10px;font-size:34px;letter-spacing:9px;font-weight:800;color:#173b80;font-family:monospace;">${escapeHtml(otp)}</div>
-</div>
+<div style="margin-top:12px;font-size:13px;color:#475467;">Valid for ${expiresIn} minutes</div>
+</td></tr></table>
 <div style="margin-top:22px;padding:14px 16px;background:#fff8e8;border:1px solid #f5d98b;border-radius:10px;color:#795500;font-size:13px;line-height:1.6;">This code expires in ${expiresIn} minutes. Do not share this code with anyone. CyberNet staff will never ask you to disclose it.</div>
 <p style="margin:20px 0 0;font-size:13px;color:#667085;">If you did not start this registration, you can ignore this email.</p>`;
   return sendEmail({

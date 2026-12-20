@@ -5,7 +5,7 @@ import InternshipModel from "@/models/Internship";
 import StudentModel from "@/models/Student";
 import Payment, { PAYMENT_PLAN_CONFIG, hasVerifiedPaymentEvidence, hasClosedUnpaidCheckoutEvidence } from "@/models/Payment";
 import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getAssessmentPlanEligibility, getVerifiedAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
-import Application, { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE } from "@/models/Application";
+import Application, { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_PRICES_IN_PAISE, type PaymentStatus as ApplicationPaymentStatus } from "@/models/Application";
 import { normalizeAssessmentDomain } from "@/models/Assessment";
 import connectDB from "@/lib/db";
 
@@ -308,10 +308,18 @@ const MAX_EMAIL_LENGTH = 254;
 
 const VALID_SELECTION_PAYMENT_STATUSES =
   new Set([
+    "not_required",
     "unpaid",
     "pending",
     "failed",
     "expired",
+  ]);
+
+const VALID_APPLICATION_SELECTION_PAYMENT_STATUSES =
+  new Set<ApplicationPaymentStatus>([
+    "not_required",
+    "pending",
+    "failed",
   ]);
 
 const VALID_CHECKOUT_PAYMENT_STATUSES =
@@ -2480,7 +2488,7 @@ async function synchronizeApplicantPlan(student: StudentRecord, internshipId: st
   }
   const rows = await Application.find({ applicationId, flowVersion: 2 }).limit(2).session(session).exec();
   const application = rows[0];
-  if (rows.length !== 1 || !application || !domain || application.status !== "approved" || application.emailVerified !== true || String(application.applicantId) !== String(student.applicantId) || normalizeEmail(application.email) !== normalizeEmail(student.email) || normalizeAssessmentDomain(String(application.internshipDomain || application.internshipTrack)) !== domain || normalizeAssessmentDomain(String(application.selectionAssessmentDomain || "")) !== domain || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || application.assessmentStatus !== "passed" || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || ["paid", "refunded"].includes(String(application.paymentStatus)) || application.paymentId || (application.enrollmentReviewStatus && application.enrollmentReviewStatus !== "not_ready")) {
+  if (rows.length !== 1 || !application || !domain || application.status !== "approved" || application.emailVerified !== true || String(application.applicantId) !== String(student.applicantId) || normalizeEmail(application.email) !== normalizeEmail(student.email) || normalizeAssessmentDomain(String(application.internshipDomain || application.internshipTrack)) !== domain || normalizeAssessmentDomain(String(application.selectionAssessmentDomain || "")) !== domain || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || application.assessmentStatus !== "passed" || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || !VALID_SELECTION_PAYMENT_STATUSES.has(normalizeStatus(application.paymentStatus)) || application.paymentId || (application.enrollmentReviewStatus && application.enrollmentReviewStatus !== "not_ready")) {
     throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant selection evidence requires synchronization.", 409);
   }
   const declaredAt = safeDate(student.resultDeclaredAt);
@@ -2490,7 +2498,7 @@ async function synchronizeApplicantPlan(student: StudentRecord, internshipId: st
   if (application.applicantAccessStatus !== "active" || String(application.studentId) !== String(student.studentId) || !adminReference(application.approvedBy) || String(application.approvedBy) !== String(student.adminApprovedBy) || !approvedAt || approvedAt.getTime() !== safeDate(student.adminApprovedAt)?.getTime() || !declaredAt || !completedAt || completedAt.getTime() !== declaredAt.getTime() || approvedAt > completedAt || !deadlineAt || (deadlineAt.getTime() !== declaredAt.getTime() + SELECTION_WINDOW_MS && deadlineAt.getTime() !== Math.min(declaredAt.getTime() + SELECTION_WINDOW_MS, getOriginalApplicantDeadline(student)?.getTime() ?? 0)) || selectedAt < declaredAt || selectedAt >= deadlineAt || Date.now() >= deadlineAt.getTime() || selectedAt.getTime() >= (getOriginalApplicantDeadline(student)?.getTime() ?? 0)) {
     throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant approval or selection window requires synchronization.", 409);
   }
-  const result = await Application.updateOne({ _id: application._id, updatedAt: application.updatedAt, status: "approved", applicantAccessStatus: "active", paymentStatus: { $ne: "paid" }, paymentId: { $in: [null, ""] } }, { $set: { internshipId, planCode: plan.planCode, selectedDuration: plan.name, durationMonths: plan.durationMonths, price: plan.amount, priceInPaise: plan.amountInPaise, currency: plan.currency, planSelectedAt: selectedAt, paymentStatus: "pending", enrollmentReviewStatus: "not_ready" } }, { session, runValidators: true }).exec();
+  const result = await Application.updateOne({ _id: application._id, updatedAt: application.updatedAt, status: "approved", applicantAccessStatus: "active", paymentStatus: { $in: Array.from(VALID_APPLICATION_SELECTION_PAYMENT_STATUSES) }, paymentId: { $in: [null, ""] } }, { $set: { internshipId, planCode: plan.planCode, selectedDuration: plan.name, durationMonths: plan.durationMonths, price: plan.amount, priceInPaise: plan.amountInPaise, currency: plan.currency, planSelectedAt: selectedAt, paymentStatus: "pending", enrollmentReviewStatus: "not_ready" } }, { session, runValidators: true }).exec();
   if (result.matchedCount !== 1) throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant selection changed. Retry safely.", 409);
 }
 

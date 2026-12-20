@@ -1124,6 +1124,17 @@ function normalizeDomain(value: unknown): string {
   return cleanString(value, 180).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
 }
 
+function getVerifiedSelectionDomain(student: StudentRecord): string {
+  const applicationDomain = cleanString(student.applicationDomain);
+  const assessmentDomain = cleanString(student.selectionAssessmentDomain);
+  const domain = applicationDomain || assessmentDomain;
+  if (!domain || !assessmentDomain ||
+      normalizeAssessmentDomain(domain) !== normalizeAssessmentDomain(assessmentDomain)) {
+    fail("SELECTION_IDENTITY_MISMATCH", "Official selection domain evidence is inconsistent.", 409);
+  }
+  return domain;
+}
+
 async function assertOfficialAssessment(student: StudentRecord, checkoutOnly = false): Promise<void> {
   assertMainAdminApproval(student, checkoutOnly);
   assertAssessmentPassed(student);
@@ -1137,7 +1148,7 @@ async function assertOfficialAssessment(student: StudentRecord, checkoutOnly = f
         !/^[a-f0-9]{24}$/i.test(objectIdString(application.approvedBy)) || objectIdString(application.approvedBy) !== objectIdString(student.adminApprovedBy) || toDate(application.approvedAt)?.getTime() !== toDate(student.adminApprovedAt)?.getTime() || !toDate(application.approvedAt) || toDate(application.approvedAt)!.getTime() > now.getTime() ||
         (checkoutOnly && (application.applicantAccessStatus !== "active" || !["pending", "unpaid", "failed"].includes(statusString(application.paymentStatus)) || application.enrollmentReviewStatus !== "not_ready")) ||
         cleanString(application.email).toLowerCase() !== getStudentEmail(student) ||
-        normalizeAssessmentDomain(cleanString(application.internshipDomain || application.internshipTrack)) !== normalizeAssessmentDomain(cleanString(student.applicationDomain)) ||
+        normalizeAssessmentDomain(cleanString(application.internshipDomain || application.internshipTrack)) !== normalizeAssessmentDomain(getVerifiedSelectionDomain(student)) ||
         objectIdString(application.selectionAssessmentId) !== objectIdString(student.selectionAssessmentId) ||
         objectIdString(application.selectionAttemptId) !== objectIdString(student.selectionAttemptId) ||
         application.assessmentStatus !== "passed" || application.selectionAssessmentMarks !== toNumber(student.assessmentScore) ||
@@ -1159,7 +1170,7 @@ async function assertOfficialAssessment(student: StudentRecord, checkoutOnly = f
   })
     .sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
   if (student.flowVersion === 2) {
-    const domainKey = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+    const domainKey = normalizeAssessmentDomain(getVerifiedSelectionDomain(student));
     if (!attempt || !domainKey || !cleanString(student.applicantId) ||
         !/^[a-f0-9]{24}$/i.test(objectIdString(student.selectionAttemptId)) ||
         !/^[a-f0-9]{24}$/i.test(objectIdString(student.selectionAssessmentId)) ||
@@ -1174,13 +1185,24 @@ async function assertOfficialAssessment(student: StudentRecord, checkoutOnly = f
   }
   const eligibility = attempt ? getVerifiedAssessmentPlanEligibility(attempt, now) : null;
   const deadline = getSelectionDeadline(student);
+  const credentialsExpiry = student.flowVersion === 2 ? toDate(student.credentialsExpiresAt) : null;
+  const issued = student.flowVersion === 2 ? toDate(student.credentialsGeneratedAt) : null;
+  const boundedEligibility = attempt && credentialsExpiry && issued &&
+    issued.getTime() <= now.getTime() &&
+    credentialsExpiry.getTime() === issued.getTime() + 72 * 60 * 60 * 1000
+    ? getVerifiedAssessmentPlanEligibility(attempt, now, credentialsExpiry)
+    : null;
+  const storedDeadline = toDate(student.internshipSelectionDeadlineAt);
+  const allowedDeadlines = [eligibility?.selectionDeadline, boundedEligibility?.selectionDeadline]
+    .filter((value): value is Date => value instanceof Date)
+    .map(value => value.getTime());
   const declared = toDate(attempt?.resultDeclaredAt);
   const domain = normalizeDomain([student.applicationDomain, student.selectionAssessmentDomain, student.assessmentDomain, student.selectedInternshipDomain, student.internshipDomain, student.selectedDomain, student.internshipTrack].map(value => cleanString(value, 180)).find(Boolean));
   if (!attempt || !eligibility?.selectionDeadline || !deadline || !declared || declared > now ||
       attempt.totalScore !== toNumber(student.assessmentScore) ||
       toDate(student.resultDeclaredAt)?.getTime() !== declared.getTime() ||
-      toDate(student.internshipSelectionDeadlineAt)?.getTime() !== eligibility.selectionDeadline.getTime() ||
-      deadline.getTime() !== eligibility.selectionDeadline.getTime() ||
+      !storedDeadline || !allowedDeadlines.includes(storedDeadline.getTime()) ||
+      !allowedDeadlines.includes(deadline.getTime()) || deadline.getTime() > storedDeadline.getTime() ||
       !domain || normalizeDomain(attempt.domain) !== domain ||
       normalizeDomain(getStudentInternship(student)) !== domain) {
     fail("ASSESSMENT_RECORD_CONFLICT", "Your assessment or selected plan could not be validated. Refresh your internship selection before continuing.", 409);
@@ -1575,7 +1597,7 @@ async function getPaymentLedger(
 function selectionIdentity(student: StudentRecord) {
   if (student.flowVersion !== 2) return {};
   const result = toDate(student.resultDeclaredAt);
-  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+  const domain = normalizeAssessmentDomain(getVerifiedSelectionDomain(student));
   const assessmentId = objectIdString(student.selectionAssessmentId);
   const attemptId = objectIdString(student.selectionAttemptId);
   const applicantId = cleanString(student.applicantId, 60);
@@ -1586,7 +1608,7 @@ function selectionIdentity(student: StudentRecord) {
       normalizeAssessmentDomain(getStudentInternship(student)) !== domain) {
     fail("SELECTION_IDENTITY_MISMATCH", "Selection identity could not be verified.", 409);
   }
-  return { flowVersion: 2, applicantId, applicationDomain: cleanString(student.applicationDomain),
+  return { flowVersion: 2, applicantId, applicationDomain: getVerifiedSelectionDomain(student),
     selectionAssessmentDomain: cleanString(student.selectionAssessmentDomain),
     selectionAssessmentId: assessmentId, selectionAttemptId: attemptId,
     selectionScore: toNumber(student.assessmentScore), selectionPassingMarks: toNumber(student.assessmentPassingScore),
@@ -1598,8 +1620,8 @@ function ledgerSelectionMatches(ledger: PaymentLedgerRecord, student: StudentRec
   const identity = selectionIdentity(student);
   return hasPaymentSelectionIdentity(ledger as unknown as IPayment) &&
     ledger.applicantId === identity.applicantId &&
-    ledger.selectionAssessmentId === identity.selectionAssessmentId &&
-    ledger.selectionAttemptId === identity.selectionAttemptId &&
+    objectIdString(ledger.selectionAssessmentId) === identity.selectionAssessmentId &&
+    objectIdString(ledger.selectionAttemptId) === identity.selectionAttemptId &&
     normalizeAssessmentDomain(ledger.applicationDomain || "") === normalizeAssessmentDomain(identity.applicationDomain || "") &&
     ledger.selectionScore === identity.selectionScore && ledger.selectionPassingMarks === identity.selectionPassingMarks &&
     toDate(ledger.selectionResultDeclaredAt)?.getTime() === identity.selectionResultDeclaredAt?.getTime();

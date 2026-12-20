@@ -256,7 +256,7 @@ function PaymentPageContent() {
       const internship = obj(enrollment.internship);
       const payment = obj(enrollment.payment);
       const operations = obj(enrollment.operations);
-      const assignedDomain = str(internship.applicationDomain);
+      const assignedDomain = str(internship.applicationDomain) || str(internship.selectionAssessmentDomain);
       const studentId = str(enrollmentStudent.studentId);
       const appId = str(enrollmentStudent.applicationId);
       if (!studentId || studentId !== str(profile.studentId) || !appId || !assignedDomain || domainKey(assignedDomain) !== domainKey(internship.selectionAssessmentDomain) || internship.mainAdminApproved !== true || internship.assessmentPassed !== true) throw new Error("Your approved domain and assessment could not be confirmed.");
@@ -322,12 +322,12 @@ function PaymentPageContent() {
       const result = dataOf(resultPayload);
       const resultFlow = obj(result.planFlow);
       const resultStudent = obj(result.student);
-      if (!resultResponse.ok || !isSuccess(resultPayload) || result.available !== true || result.studentSyncPending !== false || obj(result.assessment).passed !== true || str(resultStudent.studentId) !== studentId || domainKey(resultStudent.domain) !== domainKey(assignedDomain) || resultFlow.checkoutAllowed !== true) throw new Error("Official payment eligibility could not be confirmed.");
+      if (!resultResponse.ok || !isSuccess(resultPayload) || result.available !== true || result.studentSyncPending !== false || obj(result.assessment).passed !== true || str(resultStudent.studentId) !== studentId || domainKey(resultStudent.domain) !== domainKey(assignedDomain) || (resultFlow.checkoutAllowed !== true && resultFlow.resumeCheckoutAllowed !== true)) throw new Error("Official payment eligibility could not be confirmed.");
       const serverTime = Date.parse(str(result.serverTime));
       const credentialDeadline = Date.parse(str(resultFlow.paymentRetryDeadlineAt));
       const remaining = Math.min(259200, (credentialDeadline - serverTime) / 1000, num(resultFlow.remainingSeconds)) - Math.ceil((Date.now() - requestedAt) / 1000);
       if (!Number.isFinite(remaining) || remaining <= 0) throw new Error("Your payment eligibility window has expired.");
-      if (!mounted.current || profileRequest.current !== controller) return;
+      if (!mounted.current || profileRequest.current !== controller || confirmationReceived.current || verifyStarted.current) return;
       setRetryDeadline(Date.now() + remaining * 1000);
       setRetrySeconds(Math.floor(remaining));
       const checkoutInfo = obj(payment.checkout);
@@ -349,7 +349,7 @@ function PaymentPageContent() {
       setProfileReady(true);
       setState("ready");
     } catch (cause) {
-      if (!mounted.current || profileRequest.current !== controller) return;
+      if (!mounted.current || profileRequest.current !== controller || verifyStarted.current) return;
       setProfileReady(false);
       if (confirmationReceived.current || activeOrder.current) setPaymentUncertain(true);
       setError(controller.signal.aborted ? "Status check timed out. Check payment status again or return to internships." : cause instanceof Error ? cause.message : "Unable to verify payment status.");
@@ -677,13 +677,15 @@ function PaymentPageContent() {
             setProfileReady(false);
             setPaymentUncertain(true);
             setState("failed");
-            setError("Checkout closed. Your plan remains saved. Check payment status to resume.");
+            setError("Checkout closed. Your plan remains saved. Checking payment status before retry.");
             checkout.current = null;
+            void refreshProfile();
           },
         },
         handler: async (razorpayResponse) => {
           if (!mounted.current) return;
           confirmationReceived.current = true;
+          profileRequest.current?.abort();
           setState("verifying");
           setError("");
           setNotice("Payment received. Confirming your payment...");
@@ -727,7 +729,7 @@ function PaymentPageContent() {
       setPaymentUncertain(true);
       setState("failed");
     }
-  }, [createOrder, internshipId, planCode, razorpayLoaded, state, verifyPayment, profileReady, paymentUncertain, retryDeadline, checkoutExpiresAt]);
+  }, [createOrder, internshipId, planCode, razorpayLoaded, state, verifyPayment, profileReady, paymentUncertain, retryDeadline, checkoutExpiresAt, refreshProfile]);
   const retry = useCallback(() => { if (paymentStarted.current || verifyStarted.current || cancellationStarted.current) return; try { checkout.current?.close?.(); } catch {} checkout.current = null; void refreshProfile(); }, [refreshProfile]);
   useEffect(() => {
     if (state !== "pending" && !(state === "failed" && paymentUncertain)) return;

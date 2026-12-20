@@ -432,7 +432,7 @@ function eligibility(student: AnyRecord): { valid: boolean; code?: string; messa
     return { valid: false, code: "ASSESSMENT_LIFECYCLE_CONFLICT", message: "Student lifecycle requires Main Admin review before another assessment." };
   }
   const status = normalizeStatus(student.assessmentStatus);
-  if (["passed", "evaluated", "submitted", "evaluating"].includes(status)) {
+  if (["passed", "evaluated", "submitted", "evaluating"].includes(status) || (student.flowVersion === 2 && status === "failed")) {
     return { valid: false, code: "ASSESSMENT_ALREADY_COMPLETED", message: "Assessment has already been completed." };
   }
   return { valid: true };
@@ -465,6 +465,13 @@ export async function startAssessment(input: AssessmentStartInput): Promise<Serv
     if (!student) return { success: false, message: "Student account was not found.", code: "STUDENT_NOT_FOUND" };
     const check = eligibility(student.toObject ? student.toObject() : student);
     if (!check.valid) return { success: false, message: check.message ?? "Assessment is not available.", code: check.code ?? "ASSESSMENT_NOT_AVAILABLE" };
+    if ((student.toObject() as unknown as AnyRecord).flowVersion === 2) {
+      const Attempt = await getAttemptModel();
+      const latest = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("status").lean().exec();
+      if (latest && ["passed", "failed"].includes(normalizeStatus(latest.status))) {
+        return { success: false, message: "Assessment has already been completed.", code: "ASSESSMENT_ALREADY_COMPLETED" };
+      }
+    }
     const existing = await findLockingAttempt(student._id as mongoose.Types.ObjectId);
     if (existing) {
       const existingStatus = normalizeStatus(existing.status);
@@ -604,9 +611,7 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
       if (attemptStatus === "passed" || attemptStatus === "failed") {
         record = await synchronizeOfficialResult(id, cleanString(latestAttempt.attemptId, MAX_ID_LENGTH)) as typeof record;
         const score = clampScore(latestAttempt.totalScore);
-        const percentage = clampPercentage(
-          latestAttempt.percentage ?? calculatePercentage(score),
-        );
+        const percentage = calculatePercentage(score);
         const passed = attemptStatus === "passed";
         const finalStatus = passed ? "passed" : "failed";
         return {
@@ -662,7 +667,7 @@ export async function getAssessmentStatus(studentId: string): Promise<ServiceRes
       message: "Assessment status loaded successfully.",
       code: "ASSESSMENT_STATUS_LOADED",
       data: {
-        available: eligibility(record).valid && (studentStatus === "not-started" || studentStatus === "failed"),
+        available: eligibility(record).valid && (studentStatus === "not-started" || (record.flowVersion !== 2 && studentStatus === "failed")),
         status: studentStatus,
         totalQuestions: C.MCQ_COUNT + C.CODING_COUNT,
         mcqQuestions: C.MCQ_COUNT,

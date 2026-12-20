@@ -285,9 +285,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         403,
       );
     }
-    const domain = cleanString(studentDoc.applicationDomain || student.internshipTrack);
+    const domain = cleanString(studentDoc.applicationDomain) || cleanString(studentDoc.selectionAssessmentDomain) || cleanString(student.internshipTrack);
     const domainKey = normalizeAssessmentDomain(domain);
-    if (!domainKey || domainKey !== normalizeAssessmentDomain(cleanString(student.internshipTrack))) return errorResponse("Your assigned domain could not be verified.", "DOMAIN_MISMATCH", 409);
+    if (!domainKey || [studentDoc.applicationDomain, studentDoc.selectionAssessmentDomain, student.internshipTrack].some(value => cleanString(value) !== "" && normalizeAssessmentDomain(cleanString(value)) !== domainKey)) return errorResponse("Your assigned domain could not be verified.", "DOMAIN_MISMATCH", 409);
     const application = await Application.findOne({ applicationId: studentDoc.applicationId, status: "approved", emailVerified: true }).maxTimeMS(8000).lean().exec();
     if (!application || application.studentId !== studentDoc.studentId || cleanString(application.email).toLowerCase() !== cleanString(studentDoc.email).toLowerCase() || normalizeAssessmentDomain(cleanString(application.internshipTrack)) !== domainKey || (studentDoc.flowVersion === 2 && (application.flowVersion !== 2 || application.applicantId !== studentDoc.applicantId || application.applicantAccessStatus !== "active" || String(application.approvedBy) !== String(studentDoc.adminApprovedBy) || !application.approvedAt || application.approvedAt > new Date() || normalizeAssessmentDomain(cleanString(application.internshipDomain || application.internshipTrack)) !== domainKey)) || (studentDoc.flowVersion !== 2 && application.flowVersion === 2)) return errorResponse("Approved application identity could not be verified.", "APPLICATION_MISMATCH", 409);
     const studentInfo = { studentId: cleanString(student.studentId), applicationId: cleanString(student.applicationId), fullName: cleanString(student.fullName), domain, internshipTrack: domain };
@@ -519,7 +519,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const retryDeadline = deadline;
     const retryWindowExpired = Boolean(retryDeadline && retryDeadline <= now);
     const paymentEvidencePending = !verified && Boolean(studentDoc.paymentReconciliationRequired || studentDoc.razorpayPaymentId || studentDoc.paymentCompletedAt || studentDoc.paymentVerifiedAt || paymentStatus === "paid" || application.paymentStatus === "paid" || studentDoc.checkoutLifecycleStatus === "verified" || studentDoc.checkoutLifecycleStatus === "reconciliation-required");
-    const paymentClosed = paymentStatus === "refunded" || Boolean(studentDoc.paymentRefundedAt) || (studentDoc.paymentRefundAmount ?? 0) > 0;
+    const paymentClosed = statusOf(application.paymentStatus) === "refunded" || statusOf(paymentStatus) === "refunded" || Boolean(studentDoc.paymentRefundedAt) || (studentDoc.paymentRefundAmount ?? 0) > 0;
     const applicationPlanMatches = studentDoc.flowVersion !== 2 || (selected && Boolean(studentDoc.internshipId) && Boolean(application.internshipId) && application.planCode === plan?.code && String(application.internshipId) === String(studentDoc.internshipId));
     const applicationPaymentMatches = studentDoc.flowVersion !== 2 || (applicationPlanMatches && application.paymentStatus === "paid" && application.paymentId === studentDoc.razorpayPaymentId && ["pending", "on_hold", "approved", "rejected"].includes(application.enrollmentReviewStatus ?? ""));
     const reviewReady = verified && applicationPaymentMatches && (studentDoc.flowVersion !== 2 || (studentDoc.operationsSyncStatus === "synced" && application.enrollmentReviewStatus === studentDoc.studentOpsApprovalStatus));
@@ -550,6 +550,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const applicantJourneyStage = !passed ? "assessment-failed" : !synchronized ? "administrative-review" : verified ? "payment-verified" : paymentEvidencePending ? "payment-reconciliation" : checkoutAllowed ? "payment-required" : selectionAllowed ? "internship-selection" : "administrative-review";
     const applicantNextPath = passed && synchronized && (verified || paymentEvidencePending || checkoutAllowed) ? "/student/payment" : selectionAllowed ? "/student/internships" : "/assessment";
     const planFlow = {
+      navigationMode: "manual" as const,
+      resultDisplayRequired: true,
+      canContinueToInternship: selectionAllowed,
       eligible: selectionAllowed || checkoutAllowed || verified, selectionAllowed, checkoutAllowed,
       eligibilityBlocker,
       applicantJourneyStage,
@@ -653,6 +656,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           currency: cleanString(student.paymentCurrency).toUpperCase() || "INR",
         },
         planFlow,
+        navigationMode: "manual",
+        resultDisplayRequired: true,
+        canContinueToInternship: selectionAllowed,
         applicantJourneyStage,
         applicantNextPath,
         serverTime: now.toISOString(),

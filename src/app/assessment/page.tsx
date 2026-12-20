@@ -76,6 +76,7 @@ type InternshipPlan = {
 };
 
 type InternshipFlow = {
+  canContinueToInternship: boolean;
   applicantNextPath: string;
   applicantJourneyStage: string;
   eligible: boolean;
@@ -398,6 +399,7 @@ function normalizeInternshipFlow(value: unknown): InternshipFlow | null {
     .filter((plan) => Boolean(plan.id && plan.name && plan.durationDays > 0 && plan.amountInPaise > 0));
 
   return {
+    canContinueToInternship: raw.canContinueToInternship === true || (raw.canContinueToInternship === undefined && raw.selectionAllowed === true),
     applicantNextPath: asString(raw.applicantNextPath),
     applicantJourneyStage: asString(raw.applicantJourneyStage),
     eligible: raw.eligible === true,
@@ -1109,7 +1111,7 @@ export default function EligibilityAssessmentPage() {
   const secondsUntil = (deadline: number) => resultClock > 0 && Number.isFinite(deadline) ? Math.max(0, Math.ceil((deadline - resultClock) / 1000)) : 0;
   const eligibilitySeconds = secondsUntil(eligibilityDeadline);
   const canProceed = result?.passed === true && internshipFlow?.eligible === true && !internshipFlow.paymentVerified && !internshipFlow.paymentRecoveryRequired;
-  const canSelect = canProceed && internshipFlow?.selectionAllowed === true && secondsUntil(selectionDeadline) > 0;
+  const canSelect = canProceed && internshipFlow?.canContinueToInternship === true && internshipFlow.selectionAllowed === true && secondsUntil(selectionDeadline) > 0;
   const nextPath = result?.passed === true && internshipFlow?.applicantNextPath === "/student/internships" &&
     internshipFlow.applicantJourneyStage === "internship-selection" && canSelect
     ? "/student/internships"
@@ -1120,15 +1122,10 @@ export default function EligibilityAssessmentPage() {
       ? "/student/payment"
       : null;
 
-  useEffect(() => {
-    if (screen !== "result" || !nextPath || busy) return;
-    const timer = window.setTimeout(() => router.replace(nextPath), 2500);
-    return () => window.clearTimeout(timer);
-  }, [screen, nextPath, busy, router]);
-
   const continueAfterResult = () => {
-    if (nextPath) {
-      router.replace(nextPath);
+    if (busy || screen !== "result") return;
+    if (result?.status === "passed" && result.passed && result.score !== null && nextPath) {
+      router.push(nextPath);
       return;
     }
     void loadAssessment();
@@ -1337,7 +1334,7 @@ export default function EligibilityAssessmentPage() {
     const pending = result.score === null || !["passed", "failed"].includes(result.status);
     const canContinue = !pending && result.passed && nextPath !== null;
     const headline = pending ? "Result pending" : result.passed ? "Assessment passed" : "Assessment not passed";
-    const actionLabel = canContinue ? "Continue to internship enrollment" : "Refresh result status";
+    const actionLabel = canContinue ? nextPath === "/student/internships" ? "Select Internship" : "Continue Enrollment" : "Refresh result status";
     return (
       <main className="min-h-[100dvh] bg-[#f2f6fc] px-4 py-8 sm:py-12">
         <section className="mx-auto max-w-4xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xl shadow-blue-950/5">
@@ -1355,13 +1352,13 @@ export default function EligibilityAssessmentPage() {
             {!pending && result.passed && <div className="mt-6 space-y-4">
               <div className="rounded-2xl border border-blue-100 bg-blue-50 p-5">
                 <h2 className="font-extrabold text-blue-950">{canContinue ? "Next step" : "Enrollment eligibility"}</h2>
-                <p className="mt-2 text-sm leading-6 text-blue-900">{canContinue ? "Your official result is verified. You will automatically continue to the next enrollment step." : internshipFlow?.nextStep === "plan-selection-expired" || (Number.isFinite(eligibilityDeadline) && resultClock > 0 && eligibilitySeconds === 0) ? "Your enrollment window has expired. Contact support for assistance." : "Enrollment eligibility is not currently confirmed. Refresh your result status or contact support."}</p>
+                <p className="mt-2 text-sm leading-6 text-blue-900">{canContinue ? "Your official result is verified. Select the button below when you are ready to continue." : internshipFlow?.nextStep === "plan-selection-expired" || (Number.isFinite(eligibilityDeadline) && resultClock > 0 && eligibilitySeconds === 0) ? "Your enrollment window has expired. Contact support for assistance." : "Enrollment eligibility is not currently confirmed. Refresh your result status or contact support."}</p>
                 {canSelect && <div className="mt-4 rounded-xl bg-white p-4"><p className="text-xs font-semibold text-slate-500">Selection window remaining</p><p className="mt-1 font-mono text-2xl font-bold text-blue-800">{formatTime(secondsUntil(selectionDeadline))}</p></div>}
               </div>
               <p className="text-xs leading-5 text-slate-500">Final internship admission is subject to completion of the enrollment process.</p>
             </div>}
             {!pending && !result.passed && <p className="mt-5 rounded-xl bg-slate-50 p-4 text-sm text-slate-700">Internship enrollment is unavailable because the required passing marks were not achieved.</p>}
-            <button type="button" onClick={continueAfterResult} className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 py-4 text-sm font-bold text-white hover:bg-blue-800">{actionLabel}<ArrowRight className="h-4 w-4" /></button>
+            <button type="button" onClick={continueAfterResult} disabled={busy} className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 py-4 text-sm font-bold text-white hover:bg-blue-800">{actionLabel}<ArrowRight className="h-4 w-4" /></button>
             {canContinue && <button type="button" onClick={() => void loadAssessment()} className="mt-3 w-full rounded-xl border border-slate-200 p-3 text-sm font-semibold text-slate-600">Refresh status</button>}
           </div>
         </section>

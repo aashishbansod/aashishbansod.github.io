@@ -95,30 +95,55 @@ function destination(account: Portal, next: string | null, result: RecordValue, 
   if (account !== "student") return HOMES[account];
 
   const journeyStage = normalize(result.applicantJourneyStage ?? user.applicantJourneyStage);
+
   const journeyPath = string(result.applicantNextPath ?? user.applicantNextPath);
+
   if (journeyStage || journeyPath) {
+
     const target = safePath(journeyPath);
+
     if (!target) throw new Error("Invalid applicant journey destination");
+
     const url = new URL(target, "https://local.invalid");
+
     if (url.hash) throw new Error("Invalid applicant journey destination");
+
     if (url.pathname === "/assessment" || url.pathname === "/student/internships") {
+
       if (url.search) throw new Error("Invalid applicant journey destination");
-      return url.pathname;
+
+      return "/assessment";
+
     }
+
     if (url.pathname === "/student/payment") {
+
       if (!url.search) return url.pathname;
+
       const internshipId = url.searchParams.get("internshipId") ?? "";
+
       const planCode = url.searchParams.get("planCode") ?? "";
+
       if (!/^[a-f0-9]{24}$/i.test(internshipId) ||
+
           !["ONE_MONTH", "THREE_MONTHS", "SIX_MONTHS"].includes(planCode) ||
+
           url.searchParams.getAll("internshipId").length !== 1 ||
+
           url.searchParams.getAll("planCode").length !== 1 ||
+
           Array.from(url.searchParams.keys()).some(key => key !== "internshipId" && key !== "planCode")) {
+
         throw new Error("Invalid applicant payment destination");
+
       }
+
       return `/student/payment?${new URLSearchParams({ internshipId, planCode }).toString()}`;
+
     }
+
     throw new Error("Invalid applicant journey destination");
+
   }
 
   const step = normalize(result.nextStep);
@@ -129,7 +154,7 @@ function destination(account: Portal, next: string | null, result: RecordValue, 
 
   const resultStatus = normalize(user.resultStatus ?? result.resultStatus);
 
-  if (paymentStatus === "paid" || user.paymentReconciliationRequired === true || result.paymentReconciliationRequired === true || ["student-admin-review", "enrollment-under-review", "student-dashboard"].includes(step)) return "/student/internships";
+  if (paymentStatus === "paid" || user.paymentReconciliationRequired === true || result.paymentReconciliationRequired === true || ["student-admin-review", "enrollment-under-review", "student-dashboard"].includes(step)) return "/student/payment";
 
   if (["application-status", "assessment", "assessment-pending", "assessment-in-progress", "assessment-failed"].includes(step)) return "/assessment";
 
@@ -137,55 +162,11 @@ function destination(account: Portal, next: string | null, result: RecordValue, 
 
   if (!passed || resultStatus !== "passed") return "/assessment";
 
-  if (step === "payment") {
-
-    if (!["unpaid", "pending", "failed"].includes(paymentStatus) ||
-
-        normalize(user.applicationStatus) !== "approved" || normalize(user.adminApprovalStatus) !== "approved" ||
-
-        !["selected", "payment-pending"].includes(normalize(user.internshipStatus)) ||
-
-        ["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(normalize(user.checkoutLifecycleStatus))) return "/student/internships";
-
-    const plans = {
-
-      "one-month": { code: "ONE_MONTH", months: 1, days: 30, amount: 499 },
-
-      "three-months": { code: "THREE_MONTHS", months: 3, days: 90, amount: 999 },
-
-      "six-months": { code: "SIX_MONTHS", months: 6, days: 180, amount: 1699 },
-
-    } as const;
-
-    const key = normalize(user.internshipPlanCode);
-
-    const plan = Object.prototype.hasOwnProperty.call(plans, key) ? plans[key as keyof typeof plans] : null;
-
-    const internshipId = string(user.internshipId).toLowerCase();
-
-    if (!plan || !/^[a-f0-9]{24}$/.test(internshipId) || user.internshipDurationMonths !== plan.months ||
-
-        user.internshipDurationDays !== plan.days || user.paymentAmount !== plan.amount || user.paymentCurrency !== "INR") return "/student/internships";
-
-    const redirect = safePath(string(result.redirectTo));
-
-    if (!redirect) return "/student/internships";
-
-    const url = new URL(redirect, "https://local.invalid");
-
-    if (url.pathname !== "/student/payment" || url.hash ||
-
-        url.searchParams.getAll("internshipId").length !== 1 || url.searchParams.getAll("planCode").length !== 1 ||
-
-        url.searchParams.get("internshipId") !== internshipId || url.searchParams.get("planCode") !== plan.code ||
-
-        Array.from(url.searchParams.keys()).some(key => key !== "internshipId" && key !== "planCode")) return "/student/internships";
-
-    return `/student/payment?${new URLSearchParams({ internshipId, planCode: plan.code }).toString()}`;
-
+  if (step === "payment" || ["selected", "payment-pending"].includes(normalize(user.internshipStatus))) {
+    return "/student/payment";
   }
 
-  return "/student/internships";
+  return "/assessment";
 
 }
 
@@ -592,11 +573,17 @@ function LoginForm({ next }: { next: string | null }) {
       }
 
       let target: string;
+
       try {
+
         target = destination(account, next, { ...data, ...result }, user);
+
       } catch {
+
         setError("Unable to confirm your next step. Please contact support.");
+
         return;
+
       }
 
       window.location.replace(target);
@@ -683,7 +670,7 @@ function LoginForm({ next }: { next: string | null }) {
 
           {permanentLogin && <p className="mt-4 rounded-xl border border-blue-100 bg-blue-50 p-3 text-xs leading-5 text-blue-800">Completed your internship? Sign in with your existing Intern ID to access eligible certificates. Certificate sessions are limited to 15 minutes and do not reopen internship activities.</p>}
 
-          {recoveryOpen && <RecoveryDialog initialEmail={/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(identifier.trim()) ? identifier.trim() : ""} onClose={() => setRecoveryOpen(false)} />}
+          {recoveryOpen && <RecoveryDialog initialEmail={/^[^\s@]+@[^^\s@]+\.[^\s@]+$/.test(identifier.trim()) ? identifier.trim() : ""} onClose={() => setRecoveryOpen(false)} />}
 
           <footer className="mt-6 flex items-center justify-center gap-2 rounded-xl bg-slate-50 p-3 text-xs leading-5 text-slate-500"><ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />Protected by secure server-managed sessions</footer>
 

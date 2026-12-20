@@ -391,10 +391,11 @@ function serializePublicUser(user: AuthUser): JsonRecord {
 function getApplicantDomain(record: JsonRecord): string | null {
   const track = typeof record.internshipTrack === "string" ? record.internshipTrack.trim() : "";
   const domain = typeof record.applicationDomain === "string" ? record.applicationDomain.trim() : "";
-  const selected = domain || track;
+  const assessmentDomain = typeof record.selectionAssessmentDomain === "string" ? record.selectionAssessmentDomain.trim() : "";
+  const selected = domain || assessmentDomain || track;
   if (!selected || selected.length > 150 || /[\u0000-\u001f\u007f]/.test(selected)) return null;
-  if (domain && track && normalize(domain) !== normalize(track)) return null;
-  if (record.flowVersion === 2 && (!domain || !track || typeof record.applicantId !== "string" || !record.applicantId.trim())) return null;
+  if ([domain, track, assessmentDomain].some(value => value && normalize(value) !== normalize(selected))) return null;
+  if (record.flowVersion === 2 && (!(domain || assessmentDomain) || !track || typeof record.applicantId !== "string" || !record.applicantId.trim())) return null;
   return selected;
 }
 
@@ -433,7 +434,9 @@ function getApplicantJourney(record: JsonRecord): { stage: string; path: string;
     case "assessment-result":
       return path === "/assessment" ? { stage, path, nextStep: "assessment" } : null;
     case "internship-selection":
-      return path === "/student/internships" ? { stage, path, nextStep: "internships" } : null;
+      return path === "/student/internships"
+        ? { stage: "assessment-result", path: "/assessment", nextStep: "assessment" }
+        : null;
     case "payment":
     case "payment-review":
       return path === "/student/payment" ? { stage, path, nextStep: "payment" } : null;
@@ -1006,7 +1009,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       {
         success: true,
         message: result.message || "Login successful.",
-        user: serializePublicUser(result.user),
+        user: {
+          ...serializePublicUser(result.user),
+          ...(applicantJourney ? {
+            applicantJourneyStage: applicantJourney.stage,
+            applicantNextPath: applicantJourney.path,
+          } : {}),
+        },
         portal,
         sessionType: portal,
         nextStep,

@@ -524,19 +524,33 @@ function domainOf(value: unknown): string {
   return normalizeAssessmentDomain(text(value));
 }
 
+function resolveStudentDomain(student: UnknownRecord): string {
+  const application = domainOf(student.applicationDomain);
+  const assessment = domainOf(student.selectionAssessmentDomain);
+  const track = domainOf(student.internshipTrack);
+  const domain = student.flowVersion === 2
+    ? application || assessment || track
+    : application || track;
+  ensure(domain && track === domain &&
+    (!text(student.applicationDomain) || application === domain) &&
+    (student.flowVersion !== 2 || assessment === domain),
+    "DOMAIN_MISMATCH", "Applicant domain requires reconciliation.", 409);
+  return domain;
+}
+
 async function assertSelectionEvidence(student: UnknownRecord, input: VerificationInput): Promise<string> {
   const v2 = student.flowVersion === 2;
-  const domain = domainOf(student.applicationDomain || student.internshipTrack);
+  const domain = resolveStudentDomain(student);
   const attemptId = objectId(student.selectionAttemptId);
   const threshold = v2 ? student.assessmentPassingScore : 36;
   ensure(domain && domainOf(student.internshipTrack) === domain && (!v2 || (text(student.applicantId) && domainOf(student.selectionAssessmentDomain) === domain && attemptId && objectId(student.selectionAssessmentId))), "DOMAIN_MISMATCH", "Applicant domain requires review.", 409);
-  ensure(["passed", "evaluated"].includes(statusOf(student.assessmentStatus)) && statusOf(student.resultStatus) === "passed" && typeof threshold === "number" && Number.isInteger(threshold) && threshold >= 1 && threshold <= 90 && (v2 || threshold === 36), "ASSESSMENT_REVIEW_REQUIRED", "Official passing assessment evidence is required.", 409);
+  ensure(["passed", "evaluated"].includes(statusOf(student.assessmentStatus)) && statusOf(student.resultStatus) === "passed" && typeof threshold === "number" && Number.isInteger(threshold) && threshold >= 1 && (v2 || threshold === 36), "ASSESSMENT_REVIEW_REQUIRED", "Official passing assessment evidence is required.", 409);
   const Attempt = await getAssessmentAttemptModel();
   const attempt = await Attempt.findOne({ studentId: objectId(student._id), ...(v2 ? { _id: attemptId, flowVersion: 2 } : {}) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
   ensure(attempt && hasOfficialAssessmentEvidence(attempt) && attempt.status === "passed" && attempt.totalScore === student.assessmentScore && attempt.passingMarks === threshold && domainOf(attempt.domain) === domain && domainOf(attempt.internshipTrack) === domain && validDate(student.resultDeclaredAt) && validDate(attempt.resultDeclaredAt)?.getTime() === validDate(student.resultDeclaredAt)?.getTime() && (!v2 || (attempt.flowVersion === 2 && attempt.assessmentKind === "selection" && attempt.domainKey === domain && attempt.applicantId === student.applicantId && attempt.applicationId === student.applicationId && objectId(attempt.assessmentRef) === objectId(student.selectionAssessmentId))), "ASSESSMENT_REVIEW_REQUIRED", "Assessment evidence requires reconciliation. Do not pay again.", 409);
   const internship = asRecord(await Internship.findById(input.internshipId).select("domain assessmentDomain planCode").maxTimeMS(8000).lean().exec());
   ensure(internship && domainOf(internship.domain || internship.assessmentDomain) === domain && (!internship.assessmentDomain || domainOf(internship.assessmentDomain) === domain) && normalizePlan(internship.planCode) === input.planCode, "DOMAIN_MISMATCH", "Internship domain or plan requires reconciliation.", 409);
-  return text(student.applicationDomain || student.internshipTrack);
+  return domain;
 }
 
 async function loadLedger(orderId: string): Promise<UnknownRecord> {
@@ -556,7 +570,7 @@ function assertBinding(student: UnknownRecord, ledger: UnknownRecord, input: Ver
   ensure(!text(ledger.paymentId) || text(ledger.paymentId) === input.razorpayPaymentId, "PAYMENT_ID_MISMATCH", "Payment requires administrative reconciliation. Do not pay again.", 409);
   ensure((student.flowVersion === 2) === (ledger.flowVersion === 2), "PAYMENT_IDENTITY_MISMATCH", "Payment identity version requires reconciliation.", 409);
   if (student.flowVersion === 2) {
-    const domain = domainOf(student.applicationDomain);
+    const domain = resolveStudentDomain(student);
     ensure(hasPaymentSelectionIdentity(ledger as unknown as IPayment) && domain &&
       text(ledger.applicantId) === text(student.applicantId) &&
       domainOf(ledger.applicationDomain) === domain && domainOf(ledger.selectionAssessmentDomain) === domain &&
@@ -576,7 +590,7 @@ function assertBinding(student: UnknownRecord, ledger: UnknownRecord, input: Ver
 async function assertEnrollmentReview(student: UnknownRecord, ledger: UnknownRecord, input: VerificationInput): Promise<void> {
   const applications = await Application.find({ applicationId: text(student.applicationId), flowVersion: 2 }).limit(2).maxTimeMS(8000).lean().exec();
   const application = applications.length === 1 ? asRecord(applications[0]) : null;
-  const domain = domainOf(student.applicationDomain);
+  const domain = resolveStudentDomain(student);
   ensure(application && application.status === "approved" && application.emailVerified === true &&
     application.applicantId === student.applicantId && application.studentId === student.studentId &&
     objectId(application.approvedBy) === objectId(student.adminApprovedBy) && Boolean(objectId(application.approvedBy)) &&
@@ -597,7 +611,7 @@ async function assertEnrollmentReview(student: UnknownRecord, ledger: UnknownRec
   const records = await Operations.find({ studentId: text(student.studentId) }).limit(2).maxTimeMS(8000).lean().exec();
   const record = records.length === 1 ? records[0] : null;
   ensure(record && canStudentOperationsApprove(record) && record.flowVersion === 2 &&
-    record.mainStudentId === objectId(student._id) && record.applicationId === student.applicationId &&
+    objectId(record.mainStudentId) === objectId(student._id) && record.applicationId === student.applicationId &&
     record.applicantId === student.applicantId && text(record.email).toLowerCase() === text(student.email).toLowerCase() &&
     domainOf(record.applicationDomain) === domain && domainOf(record.selectionAssessmentDomain) === domain &&
     objectId(record.selectionAssessmentId) === objectId(student.selectionAssessmentId) &&
@@ -647,7 +661,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
     const reviewStatus = reviewReady ? "pending" : approval === "approved" ? "approved" : approval === "rejected" ? "rejected" : ["hold", "on-hold"].includes(approval) ? "on-hold" : "synchronization-pending";
     const plan = PAYMENT_PLAN_CONFIG[input.planCode];
-    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: reviewReady ? "Payment verified. Your profile has been forwarded to Student Admin for review. Separate internship credentials will be emailed after admission approval." : reviewStatus === "synchronization-pending" ? "Payment verified. Enrollment review synchronization is pending. Do not pay again." : result.message, data: { paymentVerifiedAt: validDate(current.paymentVerifiedAt)?.toISOString(), expectedReviewHours: null, reviewReady, razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, receiptEmailSent: result.data.receiptEmailSent, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: objectId(current.internshipId), planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, flowVersion: current.flowVersion === 2 ? 2 : 1, applicantId: text(current.applicantId), applicationDomain: domain, domain, enrollmentReviewStatus: reviewStatus, enrollmentReviewPending: reviewReady, enrollmentSynchronizationPending: reviewStatus === "synchronization-pending", dashboardStatus: approval === "approved" ? statusOf(current.dashboardStatus) || "locked" : "locked", dashboardLoginEnabled: approval === "approved" && current.dashboardLoginEnabled === true, dashboardCredentialsGenerated: approval === "approved" && current.dashboardCredentialsGenerated === true, checkoutLifecycleStatus: "verified", canCreateAnotherOrder: false, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, nextStep: reviewReady ? "OPERATIONS_REVIEW" : approval === "approved" ? "ENROLLMENT_APPROVED" : approval === "rejected" ? "ENROLLMENT_REJECTED" : reviewStatus === "on-hold" ? "ENROLLMENT_ON_HOLD" : "ENROLLMENT_SYNC_PENDING" } });
+    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: reviewReady ? "Payment verified. Your profile has been forwarded to Student Admin for review. Separate internship credentials will be emailed after admission approval." : reviewStatus === "synchronization-pending" ? "Payment verified. Enrollment review synchronization is pending. Do not pay again." : result.message, data: { paymentVerifiedAt: validDate(current.paymentVerifiedAt)?.toISOString(), expectedReviewHours: null, reviewReady, razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, receiptEmailSent: result.data.receiptEmailSent, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: objectId(current.internshipId), planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, flowVersion: current.flowVersion === 2 ? 2 : 1, applicantId: text(current.applicantId), applicationDomain: text(current.applicationDomain) || text(current.selectionAssessmentDomain) || text(current.internshipTrack), domain: text(current.applicationDomain) || text(current.selectionAssessmentDomain) || text(current.internshipTrack), enrollmentReviewStatus: reviewStatus, enrollmentReviewPending: reviewReady, enrollmentSynchronizationPending: reviewStatus === "synchronization-pending", dashboardStatus: approval === "approved" ? statusOf(current.dashboardStatus) || "locked" : "locked", dashboardLoginEnabled: approval === "approved" && current.dashboardLoginEnabled === true, dashboardCredentialsGenerated: approval === "approved" && current.dashboardCredentialsGenerated === true, checkoutLifecycleStatus: "verified", canCreateAnotherOrder: false, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, nextStep: reviewReady ? "OPERATIONS_REVIEW" : approval === "approved" ? "ENROLLMENT_APPROVED" : approval === "rejected" ? "ENROLLMENT_REJECTED" : reviewStatus === "on-hold" ? "ENROLLMENT_ON_HOLD" : "ENROLLMENT_SYNC_PENDING" } });
   } catch (error) {
     return handleError(error, requestId);
   }

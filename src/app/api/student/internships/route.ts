@@ -1896,7 +1896,16 @@ export async function GET(
       applicationPlanConsistent = savedPlan.selected
         ? Boolean(savedPlan.valid && savedPlan.plan && String(application.internshipId ?? "") === String(student.internshipId ?? "") && normalizeInternshipPlanCode(application.planCode) === savedPlan.planCode && application.durationMonths === savedPlan.plan.durationMonths && application.price === savedPlan.plan.amount && application.priceInPaise === savedPlan.plan.amountInPaise && application.currency === savedPlan.plan.currency)
         : !hasValue(application.planCode) && !hasValue(application.internshipId);
-      applicationPaymentOpen = ["unpaid", "pending", "failed", "expired"].includes(normalizeStatus(application.paymentStatus)) && !hasValue(application.paymentId) && !hasValue(application.paymentPaidAt) && (!hasValue(application.enrollmentReviewStatus) || normalizeStatus(application.enrollmentReviewStatus) === "not-ready");
+      const applicationPaymentStatus = normalizeStatus(application.paymentStatus);
+      const applicationReviewStatus = normalizeStatus(application.enrollmentReviewStatus);
+      const applicationPaymentNotStarted =
+        !savedPlan.selected &&
+        applicationPaymentStatus === "not-required";
+      applicationPaymentOpen =
+        (applicationPaymentNotStarted || ["unpaid", "pending", "failed", "expired"].includes(applicationPaymentStatus)) &&
+        !hasValue(application.paymentId) &&
+        !hasValue(application.paymentPaidAt) &&
+        (!hasValue(application.enrollmentReviewStatus) || applicationReviewStatus === "not-ready");
       if (assessment.passed && (application.assessmentStatus !== "passed" ||
         String(application.selectionAssessmentId ?? "") !== String(student.selectionAssessmentId ?? "") ||
         String(application.selectionAttemptId ?? "") !== attemptId ||
@@ -2366,7 +2375,7 @@ export async function GET(
             passingScore: assessment.passingScore,
             internshipApplicationAllowed:
               student.internshipApplicationAllowed === true,
-            reason: canSelectInternship ? "Student is eligible to select an internship." : closureCandidate ? "Close or resume your existing checkout before selecting another plan." : reconciliationRequired ? "Payment requires reconciliation." : payment.verified ? "Payment is already verified." : eligibilityBlocker === "SNAPSHOT_CHANGED" ? "Your account changed. Refresh to continue." : eligibilityBlocker === "EMAIL_NOT_VERIFIED" ? "Your email verification is incomplete." : eligibilityBlocker === "MAIN_ADMIN_APPROVAL_UNVERIFIED" ? "Your Main Admin approval requires verification." : eligibilityBlocker === "ASSESSMENT_EVIDENCE_MISMATCH" ? "Your official assessment result requires synchronization." : eligibilityBlocker === "SELECTION_NOT_AUTHORIZED" ? "Internship selection has not been authorized." : eligibilityBlocker === "SELECTION_WINDOW_INVALID" ? "Your internship selection dates require verification." : eligibilityBlocker === "SELECTION_WINDOW_EXPIRED" ? "Your selection window has expired." : eligibilityBlocker === "APPLICATION_PLAN_MISMATCH" ? "Your saved plan requires synchronization." : eligibilityBlocker === "INTERNSHIP_SERVICE_INELIGIBLE" ? serviceEligibility.reason : "Internship selection is not currently available.",
+            reason: canSelectInternship ? "Student is eligible to select an internship." : closureCandidate ? "Close or resume your existing checkout before selecting another plan." : reconciliationRequired ? "Payment requires reconciliation." : payment.verified ? "Payment is already verified." : eligibilityBlocker === "SNAPSHOT_CHANGED" ? "Your account changed. Refresh to continue." : eligibilityBlocker === "EMAIL_NOT_VERIFIED" ? "Your email verification is incomplete." : eligibilityBlocker === "MAIN_ADMIN_APPROVAL_UNVERIFIED" ? "Your Main Admin approval requires verification." : eligibilityBlocker === "ASSESSMENT_EVIDENCE_MISMATCH" ? "Your official assessment result requires synchronization." : eligibilityBlocker === "SELECTION_NOT_AUTHORIZED" ? "Internship selection has not been authorized." : eligibilityBlocker === "SELECTION_WINDOW_INVALID" ? "Your internship selection dates require verification." : eligibilityBlocker === "SELECTION_WINDOW_EXPIRED" ? "Your selection window has expired." : eligibilityBlocker === "APPLICATION_PLAN_MISMATCH" ? "Your saved plan requires synchronization." : eligibilityBlocker === "APPLICATION_PAYMENT_NOT_OPEN" ? "Your application payment state requires verification before selection or checkout." : eligibilityBlocker === "INTERNSHIP_SERVICE_INELIGIBLE" ? serviceEligibility.reason : "Internship selection is not currently available.",
             eligibilityBlocker,
             eligible: canSelectInternship,
             canCancelCheckout: closureCandidate,

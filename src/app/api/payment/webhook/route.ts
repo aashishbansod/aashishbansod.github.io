@@ -2333,9 +2333,13 @@ async function syncApplicationPayment(
         "paid"
           ? {
               paymentStatus: {
-                $ne:
-                  "refunded",
+                $in: ["not_required", "unpaid", "pending", "failed", "paid"],
               } as never,
+              $or: [
+                { paymentId: null },
+                { paymentId: "" },
+                { paymentId },
+              ],
             }
           : {
               paymentId,
@@ -2482,13 +2486,15 @@ async function handleCapturedPayment(
     const officialEligibility = officialAttempt ? getVerifiedAssessmentPlanEligibility(officialAttempt, context.attempt.createdAt) : null;
     const storedDeadline = validDate(context.ledger.selectionWindowExpiresAt);
     const normalizeDomain = (value: unknown) => text(value, 200).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
-    const domain = normalizeDomain(context.student.assessmentDomain || context.student.selectedInternshipDomain || context.student.internshipDomain || context.student.selectedDomain || context.student.internshipTrack);
+    const domain = normalizeDomain(context.student.selectionAssessmentDomain) || normalizeDomain(context.student.assessmentDomain) || normalizeDomain(context.student.applicationDomain) || normalizeDomain(context.student.selectedInternshipDomain) || normalizeDomain(context.student.internshipDomain) || normalizeDomain(context.student.selectedDomain) || normalizeDomain(context.student.internshipTrack);
+    const assessmentDomains = [context.student.selectionAssessmentDomain, context.student.assessmentDomain, context.student.applicationDomain].map(normalizeDomain).filter(Boolean);
+    const domainConflict = assessmentDomains.some(value => value !== domain);
     const selectedDomain = normalizeDomain(context.student.internshipTrack || context.student.selectedInternship);
     if (!officialAttempt || !officialEligibility?.eligible || !officialEligibility.selectionDeadline || !storedDeadline ||
         officialAttempt.totalScore !== numeric(context.student.assessmentScore) ||
         validDate(context.student.resultDeclaredAt)?.getTime() !== validDate(officialAttempt.resultDeclaredAt)?.getTime() ||
-        storedDeadline.getTime() !== Math.min(officialEligibility.selectionDeadline.getTime(), numeric(context.student.flowVersion) === 2 ? (validDate(context.student.credentialsExpiresAt)?.getTime() ?? 0) : Number.POSITIVE_INFINITY) ||
-        !domain || normalizeDomain(officialAttempt.domain) !== domain || selectedDomain !== domain ||
+        ![officialEligibility.selectionDeadline.getTime(), Math.min(officialEligibility.selectionDeadline.getTime(), numeric(context.student.flowVersion) === 2 ? (validDate(context.student.credentialsExpiresAt)?.getTime() ?? 0) : Number.POSITIVE_INFINITY)].includes(storedDeadline.getTime()) ||
+        !domain || domainConflict || normalizeDomain(officialAttempt.domain) !== domain || selectedDomain !== domain ||
         !context.attempt.capturedAt || context.attempt.capturedAt.getTime() >= storedDeadline.getTime()) {
       return reconciliationResponse(context, "OFFICIAL_ASSESSMENT_EVIDENCE_CONFLICT");
     }

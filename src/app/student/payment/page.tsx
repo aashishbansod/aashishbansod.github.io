@@ -1,5 +1,4 @@
 "use client";
-import Script from "next/script";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -154,6 +153,8 @@ function PaymentPageContent() {
   const identity = useRef({ studentId: "", applicationId: "", domain: "" });
   const [state, setState] = useState<PaymentState>("loading");
   const [razorpayLoaded, setRazorpayLoaded] = useState(false);
+  const [checkoutScriptFailed, setCheckoutScriptFailed] = useState(false);
+  const [checkoutScriptAttempt, setCheckoutScriptAttempt] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [title, setTitle] = useState("Selected internship");
@@ -195,6 +196,54 @@ function PaymentPageContent() {
       countdownInterval.current = null;
     };
   }, []);
+  useEffect(() => {
+    let disposed = false;
+    let script: HTMLScriptElement | null = null;
+    let poll: number | undefined;
+    let timeout: number | undefined;
+    const stop = () => {
+      if (poll !== undefined) window.clearInterval(poll);
+      if (timeout !== undefined) window.clearTimeout(timeout);
+    };
+    const ready = () => {
+      if (disposed || typeof window.Razorpay !== "function") return false;
+      stop();
+      setRazorpayLoaded(true);
+      setCheckoutScriptFailed(false);
+      return true;
+    };
+    const fail = () => {
+      if (disposed || ready()) return;
+      stop();
+      script?.remove();
+      setRazorpayLoaded(false);
+      setCheckoutScriptFailed(true);
+    };
+    if (typeof window.Razorpay === "function") {
+      queueMicrotask(ready);
+    } else {
+      queueMicrotask(() => {
+        if (disposed) return;
+        setRazorpayLoaded(false);
+        setCheckoutScriptFailed(false);
+      });
+      script = document.createElement("script");
+      script.src = RAZORPAY_SCRIPT;
+      script.async = true;
+      script.addEventListener("load", ready);
+      script.addEventListener("error", fail);
+      poll = window.setInterval(ready, 150);
+      timeout = window.setTimeout(fail, 15000);
+      document.head.appendChild(script);
+    }
+    return () => {
+      disposed = true;
+      stop();
+      script?.removeEventListener("load", ready);
+      script?.removeEventListener("error", fail);
+      script?.remove();
+    };
+  }, [checkoutScriptAttempt]);
   useEffect(() => {
     if (countdownInterval.current !== null) {
       window.clearInterval(countdownInterval.current);
@@ -633,7 +682,8 @@ function PaymentPageContent() {
       return;
     }
     if (!razorpayLoaded || !window.Razorpay) {
-      setError("Secure checkout is still loading. Please wait a moment and try again.");
+      setCheckoutScriptFailed(true);
+      setRazorpayLoaded(false);
       return;
     }
     paymentStarted.current = true;
@@ -746,25 +796,6 @@ function PaymentPageContent() {
   const canPay = state === "ready" && profileReady && !paymentUncertain && razorpayLoaded && retrySeconds > 0 && checkoutSecondsLeft !== 0 && Boolean(internshipId && planCode);
   return (
     <>
-      <Script
-        src={RAZORPAY_SCRIPT}
-        strategy="afterInteractive"
-        onReady={() => {
-          if (!mounted.current) return;
-          if (window.Razorpay) {
-            setRazorpayLoaded(true);
-            
-          } else {
-            setError("Secure checkout could not be initialized. Please refresh and try again.");
-            setState(current => current === "ready" ? "failed" : current);
-          }
-        }}
-        onError={() => {
-          setRazorpayLoaded(false);
-          setError("Unable to load secure checkout. Check your internet connection and refresh the page.");
-          setState(current => current === "ready" ? "failed" : current);
-        }}
-      />
       <main className="min-h-screen bg-slate-50 text-slate-900">
         <header className="border-b border-slate-200 bg-white">
           <div className="mx-auto flex min-h-[68px] w-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
@@ -905,7 +936,7 @@ function PaymentPageContent() {
                         </p>
                       </div>
                     ) : null}
-                    {state === "ready" || state === "loading" ? (
+                    {(state === "ready" || state === "loading") && !checkoutScriptFailed ? (
                       <button
                         type="button"
                         onClick={startPayment}
@@ -917,7 +948,13 @@ function PaymentPageContent() {
                         {razorpayLoaded ? <ArrowRight className="h-4 w-4" /> : null}
                       </button>
                     ) : null}
-                    {state === "ready" && <button type="button" onClick={goBack} className="w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50">Back / Change plan</button>}
+                    {checkoutScriptFailed && (state === "ready" || state === "loading") ? (
+                      <div role="alert" className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                        <p>Secure checkout could not load within 15 seconds. Your saved plan is unchanged. Check your connection or browser content blocker and retry.</p>
+                        <button type="button" onClick={() => { setCheckoutScriptFailed(false); setCheckoutScriptAttempt(value => value + 1); }} className="w-full rounded-xl bg-blue-600 px-4 py-3 font-bold text-white hover:bg-blue-700">Retry secure checkout</button>
+                      </div>
+                    ) : null}
+                    {state === "ready" && <button type="button" onClick={() => { if (activeOrder.current) { if (canRelease) void releaseCheckout(); else void refreshProfile(); } else goBack(); }} disabled={Boolean(orderId) && !canRelease} className="w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Back / Change plan</button>}
                     {busy ? <StatusPanel title={state === "processing" ? "Preparing payment" : "Confirming payment"} text={state === "processing" ? "Please wait while your payment is prepared." : "Please wait while your payment is confirmed."} /> : null}
                     {error && state === "ready" ? <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
                     {notice ? <p role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm leading-6 text-blue-800">{notice}</p> : null}

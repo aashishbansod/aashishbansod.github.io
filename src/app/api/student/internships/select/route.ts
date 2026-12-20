@@ -112,6 +112,7 @@ const STUDENT_PROJECTION = [
   "enrollmentId",
   "email",
   "credentialsGenerated",
+  "credentialsGeneratedAt",
   "credentialsExpiresAt",
   "journeyExpiresAt",
   "initialCredentialsRevokedAt",
@@ -1115,7 +1116,7 @@ async function assertApplicationEvidence(student: StudentRecord, requirePlan = f
   const completedAt = safeDate(app.selectionCompletedAt);
   const paymentStatus = normalizeStatus(app.paymentStatus);
   const paymentOpen = ["unpaid", "pending", "failed", "expired"].includes(paymentStatus) ||
-    (paymentStatus === "not_required" && !app.internshipId && !app.planCode &&
+    (paymentStatus === "not-required" && !app.internshipId && !app.planCode &&
       !app.planSelectedAt && !student.internshipId && !getExistingPlanCode(student));
   const checks: Array<[string, boolean]> = [
     ["APPLICATION_RECORD_COUNT", rows.length === 1],
@@ -1327,12 +1328,15 @@ function assertSelectionWindow(
     );
   }
 
-  if (
-    selection.expired ||
-    getRetryDeadline(student, selection.deadlineAt).getTime() <= now.getTime() ||
-    student.journeyExpired === true ||
-    student.internshipSelectionWindowExpired === true
-  ) {
+  const effectiveDeadline = getRetryDeadline(student, selection.deadlineAt);
+  const expiryBlockers = [
+    ...(selection.expired ? ["SELECTION_WINDOW_EXPIRED"] : []),
+    ...(effectiveDeadline.getTime() <= now.getTime() ? ["EFFECTIVE_DEADLINE_EXPIRED"] : []),
+    ...(student.journeyExpired === true ? ["JOURNEY_EXPIRED_FLAG"] : []),
+    ...(student.internshipSelectionWindowExpired === true ? ["SELECTION_EXPIRED_FLAG"] : []),
+  ];
+
+  if (expiryBlockers.length > 0) {
     if (
       existingOrderId ||
       existingPaymentId
@@ -1344,7 +1348,10 @@ function assertSelectionWindow(
         {
           expired: true,
           reconciliationRequired: true,
-          deadlineAt: selection.deadlineAt,
+          deadlineAt: effectiveDeadline,
+          expiryBlocker: expiryBlockers[0],
+          expiryBlockers,
+          serverTime: now.toISOString(),
           dashboardStatus: "locked",
           dashboardLoginEnabled: false,
         },
@@ -1357,7 +1364,10 @@ function assertSelectionWindow(
       410,
       {
         expired: true,
-        deadlineAt: selection.deadlineAt,
+        deadlineAt: effectiveDeadline,
+          expiryBlocker: expiryBlockers[0],
+          expiryBlockers,
+          serverTime: now.toISOString(),
         selectionRemainingSeconds: 0,
         dashboardStatus: "locked",
         dashboardLoginEnabled: false,

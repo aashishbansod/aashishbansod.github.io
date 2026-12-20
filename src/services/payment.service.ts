@@ -655,6 +655,10 @@ async function razorpayRequest<T>(
       .json()
       .catch(() => null);
 
+    if (controller.signal.aborted) {
+      fail("RAZORPAY_TIMEOUT", "Payment gateway request timed out. Check your payment status before retrying.", 504);
+    }
+
     if (!response.ok) {
       console.error(
         "[PaymentService] Gateway request failed.",
@@ -2364,14 +2368,14 @@ export async function reconcileUnpaidCheckout(input: {
 }
 
 async function assertNoBlockingPriorPayment(student: StudentRecord): Promise<void> {
-  const records = await Payment.find({ studentId: { $in: [getStudentPublicId(student), objectIdString(student._id)] } }).limit(101).lean().exec();
-  if (records.length > 100 || records.some(record => {
+  const records = await Payment.find({ studentId: { $in: [getStudentPublicId(student), objectIdString(student._id)] } }).maxTimeMS(8000).lean().exec();
+  if (records.some(record => {
     const ledger = record as unknown as IPayment;
-    return !hasClosedUnpaidCheckoutEvidence(ledger) || ledger.studentId !== getStudentPublicId(student) || ledger.applicationId !== cleanString(student.applicationId) || ledger.email.toLowerCase() !== getStudentEmail(student);
+    return !hasClosedUnpaidCheckoutEvidence(ledger) || ledger.studentId !== getStudentPublicId(student) || ledger.applicationId !== cleanString(student.applicationId) || cleanString(ledger.email).toLowerCase() !== getStudentEmail(student);
   })) {
     fail("PAYMENT_RECONCILIATION_REQUIRED", "Previous payment activity must be safely reconciled before checkout.", 409);
   }
-  for (const record of records) {
+  const verifyPrior = async (record: (typeof records)[number]): Promise<void> => {
     const prior = record as unknown as PaymentLedgerRecord;
     const id = cleanString(prior.orderId);
     const plan = getPlan(prior.planCode);
@@ -2390,6 +2394,10 @@ async function assertNoBlockingPriorPayment(student: StudentRecord): Promise<voi
           statusString(item.status) !== "failed" || item.captured !== false || toNumber(item.amount_refunded) !== 0)) {
       fail("PAYMENT_RECONCILIATION_REQUIRED", "A previous order is no longer confirmed unpaid. Do not pay again.", 409);
     }
+  };
+  const batchSize = 3;
+  for (let offset = 0; offset < records.length; offset += batchSize) {
+    await Promise.all(records.slice(offset, offset + batchSize).map(verifyPrior));
   }
 }
 

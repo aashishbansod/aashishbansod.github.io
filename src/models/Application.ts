@@ -483,7 +483,9 @@ const applicationSchema = new Schema<IApplication>(
       type: String,
       required: true,
       enum: PAYMENT_STATUSES,
-      default: "pending",
+      default: function (this: IApplication): PaymentStatus {
+        return this.flowVersion === 2 && !this.planCode ? "not_required" : "pending";
+      },
     },
     paymentId: {
       type: String,
@@ -681,6 +683,14 @@ applicationSchema.pre("validate", function () {
   }
   if (a.internshipEligible !== (approved && passed)) {
     fail("internshipEligible", "Eligibility must match the selection result.");
+  }
+  if (a.isNew || a.isModified("planCode") || a.isModified("paymentStatus")) {
+    if (a.planCode && a.paymentStatus === "not_required") {
+      fail("paymentStatus", "A selected plan requires a pending, failed or verified payment state.");
+    }
+    if (!a.planCode && a.paymentStatus === "failed") {
+      fail("paymentStatus", "A failed checkout requires a selected plan.");
+    }
   }
   if (a.planCode && (!approved || !passed || !a.internshipId || !a.planSelectedAt)) {
     fail("planCode", "A qualified applicant and selected internship are required.");

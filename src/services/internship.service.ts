@@ -2482,6 +2482,15 @@ async function synchronizeApplicantPlan(student: StudentRecord, internshipId: st
   if (student.flowVersion !== 2) return;
   assertApplicantSelectionReadiness(student);
   const domain = normalizeAssessmentDomain(String(student.applicationDomain || student.selectionAssessmentDomain || ""));
+  const recordedApplicationDomain = String(student.applicationDomain || "").trim();
+  const recordedAssessmentDomain = String(student.selectionAssessmentDomain || "").trim();
+  if (
+    !domain ||
+    (recordedApplicationDomain && normalizeAssessmentDomain(recordedApplicationDomain) !== domain) ||
+    (recordedAssessmentDomain && normalizeAssessmentDomain(recordedAssessmentDomain) !== domain)
+  ) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant assessment domain records conflict.", 409);
+  }
   const applicationId = typeof student.applicationId === "string" ? student.applicationId.trim() : "";
   if (!applicationId) {
     throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant selection evidence requires synchronization.", 409);
@@ -2525,6 +2534,21 @@ async function synchronizeApplicantPlan(student: StudentRecord, internshipId: st
   const originalDeadline = getOriginalApplicantDeadline(student);
   if (!originalDeadline || !deadlineAt || (deadlineAt.getTime() !== declaredAt.getTime() + SELECTION_WINDOW_MS && deadlineAt.getTime() !== Math.min(declaredAt.getTime() + SELECTION_WINDOW_MS, originalDeadline.getTime())) || selectedAt < declaredAt || selectedAt >= deadlineAt || Date.now() >= deadlineAt.getTime() || selectedAt >= originalDeadline || Date.now() >= originalDeadline.getTime()) {
     throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Original applicant selection window is invalid or expired.", 409);
+  }
+  const existingSelectedAt = safeDate(application.planSelectedAt);
+  if (
+    application.paymentStatus === "pending" &&
+    application.enrollmentReviewStatus === "not_ready" &&
+    String(application.internshipId) === internshipId &&
+    application.planCode === plan.planCode &&
+    application.selectedDuration === plan.name &&
+    application.durationMonths === plan.durationMonths &&
+    application.price === plan.amount &&
+    application.priceInPaise === plan.amountInPaise &&
+    application.currency === plan.currency &&
+    existingSelectedAt?.getTime() === selectedAt.getTime()
+  ) {
+    return;
   }
   const result = await Application.updateOne({ _id: application._id, updatedAt: application.updatedAt, status: "approved", applicantAccessStatus: "active", paymentStatus: { $in: Array.from(VALID_APPLICATION_SELECTION_PAYMENT_STATUSES) }, paymentId: { $in: [null, ""] } }, { $set: { internshipId, planCode: plan.planCode, selectedDuration: plan.name, durationMonths: plan.durationMonths, price: plan.amount, priceInPaise: plan.amountInPaise, currency: plan.currency, planSelectedAt: selectedAt, paymentStatus: "pending", enrollmentReviewStatus: "not_ready" } }, { session, runValidators: true }).exec();
   if (result.matchedCount !== 1) throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant selection changed. Retry safely.", 409);

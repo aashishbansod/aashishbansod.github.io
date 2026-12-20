@@ -1111,8 +1111,45 @@ async function assertApplicationEvidence(student: StudentRecord, requirePlan = f
   const rows = await Application.find({ applicationId, flowVersion: 2 }).limit(2).maxTimeMS(8000).lean().exec();
   const app = asRecord(rows[0]);
   const domain = normalizeDomain(getAssignedStudentDomain(student));
-  if (rows.length !== 1 || !domain || app.status !== "approved" || app.applicantAccessStatus !== "active" || String(app.studentId) !== String(student.studentId) || String(app.approvedBy ?? "") !== String(student.adminApprovedBy ?? "") || !safeDate(app.approvedAt) || safeDate(app.approvedAt)!.getTime() > Date.now() || safeDate(app.approvedAt)?.getTime() !== safeDate(student.adminApprovedAt)?.getTime() || !safeDate(app.selectionCompletedAt) || safeDate(app.selectionCompletedAt)?.getTime() !== safeDate(student.resultDeclaredAt)?.getTime() || app.emailVerified !== true || app.applicantId !== student.applicantId || cleanString(app.email, 320).toLowerCase() !== cleanString(student.email, 320).toLowerCase() || normalizeDomain(app.internshipDomain || app.internshipTrack) !== domain || normalizeDomain(app.selectionAssessmentDomain) !== domain || String(app.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(app.selectionAttemptId) !== String(student.selectionAttemptId) || app.assessmentStatus !== "passed" || app.selectionAssessmentMarks !== student.assessmentScore || app.selectionPassingMarks !== student.assessmentPassingScore || !(["unpaid", "pending", "failed", "expired"].includes(normalizeStatus(app.paymentStatus)) || (normalizeStatus(app.paymentStatus) === "not_required" && !app.internshipId && !app.planCode && !app.planSelectedAt && !student.internshipId && !getExistingPlanCode(student))) || app.paymentId || app.paymentPaidAt || app.enrollmentReviewStatus !== "not_ready") {
-    throw new InternshipSelectionApiError("APPLICATION_SELECTION_CONFLICT", "Applicant approval or assessment evidence requires synchronization.", 409);
+  const approvedAt = safeDate(app.approvedAt);
+  const completedAt = safeDate(app.selectionCompletedAt);
+  const paymentStatus = normalizeStatus(app.paymentStatus);
+  const paymentOpen = ["unpaid", "pending", "failed", "expired"].includes(paymentStatus) ||
+    (paymentStatus === "not_required" && !app.internshipId && !app.planCode &&
+      !app.planSelectedAt && !student.internshipId && !getExistingPlanCode(student));
+  const checks: Array<[string, boolean]> = [
+    ["APPLICATION_RECORD_COUNT", rows.length === 1],
+    ["ASSIGNED_DOMAIN", Boolean(domain)],
+    ["APPLICATION_APPROVAL_STATUS", app.status === "approved"],
+    ["APPLICANT_ACCESS_STATUS", app.applicantAccessStatus === "active"],
+    ["STUDENT_ID", String(app.studentId) === String(student.studentId)],
+    ["APPROVING_ADMIN", String(app.approvedBy ?? "") === String(student.adminApprovedBy ?? "")],
+    ["APPROVAL_TIMESTAMP", Boolean(approvedAt && approvedAt.getTime() <= Date.now() &&
+      approvedAt.getTime() === safeDate(student.adminApprovedAt)?.getTime())],
+    ["ASSESSMENT_COMPLETION_TIMESTAMP", Boolean(completedAt &&
+      completedAt.getTime() === safeDate(student.resultDeclaredAt)?.getTime())],
+    ["APPLICATION_EMAIL_VERIFICATION", app.emailVerified === true],
+    ["APPLICANT_ID", app.applicantId === student.applicantId],
+    ["APPLICATION_EMAIL", cleanString(app.email, 320).toLowerCase() === cleanString(student.email, 320).toLowerCase()],
+    ["APPLICATION_DOMAIN", normalizeDomain(app.internshipDomain || app.internshipTrack) === domain],
+    ["ASSESSMENT_DOMAIN", normalizeDomain(app.selectionAssessmentDomain) === domain],
+    ["ASSESSMENT_ID", String(app.selectionAssessmentId) === String(student.selectionAssessmentId)],
+    ["ASSESSMENT_ATTEMPT_ID", String(app.selectionAttemptId) === String(student.selectionAttemptId)],
+    ["ASSESSMENT_STATUS", app.assessmentStatus === "passed"],
+    ["ASSESSMENT_MARKS", app.selectionAssessmentMarks === student.assessmentScore],
+    ["ASSESSMENT_PASSING_MARKS", app.selectionPassingMarks === student.assessmentPassingScore],
+    ["APPLICATION_PAYMENT_STATUS", paymentOpen],
+    ["EXISTING_PAYMENT_EVIDENCE", !app.paymentId && !app.paymentPaidAt],
+    ["ENROLLMENT_REVIEW_STATUS", app.enrollmentReviewStatus === "not_ready"],
+  ];
+  const blockers = checks.filter(([, valid]) => !valid).map(([reason]) => reason);
+  if (blockers.length > 0) {
+    throw new InternshipSelectionApiError(
+      "APPLICATION_SELECTION_CONFLICT",
+      `Applicant approval or assessment evidence requires synchronization (${blockers.join(", ")}).`,
+      409,
+      { eligibilityBlocker: blockers[0], eligibilityBlockers: blockers },
+    );
   }
   const savedCode = getExistingPlanCode(student);
   const savedId = String(student.internshipId ?? "");

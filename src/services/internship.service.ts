@@ -2488,15 +2488,43 @@ async function synchronizeApplicantPlan(student: StudentRecord, internshipId: st
   }
   const rows = await Application.find({ applicationId, flowVersion: 2 }).limit(2).session(session).exec();
   const application = rows[0];
-  if (rows.length !== 1 || !application || !domain || application.status !== "approved" || application.emailVerified !== true || String(application.applicantId) !== String(student.applicantId) || normalizeEmail(application.email) !== normalizeEmail(student.email) || normalizeAssessmentDomain(String(application.internshipDomain || application.internshipTrack)) !== domain || normalizeAssessmentDomain(String(application.selectionAssessmentDomain || "")) !== domain || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || application.assessmentStatus !== "passed" || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || !VALID_SELECTION_PAYMENT_STATUSES.has(normalizeStatus(application.paymentStatus)) || application.paymentId || (application.enrollmentReviewStatus && application.enrollmentReviewStatus !== "not_ready")) {
-    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant selection evidence requires synchronization.", 409);
+  if (rows.length !== 1 || !application) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant application record requires synchronization.", 409);
+  }
+  if (!domain || application.status !== "approved" || application.emailVerified !== true) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Main Admin approval or verified application domain requires synchronization.", 409);
+  }
+  if (String(application.applicantId) !== String(student.applicantId) || normalizeEmail(application.email) !== normalizeEmail(student.email)) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant identity requires synchronization.", 409);
+  }
+  if (normalizeAssessmentDomain(String(application.internshipDomain || application.internshipTrack || "")) !== domain || normalizeAssessmentDomain(String(application.selectionAssessmentDomain || "")) !== domain) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Approved assessment domain requires synchronization.", 409);
+  }
+  if (String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(application.selectionAttemptId) !== String(student.selectionAttemptId)) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Official assessment references require synchronization.", 409);
+  }
+  if (application.assessmentStatus !== "passed" || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Official passed assessment marks or result require synchronization.", 409);
+  }
+  if (!Array.from(VALID_APPLICATION_SELECTION_PAYMENT_STATUSES).some(status => status === application.paymentStatus) || application.paymentId || (application.enrollmentReviewStatus && application.enrollmentReviewStatus !== "not_ready")) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Application payment or admission state does not allow plan selection.", 409);
   }
   const declaredAt = safeDate(student.resultDeclaredAt);
   const completedAt = safeDate(application.selectionCompletedAt);
   const approvedAt = safeDate(application.approvedAt);
   const deadlineAt = safeDate(student.internshipSelectionDeadlineAt);
-  if (application.applicantAccessStatus !== "active" || String(application.studentId) !== String(student.studentId) || !adminReference(application.approvedBy) || String(application.approvedBy) !== String(student.adminApprovedBy) || !approvedAt || approvedAt.getTime() !== safeDate(student.adminApprovedAt)?.getTime() || !declaredAt || !completedAt || completedAt.getTime() !== declaredAt.getTime() || approvedAt > completedAt || !deadlineAt || (deadlineAt.getTime() !== declaredAt.getTime() + SELECTION_WINDOW_MS && deadlineAt.getTime() !== Math.min(declaredAt.getTime() + SELECTION_WINDOW_MS, getOriginalApplicantDeadline(student)?.getTime() ?? 0)) || selectedAt < declaredAt || selectedAt >= deadlineAt || Date.now() >= deadlineAt.getTime() || selectedAt.getTime() >= (getOriginalApplicantDeadline(student)?.getTime() ?? 0)) {
-    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant approval or selection window requires synchronization.", 409);
+  if (application.applicantAccessStatus !== "active" || String(application.studentId) !== String(student.studentId)) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant access or student identity requires synchronization.", 409);
+  }
+  if (!adminReference(application.approvedBy) || String(application.approvedBy) !== String(student.adminApprovedBy) || !approvedAt || approvedAt.getTime() !== safeDate(student.adminApprovedAt)?.getTime()) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Main Admin approval evidence requires synchronization.", 409);
+  }
+  if (!declaredAt || !completedAt || completedAt.getTime() !== declaredAt.getTime() || approvedAt > completedAt) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Official assessment completion timestamp requires synchronization.", 409);
+  }
+  const originalDeadline = getOriginalApplicantDeadline(student);
+  if (!originalDeadline || !deadlineAt || (deadlineAt.getTime() !== declaredAt.getTime() + SELECTION_WINDOW_MS && deadlineAt.getTime() !== Math.min(declaredAt.getTime() + SELECTION_WINDOW_MS, originalDeadline.getTime())) || selectedAt < declaredAt || selectedAt >= deadlineAt || Date.now() >= deadlineAt.getTime() || selectedAt >= originalDeadline || Date.now() >= originalDeadline.getTime()) {
+    throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Original applicant selection window is invalid or expired.", 409);
   }
   const result = await Application.updateOne({ _id: application._id, updatedAt: application.updatedAt, status: "approved", applicantAccessStatus: "active", paymentStatus: { $in: Array.from(VALID_APPLICATION_SELECTION_PAYMENT_STATUSES) }, paymentId: { $in: [null, ""] } }, { $set: { internshipId, planCode: plan.planCode, selectedDuration: plan.name, durationMonths: plan.durationMonths, price: plan.amount, priceInPaise: plan.amountInPaise, currency: plan.currency, planSelectedAt: selectedAt, paymentStatus: "pending", enrollmentReviewStatus: "not_ready" } }, { session, runValidators: true }).exec();
   if (result.matchedCount !== 1) throw new InternshipServiceError("APPLICATION_SELECTION_CONFLICT", "Applicant selection changed. Retry safely.", 409);

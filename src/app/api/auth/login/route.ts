@@ -440,6 +440,7 @@ function getApplicantJourney(record: JsonRecord): { stage: string; path: string;
         ? { stage: "assessment-result", path: "/assessment", nextStep: "assessment" }
         : null;
     case "payment":
+      return path === "/student/payment" ? { stage, path, nextStep: "payment" } : null;
     case "payment-review":
       return path === "/student/payment" ? { stage, path, nextStep: "payment" } : null;
     case "admission-review":
@@ -943,11 +944,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     ) {
       return invalidRequest("Credentials do not match the authorized account.", "AUTH_MODE_MISMATCH", 403, requestId);
     }
+    const applicantJourney = portal === "student" ? getApplicantJourney(accountRecord) : null;
+    const applicantStatusOnly = applicantJourney?.stage === "payment-review" || applicantJourney?.stage === "admission-review";
+    if (portal === "student" && (!applicantJourney ||
+      (applicantJourney.stage === "admission-review" && normalize(accountRecord.paymentStatus) !== "paid") ||
+      (!applicantStatusOnly && (normalize(accountRecord.paymentStatus) === "paid" || accountRecord.paymentReconciliationRequired === true)))) {
+      return invalidRequest("Applicant journey requires verification. Please contact Main Admin.", "SESSION_CHANGED", 409, requestId);
+    }
     const applicantDomain = portal === "student" ? getApplicantDomain(accountRecord) : null;
     if (portal === "student" && !applicantDomain) {
       return invalidRequest("Your approved application domain requires verification by Main Admin.", "ACCOUNT_ROLE_NOT_CONFIGURED", 403, requestId);
     }
-    if (portal === "student" && accountRecord.flowVersion === 2 && normalize(accountRecord.resultStatus) === "passed") {
+    if (portal === "student" && !applicantStatusOnly && accountRecord.flowVersion === 2 && normalize(accountRecord.resultStatus) === "passed") {
       const score = accountRecord.assessmentScore;
       const threshold = accountRecord.assessmentPassingScore;
       if (typeof score !== "number" || !Number.isInteger(score) || score < 0 || typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 1 || score < threshold || normalize(accountRecord.selectionAssessmentDomain) !== normalize(applicantDomain)) {
@@ -972,10 +980,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             : await getVerifiedStudentDashboardFromToken(result.token);
     if (!verified) {
       return invalidRequest("Account authorization could not be verified. Please sign in again or contact the administrator.", "SESSION_CHANGED", 409, requestId);
-    }
-    const applicantJourney = portal === "student" ? getApplicantJourney(accountRecord) : null;
-    if (portal === "student" && !applicantJourney) {
-      return invalidRequest("Applicant journey requires verification. Please contact Main Admin.", "SESSION_CHANGED", 409, requestId);
     }
     const nextStep = getNextStep(result.user, portal);
 
@@ -1002,7 +1006,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       }
       expiresIn = Math.min(expiresIn, remaining, 72 * 60 * 60);
     }
-    if (portal === "student" && normalize(result.user.resultStatus) === "passed" && normalize(result.user.paymentStatus) !== "paid") {
+    if (portal === "student" && !applicantStatusOnly && normalize(result.user.resultStatus) === "passed" && normalize(result.user.paymentStatus) !== "paid") {
       const deadline = Date.parse(result.user.internshipSelectionDeadlineAt ?? "");
       const originalExpiry = Date.parse(result.user.credentialsExpiresAt ?? "");
       if (accountRecord.flowVersion === 2 && (!Number.isFinite(originalExpiry) || !Number.isFinite(deadline) || deadline > originalExpiry)) {
@@ -1021,7 +1025,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const response = jsonResponse(
       {
         success: true,
-        message: result.message || "Login successful.",
+        message: applicantJourney?.stage === "payment-review"
+          ? "Your payment requires verification. Do not make another payment."
+          : applicantJourney?.stage === "admission-review"
+            ? "Your payment is verified. Check your admission status."
+            : result.message || "Login successful.",
         user: {
           ...serializePublicUser(result.user),
           ...(applicantJourney ? {
@@ -1035,6 +1043,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         redirectTo: getRedirectPath(nextStep, accountRecord),
         ...(applicantJourney ? { applicantJourneyStage: applicantJourney.stage, applicantNextPath: applicantJourney.path } : {}),
         ...(applicantJourney?.stage === "payment" ? { selectedPlan: getSavedSelection(accountRecord) } : {}),
+        ...(portal === "student" ? { applicantStatusOnly, checkoutAllowed: applicantJourney?.stage === "payment" } : {}),
         ...(applicantDomain ? { applicantDomain } : {}),
         expiresIn,
         ...(portal === "student-dashboard" ? { credentialValidity: certificateOnly ? "certificate-session" : "internship-end", credentialCountdownRequired: false, sessionExpiresIn: expiresIn, certificateOnly } : {}),

@@ -27,6 +27,7 @@ import {
   STUDENT_AUTH_COOKIE_NAME,
 
   getVerifiedApplicantFromToken,
+  getVerifiedApplicantStatusFromToken,
 
 } from "@/lib/auth";
 
@@ -621,9 +622,16 @@ async function authenticateStudent(request: NextRequest): Promise<AuthenticatedS
   const user = await getVerifiedApplicantFromToken(token);
 
   if (!user || !isObjectId(user.id)) {
-
+    const statusUser = await getVerifiedApplicantStatusFromToken(token);
+    if (statusUser && isObjectId(statusUser.id)) {
+      fail("CHECKOUT_STATUS_ONLY", "Your account is restricted to payment or admission status. Refresh your status before taking further action.", 409, {
+        statusOnly: true,
+        checkoutAllowed: false,
+        retryable: false,
+        refreshStatusRequired: true,
+      });
+    }
     fail("INVALID_SESSION", "Your applicant session is invalid or expired.", 401);
-
   }
 
   return { userId: user.id };
@@ -1310,9 +1318,10 @@ function assertPaymentEligibility(
 
       "PAYMENT_ALREADY_COMPLETED",
 
-      "Your internship payment is already completed.",
+      "Your internship payment is already recorded. Refresh your payment and admission status.",
 
       409,
+      { checkoutAllowed: false, retryable: false, refreshStatusRequired: true },
 
     );
 
@@ -1365,6 +1374,9 @@ function assertPaymentEligibility(
       {
 
         reconciliationRequired: true,
+        checkoutAllowed: false,
+        retryable: false,
+        refreshStatusRequired: true,
 
       },
 
@@ -2260,13 +2272,13 @@ async function buildOrderContext(
 
   const plan = PLAN_CONFIG[input.planCode];
 
+  assertPaymentEligibility(student);
+
   assertStudentAccount(student);
 
   assertMainAdminApproval(student);
 
   const selection = getSelectionWindow(student);
-
-  assertPaymentEligibility(student);
 
   assertSelectedPlan(student, plan);
 

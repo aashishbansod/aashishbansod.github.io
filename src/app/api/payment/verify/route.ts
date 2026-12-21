@@ -11,7 +11,7 @@ import Payment, { PAYMENT_PLAN_CONFIG, hasVerifiedPaymentEvidence, hasPaymentSel
 
 import {
   STUDENT_AUTH_COOKIE_NAME,
-  getVerifiedApplicantFromToken,
+  getVerifiedApplicantStatusFromToken,
 } from "@/lib/auth";
 
 import { normalizeAssessmentDomain } from "@/models/Assessment";
@@ -335,7 +335,7 @@ async function authenticate(
   ensure(cookies.length === 1, "INVALID_SESSION", "Please sign in with your applicant account.", 401);
   const token = cookies[0].value;
   ensure(token && token.length <= 8192, "INVALID_SESSION", "Invalid applicant session.", 401);
-  const user = await getVerifiedApplicantFromToken(token);
+  const user = await getVerifiedApplicantStatusFromToken(token);
   ensure(user && objectId(user.id), "INVALID_SESSION", "Your applicant session is invalid or expired.", 401);
   return { userId: user.id };
 }
@@ -657,6 +657,23 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       } catch (error) {
         reviewReady = false;
         console.error("[ENROLLMENT_REVIEW_SYNC]", { requestId, errorName: error instanceof Error ? error.name : "UnknownError" });
+      }
+    }
+    if (current.flowVersion !== 2 && reviewReady) {
+      try {
+        const Operations = await getStudentOperationsModel();
+        const records = await Operations.find({ studentId: text(current.studentId) }).limit(2).maxTimeMS(8000).lean().exec();
+        const record = records.length === 1 ? records[0] : null;
+        reviewReady = Boolean(record && canStudentOperationsApprove(record) &&
+          objectId(record.mainStudentId) === objectId(current._id) &&
+          record.applicationId === current.applicationId &&
+          objectId(record.paymentRecordId) === objectId(confirmed._id) &&
+          record.razorpayOrderId === input.razorpayOrderId &&
+          record.razorpayPaymentId === input.razorpayPaymentId &&
+          objectId(record.internshipId) === input.internshipId &&
+          record.internshipPlanCode === input.planCode);
+      } catch {
+        reviewReady = false;
       }
     }
     const reviewStatus = reviewReady ? "pending" : approval === "approved" ? "approved" : approval === "rejected" ? "rejected" : ["hold", "on-hold"].includes(approval) ? "on-hold" : "synchronization-pending";

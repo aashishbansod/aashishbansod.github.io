@@ -2318,11 +2318,9 @@ async function syncApplicationPayment(
   if (
     paymentStatus === "paid"
   ) {
-    updates.paymentPaidAt =
-      validDate(
-        context.ledger.verifiedAt,
-      ) ||
-      new Date();
+    const verifiedAt = validDate(context.ledger.verifiedAt);
+    ensure(verifiedAt, "PAYMENT_VERIFICATION_TIMESTAMP_MISSING", 503);
+    updates.paymentPaidAt = verifiedAt;
   }
 
   const result =
@@ -2383,7 +2381,12 @@ async function handleCapturedPayment(
     const storedCapture = validDate(previousCapture.capturedAt);
     if (storedCapture && (!context.attempt.capturedAt || storedCapture < context.attempt.capturedAt)) context.attempt.capturedAt = storedCapture;
   }
-  if (!context.attempt.capturedAt && validPaymentId(context.ledger.paymentId) === context.paymentId) context.attempt.capturedAt = validDate(context.ledger.gatewayPaymentCapturedAt);
+  if (validPaymentId(context.ledger.paymentId) === context.paymentId) {
+    const ledgerCapture = validDate(context.ledger.gatewayPaymentCapturedAt);
+    if (ledgerCapture && (!context.attempt.capturedAt || ledgerCapture < context.attempt.capturedAt)) {
+      context.attempt.capturedAt = ledgerCapture;
+    }
+  }
   await persistAttempt(context);
   if (!context.attempt.capturedAt) return reconciliationResponse(context, "CAPTURE_TIMESTAMP_UNAVAILABLE");
   await refreshContext(context);
@@ -2489,11 +2492,14 @@ async function handleCapturedPayment(
     const domain = normalizeDomain(context.student.selectionAssessmentDomain) || normalizeDomain(context.student.assessmentDomain) || normalizeDomain(context.student.applicationDomain) || normalizeDomain(context.student.selectedInternshipDomain) || normalizeDomain(context.student.internshipDomain) || normalizeDomain(context.student.selectedDomain) || normalizeDomain(context.student.internshipTrack);
     const assessmentDomains = [context.student.selectionAssessmentDomain, context.student.assessmentDomain, context.student.applicationDomain].map(normalizeDomain).filter(Boolean);
     const domainConflict = assessmentDomains.some(value => value !== domain);
-    const selectedDomain = normalizeDomain(context.student.internshipTrack || context.student.selectedInternship);
+    const selectedDomain = normalizeDomain(context.student.selectedInternshipDomain) || normalizeDomain(context.student.internshipDomain) || normalizeDomain(context.student.selectedDomain) || normalizeDomain(context.student.internshipTrack) || normalizeDomain(context.student.selectedInternship);
+    const officialDeadline = officialEligibility?.selectionDeadline?.getTime() ?? 0;
+    const credentialDeadline = numeric(context.student.flowVersion) === 2 ? (validDate(context.student.credentialsExpiresAt)?.getTime() ?? 0) : Number.POSITIVE_INFINITY;
+    const selectionStart = validDate(context.student.internshipSelectionWindowStartedAt);
     if (!officialAttempt || !officialEligibility?.eligible || !officialEligibility.selectionDeadline || !storedDeadline ||
         officialAttempt.totalScore !== numeric(context.student.assessmentScore) ||
         validDate(context.student.resultDeclaredAt)?.getTime() !== validDate(officialAttempt.resultDeclaredAt)?.getTime() ||
-        ![officialEligibility.selectionDeadline.getTime(), Math.min(officialEligibility.selectionDeadline.getTime(), numeric(context.student.flowVersion) === 2 ? (validDate(context.student.credentialsExpiresAt)?.getTime() ?? 0) : Number.POSITIVE_INFINITY)].includes(storedDeadline.getTime()) ||
+        (!selectionStart || storedDeadline.getTime() <= selectionStart.getTime() || storedDeadline.getTime() > Math.min(officialDeadline, credentialDeadline)) ||
         !domain || domainConflict || normalizeDomain(officialAttempt.domain) !== domain || selectedDomain !== domain ||
         !context.attempt.capturedAt || context.attempt.capturedAt.getTime() >= storedDeadline.getTime()) {
       return reconciliationResponse(context, "OFFICIAL_ASSESSMENT_EVIDENCE_CONFLICT");
@@ -2621,6 +2627,8 @@ async function handleCapturedPayment(
     );
   }
 
+  await syncApplicationPayment(context, "paid");
+
   if (statusOf(context.student.operationsSyncStatus) !== "synced") {
     const syncResult = await recordVerifiedPayment({
       studentId: context.studentObjectId,
@@ -2632,11 +2640,6 @@ async function handleCapturedPayment(
     await refreshContext(context);
     ensure(syncResult.success && statusOf(context.student.operationsSyncStatus) === "synced" && isSameStudentPayment(context) && hasVerifiedLedger(context), "OPERATIONS_SYNC_RETRY_REQUIRED", 503);
   }
-
-  await syncApplicationPayment(
-    context,
-    "paid",
-  );
 
   return acknowledge(
     context.webhook,
@@ -2665,6 +2668,8 @@ async function handleCapturedPayment(
         context.plan.durationDays,
       paymentStatus:
         "paid",
+      applicationForwardedToStudentAdmin:
+        statusOf(context.student.operationsSyncStatus) === "synced",
       studentOpsApprovalStatus:
         text(
           context.student.studentOpsApprovalStatus,

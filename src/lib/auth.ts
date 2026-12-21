@@ -574,7 +574,7 @@ export async function verifyAuthToken(token: string): Promise<AuthUser | null> {
 export function isApplicantSession(user: AuthUser | null): boolean {
   return isStudentSession(user);
 }
-export async function getVerifiedApplicantFromToken(token: string): Promise<AuthUser | null> {
+async function verifyApplicantSession(token: string, allowStatusOnly: boolean): Promise<(AuthUser & { applicantStatusOnly: boolean }) | null> {
   const payload = verifyAccessToken(token);
   if (!payload || payload.role !== "student" || payload.sessionType !== "student" || !/^[a-f0-9]{24}$/i.test(payload.sub)) return null;
   try {
@@ -582,20 +582,25 @@ export async function getVerifiedApplicantFromToken(token: string): Promise<Auth
     const { default: StudentModel, canStudentAccessInitialPortal } = await import("@/models/Student");
     const student = await StudentModel.findById(payload.sub).maxTimeMS(8000).lean().exec();
     if (!student || !canStudentAccessInitialPortal(student) || student.emailVerified !== true) return null;
+    const statusOnly = student.paymentStatus === "paid" ||
+      student.paymentStatus === "refunded" ||
+      student.paymentReconciliationRequired === true;
+    if (statusOnly && !allowStatusOnly) return null;
     const identifier = payload.identifier.toLowerCase();
     if (![student.studentId, student.applicantId, student.email].some(value => typeof value === "string" && value.toLowerCase() === identifier)) return null;
     const version = student.applicantSessionVersion ?? 0;
     if (!Number.isSafeInteger(version) || version < 0 || (payload.sessionVersion ?? 0) !== version) return null;
     if (student.flowVersion === 2) {
       const key = (value: unknown) => typeof value === "string" ? value.trim().toLowerCase().replace(/\s+/g, " ") : "";
-      if (!student.applicantId || !key(student.applicationDomain) || key(student.applicationDomain) !== key(student.internshipTrack)) return null;
+      const applicationDomain = key(student.applicationDomain) || key(student.selectionAssessmentDomain);
+      if (!student.applicantId || !applicationDomain || applicationDomain !== key(student.internshipTrack)) return null;
       const issued = student.credentialsGeneratedAt;
       const expires = student.credentialsExpiresAt;
       if (!issued || !expires) return null;
       const issuedMs = new Date(issued).getTime();
       const expiresMs = new Date(expires).getTime();
       const now = Date.now();
-      if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || issuedMs > now || expiresMs <= issuedMs || now >= Math.min(expiresMs, issuedMs + APPLICANT_AUTH_MAX_AGE_SECONDS * 1000)) return null;
+      if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || issuedMs > now || expiresMs <= issuedMs || now >= Math.min(expiresMs, issuedMs + APPLICANT_AUTH_MAX_AGE_SECONDS * 1000) || payload.exp * 1000 > Math.min(expiresMs, issuedMs + APPLICANT_AUTH_MAX_AGE_SECONDS * 1000)) return null;
       if (student.initialCredentialsRevokedAt != null || student.loginEnabled !== true) return null;
       if (student.dashboardStudentId && key(student.dashboardStudentId) === identifier) return null;
     }
@@ -605,10 +610,17 @@ export async function getVerifiedApplicantFromToken(token: string): Promise<Auth
       if (!Number.isFinite(timestamp) || payload.iat < Math.floor(timestamp / 1000)) return null;
     }
     if (payload.exp * 1000 <= Date.now()) return null;
-    return getAuthUserFromToken(token);
+    const user = getAuthUserFromToken(token);
+    return user ? { ...user, applicantStatusOnly: statusOnly } : null;
   } catch {
     return null;
   }
+}
+export async function getVerifiedApplicantFromToken(token: string): Promise<AuthUser | null> {
+  return verifyApplicantSession(token, false);
+}
+export async function getVerifiedApplicantStatusFromToken(token: string): Promise<(AuthUser & { applicantStatusOnly: boolean }) | null> {
+  return verifyApplicantSession(token, true);
 }
 export const getVerifiedStudentFromToken = getVerifiedApplicantFromToken;
 export function getAuthUserFromToken(token: string): AuthUser | null {

@@ -21,6 +21,7 @@ import {
   STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
   verifyAccessToken,
   getVerifiedApplicantFromToken,
+  getVerifiedApplicantStatusFromToken,
   getVerifiedStudentDashboardFromToken,
 } from "@/lib/auth";
 export const runtime = "nodejs";
@@ -685,7 +686,7 @@ function assertRequestOrigin(
     );
   }
 }
-async function authenticateStudent() {
+async function authenticateStudent(readOnly = false) {
   const cookieStore = await cookies();
   const dashboardToken = cookieStore.get(STUDENT_DASHBOARD_AUTH_COOKIE_NAME)?.value;
   const initialToken = cookieStore.get(STUDENT_AUTH_COOKIE_NAME)?.value;
@@ -722,12 +723,13 @@ async function authenticateStudent() {
       "Your student session is no longer valid.",
     );
   }
-  const verified = dashboardToken ? await getVerifiedStudentDashboardFromToken(token) : await getVerifiedApplicantFromToken(token);
+  const verified = dashboardToken ? await getVerifiedStudentDashboardFromToken(token) : await (readOnly ? getVerifiedApplicantStatusFromToken(token) : getVerifiedApplicantFromToken(token));
   if (!verified || verified.id !== payload.userId) throw new ProfileError(401, "INVALID_SESSION", "Please sign in again.");
   return {
     userId: payload.userId,
     claims: asRecord(payload),
     dashboard: payload.sessionType === "student-dashboard",
+    readOnly,
   };
 }
 type StudentAuthentication = Awaited<
@@ -808,6 +810,9 @@ function assertStudentAccess(
     throw new ProfileError(409, "APPLICANT_CREDENTIAL_SYNC_REQUIRED", "Your applicant credential validity requires administrative synchronization.");
   } else if (!canStudentAccessInitialPortal(student as Parameters<typeof canStudentAccessInitialPortal>[0], new Date(now))) {
     throw new ProfileError(403, "PORTAL_ACCESS_DENIED", "Your student portal access is unavailable.");
+  }
+  if (!auth.dashboard && !auth.readOnly && (["paid", "refunded"].includes(normalizePaymentStatus(student.paymentStatus)) || student.paymentReconciliationRequired === true || firstString(student.razorpayPaymentId, student.paymentId))) {
+    throw new ProfileError(403, "APPLICANT_STATUS_ONLY", "Your application is read-only while payment or admission is being reviewed.");
   }
   const passwordChangedAt = timestamp(
     auth.dashboard ? student.dashboardPasswordChangedAt : student.passwordChangedAt,
@@ -2131,6 +2136,10 @@ function buildUpdateFilter(
       },
     ],
   };
+  if (!auth.dashboard) {
+    filter.paymentStatus = { $nin: ["paid", "success", "refunded"] };
+    filter.paymentReconciliationRequired = { $ne: true };
+  }
   const updatedAt = timestamp(
     student.updatedAt,
   );
@@ -2232,21 +2241,24 @@ async function createProfileResponse(
     profile.expectedReviewHours = null;
     const reviewStatus = payment.verified ? (reviewReady ? statusValue(student.studentOpsApprovalStatus) || "pending" : "sync-pending") : "not-eligible";
     profile.enrollmentReviewStatus = reviewStatus;
+    profile.studentOpsApprovalStatus = reviewReady ? approvalStatus : "pending";
     profile.operationsSyncStatus = stringValue(student.operationsSyncStatus);
     const flow = asRecord(profile.flow);
     const recoveryRequired = payment.reconciliationRequired || (payment.verified && !reviewReady) || (!payment.verified && app.paymentStatus === "paid");
     const planMismatch = plan !== null && !applicationPlanMatches;
-    const blocked = recoveryRequired || planMismatch || payment.verified;
+    const statusOnly = recoveryRequired || payment.verified || ["paid", "refunded"].includes(normalizePaymentStatus(student.paymentStatus)) || Boolean(firstString(student.razorpayPaymentId, student.paymentId));
+    const blocked = statusOnly || planMismatch;
+    profile.applicantStatusOnly = statusOnly;
     profile.flow = { ...flow, enrollmentReviewStatus: reviewStatus, reviewReady, expectedReviewHours: null, paymentRecoveryRequired: recoveryRequired, checkoutAllowed: !blocked && flow.checkoutAllowed === true, canResumeCheckout: !blocked && flow.canResumeCheckout === true, resumeCheckoutAllowed: !blocked && flow.resumeCheckoutAllowed === true, retryPaymentAllowed: !blocked && flow.retryPaymentAllowed === true, selectionAllowed: !blocked && flow.selectionAllowed === true, canChangePlan: !blocked && flow.canChangePlan === true, dashboardAccessAllowed: false, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment ? (Number(flow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : plan ? "/student/payment" : "/student/internships") : "/assessment" };
     const finalFlow = asRecord(profile.flow);
     const eligibilityBlocker = recoveryRequired ? "PAYMENT_RECONCILIATION_REQUIRED" : planMismatch ? "PLAN_SYNC_REQUIRED" : payment.verified ? "PAYMENT_ALREADY_VERIFIED" : !officialAssessment ? "OFFICIAL_ASSESSMENT_REQUIRED" : Number(finalFlow.selectionRemainingSeconds) <= 0 ? "SELECTION_WINDOW_EXPIRED" : finalFlow.selectionAllowed !== true && finalFlow.checkoutAllowed !== true && finalFlow.canResumeCheckout !== true ? "SELECTION_NOT_AVAILABLE" : null;
     const paymentContinuation = plan !== null && !blocked && (finalFlow.checkoutAllowed === true || finalFlow.canResumeCheckout === true || (officialAssessment && Number(finalFlow.selectionRemainingSeconds) > 0 && finalFlow.dateOfBirthRequired === true));
     const selectionAvailable = finalFlow.selectionAllowed === true;
     const applicantJourneyStage = recoveryRequired ? "payment-reconciliation" : planMismatch ? "administrative-review" : payment.verified ? "payment-verified" : !officialAssessment ? (statusValue(student.assessmentStatus) === "failed" ? "assessment-failed" : "assessment") : paymentContinuation ? "payment-required" : selectionAvailable ? "internship-selection" : "administrative-review";
-    const applicantNextPath = recoveryRequired || payment.verified || paymentContinuation ? "/student/payment" : selectionAvailable ? "/student/internships" : "/assessment";
+    const applicantNextPath = statusOnly || paymentContinuation ? "/student/payment" : selectionAvailable ? "/student/internships" : "/assessment";
     profile.applicantJourneyStage = applicantJourneyStage;
     profile.applicantNextPath = applicantNextPath;
-    profile.flow = { ...finalFlow, eligibilityBlocker, applicantJourneyStage, applicantNextPath, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment && Number(finalFlow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : applicantNextPath };
+    profile.flow = { ...finalFlow, applicantStatusOnly: statusOnly, eligibilityBlocker, applicantJourneyStage, applicantNextPath, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment && Number(finalFlow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : applicantNextPath };
     profile.internshipApplicationAllowed = asRecord(profile.flow).selectionAllowed === true;
     profile.adminReview = payment.verified ? { ...asRecord(profile.adminReview), status: reviewStatus, reviewReady, expectedReviewHours: null } : null;
     profile.sessionType = "student";
@@ -2330,7 +2342,7 @@ export async function GET(
       false,
     );
     const auth =
-      await authenticateStudent();
+      await authenticateStudent(true);
     await connectDB();
     const student =
       await loadStudent(auth);

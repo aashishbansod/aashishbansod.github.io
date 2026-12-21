@@ -12,7 +12,7 @@ import Application, { INTERNSHIP_PLAN_PRICES } from "@/models/Application";
 
 import {
   STUDENT_AUTH_COOKIE_NAME,
-  getVerifiedApplicantFromToken,
+  getVerifiedApplicantStatusFromToken,
 } from "@/lib/auth";
 
 import {
@@ -207,6 +207,7 @@ const VERIFIED_PAYMENT_SOURCES = new Set([
 type PlainRecord = Record<string, unknown>;
 
 type AuthenticatedStudent = {
+  applicantStatusOnly: boolean;
   userId: string;
 };
 
@@ -534,11 +535,11 @@ async function authenticateStudent(
   if (cookies.length !== 1 || !token || token.length > MAX_TOKEN_LENGTH) {
     throw new InternshipStatusApiError("STUDENT_AUTH_REQUIRED", "Please log in using your applicant credentials.", 401);
   }
-  const user = await getVerifiedApplicantFromToken(token);
+  const user = await getVerifiedApplicantStatusFromToken(token);
   if (!user || !isObjectId(user.id) || user.role !== "student" || user.sessionType !== "student") {
     throw new InternshipStatusApiError("INVALID_STUDENT_SESSION", "Your session is invalid or expired. Please log in again.", 401);
   }
-  return { userId: user.id };
+  return { userId: user.id, applicantStatusOnly: user.applicantStatusOnly };
 }
 
 async function resolveStudent(
@@ -1769,9 +1770,14 @@ export async function GET(
       new Date(),
     );
 
+    const statusOnly = authenticated.applicantStatusOnly;
     const [result, readinessResult] = await Promise.all([
-      getInternshipSummary(initialStudent.studentId),
-      getInternshipPaymentReadiness(initialStudent.studentId),
+      statusOnly
+        ? Promise.resolve({ success: true as const, code: "STATUS_ONLY", data: { status: { studentId: initialStudent.studentId, applicationId: initialStudent.applicationId }, eligibility: { eligible: false, reason: "Applicant status access only." } } })
+        : getInternshipSummary(initialStudent.studentId),
+      statusOnly
+        ? Promise.resolve({ success: false as const, data: null })
+        : getInternshipPaymentReadiness(initialStudent.studentId),
     ]);
 
     if (!result.success || !result.data) {
@@ -1884,7 +1890,7 @@ export async function GET(
         .limit(2).maxTimeMS(8000).lean().exec();
       const application = asRecord(applications[0]);
       applicationApproved = applicationApproved && applications.length === 1 &&
-        application.status === "approved" && application.applicantAccessStatus === "active" &&
+        application.status === "approved" && (statusOnly || application.applicantAccessStatus === "active") &&
         application.emailVerified === true && application.applicantId === student.applicantId &&
         application.studentId === student.studentId &&
         cleanString(application.email, 254).toLowerCase() === cleanString(student.email, 254).toLowerCase() &&
@@ -2098,7 +2104,7 @@ export async function GET(
       ? await Payment.find({ orderId: payment.orderId }).limit(2).maxTimeMS(8000).lean().exec()
       : [];
     const ledger = asRecord(checkoutLedger[0]);
-    let closureCandidate = !snapshotChanged && applicationApproved && assessment.passed && selectionValid && !selectionExpired && !payment.verified && !payment.refunded && !payment.hasPaymentEvidence && !payment.reconciliationRequired && payment.hasExistingOrder && planState.valid && Number.isSafeInteger(checkoutRevision) && checkoutRevision >= 0 && checkoutLedger.length === 1 && ledger.studentId === student.studentId && ledger.applicationId === student.applicationId && String(ledger.internshipId ?? "") === String(student.internshipId ?? "") && Boolean(student.paymentAttemptGroupId) && ledger.attemptGroupId === student.paymentAttemptGroupId && !ledger.paymentId && !ledger.verifiedAt && !ledger.archivedAt && ledger.reconciliationRequired !== true && ledger.requiresPaymentReconciliation !== true && !["pending", "processing", "failed"].includes(normalizeStatus(ledger.reconciliationStatus)) && ["pending", "failed", "expired"].includes(normalizeStatus(ledger.status)) && ["pending", "failed", "expired"].includes(payment.status) && !["authorized", "captured"].includes(normalizeStatus(ledger.gatewayPaymentStatus));
+    let closureCandidate = !statusOnly && !snapshotChanged && applicationApproved && assessment.passed && selectionValid && !selectionExpired && !payment.verified && !payment.refunded && !payment.hasPaymentEvidence && !payment.reconciliationRequired && payment.hasExistingOrder && planState.valid && Number.isSafeInteger(checkoutRevision) && checkoutRevision >= 0 && checkoutLedger.length === 1 && ledger.studentId === student.studentId && ledger.applicationId === student.applicationId && String(ledger.internshipId ?? "") === String(student.internshipId ?? "") && Boolean(student.paymentAttemptGroupId) && ledger.attemptGroupId === student.paymentAttemptGroupId && !ledger.paymentId && !ledger.verifiedAt && !ledger.archivedAt && ledger.reconciliationRequired !== true && ledger.requiresPaymentReconciliation !== true && !["pending", "processing", "failed"].includes(normalizeStatus(ledger.reconciliationStatus)) && ["pending", "failed", "expired"].includes(normalizeStatus(ledger.status)) && ["pending", "failed", "expired"].includes(payment.status) && !["authorized", "captured"].includes(normalizeStatus(ledger.gatewayPaymentStatus));
     const finalStudent = await resolveStudent(authenticated.userId);
     assertStudentAccountAvailable(finalStudent, new Date());
     snapshotChanged = snapshotChanged || finalStudent.studentId !== student.studentId || isoDate(finalStudent.updatedAt) !== currentUpdatedAt || finalStudent.__v !== student.__v || Boolean(retryDeadline && retryDeadline.getTime() <= Date.now() && !retryExpired);
@@ -2128,6 +2134,7 @@ export async function GET(
       payment.status !== "refunded";
 
     const baseSelectionEligible =
+      !statusOnly &&
       emailVerified &&
       applicationApproved &&
       assessment.passed &&
@@ -2219,7 +2226,7 @@ export async function GET(
           : null,
     };
 
-    const nextStep = snapshotChanged
+    const nextStep = statusOnly && (!effectivePaymentVerified || payment.refunded) ? "PAYMENT_RECONCILIATION" : snapshotChanged
       ? "CONTACT_SUPPORT"
       : effectivePaymentVerified && applicationApproved && assessment.passed
         ? (operations.rejected || operations.suspended || operations.requiresReview || operations.approved ? "OPERATIONS_REVIEW" : "OPERATIONS_APPROVAL")
@@ -2483,6 +2490,7 @@ export async function GET(
             approvedAt: operations.approvedAt,
             pendingReview:
               operations.pendingReview &&
+              operations.synchronized &&
               effectivePaymentVerified,
             synchronized: operations.synchronized,
             syncStatus: operations.syncStatus,
@@ -2499,6 +2507,7 @@ export async function GET(
           },
           internshipPeriod: period,
           workflow: {
+            applicantStatusOnly: statusOnly,
             emailVerified,
             applicationApproved,
             mainAdminApproved: applicationApproved,

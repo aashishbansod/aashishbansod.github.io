@@ -1152,17 +1152,20 @@ async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<Log
       return failure("Applicant access dates require Main Admin verification.", "CREDENTIALS_EXPIRED");
     }
   }
+  if (isStatus(student.paymentStatus, "paid") || student.paymentReconciliationRequired === true) {
+    const issued = dateValue(student.credentialsGeneratedAt)?.getTime();
+    const expiry = dateValue(student.credentialsExpiresAt)?.getTime();
+    const journey = dateValue(student.journeyExpiresAt)?.getTime();
+    if (issued === undefined || expiry === undefined || issued > now || expiry <= now || expiry <= issued || expiry > issued + 72 * 3600000 || (student.journeyExpiresAt != null && (journey === undefined || journey <= now))) {
+      return failure("Your original applicant credentials have expired.", "CREDENTIALS_EXPIRED");
+    }
+    return null;
+  }
   const passed = hasStudentPassedAssessment(student as Parameters<typeof hasStudentPassedAssessment>[0]);
-  if (passed || isStatus(student.resultStatus, "passed") || isStatus(student.paymentStatus, "paid")) {
+  if (passed || isStatus(student.resultStatus, "passed")) {
     if (!passed) return failure("Official assessment is not passed.", "ASSESSMENT_RESULT_INVALID");
     const resultError = await validateOfficialResult(student);
     if (resultError) return resultError;
-    if (isStatus(student.paymentStatus, "paid")) {
-      const planError = validatePaidPlan(student);
-      if (planError) return planError;
-      if (!hasStudentVerifiedPayment(student as Parameters<typeof hasStudentVerifiedPayment>[0])) return failure("Payment requires verification.", "PAYMENT_RECONCILIATION_REQUIRED");
-      return validateDashboardLedger(student);
-    }
     const declared = dateValue(student.resultDeclaredAt)?.getTime();
     const start = dateValue(student.internshipSelectionWindowStartedAt)?.getTime();
     const deadline = dateValue(student.internshipSelectionDeadlineAt)?.getTime();
@@ -1187,8 +1190,15 @@ async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<Log
   }
   return null;
 }
-function resolveAuthenticatedApplicantJourney(student: DatabaseRecord): Pick<AuthUser, "applicantJourneyStage" | "applicantNextPath"> {
+async function resolveAuthenticatedApplicantJourney(student: DatabaseRecord): Promise<Pick<AuthUser, "applicantJourneyStage" | "applicantNextPath">> {
   if (isStatus(student.paymentStatus, "paid")) {
+    const review = { applicantJourneyStage: "payment-review", applicantNextPath: "/student/payment" } as const;
+    if (student.paymentReconciliationRequired === true || !hasStudentPassedAssessment(student as Parameters<typeof hasStudentPassedAssessment>[0]) || !hasStudentVerifiedPayment(student as Parameters<typeof hasStudentVerifiedPayment>[0]) || validatePaidPlan(student)) return review;
+    try {
+      if (await validateOfficialResult(student) || await validateDashboardLedger(student)) return review;
+    } catch {
+      return review;
+    }
     return { applicantJourneyStage: "admission-review", applicantNextPath: "/student/payment" };
   }
   if (student.paymentReconciliationRequired === true) {
@@ -1265,9 +1275,9 @@ async function authenticateStudentMain(
   if (!current || getStudentMainPasswordHash(currentStudent) !== storedPassword || (currentStudent.applicantSessionVersion ?? 0) !== (student.applicantSessionVersion ?? 0)) return failure("Account authorization changed. Please sign in again.", "SESSION_CHANGED");
   const currentError = await validateMainStudentWorkflow(currentStudent);
   if (currentError) return currentError;
-  const currentUser: AuthUser = { ...sanitizeStudent(currentStudent, "student"), ...resolveAuthenticatedApplicantJourney(currentStudent) };
-  const deadline = isStatus(currentStudent.paymentStatus, "paid") ? null : dateValue(isStatus(currentStudent.resultStatus, "passed") ? currentStudent.internshipSelectionDeadlineAt : currentStudent.credentialsExpiresAt);
-  const deadlines = isStatus(currentStudent.paymentStatus, "paid") && currentStudent.flowVersion !== 2 ? [] : [deadline, dateValue(currentStudent.credentialsExpiresAt), dateValue(currentStudent.journeyExpiresAt)].filter((value): value is Date => value !== null);
+  const currentUser: AuthUser = { ...sanitizeStudent(currentStudent, "student"), ...await resolveAuthenticatedApplicantJourney(currentStudent) };
+  const deadline = isStatus(currentStudent.paymentStatus, "paid") || currentStudent.paymentReconciliationRequired === true ? null : dateValue(isStatus(currentStudent.resultStatus, "passed") ? currentStudent.internshipSelectionDeadlineAt : currentStudent.credentialsExpiresAt);
+  const deadlines = [deadline, dateValue(currentStudent.credentialsExpiresAt), dateValue(currentStudent.journeyExpiresAt)].filter((value): value is Date => value !== null);
   const expiresIn = deadlines.length ? Math.min(AUTH_SESSION_MAX_AGE, Math.floor((Math.min(...deadlines.map(value => value.getTime())) - Date.now()) / 1000)) : AUTH_SESSION_MAX_AGE;
   if (expiresIn < 1) return failure("Student credentials have expired.", "CREDENTIALS_EXPIRED");
   return {

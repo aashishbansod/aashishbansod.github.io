@@ -299,6 +299,18 @@ function PaymentPageContent() {
       const flow = obj(profile.flow ?? data.flow);
       const status = str(profile.paymentStatus).toLowerCase();
       const authorization = obj(profile.authorization ?? data.authorization);
+      const restricted = flow.statusOnly === true || authorization.statusOnly === true || data.statusOnly === true || profile.statusOnly === true;
+      const existingPayment = ["paid", "refunded", "reconciliation-required"].includes(status) || profile.paymentReconciliationRequired === true || flow.reconciliationRequired === true || Boolean(firstString(profile, ["paymentId", "razorpayPaymentId"]));
+      if (!enrollment && (restricted || existingPayment)) {
+        setPaymentUncertain(true);
+        setCanRelease(false);
+        setReviewReady(false);
+        setRetryDeadline(null);
+        setCheckoutExpiresAt(null);
+        setState("failed");
+        setError("Your payment or admission status is being checked. Do not make another payment. Refresh status or contact support.");
+        return;
+      }
       if (!enrollment) throw new Error("Unable to confirm enrollment status. Check status again.");
       if (!mounted.current || profileRequest.current !== controller) return;
       const enrollmentStudent = obj(enrollment.student);
@@ -341,6 +353,7 @@ function PaymentPageContent() {
         setPaymentId(firstString(profile, ["paymentId", "razorpayPaymentId"]));
         setOrderId(str(payment.existingOrderId));
         setVerifiedAt(verified);
+        confirmationReceived.current = true;
         setPaymentUncertain(false);
         setReceiptEmailSent(payment.receiptEmailSent === true || profile.receiptEmailSent === true || profile.paymentReceiptEmailSent === true);
         setError("");
@@ -352,6 +365,13 @@ function PaymentPageContent() {
         setPaymentUncertain(true);
         setState("failed");
         setError("An existing payment requires confirmation. Do not pay again until its status is reconciled.");
+        return;
+      }
+      if (restricted) {
+        setPaymentUncertain(true);
+        setCanRelease(false);
+        setState("failed");
+        setError("Your account is restricted to status review. No further payment is available.");
         return;
       }
       if (payment.checkoutClosureRequired === true || (flow.checkoutExpired === true && payment.canResumeCheckout !== true)) {
@@ -806,7 +826,7 @@ function PaymentPageContent() {
             <button
               type="button"
               onClick={goBack}
-              disabled={busy || state === "pending"}
+              disabled={busy || state === "pending" || paymentUncertain || !profileReady}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               <ArrowLeft className="h-4 w-4" /> Back
@@ -842,9 +862,23 @@ function PaymentPageContent() {
                     <InfoTile icon={<ShieldCheck/>} label="Dashboard" value={"Locked in applicant portal"}/>
                   </div>
                 </div>
+                <div role="status" className="rounded-2xl border border-blue-200 bg-blue-50 p-5">
+                  <h3 className="font-extrabold text-blue-950">{opsStatus === "approved" ? "Admission approved" : opsStatus === "rejected" ? "Admission decision recorded" : reviewReady ? "Application submitted for review" : "Enrollment processing"}</h3>
+                  <p className="mt-2 text-sm leading-6 text-blue-900">{opsStatus === "approved" ? "Sign in using your separate internship credentials once received. Your applicant credentials cannot open the internship dashboard." : opsStatus === "rejected" ? "Contact support for your admission decision and any applicable payment resolution." : reviewReady ? "Your application has been forwarded to Student Administration for admission review. Once approved, your new Internship ID and independent password will be sent to your registered email." : "Your payment is verified. Enrollment synchronization is still pending; forwarding to Student Administration has not yet been confirmed."}</p>
+                  <p className="mt-3 text-sm font-semibold text-blue-950">Do not make another payment for this enrollment.</p>
+                </div>
                 <button onClick={() => void refreshProfile()} className="w-full rounded-xl border px-4 py-3 text-sm font-bold">Refresh approval status</button>
                 <p className="text-sm text-slate-600">After Student Admin approval, separate internship credentials will be sent to your registered email. Your applicant credentials do not grant internship dashboard access.</p>
               </div>
+            </section>
+          ) : state === "failed" && paymentUncertain && !canRelease ? (
+            <section className="mx-auto max-w-2xl rounded-3xl border border-amber-200 bg-white p-8 text-center shadow-sm">
+              <Clock3 className="mx-auto h-12 w-12 text-amber-600" />
+              <h2 className="mt-4 text-2xl font-black">Payment status under review</h2>
+              <p role="status" className="mt-3 text-sm leading-6 text-slate-700">{error || "Your payment status has not yet been confirmed."}</p>
+              <p className="mt-3 font-bold text-amber-900">Do not pay again until the server confirms your eligibility.</p>
+              <button type="button" onClick={retry} className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-3 font-bold text-white">Refresh payment status</button>
+              <a href="mailto:hr@cncareers.me" className="mt-4 inline-block text-sm font-semibold text-blue-700">Contact support</a>
             </section>
           ) : (!internshipId || !planCode) && !paymentUncertain && state === "failed" ? (
             <div className="mx-auto max-w-xl rounded-3xl border border-red-200 bg-white p-8 text-center shadow-sm">

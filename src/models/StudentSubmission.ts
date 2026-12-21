@@ -69,6 +69,7 @@ export const STUDENT_SUBMISSION_TYPES = [
   "file",
   "repository",
   "mixed",
+  "frontend",
 ] as const;
 
 export const STUDENT_SUBMISSION_REVIEWER_ROLES = [
@@ -244,11 +245,37 @@ function createSubmissionId(): string {
   return `CN-SUB-${randomUUID().toUpperCase()}`;
 }
 
+export interface StudentFrontendCode {
+  html: string;
+  css: string;
+  javascript: string;
+}
+
+export function normalizeStudentFrontendCode(value: unknown): StudentFrontendCode {
+  assertAllowedFields(value, ["html", "css", "javascript"]);
+  const result = { html: "", css: "", javascript: "" };
+  for (const key of ["html", "css", "javascript"] as const) {
+    const source = value[key];
+    if (typeof source !== "string" || Buffer.byteLength(source, "utf8") > 65536 || source.includes("\\u0000")) {
+      throw new StudentSubmissionModelError("INVALID_FRONTEND_CODE", "Each source file must be valid text of at most 64 KiB.");
+    }
+    result[key] = source;
+  }
+  return result;
+}
+
+const frontendCodeSchema = new Schema({
+  html: { type: String, default: "", maxlength: 65536 },
+  css: { type: String, default: "", maxlength: 65536 },
+  javascript: { type: String, default: "", maxlength: 65536 },
+}, { _id: false, strict: "throw" });
+
 function createContentHash(
   content: {
     text: string;
     links: string[];
     repositoryUrl: string;
+    code?: StudentFrontendCode | null;
   },
 ): string {
   return createHash("sha256")
@@ -258,6 +285,7 @@ function createContentHash(
         links: [...content.links].sort(),
         repositoryUrl:
           content.repositoryUrl,
+        ...(content.code ? { code: normalizeStudentFrontendCode({ html: content.code.html, css: content.code.css, javascript: content.code.javascript }) } : {}),
       }),
     )
     .digest("hex");
@@ -337,6 +365,8 @@ const submissionContentSchema =
             "Invalid repository URL.",
         },
       },
+
+      code: { type: frontendCodeSchema, default: null },
 
       contentHash: {
         type: String,
@@ -1276,6 +1306,7 @@ studentSubmissionSchema.pre(
           repositoryUrl:
             attempt.content
               .repositoryUrl,
+          code: attempt.content.code,
         })
       ) {
         this.invalidate(
@@ -1285,10 +1316,18 @@ studentSubmissionSchema.pre(
       }
 
       const { text, links, repositoryUrl } = attempt.content;
-      const contentValid = this.submissionType === "text" ? text.length >= 10 && !links.length && !repositoryUrl
+      const code = attempt.content.code;
+      let frontendValid = false;
+      if (code) {
+        try {
+          const normalized = normalizeStudentFrontendCode({ html: code.html, css: code.css, javascript: code.javascript });
+          frontendValid = Boolean(normalized.html.trim()) && !text && !links.length && !repositoryUrl;
+        } catch {}
+      }
+      const contentValid = this.submissionType === "frontend" ? frontendValid : !code && (this.submissionType === "text" ? text.length >= 10 && !links.length && !repositoryUrl
         : this.submissionType === "link" ? links.length > 0 && !text && !repositoryUrl
         : this.submissionType === "repository" ? Boolean(repositoryUrl) && !text && !links.length
-        : this.submissionType === "mixed" && Boolean(text || links.length || repositoryUrl);
+        : this.submissionType === "mixed" && Boolean(text || links.length || repositoryUrl));
       if (!contentValid || !/^[A-Za-z0-9_-]{16,128}$/.test(attempt.idempotencyKey)) {
         this.invalidate("attempts", "Invalid submission content or request identifier.");
       }
@@ -1615,6 +1654,7 @@ export interface CreateStudentSubmissionInput {
   links?: string[];
 
   repositoryUrl?: string;
+  code?: StudentFrontendCode;
 }
 
 export interface ReviewStudentSubmissionInput {
@@ -1936,11 +1976,14 @@ function normalizeSubmissionContent(
     );
   }
 
-  const content = {
-    text,
-    links,
-    repositoryUrl,
-  };
+  const code = task.submissionType === "frontend" ? normalizeStudentFrontendCode(input.code) : null;
+  if (code && (!code.html.trim() || text || links.length || repositoryUrl)) {
+    throw new StudentSubmissionModelError("INVALID_FRONTEND_SUBMISSION", "HTML source is required; submit source files only.");
+  }
+  if (!code && input.code !== undefined) {
+    throw new StudentSubmissionModelError("UNEXPECTED_FRONTEND_CODE", "This task does not accept frontend source files.");
+  }
+  const content = { text, links, repositoryUrl, code };
 
   return {
     ...content,
@@ -2156,6 +2199,7 @@ export async function submitStudentTask(
     "text",
     "links",
     "repositoryUrl",
+    "code",
   ]);
 
   const taskId = cleanString(
@@ -2189,11 +2233,7 @@ export async function submitStudentTask(
           enrollment.domain,
         ),
 
-      planCode:
-        enrollment.planCode,
-
-      durationDays:
-        enrollment.durationDays,
+      $or: [{ workspaceMode: "frontend" }, { workspaceMode: { $ne: "frontend" }, planCode: enrollment.planCode, durationDays: enrollment.durationDays }],
 
       status: "published",
     })
@@ -2507,11 +2547,9 @@ export async function submitStudentTask(
     domainKey:
       task.domainKey,
 
-    planCode:
-      task.planCode,
+    planCode: enrollment.planCode,
 
-    durationDays:
-      task.durationDays,
+    durationDays: enrollment.durationDays,
 
     dayNumber:
       task.dayNumber,
@@ -2685,6 +2723,18 @@ function normalizeReviewScores(
   }
   const rubric =
     submission.evaluationRubric;
+  if (submission.submissionType === "frontend") {
+    const approved = input.action === "approve";
+    return {
+      score: approved ? submission.maximumPoints : 0,
+      rubricScores: rubric.map(item => ({
+        criterion: item.criterion,
+        maximumPoints: item.maximumPoints,
+        awardedPoints: approved ? item.maximumPoints : 0,
+        feedback: "",
+      })),
+    };
+  }
 
   if (
     !validInteger(
@@ -3017,7 +3067,7 @@ export async function reviewStudentSubmission(
 
   const feedback =
     cleanString(
-      input.feedback ?? "",
+      input.feedback ?? (submission.submissionType === "frontend" && input.action === "approve" ? "Task approved." : ""),
       STUDENT_SUBMISSION_MAX_FEEDBACK_LENGTH,
     );
 
@@ -3043,11 +3093,7 @@ export async function reviewStudentSubmission(
       domainKey:
         submission.domainKey,
 
-      planCode:
-        submission.planCode,
-
-      durationDays:
-        submission.durationDays,
+      $or: [{ workspaceMode: "frontend" }, { workspaceMode: { $ne: "frontend" }, planCode: submission.planCode, durationDays: submission.durationDays }],
 
       status:
         "published",
@@ -3331,13 +3377,13 @@ export function serializeStudentSubmission(
       ),
 
     maximumPoints:
-      submission.maximumPoints,
+      submission.submissionType === "frontend" ? null : submission.maximumPoints,
 
     passingPoints:
-      submission.passingPoints,
+      submission.submissionType === "frontend" ? null : submission.passingPoints,
 
     awardedPoints:
-      submission.awardedPoints,
+      submission.submissionType === "frontend" ? null : submission.awardedPoints,
 
     feedback:
       submission.feedback,
@@ -3364,6 +3410,7 @@ export function serializeStudentSubmission(
           repositoryUrl:
             latest.content
               .repositoryUrl,
+          code: latest.content.code ?? null,
         }
       : null,
 
@@ -3389,8 +3436,7 @@ export function serializeStudentSubmission(
                       .decision,
 
                   score:
-                    attempt.review
-                      .score,
+                    submission.submissionType === "frontend" ? null : attempt.review.score,
 
                   feedback:
                     attempt.review
@@ -3401,8 +3447,7 @@ export function serializeStudentSubmission(
                       .reviewedAt,
 
                   rubricScores:
-                    attempt.review
-                      .rubricScores,
+                    submission.submissionType === "frontend" ? [] : attempt.review.rubricScores,
                 }
               : null,
         }),
@@ -3528,6 +3573,7 @@ export function serializeAdminStudentSubmission(
             repositoryUrl:
               attempt.content
                 .repositoryUrl,
+            code: attempt.content.code ?? null,
           },
 
           review:
@@ -4034,11 +4080,7 @@ export async function calculateStudentTaskProgress(
   const taskFilter = {
     domainKey,
 
-    planCode:
-      enrollment.planCode,
-
-    durationDays:
-      enrollment.durationDays,
+    $or: [{ workspaceMode: "frontend" as const }, { workspaceMode: { $ne: "frontend" as const }, planCode: enrollment.planCode, durationDays: enrollment.durationDays }],
 
     status:
       "published" as const,

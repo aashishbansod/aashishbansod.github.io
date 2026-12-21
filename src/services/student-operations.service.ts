@@ -1131,7 +1131,7 @@ export function assertStudentOperationsAssessmentPassed(
     throw new StudentOperationsServiceError("ASSESSMENT_NOT_PASSED", "A verified passing selection assessment is required.", 409);
   }
   if (v2) {
-    const domain = normalizeAssessmentDomain(student.applicationDomain ?? "");
+    const domain = normalizeAssessmentDomain(student.applicationDomain?.trim() || student.selectionAssessmentDomain || "");
     if (!domain || !student.applicantId || !/^[a-f0-9]{24}$/i.test(String(student.selectionAssessmentId ?? "")) || !/^[a-f0-9]{24}$/i.test(String(student.selectionAttemptId ?? "")) || [student.selectionAssessmentDomain, student.internshipTrack].some(value => normalizeAssessmentDomain(value ?? "") !== domain) || [student.assessmentDomain, student.selectedInternshipDomain, student.internshipDomain, student.selectedDomain].some(value => Boolean(value) && normalizeAssessmentDomain(value ?? "") !== domain)) {
       throw new StudentOperationsServiceError("ASSESSMENT_DOMAIN_MISMATCH", "The approved application and selection assessment must match.", 409);
     }
@@ -1178,7 +1178,7 @@ export function assertStudentOperationsPlanSelection(
   }
   const plan = getStudentOperationsPlan(canonical || legacy);
   const startedAt = student.internshipSelectionWindowStartedAt;
-  if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || deadline.getTime() - startedAt.getTime() !== STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000 || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
+  if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || deadline.getTime() !== (student.flowVersion === 2 && isValidDate(student.credentialsExpiresAt) ? Math.min(startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000, student.credentialsExpiresAt.getTime()) : startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000) || (student.flowVersion === 2 && !isValidDate(student.credentialsExpiresAt)) || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
     throw new StudentOperationsServiceError("INVALID_PLAN_SELECTION", "The selected plan or selection window is invalid.", 409);
   }
   return plan;
@@ -1363,7 +1363,7 @@ export function assertStudentOperationsVerifiedPayment(
     if (!student.applicantId || (student.dashboardStudentId && (!/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/.test(student.dashboardStudentId) || [student.applicantId, student.studentId].some(id => typeof id === "string" && id.trim().toUpperCase() === student.dashboardStudentId!.trim().toUpperCase())))) {
       throw new StudentOperationsServiceError("CREDENTIAL_IDENTITY_CONFLICT", "Applicant and internship credential identities must remain separate.", 409);
     }
-    const domain = normalizeAssessmentDomain(student.applicationDomain ?? "");
+    const domain = normalizeAssessmentDomain(student.applicationDomain?.trim() || student.selectionAssessmentDomain || "");
     if (student.checkoutLifecycleStatus !== "verified" || payment.flowVersion !== 2 || payment.applicantId !== student.applicantId || String(payment.selectionAssessmentId ?? "") !== String(student.selectionAssessmentId ?? "") || String(payment.selectionAttemptId ?? "") !== String(student.selectionAttemptId ?? "") || normalizeAssessmentDomain(payment.applicationDomain ?? "") !== domain || normalizeAssessmentDomain(payment.selectionAssessmentDomain ?? "") !== domain || payment.selectionScore !== student.assessmentScore || payment.selectionPassingMarks !== student.assessmentPassingScore || !isValidDate(payment.selectionResultDeclaredAt) || !isValidDate(student.resultDeclaredAt) || payment.selectionResultDeclaredAt.getTime() !== student.resultDeclaredAt.getTime()) {
       throw new StudentOperationsServiceError("PAYMENT_SELECTION_IDENTITY_MISMATCH", "Payment must match the official domain selection assessment.", 409);
     }
@@ -1549,7 +1549,7 @@ async function requireAuthoritativeEnrollment(mainStudentId: string, allowPendin
     throw new StudentOperationsServiceError("ASSESSMENT_EVIDENCE_INVALID", "The official assessment and selection require Main Admin review.", 409);
   }
   if (snapshot.flowVersion === 2 || attempt.flowVersion === 2) {
-    const domain = normalizeAssessmentDomain(snapshot.applicationDomain ?? "");
+    const domain = normalizeAssessmentDomain(snapshot.applicationDomain?.trim() || snapshot.selectionAssessmentDomain || "");
     if (snapshot.flowVersion !== 2 || attempt.flowVersion !== 2 || attempt.assessmentKind !== "selection" || attempt.domainKey !== domain || normalizeAssessmentDomain(attempt.domain) !== domain || attempt.applicationId !== snapshot.applicationId || attempt.applicantId !== snapshot.applicantId || String(attempt.assessmentRef) !== String(snapshot.selectionAssessmentId) || String(attempt._id) !== String(snapshot.selectionAttemptId) || attempt.passingMarks !== snapshot.assessmentPassingScore) {
       throw new StudentOperationsServiceError("ASSESSMENT_IDENTITY_MISMATCH", "Official selection assessment identity requires Main Admin review.", 409);
     }
@@ -1561,7 +1561,7 @@ async function requireAuthoritativeEnrollment(mainStudentId: string, allowPendin
   }
   const deadline = snapshot.internshipSelectionDeadlineAt;
   const startedAt = snapshot.internshipSelectionWindowStartedAt;
-  if (!isValidDate(deadline) || !isValidDate(startedAt) || deadline.getTime() !== eligibility.selectionDeadline.getTime() || startedAt.getTime() !== attempt.resultDeclaredAt.getTime()) {
+  if (!isValidDate(deadline) || !isValidDate(startedAt) || deadline.getTime() !== (snapshot.flowVersion === 2 && isValidDate(snapshot.credentialsExpiresAt) ? Math.min(eligibility.selectionDeadline.getTime(), snapshot.credentialsExpiresAt.getTime()) : eligibility.selectionDeadline.getTime()) || startedAt.getTime() !== attempt.resultDeclaredAt.getTime()) {
     throw new StudentOperationsServiceError("SELECTION_WINDOW_MISMATCH", "The selection window requires Main Admin review.", 409);
   }
   const orderId = snapshot.razorpayOrderId;
@@ -1570,7 +1570,7 @@ async function requireAuthoritativeEnrollment(mainStudentId: string, allowPendin
   if (!snapshot.applicationId || !snapshot.studentId) throw new StudentOperationsServiceError("PAYMENT_OWNERSHIP_MISMATCH", "Student application ownership is required.", 409);
   const payments = await Payment.find({ $or: [{ orderId }, { paymentId }, { applicationId: snapshot.applicationId, status: "success" }] }).limit(2).maxTimeMS(8000).exec();
   const payment = payments[0];
-  if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || !EMAIL_PATTERN.test(normalizeEmail(snapshot.email)) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || normalizeDomain(payment.internship) !== track || (snapshot.flowVersion === 2 && normalizeAssessmentDomain(payment.internship ?? "") !== normalizeAssessmentDomain(snapshot.applicationDomain ?? ""))) {
+  if (payments.length !== 1 || !payment || !hasVerifiedPaymentEvidence(payment) || !EMAIL_PATTERN.test(normalizeEmail(snapshot.email)) || normalizeEmail(payment.email) !== normalizeEmail(snapshot.email) || normalizeDomain(payment.internship) !== track || (snapshot.flowVersion === 2 && normalizeAssessmentDomain(payment.internship ?? "") !== normalizeAssessmentDomain(snapshot.applicationDomain?.trim() || snapshot.selectionAssessmentDomain || ""))) {
     throw new StudentOperationsServiceError("PAYMENT_EVIDENCE_INVALID", "Payment requires Main Admin reconciliation.", 409);
   }
   const plan = assertStudentOperationsVerifiedPayment(snapshot, payment);
@@ -1652,7 +1652,7 @@ export async function requireStudentOperationsTrainingAccess(
 async function assertEnrollmentUnchanged(record: Awaited<ReturnType<typeof loadOperationsRecord>>, enrollment: Awaited<ReturnType<typeof requireAuthoritativeEnrollment>>, allowMirrorRepair = false) {
   const snapshot = enrollment.snapshot;
   if (snapshot.flowVersion === 2 && !allowMirrorRepair) {
-    const domain = normalizeAssessmentDomain(typeof snapshot.applicationDomain === "string" ? snapshot.applicationDomain : "");
+    const domain = normalizeAssessmentDomain(snapshot.applicationDomain?.trim() || snapshot.selectionAssessmentDomain || "");
     if (record.flowVersion !== 2 || record.applicantId !== snapshot.applicantId || normalizeAssessmentDomain(typeof record.applicationDomain === "string" ? record.applicationDomain : "") !== domain || normalizeAssessmentDomain(typeof record.selectionAssessmentDomain === "string" ? record.selectionAssessmentDomain : "") !== domain || normalizeAssessmentDomain(typeof record.internshipTrack === "string" ? record.internshipTrack : "") !== domain || String(record.selectionAssessmentId ?? "") !== String(snapshot.selectionAssessmentId ?? "") || String(record.selectionAttemptId ?? "") !== String(snapshot.selectionAttemptId ?? "") || record.assessmentScore !== snapshot.assessmentScore || record.assessmentPassingScore !== snapshot.assessmentPassingScore || String(record.paymentRecordId ?? "") !== String(enrollment.payment._id) || record.checkoutLifecycleStatus !== "verified") {
       throw new StudentOperationsServiceError("ENROLLMENT_SYNC_REQUIRED", "The Operations record must match the authoritative selection and payment identity.", 409);
     }

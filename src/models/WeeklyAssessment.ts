@@ -9,7 +9,6 @@ import { randomUUID } from "node:crypto";
 import { connectStudentDB } from "@/lib/db";
 
 const DAY_MS = 86400000;
-const IST_OFFSET_MS = 19800000;
 
 const COLLECTION_NAME = "weekly_assessments";
 
@@ -47,7 +46,7 @@ export const WEEKLY_ASSESSMENT_PLAN_CONFIG = Object.freeze({
     durationMonths: 1,
     amount: 499,
     amountInPaise: 49900,
-    maximumWeekNumber: 5,
+    maximumWeekNumber: 4,
   }),
   THREE_MONTHS: Object.freeze({
     code: "THREE_MONTHS",
@@ -55,7 +54,7 @@ export const WEEKLY_ASSESSMENT_PLAN_CONFIG = Object.freeze({
     durationMonths: 3,
     amount: 999,
     amountInPaise: 99900,
-    maximumWeekNumber: 13,
+    maximumWeekNumber: 12,
   }),
   SIX_MONTHS: Object.freeze({
     code: "SIX_MONTHS",
@@ -63,7 +62,7 @@ export const WEEKLY_ASSESSMENT_PLAN_CONFIG = Object.freeze({
     durationMonths: 6,
     amount: 1699,
     amountInPaise: 169900,
-    maximumWeekNumber: 26,
+    maximumWeekNumber: 25,
   }),
 });
 
@@ -74,7 +73,7 @@ export const WEEKLY_ASSESSMENT_LIMITS = Object.freeze({
   DURATION_SECONDS: 900,
   DURATION_MS: 900000,
   MAX_ATTEMPTS: 1,
-  MAX_WEEK_NUMBER: 26,
+  MAX_WEEK_NUMBER: 25,
   MAX_LEGACY_WEEK_NUMBER: 104,
   MAX_TOPICS: 40,
   MAX_TASKS: 30,
@@ -245,19 +244,13 @@ export function getWeeklyAssessmentEnrollmentWindow(
   endsAt: Date | null,
   weekNumber: number,
 ): { startAt: Date; dueAt: Date } | null {
-  if (!validDate(startedAt) || !validDate(endsAt) || !validInteger(weekNumber, 1, 26)) return null;
+  if (!validDate(startedAt) || !validDate(endsAt) ||
+      !validInteger(weekNumber, 1, WEEKLY_ASSESSMENT_LIMITS.MAX_WEEK_NUMBER)) return null;
   const start = startedAt.getTime();
   const end = endsAt.getTime();
-  if (end <= start) return null;
-  const weekStart = start + (weekNumber - 1) * 7 * DAY_MS;
-  const weekEnd = Math.min(end, weekStart + 7 * DAY_MS);
-  const localMidnight = Math.floor((start + IST_OFFSET_MS) / DAY_MS) * DAY_MS;
-  const weekday = new Date(localMidnight).getUTCDay();
-  const saturday = localMidnight + ((6 - weekday + 7) % 7 + (weekNumber - 1) * 7) * DAY_MS - IST_OFFSET_MS;
-  const opens = Math.max(saturday, start);
-  const closes = Math.min(saturday + DAY_MS, end, weekEnd);
-  if (weekStart >= end || opens >= weekEnd || closes - opens < WEEKLY_ASSESSMENT_LIMITS.DURATION_MS) return null;
-  return { startAt: new Date(opens), dueAt: new Date(closes) };
+  const opens = start + weekNumber * 7 * DAY_MS;
+  if (end <= start || end - opens < WEEKLY_ASSESSMENT_LIMITS.DURATION_MS) return null;
+  return { startAt: new Date(opens), dueAt: new Date(end) };
 }
 
 function getLocalDateKey(value: Date): string {
@@ -1314,7 +1307,7 @@ WeeklyAssessmentSchema.pre(
       ) {
         this.invalidate(
           "weekNumber",
-          "MCQ assessment week must be between one and twenty-six.",
+          "MCQ assessment week must be between one and twenty-five.",
         );
       }
 
@@ -1832,8 +1825,10 @@ export function getWeeklyAssessmentAvailability(
   if (assessment.assessmentType === "mcq" && (
     assessment.isLocked !== false ||
     assessment.durationMinutes !== WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES ||
-    !isWeeklyAssessmentSaturday(assessment.startAt) ||
-    getLocalDateKey(assessment.startAt) !== getLocalDateKey(new Date(assessment.dueAt.getTime() - 1)) ||
+    (assessment.scheduleMode !== "enrollment" && (
+      !isWeeklyAssessmentSaturday(assessment.startAt) ||
+      getLocalDateKey(assessment.startAt) !== getLocalDateKey(new Date(assessment.dueAt.getTime() - 1))
+    )) ||
     assessment.dueAt.getTime() - assessment.startAt.getTime() < WEEKLY_ASSESSMENT_LIMITS.DURATION_MS
   )) {
     return "invalid";
@@ -2003,7 +1998,7 @@ export function getWeeklyAssessmentEligibility(
       student.initialCredentialsRevokedAt.getTime() > now.getTime() ||
       student.loginEnabled !== false ||
       !domain ||
-      [student.applicationDomain, student.selectionAssessmentDomain, student.enrolledDomain]
+      [student.applicationDomain || student.selectionAssessmentDomain, student.selectionAssessmentDomain, student.enrolledDomain]
         .some(value => normalizeWeeklyAssessmentDomain(value) !== domain)
     ) {
       return eligibilityFailure("FINAL_ENROLLMENT_REQUIRED", "A verified final enrollment in the selected domain is required.");
@@ -2101,7 +2096,10 @@ export function getWeeklyAssessmentEligibility(
 
   if (assessment.scheduleMode === "enrollment") {
     const window = getWeeklyAssessmentEnrollmentWindow(student.internshipStartedAt, student.internshipEndsAt, assessment.weekNumber);
-    if (!window) return eligibilityFailure("ASSESSMENT_OUTSIDE_INTERNSHIP", "No eligible Saturday exists for this week.");
+    if (!window) return eligibilityFailure("ASSESSMENT_OUTSIDE_INTERNSHIP", "The internship does not contain a complete eligible assessment window.");
+    if (currentTime < window.startAt.getTime()) {
+      return eligibilityFailure("ASSESSMENT_WEEK_NOT_REACHED", "The required internship days have not been completed.");
+    }
     assessment = { ...assessment, ...window };
   }
 
@@ -2448,6 +2446,7 @@ export function serializeWeeklyAssessmentForStudent(
           value.assessmentType || "task",
           20,
         ),
+        scheduleMode: cleanString(value.scheduleMode, 20),
         status: "published",
         isLocked: false,
         startAt,

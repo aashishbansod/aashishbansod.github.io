@@ -1138,7 +1138,7 @@ export function hasStudentOperationsValidPlan(
     record.internshipSelectionWindowStartedAt.getTime() === record.resultDeclaredAt.getTime() &&
     record.internshipSelectionWindowStartedAt.getTime() <= record.internshipSelectionAt.getTime() &&
     record.internshipSelectionAt.getTime() < record.internshipSelectionDeadlineAt.getTime() &&
-    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() === STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS &&
+    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() <= STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS &&
     record.internshipDurationMonths ===
       plan.durationMonths &&
     record.internshipDurationDays ===
@@ -1253,7 +1253,7 @@ export function isStudentOperationsSelectionWindowExpired(
     !isHistoricalDate(record.internshipSelectionWindowStartedAt, now) ||
     !isValidDate(record.internshipSelectionDeadlineAt) ||
     record.internshipSelectionDeadlineAt.getTime() <= record.internshipSelectionWindowStartedAt.getTime() ||
-    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() !== STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS ||
+    record.internshipSelectionDeadlineAt.getTime() - record.internshipSelectionWindowStartedAt.getTime() > STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * MINUTE_MS ||
     record.internshipSelectionWindowExpired === true
   ) {
     return true;

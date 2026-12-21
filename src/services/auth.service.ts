@@ -1080,7 +1080,7 @@ async function validateOfficialResult(student: DatabaseRecord): Promise<LoginFai
   if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || !domain || domain !== normalizeAssessmentDomain(attempt.domain) || attempt.totalScore !== student.assessmentScore || !dateValue(attempt.resultDeclaredAt) || !dateValue(student.resultDeclaredAt) || dateValue(attempt.resultDeclaredAt)!.getTime() > Date.now() || dateValue(attempt.resultDeclaredAt)?.getTime() !== dateValue(student.resultDeclaredAt)?.getTime()) {
     return failure("Official assessment result requires verification.", "ASSESSMENT_RESULT_INVALID");
   }
-  if (v2 && (attempt.flowVersion !== 2 || attempt.assessmentKind !== "selection" || attempt.applicationId !== student.applicationId || attempt.applicantId !== student.applicantId || idString(attempt.assessmentRef) !== idString(student.selectionAssessmentId) || attempt.passingMarks !== student.assessmentPassingScore || domain !== normalizeAssessmentDomain(student.applicationDomain))) {
+  if (v2 && (attempt.flowVersion !== 2 || attempt.assessmentKind !== "selection" || attempt.applicationId !== student.applicationId || attempt.applicantId !== student.applicantId || idString(attempt.assessmentRef) !== idString(student.selectionAssessmentId) || attempt.passingMarks !== student.assessmentPassingScore || domain !== normalizeAssessmentDomain(student.applicationDomain || student.selectionAssessmentDomain))) {
     return failure("Selection assessment identity requires verification.", "ASSESSMENT_RESULT_INVALID");
   }
   return null;
@@ -1088,8 +1088,10 @@ async function validateOfficialResult(student: DatabaseRecord): Promise<LoginFai
 function validateDomainIdentity(student: DatabaseRecord, dashboard: boolean): LoginFailure | null {
   if (student.flowVersion !== 2) return null;
   const key = (value: unknown) => stringValue(value).toLowerCase().replace(/\s+/g, " ");
-  const domain = key(student.applicationDomain);
-  if (!domain || domain !== key(student.internshipTrack) || !stringValue(student.applicantId) || student.emailVerified !== true) return failure("Approved application identity requires verification.", "MAIN_ADMIN_APPROVAL_REQUIRED");
+  const domain = key(student.applicationDomain || student.selectionAssessmentDomain);
+  const assessmentDomain = key(student.selectionAssessmentDomain);
+  const track = key(student.internshipTrack);
+  if (!domain || (assessmentDomain && assessmentDomain !== domain) || (track && track !== domain) || !stringValue(student.applicantId) || student.emailVerified !== true) return failure("Approved application identity requires verification.", "MAIN_ADMIN_APPROVAL_REQUIRED");
   if (dashboard && (!INTERN_ID.test(stringValue(student.dashboardStudentId)) || normalizeStudentId(stringValue(student.dashboardStudentId)) === normalizeStudentId(stringValue(student.applicantId)) || normalizeStudentId(stringValue(student.dashboardStudentId)) === normalizeStudentId(stringValue(student.studentId)) || key(student.enrolledDomain) !== domain || !student.enrollmentId || !student.initialCredentialsRevokedAt || student.loginEnabled !== false)) return failure("Enrollment identity requires verification.", "ENROLLMENT_SYNC_REQUIRED");
   if (!dashboard && isStatus(student.studentOpsApprovalStatus, "approved")) return failure("Use your final internship dashboard credentials.", "LOGIN_DISABLED");
   return null;
@@ -1202,7 +1204,7 @@ function resolveAuthenticatedApplicantJourney(student: DatabaseRecord): Pick<Aut
       stringValue(student.paymentCurrency).toUpperCase() === "INR";
     return selected
       ? { applicantJourneyStage: "payment", applicantNextPath: "/student/payment" }
-      : { applicantJourneyStage: "internship-selection", applicantNextPath: "/student/internships" };
+      : { applicantJourneyStage: "assessment-result", applicantNextPath: "/assessment" };
   }
   if (isStatus(student.resultStatus, "failed") || isStatus(student.assessmentStatus, "failed", "evaluated")) {
     return { applicantJourneyStage: "assessment-result", applicantNextPath: "/assessment" };

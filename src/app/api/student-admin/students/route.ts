@@ -587,6 +587,7 @@ function getDomain(record: JsonObject): string {
   return (
     firstString(
       record.flowVersion === 2 ? record.applicationDomain : undefined,
+      record.flowVersion === 2 ? record.selectionAssessmentDomain : undefined,
       record.selectedInternshipDomain,
       record.internshipDomain,
       record.domain,
@@ -651,7 +652,7 @@ function hasPassedAssessment(record: JsonObject): boolean {
   const threshold = record.flowVersion === 2 ? passingScore : 36;
   if (threshold === null || threshold < 1 || passingScore !== threshold || score === null || score < threshold || (record.flowVersion !== 2 && score > 90)) return false;
   if (record.flowVersion !== 2) return true;
-  const domain = normalizeAssessmentDomain(cleanString(record.applicationDomain));
+  const domain = normalizeAssessmentDomain(cleanString(record.applicationDomain) || cleanString(record.selectionAssessmentDomain));
   return Boolean(domain && cleanString(record.applicantId) && cleanString(record.applicationId) && record.selectionAssessmentId && record.selectionAttemptId && normalizeAssessmentDomain(cleanString(record.selectionAssessmentDomain)) === domain && normalizeAssessmentDomain(cleanString(record.internshipTrack)) === domain);
 }
 
@@ -3827,7 +3828,7 @@ async function assertOfficialSelection(student: JsonObject, now: Date): Promise<
 }
 
 async function validateApplication(student: JsonObject): Promise<void> {
-  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
   const rows = await Application.find({ applicationId: cleanString(student.applicationId) }).limit(2).maxTimeMS(8000).lean().exec();
   const application = rows[0];
   if (rows.length !== 1 || !application || application.flowVersion !== 2 || application.status !== "approved" || application.emailVerified !== true || application.applicantId !== student.applicantId || application.studentId !== student.studentId || !String(application.approvedBy ?? "").trim() || String(application.approvedBy ?? "") !== String(student.adminApprovedBy ?? "") || !toDate(application.approvedAt) || toDate(application.approvedAt)!.getTime() > Date.now() || toDate(application.approvedAt)?.getTime() !== toDate(student.adminApprovedAt)?.getTime() || !toDate(application.selectionCompletedAt) || toDate(application.selectionCompletedAt)?.getTime() !== toDate(student.resultDeclaredAt)?.getTime() || !toDate(application.paymentPaidAt) || toDate(application.paymentPaidAt)?.getTime() !== toDate(student.paymentCompletedAt)?.getTime() || cleanString(application.email).toLowerCase() !== cleanString(student.email).toLowerCase() || !domain || normalizeAssessmentDomain(application.internshipDomain || application.internshipTrack || "") !== domain || normalizeAssessmentDomain(application.selectionAssessmentDomain || "") !== domain || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || application.assessmentStatus !== "passed" || application.paymentStatus !== "paid" || application.paymentId !== student.razorpayPaymentId || String(application.internshipId) !== String(student.internshipId) || application.planCode !== normalizePlanCode(student.internshipPlanCode || student.internshipPlan) || application.enrollmentReviewStatus !== student.studentOpsApprovalStatus) {
@@ -3889,15 +3890,15 @@ async function assertAuthoritativePayment(
     if (!toDate(payment.gatewayPaymentCapturedAt) || toDate(payment.gatewayPaymentCapturedAt)?.getTime() !== toDate(student.paymentCompletedAt)?.getTime()) {
       throw new ApiError(409, "PAYMENT_CAPTURE_TIMESTAMP_MISMATCH", "The captured payment timestamp requires reconciliation.");
     }
-    const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
-    if (!hasPaymentSelectionIdentity(payment) || payment.applicantId !== student.applicantId || String(payment.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(payment.selectionAttemptId) !== String(student.selectionAttemptId) || normalizeAssessmentDomain(cleanString(payment.applicationDomain)) !== domain || normalizeAssessmentDomain(cleanString(payment.selectionAssessmentDomain)) !== domain || payment.selectionScore !== student.assessmentScore || payment.selectionPassingMarks !== student.assessmentPassingScore || toDate(payment.selectionResultDeclaredAt)?.getTime() !== toDate(student.resultDeclaredAt)?.getTime()) {
+    const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
+    if (!hasPaymentSelectionIdentity(payment) || payment.applicantId !== student.applicantId || String(payment.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(payment.selectionAttemptId) !== String(student.selectionAttemptId) || normalizeAssessmentDomain(cleanString(payment.applicationDomain) || cleanString(payment.selectionAssessmentDomain)) !== domain || normalizeAssessmentDomain(cleanString(payment.selectionAssessmentDomain)) !== domain || payment.selectionScore !== student.assessmentScore || payment.selectionPassingMarks !== student.assessmentPassingScore || toDate(payment.selectionResultDeclaredAt)?.getTime() !== toDate(student.resultDeclaredAt)?.getTime()) {
       throw new ApiError(409, "PAYMENT_SELECTION_IDENTITY_MISMATCH", "Payment selection identity requires reconciliation.");
     }
     if (student.studentOpsApprovalStatus === "pending") {
       const Model = await getStudentOperationsModel();
       const mirrors = await Model.find({ mainStudentId: String(student._id) }).limit(2).maxTimeMS(QUERY_TIMEOUT).lean().exec();
       const mirror = mirrors[0];
-      if (mirrors.length !== 1 || !mirror || !canStudentOperationsApprove(mirror) || mirror.flowVersion !== 2 || mirror.applicantId !== student.applicantId || mirror.applicationId !== student.applicationId || mirror.studentId !== student.studentId || String(mirror.paymentRecordId) !== String(payment._id) || mirror.razorpayOrderId !== payment.orderId || mirror.razorpayPaymentId !== payment.paymentId || String(mirror.selectionAttemptId) !== String(student.selectionAttemptId) || String(mirror.selectionAssessmentId) !== String(student.selectionAssessmentId) || normalizeAssessmentDomain(cleanString(mirror.applicationDomain)) !== domain || String(mirror.internshipId) !== String(student.internshipId) || mirror.internshipPlanCode !== plan.code || mirror.assessmentScore !== student.assessmentScore || mirror.assessmentPassingScore !== student.assessmentPassingScore || lowerString(mirror.email) !== lowerString(student.email)) {
+      if (mirrors.length !== 1 || !mirror || !canStudentOperationsApprove(mirror) || mirror.flowVersion !== 2 || mirror.applicantId !== student.applicantId || mirror.applicationId !== student.applicationId || mirror.studentId !== student.studentId || String(mirror.paymentRecordId) !== String(payment._id) || mirror.razorpayOrderId !== payment.orderId || mirror.razorpayPaymentId !== payment.paymentId || String(mirror.selectionAttemptId) !== String(student.selectionAttemptId) || String(mirror.selectionAssessmentId) !== String(student.selectionAssessmentId) || normalizeAssessmentDomain(cleanString(mirror.applicationDomain) || cleanString(mirror.selectionAssessmentDomain)) !== domain || String(mirror.internshipId) !== String(student.internshipId) || mirror.internshipPlanCode !== plan.code || mirror.assessmentScore !== student.assessmentScore || mirror.assessmentPassingScore !== student.assessmentPassingScore || lowerString(mirror.email) !== lowerString(student.email)) {
         throw new ApiError(409, "ENROLLMENT_SYNC_REQUIRED", "The verified enrollment has not synchronized to Student Operations.");
       }
     }

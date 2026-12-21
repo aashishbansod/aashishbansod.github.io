@@ -791,7 +791,7 @@ function getPaymentLabel(student: Student): string {
   return student.paymentStatus;
 }
 function hasIndependentInternId(student: Student): boolean {
-  const id = student.dashboardStudentId.toUpperCase();
+  const id = student.dashboardStudentId.trim().toUpperCase();
   return /^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/.test(id) &&
     id !== student.applicantId.trim().toUpperCase();
 }
@@ -799,6 +799,7 @@ function hasIndependentInternId(student: Student): boolean {
 function getAccessLabel(student: Student): string {
   if (student.dashboardLoginEnabled && (!hasIndependentInternId(student) || student.operationsStatus !== "approved" || student.adminApprovalStatus !== "approved" || student.resultStatus !== "passed")) return "review required";
   if (!student.dashboardLoginEnabled) return "disabled";
+  if (getPaymentLabel(student) !== "record verified" || !student.accessConsistent) return "review required";
   if (student.workflowStage === "completed") return "completed";
   if (["expired", "completion_review"].includes(student.workflowStage)) return "expired";
   if (!student.endsAt || Date.parse(student.endsAt) <= Date.now() || !student.accessConsistent || getPaymentLabel(student) !== "record verified" || student.refundRecorded || student.reconciliationRequired || student.refundAmount > 0 || student.workflowStage !== "active") return "review required";
@@ -1630,8 +1631,7 @@ export default function StudentAdminDashboardPage() {
               </p>
               {data && (
                 <p className="mt-1 text-xs text-amber-700">
-                  Showing previously synchronized records.
-                  These records may be outdated.
+                  Student records and metrics are hidden until synchronization succeeds.
                 </p>
               )}
             </div>

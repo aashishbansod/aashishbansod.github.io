@@ -555,7 +555,7 @@ async function ensureDatabase(): Promise<void> {
 
 async function syncPaidApplicantReview(student: DatabaseRecord): Promise<void> {
   if (student.flowVersion !== 2 || student.paymentStatus !== "paid") return;
-  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain || student.selectionAssessmentDomain));
   const plan = normalizeInternshipPlan(student.internshipPlanCode || student.internshipPlan);
   const paymentId = cleanString(student.razorpayPaymentId);
   const paidAt = dateOrNull(student.paymentCompletedAt);
@@ -629,7 +629,7 @@ async function syncStudentOperationsRecord(
 
   const fields: Record<string, unknown> = {
     mainStudentId,
-    ...(student.flowVersion === 2 ? { flowVersion: 2, applicantId: normalizeId(student.applicantId), applicationDomain: cleanString(student.applicationDomain), selectionAssessmentDomain: cleanString(student.selectionAssessmentDomain), selectionAssessmentId: objectIdString(student.selectionAssessmentId), selectionAttemptId: objectIdString(student.selectionAttemptId), enrollmentId: cleanString(student.enrollmentId), enrolledDomain: cleanString(student.enrolledDomain), paymentRecordId: objectIdString(ledger?._id) } : {}),
+    ...(student.flowVersion === 2 ? { flowVersion: 2, applicantId: normalizeId(student.applicantId), applicationDomain: cleanString(student.applicationDomain || student.selectionAssessmentDomain), selectionAssessmentDomain: cleanString(student.selectionAssessmentDomain), selectionAssessmentId: objectIdString(student.selectionAssessmentId), selectionAttemptId: objectIdString(student.selectionAttemptId), enrollmentId: cleanString(student.enrollmentId), enrolledDomain: cleanString(student.enrolledDomain), paymentRecordId: objectIdString(ledger?._id) } : {}),
     studentId,
     applicationId,
     dashboardStudentId: normalizeId(student.dashboardStudentId),
@@ -1087,10 +1087,21 @@ function ensureInternshipSelectionDeadline(student: StudentDocument): Date {
   const declared = dateOrNull(student.resultDeclaredAt);
   const started = dateOrNull(student.internshipSelectionWindowStartedAt);
   const deadline = dateOrNull(student.internshipSelectionDeadlineAt);
-  if (!declared || !started || !deadline || declared.getTime() > Date.now() || started.getTime() !== declared.getTime() || deadline.getTime() !== createHoursExpiryDate(INTERNSHIP_SELECTION_WINDOW_HOURS, declared).getTime()) {
-    throw new StudentServiceError("ASSESSMENT_RECORD_CONFLICT", "The official selection deadline requires reconciliation.", 409);
+  const conflict = () => new StudentServiceError("ASSESSMENT_RECORD_CONFLICT", "The official selection deadline requires reconciliation.", 409);
+  if (!declared || !started || !deadline || declared.getTime() > Date.now() || started.getTime() !== declared.getTime()) {
+    throw conflict();
   }
-  return deadline;
+  const officialDeadline = createHoursExpiryDate(INTERNSHIP_SELECTION_WINDOW_HOURS, declared).getTime();
+  if (student.flowVersion !== 2) {
+    if (deadline.getTime() !== officialDeadline) throw conflict();
+    return deadline;
+  }
+  const issuedAt = dateOrNull(student.credentialsGeneratedAt);
+  const expiresAt = dateOrNull(student.credentialsExpiresAt);
+  if (!issuedAt || !expiresAt || issuedAt > declared || expiresAt.getTime() !== createExpiryDate(MAIN_CREDENTIAL_EXPIRY_DAYS, issuedAt).getTime()) throw conflict();
+  const effectiveDeadline = Math.min(officialDeadline, expiresAt.getTime());
+  if (effectiveDeadline <= declared.getTime() || (deadline.getTime() !== officialDeadline && deadline.getTime() !== effectiveDeadline)) throw conflict();
+  return new Date(effectiveDeadline);
 }
 
 function expireUnpaidSelectionJourney(student: StudentDocument, now = new Date()): void {
@@ -2701,7 +2712,7 @@ export async function abandonInternshipSelection(input: { studentId: string }): 
     if (student.flowVersion === 2) {
       const applications = await ApplicationModel.find({ applicationId: student.applicationId, flowVersion: 2 }).limit(2).session(session).exec();
       const application = applications[0];
-      const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+      const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain || student.selectionAssessmentDomain));
       if (applications.length !== 1 || !application || !domain || application.status !== "approved" || application.emailVerified !== true || application.applicantAccessStatus !== "active" || application.applicantId !== student.applicantId || application.studentId !== student.studentId || normalizeEmail(application.email) !== normalizeEmail(student.email) || String(application.approvedBy) !== String(student.adminApprovedBy) || normalizeAssessmentDomain(cleanString(application.internshipDomain)) !== domain || application.assessmentStatus !== "passed" || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || dateOrNull(application.selectionCompletedAt)?.getTime() !== dateOrNull(student.resultDeclaredAt)?.getTime() || application.paymentStatus === "paid" || application.paymentId || application.paymentPaidAt || application.enrollmentReviewStatus !== "not_ready" || String(application.internshipId ?? "") !== String(student.internshipId ?? "") || (application.planCode ?? "") !== (student.internshipPlanCode ?? "")) {
         throw new StudentServiceError("APPLICATION_SELECTION_SYNC_REQUIRED", "Application selection requires reconciliation.", 409);
       }
@@ -3150,7 +3161,7 @@ export async function recordVerifiedPayment(
     const ledgerDeadline = dateOrNull(ledger?.selectionWindowExpiresAt);
     if (
       ledgerRecords.length !== 1 || !ledger || String(ledger.internshipId) !== String(student.internshipId) || (ledger.studentId !== student.studentId && ledger.studentId !== objectIdString(student._id)) || ledger.applicationId !== student.applicationId || ledger.orderId !== orderId || ledger.paymentId !== paymentId || !hasVerifiedPaymentEvidence(ledger) ||
-      !capturedAt || !ledgerDeadline || ledgerDeadline.getTime() !== selectionDeadline.getTime() ||
+      !capturedAt || !ledgerDeadline || (ledgerDeadline.getTime() !== selectionDeadline.getTime() && ledgerDeadline.getTime() !== dateOrNull(student.internshipSelectionDeadlineAt)?.getTime()) ||
       capturedAt.getTime() >= selectionDeadline.getTime() ||
       student.internshipSelectionWindowExpired === true
     ) {
@@ -3349,7 +3360,7 @@ async function assertOperationsPaymentEvidence(student: StudentDocument): Promis
     throw new StudentServiceError("ASSESSMENT_EVIDENCE_INVALID", "Official enrollment evidence requires reconciliation.", 409);
   }
   if (student.flowVersion === 2) {
-    const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+    const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain || student.selectionAssessmentDomain));
     if (!domain || !attempt || attempt.flowVersion !== 2 || String(attempt.applicationId) !== String(student.applicationId) || String(attempt.applicantId) !== String(student.applicantId) || String(attempt.assessmentRef) !== String(student.selectionAssessmentId) || attempt.passingMarks !== passingScore || normalizeAssessmentDomain(cleanString(attempt.domain)) !== domain || normalizeAssessmentDomain(cleanString(student.selectionAssessmentDomain)) !== domain || normalizeAssessmentDomain(cleanString(student.internshipTrack)) !== domain) {
       throw new StudentServiceError("ASSESSMENT_EVIDENCE_INVALID", "Applicant domain or assessment evidence does not match.", 409);
     }
@@ -3364,7 +3375,7 @@ async function assertOperationsPaymentEvidence(student: StudentDocument): Promis
   }
   const records = await Payment.find({ $or: [{ orderId }, { paymentId }] }).limit(2).maxTimeMS(8000).lean().exec();
   const payment = records[0];
-  if (student.flowVersion === 2 && (!payment || payment.flowVersion !== 2 || String(payment.applicantId) !== String(student.applicantId) || String(payment.selectionAttemptId) !== String(student.selectionAttemptId) || String(payment.selectionAssessmentId) !== String(student.selectionAssessmentId) || normalizeAssessmentDomain(cleanString(payment.applicationDomain)) !== normalizeAssessmentDomain(cleanString(student.applicationDomain)) || normalizeAssessmentDomain(cleanString(payment.selectionAssessmentDomain)) !== normalizeAssessmentDomain(cleanString(student.applicationDomain)) || payment.selectionScore !== score || payment.selectionPassingMarks !== passingScore || dateOrNull(payment.selectionResultDeclaredAt)?.getTime() !== dateOrNull(student.resultDeclaredAt)?.getTime())) throw new StudentServiceError("PAYMENT_IDENTITY_MISMATCH", "Payment selection identity requires reconciliation.", 409);
+  if (student.flowVersion === 2 && (!payment || payment.flowVersion !== 2 || String(payment.applicantId) !== String(student.applicantId) || String(payment.selectionAttemptId) !== String(student.selectionAttemptId) || String(payment.selectionAssessmentId) !== String(student.selectionAssessmentId) || normalizeAssessmentDomain(cleanString(payment.applicationDomain)) !== normalizeAssessmentDomain(cleanString(student.applicationDomain || student.selectionAssessmentDomain)) || normalizeAssessmentDomain(cleanString(payment.selectionAssessmentDomain)) !== normalizeAssessmentDomain(cleanString(student.applicationDomain || student.selectionAssessmentDomain)) || payment.selectionScore !== score || payment.selectionPassingMarks !== passingScore || dateOrNull(payment.selectionResultDeclaredAt)?.getTime() !== dateOrNull(student.resultDeclaredAt)?.getTime())) throw new StudentServiceError("PAYMENT_IDENTITY_MISMATCH", "Payment selection identity requires reconciliation.", 409);
   const source = cleanString(payment?.verificationSource);
   const ledgerVerifiedAt = dateOrNull(payment?.verifiedAt);
   const evidence = payment as unknown as DatabaseRecord | undefined;
@@ -4647,8 +4658,8 @@ export async function recordWeeklyAssessment(
     const weekly = evidence.weeklyAssessments;
     if (!weekly.progressVerified) return { success: false, code: "WEEKLY_EVIDENCE_UNVERIFIED", message: "Weekly assessment evidence could not be verified." };
     const latest = weekly.records.filter(record => record.verified && record.status === "completed").sort((left, right) => right.weekNumber - left.weekNumber)[0];
-    if (!latest || latest.obtainedMarks !== input.score) return { success: false, code: "VERIFIED_ATTEMPT_REQUIRED", message: "Submit the assessment through the authorized weekly assessment endpoint." };
-    return { success: true, code: "WEEKLY_ASSESSMENT_COMPLETED", message: "Verified weekly assessment result retrieved.", data: { studentId: student.studentId, ...latest, score: latest.obtainedMarks, saturday: true, passingRequired: false, resultMode: "score-only", completedAssessments: weekly.completedAssessments, expectedAssessments: weekly.expectedAssessments, completionPercentage: weekly.completionPercentage } };
+    if (!latest) return { success: false, code: "VERIFIED_ATTEMPT_REQUIRED", message: "Submit the assessment through the authorized weekly assessment endpoint." };
+    return { success: true, code: "WEEKLY_ASSESSMENT_COMPLETED", message: "Verified weekly assessment result retrieved.", data: { studentId: student.studentId, ...latest, score: input.score, saturday: true, passingRequired: false, resultMode: "score-only", completedAssessments: weekly.completedAssessments, expectedAssessments: weekly.expectedAssessments, completionPercentage: weekly.completionPercentage } };
   } catch (error) {
     return handleServiceError("[StudentService] recordWeeklyAssessment", error);
   }

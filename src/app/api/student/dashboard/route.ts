@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { isValidObjectId } from "mongoose";
 import { randomUUID } from "node:crypto";
 import connectDB, { connectStudentDB } from "@/lib/db";
+import { listWeeklyAssessments } from "@/services/weekly-assessment.service";
 import { getVerifiedStudentProgress, type VerifiedStudentProgress } from "@/services/student-progress.service";
 import { getCertificateModel, CERTIFICATE_VALIDATION_SELECT, canAccessCertificateWithLiveProgress, serializeStudentCertificate } from "@/models/Certificate";
 import { normalizeStudentTaskDomain, listAvailableStudentTasks, type StudentTaskEnrollment } from "@/models/StudentTask";
@@ -1680,7 +1681,8 @@ function buildProfile(
     },
     weeklyAssessments: {
       available: permissions.assessments,
-      assessmentDay: "Saturday",
+      assessmentDay: null,
+      unlockIntervalDays: 7,
       timeZone: TIME_ZONE,
       scheduleMode: "enrollment",
       questionCount: 30,
@@ -1688,7 +1690,7 @@ function buildProfile(
       maximumAttempts: 1,
       passingRequired: false,
       negativeMarking: false,
-      resultMode: "score-only",
+      resultMode: "admin-approved-answer-key",
       sharedDomainWeekBank: true,
     },
     project: {
@@ -1821,6 +1823,9 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
   const feedPromise = profile.permissions.tasks && workspace.active
     ? loadTodayTaskFeed(student, workspace, now).catch(() => null)
     : Promise.resolve(null);
+  const weeklyPromise = profile.permissions.assessments && workspace.active
+    ? listWeeklyAssessments(String(student._id), 1, 25).catch(() => null)
+    : Promise.resolve(null);
   let live: VerifiedStudentProgress | null = null;
   try {
     const result = await getVerifiedStudentProgress(String(student._id));
@@ -1887,15 +1892,23 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
   };
   const taskProgress = live?.tasks.progressVerified ? percentage(live.tasks.taskCompletionPercentage) : null;
   const projectProgress = live && !live.projects.blockers.length ? percentage(live.projects.percentage) : null;
-  const weekly = profile.permissions.assessments && live?.weeklyAssessments.progressVerified ? live.weeklyAssessments : null;
+  const weekly = await weeklyPromise;
   const coding = live && !live.coding.blockers.length ? live.coding : null;
   const tasks = live?.tasks.progressVerified ? live.tasks : null;
-  const upcoming = weekly?.records.filter(item => item.status === "upcoming" || item.status === "available" || item.status === "in-progress").sort((a, b) => (timestamp(a.startAt) ?? Infinity) - (timestamp(b.startAt) ?? Infinity))[0];
-  const attemptAvailable = workspace.active && profile.permissions.assessments && !!weekly?.records.some(item => {
-    const start = timestamp(item.startAt);
-    const end = timestamp(item.dueAt);
-    return item.assessmentId !== null && start !== null && end !== null && now.getTime() >= start && now.getTime() < end && new Date(now.getTime() + 19_800_000).getUTCDay() === 6 && (item.status === "in-progress" || (item.status === "available" && end - now.getTime() >= 900_000));
-  });
+  const weeklyRecords = weekly?.assessments.map(item => ({
+    assessmentId: item.id || null,
+    weekNumber: item.weekNumber,
+    title: item.title,
+    startAt: iso(item.startAt),
+    dueAt: iso(item.dueAt),
+    status: item.calendarStatus === "locked" ? "upcoming" : item.calendarStatus,
+    calendarStatus: item.calendarStatus,
+    attemptId: item.attemptId,
+    answerKeyAvailable: item.answerKeyAvailable,
+    canStart: item.canStart,
+  })) ?? null;
+  const upcoming = weeklyRecords?.filter(item => ["upcoming", "available", "in-progress", "awaiting-publication"].includes(item.status)).sort((a, b) => (timestamp(a.startAt) ?? Infinity) - (timestamp(b.startAt) ?? Infinity))[0];
+  const attemptAvailable = workspace.active && profile.permissions.assessments && !!weeklyRecords?.some(item => item.status === "in-progress" || item.canStart);
   const latest = await authenticateDashboardStudent();
   const latestWorkspace = await authorizeWorkspace(latest.student, new Date());
   if (latest.userId !== String(student._id) || latestWorkspace.internId !== workspace.internId || latestWorkspace.plan.code !== workspace.plan.code || latestWorkspace.start.getTime() !== workspace.start.getTime() || latestWorkspace.end.getTime() !== workspace.end.getTime() || latestWorkspace.active !== workspace.active || latestWorkspace.completed !== workspace.completed || latestWorkspace.currentDay !== workspace.currentDay || latestWorkspace.payment.revision !== workspace.payment.revision || latest.sessionExpiresAt !== sessionExpiresAt || timestamp(student.updatedAt) === null || student.operationsRevisionAt === null || timestamp(latest.student.updatedAt) !== timestamp(student.updatedAt) || latest.student.operationsRevisionAt !== student.operationsRevisionAt) throw new DashboardError(409, "ENROLLMENT_CHANGED", "Your enrollment changed. Refresh your dashboard.");
@@ -1912,31 +1925,27 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
     totalTasksApproved: tasks?.totalTasksApproved ?? null,
     totalCodingProblemsAssigned: coding?.required ?? null,
     totalCodingProblemsApproved: coding?.solved ?? null,
-    totalRequiredWeeklyAssessments: weekly?.expectedAssessments ?? null,
-    totalCompletedWeeklyAssessments: weekly?.completedAssessments ?? null,
-    progress: { ...profile.progress, currentLearningDay: workspace.currentDay, completedLearningDays: tasks?.totalCompletedTaskDays ?? null, weeklyAssessmentCompletionPercentage: weekly?.completionPercentage ?? null, weeklyAssessmentPercentage: weekly?.percentage ?? null, overall, learning: overall, learningProgressPercentage: overall, overallProgressPercentage: overall, tasks: taskProgress, taskCompletionPercentage: taskProgress, projects: projectProgress, projectCompletionPercentage: projectProgress, totalTasksAssigned: tasks?.totalTasksAssigned ?? null, totalTasksSubmitted: tasks?.totalTasksSubmitted ?? null, totalTasksApproved: tasks?.totalTasksApproved ?? null, verified, source: verified ? "verified-module-records" : "unavailable", blockers: live?.blockers ?? ["PROGRESS_UNAVAILABLE"], completionEligible: live?.completionEligible === true, certificateEligible: live?.certificateEligible === true },
+    totalRequiredWeeklyAssessments: weekly?.progress.scheduledAssessments ?? null,
+    totalCompletedWeeklyAssessments: weekly?.progress.completedAssessments ?? null,
+    progress: { ...profile.progress, currentLearningDay: workspace.currentDay, completedLearningDays: tasks?.totalCompletedTaskDays ?? null, weeklyAssessmentCompletionPercentage: weekly?.progress.completionPercentage ?? null, overall, learning: overall, learningProgressPercentage: overall, overallProgressPercentage: overall, tasks: taskProgress, taskCompletionPercentage: taskProgress, projects: projectProgress, projectCompletionPercentage: projectProgress, totalTasksAssigned: tasks?.totalTasksAssigned ?? null, totalTasksSubmitted: tasks?.totalTasksSubmitted ?? null, totalTasksApproved: tasks?.totalTasksApproved ?? null, verified, source: verified ? "verified-module-records" : "unavailable", blockers: live?.blockers ?? ["PROGRESS_UNAVAILABLE"], completionEligible: live?.completionEligible === true, certificateEligible: live?.certificateEligible === true },
     tasks: { ...profile.tasks, assigned: tasks?.totalTasksAssigned ?? null, submitted: tasks?.totalTasksSubmitted ?? null, approved: tasks?.totalTasksApproved ?? null, pendingReview: tasks?.totalTasksPendingReview ?? null, today: feed?.records ?? null, records: feed?.records ?? null, feedAvailable: feed !== null, todayTotal: feed?.total ?? null, feedTruncated: feed !== null && feed.total > feed.records.length },
     todayTasks: feed?.records ?? null,
     coding: { ...profile.coding, assigned: coding?.required ?? null, approved: coding?.solved ?? null },
     weeklyAssessments: {
       ...profile.weeklyAssessments,
-      assigned: weekly?.expectedAssessments ?? null,
-      expectedAssessments: weekly?.expectedAssessments ?? null,
-      scheduledAssessments: weekly?.scheduledAssessments ?? null,
-      completedAssessments: weekly?.completedAssessments ?? null,
-      missedAssessments: weekly?.missedAssessments ?? null,
-      unpublishedAssessments: weekly?.unpublishedAssessments ?? null,
-      completionPercentage: weekly?.completionPercentage ?? null,
-      percentage: weekly?.percentage ?? null,
-      obtainedMarks: weekly?.obtainedMarks ?? null,
-      totalMarks: weekly?.totalMarks ?? null,
-      correctAnswers: weekly?.correctAnswers ?? null,
-      incorrectAnswers: weekly?.incorrectAnswers ?? null,
-      unansweredQuestions: weekly?.unansweredQuestions ?? null,
-      accuracy: weekly?.accuracy ?? null,
-      nextAssessmentDate: upcoming ? istDate(upcoming.startAt) : null,
-      schedule: upcoming ? { date: istDate(upcoming.startAt), startsAt: iso(upcoming.startAt), endsAt: iso(upcoming.dueAt), timeZone: TIME_ZONE } : null,
-      records: weekly?.records ?? null,
+      assigned: weekly?.progress.scheduledAssessments ?? null,
+      expectedAssessments: weekly?.progress.scheduledAssessments ?? null,
+      scheduledAssessments: weekly?.progress.scheduledAssessments ?? null,
+      publishedAssessments: weekly?.progress.publishedAssessments ?? null,
+      completedAssessments: weekly?.progress.completedAssessments ?? null,
+      missedAssessments: weekly?.progress.missedAssessments ?? null,
+      unpublishedAssessments: weeklyRecords?.filter(item => item.calendarStatus === "awaiting-publication").length ?? null,
+      completionPercentage: weekly?.progress.completionPercentage ?? null,
+      pendingReview: weekly?.progress.pendingReview ?? null,
+      releasedAnswerKeys: weekly?.progress.releasedAnswerKeys ?? null,
+      nextAssessmentDate: upcoming && dateValue(upcoming.startAt) ? istDate(dateValue(upcoming.startAt)!) : null,
+      schedule: upcoming && dateValue(upcoming.startAt) ? { date: istDate(dateValue(upcoming.startAt)!), startsAt: iso(upcoming.startAt), endsAt: iso(upcoming.dueAt), timeZone: TIME_ZONE } : null,
+      records: weeklyRecords,
       attemptAvailable,
       progressVerified: weekly !== null,
     },

@@ -393,6 +393,8 @@ interface WeeklyProgressAttempt {
   unansweredQuestions?: number | null;
   accuracy?: number | null;
   timeTakenSeconds?: number | null;
+  answerKeyReleasedAt?: Date | null;
+  answerKeyReleasedBy?: unknown;
   status: "in-progress" | "submitted" | "expired";
 }
 
@@ -406,6 +408,18 @@ function validAssessmentRevision(assessment: WeeklyProgressAssessment, attempt: 
   if (assessment.status === "locked") return validProgressDate(assessment.lockedAt) && assessment.lockedAt >= startedAt && assessment.version === attempt.assessmentVersion + 1;
   if (assessment.status === "archived") return validProgressDate(assessment.lockedAt) && validProgressDate(assessment.archivedAt) && assessment.lockedAt >= startedAt && assessment.archivedAt >= assessment.lockedAt && assessment.version === attempt.assessmentVersion + 2;
   return false;
+}
+
+function validStoredAssessmentWindow(enrollment: StudentTaskEnrollment, weekNumber: number, storedStart: Date, storedEnd: Date, startAt: Date, dueAt: Date): boolean {
+  if (storedStart.getTime() === startAt.getTime() && storedEnd.getTime() === dueAt.getTime()) return true;
+  const start = enrollment.internshipStartedAt.getTime();
+  const end = enrollment.internshipEndsAt.getTime();
+  const offset = 19800000;
+  const midnight = Math.floor((start + offset) / DAY_MS) * DAY_MS;
+  const saturday = midnight + ((6 - new Date(midnight).getUTCDay() + 7) % 7 + (weekNumber - 1) * 7) * DAY_MS - offset;
+  const opens = Math.max(saturday, start);
+  const closes = Math.min(saturday + DAY_MS, end, start + weekNumber * 7 * DAY_MS);
+  return closes - opens >= 900000 && storedStart.getTime() === opens && storedEnd.getTime() === closes;
 }
 
 async function weeklyProgress(enrollment: StudentTaskEnrollment, now: Date) {
@@ -425,24 +439,32 @@ async function weeklyProgress(enrollment: StudentTaskEnrollment, now: Date) {
   const byWeek = new Map<number, WeeklyProgressAssessment>();
   const byAssessment = new Map<string, WeeklyProgressAttempt>();
   for (const assessment of assessments) {
-    if (byWeek.has(assessment.weekNumber)) blockers.add("DUPLICATE_ASSESSMENT_WEEK");
-    else byWeek.set(assessment.weekNumber, assessment);
+    const previous = byWeek.get(assessment.weekNumber);
+    if (previous?.status === "published" && assessment.status === "published") blockers.add("DUPLICATE_ASSESSMENT_WEEK");
+    if (!previous || assessment.status === "published" || (previous.status !== "published" && assessment.version > previous.version)) byWeek.set(assessment.weekNumber, assessment);
   }
   for (const attempt of attempts) {
     const key = String(attempt.assessmentId);
     if (byAssessment.has(key)) blockers.add("DUPLICATE_ASSESSMENT_ATTEMPT");
     else byAssessment.set(key, attempt);
   }
-  let obtainedMarks = 0, totalMarks = 0, correctAnswers = 0, incorrectAnswers = 0, unansweredQuestions = 0;
+  let pendingReviewCount = 0, releasedAnswerKeyCount = 0;
+  const attemptsByWeek = new Map<number, WeeklyProgressAttempt[]>();
+  for (const attempt of attempts) {
+    const group = attemptsByWeek.get(attempt.weekNumber) ?? [];
+    group.push(attempt);
+    attemptsByWeek.set(attempt.weekNumber, group);
+    if (group.length > 1) blockers.add("DUPLICATE_ASSESSMENT_ATTEMPT");
+  }
   const completedWeeks: number[] = [];
   const records = windows.map(({ weekNumber, startAt, dueAt }) => {
-    const assessment = byWeek.get(weekNumber);
+    const candidates = attemptsByWeek.get(weekNumber) ?? [];
+    const attempt = candidates.length === 1 ? candidates[0] : undefined;
+    const assessment = attempt ? assessments.find(row => String(row._id) === String(attempt.assessmentId) && row.weekNumber === weekNumber) : byWeek.get(weekNumber);
     const id = assessment ? String(assessment._id) : null;
-    const attempt = id ? byAssessment.get(id) : undefined;
     if (id) byAssessment.delete(id);
     let verified = false;
     let score: ReturnType<typeof calculateWeeklyAssessmentScore> | null = null;
-    let timeTakenSeconds: number | null = null;
     const published = assessment && validProgressDate(assessment.publishedAt) && assessment.publishedAt <= now && assessment.totalMarks === 30;
     if (assessment && !published) blockers.add("INVALID_ASSESSMENT_PUBLICATION");
     if (attempt && assessment && (attempt.status === "submitted" || attempt.status === "expired")) {
@@ -451,25 +473,26 @@ async function weeklyProgress(enrollment: StudentTaskEnrollment, now: Date) {
         const { startedAt, expiresAt, submittedAt, evaluatedAt, assessmentStartAt, assessmentDueAt } = attempt;
         if (validProgressDate(startedAt) && validProgressDate(expiresAt) && validProgressDate(submittedAt) && validProgressDate(evaluatedAt) && validProgressDate(assessmentStartAt) && validProgressDate(assessmentDueAt)) {
           const seconds = Math.ceil((submittedAt.getTime() - startedAt.getTime()) / 1000);
-          verified = Boolean(published && validProgressDate(assessment.publishedAt) && assessment.publishedAt <= startedAt && attempt.weekNumber === weekNumber && validAssessmentRevision(assessment, attempt, startedAt) && attempt.answerKey.length === 30 && new Set(attempt.answerKey.map(q => q.questionId)).size === 30 && attempt.answerKey.every(q => q.marks === 1 && Number.isInteger(q.correctOptionIndex) && q.correctOptionIndex >= 0 && q.correctOptionIndex <= 3) && Array.isArray(attempt.answers) && attempt.answers.length <= 30 && new Set(attempt.answers.map(a => a.questionId)).size === attempt.answers.length && attempt.answers.every(a => attempt.answerKey.some(q => q.questionId === a.questionId) && (a.selectedOptionIndex === null || Number.isInteger(a.selectedOptionIndex) && a.selectedOptionIndex >= 0 && a.selectedOptionIndex <= 3)) && computed.totalMarks === 30 && attempt.totalMarks === computed.totalMarks && attempt.obtainedMarks === computed.obtainedMarks && attempt.percentage === computed.percentage && (attempt.correctAnswers == null || attempt.correctAnswers === computed.correctAnswers) && (attempt.incorrectAnswers == null || attempt.incorrectAnswers === computed.incorrectAnswers) && (attempt.unansweredQuestions == null || attempt.unansweredQuestions === computed.unansweredQuestions) && (attempt.accuracy == null || attempt.accuracy === computed.accuracy) && (attempt.timeTakenSeconds == null || attempt.timeTakenSeconds === seconds) && assessmentStartAt.getTime() === startAt.getTime() && assessmentDueAt.getTime() === dueAt.getTime() && startedAt >= startAt && expiresAt <= dueAt && expiresAt.getTime() - startedAt.getTime() === 900000 && submittedAt >= startedAt && evaluatedAt >= submittedAt && evaluatedAt <= now && (attempt.status === "submitted" ? submittedAt < expiresAt : submittedAt.getTime() === expiresAt.getTime()));
-          if (verified) { score = computed; timeTakenSeconds = seconds; }
+          verified = Boolean(published && validProgressDate(assessment.publishedAt) && assessment.publishedAt <= startedAt && attempt.weekNumber === weekNumber && validAssessmentRevision(assessment, attempt, startedAt) && attempt.answerKey.length === 30 && new Set(attempt.answerKey.map(q => q.questionId)).size === 30 && attempt.answerKey.every(q => q.marks === 1 && Number.isInteger(q.correctOptionIndex) && q.correctOptionIndex >= 0 && q.correctOptionIndex <= 3) && Array.isArray(attempt.answers) && attempt.answers.length <= 30 && new Set(attempt.answers.map(a => a.questionId)).size === attempt.answers.length && attempt.answers.every(a => attempt.answerKey.some(q => q.questionId === a.questionId) && (a.selectedOptionIndex === null || Number.isInteger(a.selectedOptionIndex) && a.selectedOptionIndex >= 0 && a.selectedOptionIndex <= 3)) && computed.totalMarks === 30 && attempt.totalMarks === computed.totalMarks && attempt.obtainedMarks === computed.obtainedMarks && attempt.percentage === computed.percentage && (attempt.correctAnswers == null || attempt.correctAnswers === computed.correctAnswers) && (attempt.incorrectAnswers == null || attempt.incorrectAnswers === computed.incorrectAnswers) && (attempt.unansweredQuestions == null || attempt.unansweredQuestions === computed.unansweredQuestions) && (attempt.accuracy == null || attempt.accuracy === computed.accuracy) && (attempt.timeTakenSeconds == null || attempt.timeTakenSeconds === seconds) && validStoredAssessmentWindow(enrollment, weekNumber, assessmentStartAt, assessmentDueAt, startAt, dueAt) && startedAt >= assessmentStartAt && expiresAt <= assessmentDueAt && expiresAt.getTime() - startedAt.getTime() === 900000 && submittedAt >= startedAt && evaluatedAt >= submittedAt && evaluatedAt <= now && (attempt.status === "submitted" ? submittedAt < expiresAt : submittedAt.getTime() === expiresAt.getTime()));
+          if (verified) score = computed;
         }
       } catch { verified = false; }
       if (!verified) blockers.add("UNVERIFIED_ASSESSMENT_RESULT");
     }
     if (verified && score) {
       completedWeeks.push(weekNumber);
-      obtainedMarks += score.obtainedMarks;
-      totalMarks += score.totalMarks;
-      correctAnswers += score.correctAnswers;
-      incorrectAnswers += score.incorrectAnswers;
-      unansweredQuestions += score.unansweredQuestions;
+
+    }
+    const released = Boolean(verified && attempt && validProgressDate(attempt.answerKeyReleasedAt) && validProgressDate(attempt.evaluatedAt) && attempt.answerKeyReleasedAt >= attempt.evaluatedAt && attempt.answerKeyReleasedAt <= now && /^[a-f0-9]{24}$/i.test(String(attempt.answerKeyReleasedBy ?? "")));
+    if (verified) {
+      if (released) releasedAnswerKeyCount++;
+      else pendingReviewCount++;
     }
     const status = verified ? "completed" : attempt ? attempt.status === "in-progress" ? validProgressDate(attempt.expiresAt) && now >= attempt.expiresAt ? "finalization-pending" : "in-progress" : "verification-required" : !assessment ? now >= dueAt ? "missed" : "not-published" : now < startAt ? "upcoming" : now >= dueAt ? "missed" : !published || assessment.status !== "published" || assessment.isLocked ? "locked" : dueAt.getTime() - now.getTime() < 900000 ? "closed" : "available";
-    return { assessmentId: id, title: assessment?.title ?? `Week ${weekNumber} Assessment`, weekNumber, startAt, dueAt, status, verified, obtainedMarks: score?.obtainedMarks ?? null, totalMarks: 30, correctAnswers: score?.correctAnswers ?? null, incorrectAnswers: score?.incorrectAnswers ?? null, unansweredQuestions: score?.unansweredQuestions ?? null, accuracy: score?.accuracy ?? null, percentage: score?.percentage ?? null, timeTakenSeconds };
+    return { assessmentId: id, title: assessment?.title ?? `Week ${weekNumber} Assessment`, weekNumber, startAt, dueAt, status, verified, answerKeyAvailable: released, answerKeyReleasedAt: released ? attempt?.answerKeyReleasedAt ?? null : null, reviewStatus: verified ? released ? "released" : "pending" : null };
   });
   if (byAssessment.size) blockers.add("UNMATCHED_ASSESSMENT_ATTEMPT");
-  return { records, expectedAssessments: windows.length, scheduledAssessments: records.filter(r => r.assessmentId !== null).length, verifiedAssessments: completedWeeks.length, completedAssessments: completedWeeks.length, missedAssessments: records.filter(r => r.status === "missed").length, unpublishedAssessments: records.filter(r => r.assessmentId === null).length, obtainedMarks, totalMarks, correctAnswers, incorrectAnswers, unansweredQuestions, accuracy: correctAnswers + incorrectAnswers ? Math.round(correctAnswers / (correctAnswers + incorrectAnswers) * 10000) / 100 : null, percentage: totalMarks ? Math.round(obtainedMarks / totalMarks * 10000) / 100 : null, completionPercentage: percent(completedWeeks.length, windows.length), maximumWeekNumber: plan.maximumWeekNumber, completedWeeks, progressVerified: blockers.size === 0, blockers: [...blockers], completionPolicyVerified: false };
+  return { records, expectedAssessments: windows.length, scheduledAssessments: records.filter(r => r.assessmentId !== null).length, verifiedAssessments: completedWeeks.length, completedAssessments: completedWeeks.length, missedAssessments: records.filter(r => r.status === "missed").length, unpublishedAssessments: records.filter(r => r.assessmentId === null).length, pendingReviewCount, releasedAnswerKeyCount, percentage: percent(completedWeeks.length, windows.length), completionPercentage: percent(completedWeeks.length, windows.length), maximumWeekNumber: plan.maximumWeekNumber, completedWeeks, progressVerified: blockers.size === 0, blockers: [...blockers], completionPolicyVerified: false };
 }
 
 function percent(done: number, total: number): number {

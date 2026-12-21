@@ -38,7 +38,6 @@ export type WeeklyAssessmentAttemptStatus =
 const COLLECTION = "weekly_assessment_attempts";
 const MODEL_NAME = "WeeklyAssessmentAttempt";
 const DAY_MS = 86_400_000;
-const IST_OFFSET_MS = 19_800_000;
 
 function isInteger(
   value: unknown,
@@ -454,6 +453,9 @@ const weeklyAssessmentAttemptSchema = new Schema(
       default: null,
     },
 
+    answerKeyReleasedAt: { type: Date, default: null },
+    answerKeyReleasedBy: { type: Schema.Types.ObjectId, default: null },
+
     tabSwitches: {
       type: Number,
       default: 0,
@@ -552,6 +554,7 @@ interface WeeklyAssessmentAttemptHookDocument
   get(path: string): unknown;
   isSelected(path: string): boolean;
   isModified(path: string): boolean;
+  modifiedPaths(): string[];
   set(path: string, value: unknown): unknown;
   readonly constructor: WeeklyAssessmentAttemptModel;
 }
@@ -763,7 +766,6 @@ weeklyAssessmentAttemptSchema.pre(
     const startedAt = (startedAtValue as Date).getTime();
     const expiresAt = (expiresAtValue as Date).getTime();
 
-    const saturday = (value: number) => new Date(value + IST_OFFSET_MS).getUTCDay() === 6;
     const window = getWeeklyAssessmentEnrollmentWindow(new Date(internshipStart), new Date(internshipEnd), document.weekNumber);
 
     if (
@@ -780,7 +782,7 @@ weeklyAssessmentAttemptSchema.pre(
       expiresAt !== Math.min(startedAt + L.DURATION_MS, assessmentDue) ||
       expiresAt > assessmentDue ||
       expiresAt > internshipEnd ||
-      (document.isNew && (!window || assessmentStart !== window.startAt.getTime() || assessmentDue !== window.dueAt.getTime() || !saturday(startedAt) || !saturday(expiresAt - 1)))
+      (document.isNew && (!window || assessmentStart !== window.startAt.getTime() || assessmentDue !== window.dueAt.getTime()))
     ) {
       throw new WeeklyAssessmentAttemptError(
         "INVALID_ATTEMPT_SCHEDULE",
@@ -966,6 +968,12 @@ weeklyAssessmentAttemptSchema.pre(
       );
     }
 
+    const releasedAt = document.get("answerKeyReleasedAt");
+    const releasedBy = document.get("answerKeyReleasedBy");
+    if ((releasedAt != null || releasedBy != null) && (document.status === "in-progress" || !isValidDate(releasedAt) || !isValidObjectId(releasedBy) || !isValidDate(document.evaluatedAt) || releasedAt.getTime() < document.evaluatedAt.getTime() || releasedAt.getTime() > now)) {
+      throw new WeeklyAssessmentAttemptError("INVALID_ANSWER_KEY_RELEASE", "Invalid answer key release evidence.", 409);
+    }
+
     if (document.status === "in-progress") {
       if (
         document.submittedAt != null ||
@@ -1077,7 +1085,7 @@ weeklyAssessmentAttemptSchema.pre(
     const previous = await model
       .findById(document._id)
       .select(
-        "status expiresAt answers tabSwitches fullscreenExits",
+        "status expiresAt answers tabSwitches fullscreenExits answerKeyReleasedAt answerKeyReleasedBy",
       )
       .lean()
       .exec();
@@ -1090,6 +1098,12 @@ weeklyAssessmentAttemptSchema.pre(
       );
     }
 
+    if (previous.status !== "in-progress" && previous.answerKeyReleasedAt == null && previous.answerKeyReleasedBy == null && isValidDate(document.get("answerKeyReleasedAt")) && isValidObjectId(document.get("answerKeyReleasedBy")) && document.status === previous.status && document.modifiedPaths().every(path => ["answerKeyReleasedAt", "answerKeyReleasedBy", "updatedAt"].includes(path))) {
+      return;
+    }
+    if (document.isModified("answerKeyReleasedAt") || document.isModified("answerKeyReleasedBy")) {
+      throw new WeeklyAssessmentAttemptError("INVALID_ANSWER_KEY_RELEASE", "Only finalized attempts may be released once.", 409);
+    }
     if (previous.status !== "in-progress") {
       throw new WeeklyAssessmentAttemptError(
         "ATTEMPT_ALREADY_FINALIZED",
@@ -1407,7 +1421,7 @@ export async function createWeeklyAssessmentAttempt(
   );
 
   const window = getWeeklyAssessmentEnrollmentWindow(student.internshipStartedAt, student.internshipEndsAt, assessment.weekNumber);
-  if (!window) throw new WeeklyAssessmentAttemptError("INVALID_SCHEDULE", "No eligible Saturday exists.", 403);
+  if (!window) throw new WeeklyAssessmentAttemptError("INVALID_SCHEDULE", "No eligible internship assessment window exists.", 403);
   const scheduled = { ...assessment, ...window };
   const expiresAt = getWeeklyAssessmentAttemptDeadline(scheduled, now);
 
@@ -2190,20 +2204,16 @@ export function serializeWeeklyAssessmentAttempt(
 
     totalMarks: attempt.totalMarks,
 
-    obtainedMarks: isActive
-      ? null
-      : attempt.obtainedMarks ?? null,
-
-    percentage: isActive
-      ? null
-      : attempt.percentage ?? null,
-
+    obtainedMarks: null,
+    percentage: null,
     resultStatus: isActive ? null : "completed" as const,
-    correctAnswers: isActive ? null : attempt.correctAnswers ?? null,
-    incorrectAnswers: isActive ? null : attempt.incorrectAnswers ?? null,
-    unansweredQuestions: isActive ? null : attempt.unansweredQuestions ?? null,
-    accuracy: isActive ? null : attempt.accuracy ?? null,
+    correctAnswers: null,
+    incorrectAnswers: null,
+    unansweredQuestions: null,
+    accuracy: null,
     timeTakenSeconds: isActive ? null : attempt.timeTakenSeconds ?? null,
+    answerKeyReleasedAt: isValidDate(attempt.answerKeyReleasedAt) ? attempt.answerKeyReleasedAt.toISOString() : null,
+    answerKeyAvailable: !isActive && isValidDate(attempt.answerKeyReleasedAt) && isValidObjectId(attempt.answerKeyReleasedBy),
 
     tabSwitches: attempt.tabSwitches,
     fullscreenExits: attempt.fullscreenExits,
@@ -2254,13 +2264,15 @@ export function serializeWeeklyAssessmentAttemptForAdmin(
     questionCount: serialized.questionCount,
     answeredCount: serialized.answeredCount,
     totalMarks: serialized.totalMarks,
-    obtainedMarks: serialized.obtainedMarks,
-    percentage: serialized.percentage,
+    obtainedMarks: attempt.status === "in-progress" ? null : attempt.obtainedMarks ?? null,
+    percentage: attempt.status === "in-progress" ? null : attempt.percentage ?? null,
     resultStatus: serialized.resultStatus,
-    correctAnswers: serialized.correctAnswers,
-    incorrectAnswers: serialized.incorrectAnswers,
-    unansweredQuestions: serialized.unansweredQuestions,
-    accuracy: serialized.accuracy,
+    answerKeyReleasedAt: serialized.answerKeyReleasedAt,
+    answerKeyAvailable: serialized.answerKeyAvailable,
+    correctAnswers: attempt.status === "in-progress" ? null : attempt.correctAnswers ?? null,
+    incorrectAnswers: attempt.status === "in-progress" ? null : attempt.incorrectAnswers ?? null,
+    unansweredQuestions: attempt.status === "in-progress" ? null : attempt.unansweredQuestions ?? null,
+    accuracy: attempt.status === "in-progress" ? null : attempt.accuracy ?? null,
     timeTakenSeconds: serialized.timeTakenSeconds,
     tabSwitches: serialized.tabSwitches,
     fullscreenExits: serialized.fullscreenExits,
@@ -2609,5 +2621,63 @@ export async function getWeeklyAssessmentAttemptStatistics(
         : 0,
 
     serverTime: now.toISOString(),
+  };
+}
+export async function releaseWeeklyAssessmentAnswerKey(
+  attemptId: string,
+  authorizedReviewerId: string | Types.ObjectId,
+) {
+  if (!isValidIdentifier(attemptId)) {
+    throw new WeeklyAssessmentAttemptError("INVALID_ATTEMPT_ID", "Invalid assessment attempt identifier.");
+  }
+  const reviewerId = parseObjectId(authorizedReviewerId);
+  const model = await getWeeklyAssessmentAttemptModel();
+  for (let retry = 0; retry < 3; retry++) {
+    const attempt = await model.findOne({ attemptId }).select("+answerKey").exec();
+    if (!attempt) throw new WeeklyAssessmentAttemptError("ATTEMPT_NOT_FOUND", "Assessment attempt was not found.", 404);
+    if (attempt.status === "in-progress" || !isValidDate(attempt.evaluatedAt)) {
+      throw new WeeklyAssessmentAttemptError("REVIEW_NOT_READY", "Assessment must be finalized before release.", 409);
+    }
+    if (isValidDate(attempt.answerKeyReleasedAt) && isValidObjectId(attempt.answerKeyReleasedBy)) {
+      return serializeWeeklyAssessmentAttemptForAdmin(attempt);
+    }
+    attempt.answerKeyReleasedAt = new Date();
+    attempt.answerKeyReleasedBy = reviewerId;
+    try {
+      await attempt.save();
+      return serializeWeeklyAssessmentAttemptForAdmin(attempt);
+    } catch (error) {
+      if (!isVersionConflict(error)) throw error;
+    }
+  }
+  throw new WeeklyAssessmentAttemptError("RELEASE_CONFLICT", "Concurrent review update. Retry release.", 409);
+}
+
+export async function getReleasedWeeklyAssessmentAnswerKey(
+  studentId: string | Types.ObjectId,
+  attemptId: string,
+) {
+  const attempt = await getOwnedAttemptForMutation(studentId, attemptId);
+  if (attempt.status === "in-progress" || !isValidDate(attempt.answerKeyReleasedAt) || !isValidObjectId(attempt.answerKeyReleasedBy)) {
+    throw new WeeklyAssessmentAttemptError("ANSWER_KEY_NOT_RELEASED", "Answer key is awaiting review.", 403);
+  }
+  const keys = new Map(attempt.answerKey.map(key => [key.questionId, key.correctOptionIndex]));
+  const answers = new Map(attempt.answers.map(answer => [answer.questionId, answer.selectedOptionIndex]));
+  return {
+    attemptId: attempt.attemptId,
+    releasedAt: (attempt.answerKeyReleasedAt as Date).toISOString(),
+    questions: attempt.questions.map(question => {
+      const correctOptionIndex = keys.get(question.questionId);
+      if (!isInteger(correctOptionIndex, 0, 3)) {
+        throw new WeeklyAssessmentAttemptError("INVALID_ANSWER_KEY", "Invalid stored answer key.", 500);
+      }
+      return {
+        questionId: question.questionId,
+        question: question.question,
+        options: [...question.options],
+        selectedOptionIndex: answers.get(question.questionId) ?? null,
+        correctOptionIndex,
+      };
+    }),
   };
 }

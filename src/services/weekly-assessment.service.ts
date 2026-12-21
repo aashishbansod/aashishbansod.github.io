@@ -7,7 +7,7 @@ import { requireStudentAdminPermissions, assertStudentAdminRequestOrigin } from 
 import { cookies } from "next/headers";
 import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken } from "@/lib/auth";
 import { requireStudentOperationsTrainingAccess, StudentOperationsServiceError } from "@/services/student-operations.service";
-import { getWeeklyAssessmentModel, getWeeklyAssessmentEligibility, serializeWeeklyAssessmentForStudent, normalizeWeeklyAssessmentDomain, getWeeklyAssessmentPlanConfig, getWeeklyAssessmentEnrollmentWindow, isWeeklyAssessmentSaturday, WEEKLY_ASSESSMENT_LIMITS as L, type WeeklyAssessmentEligibilityInput } from "@/models/WeeklyAssessment";
+import { getWeeklyAssessmentModel, getWeeklyAssessmentEligibility, serializeWeeklyAssessmentForStudent, normalizeWeeklyAssessmentDomain, getWeeklyAssessmentPlanConfig, getWeeklyAssessmentEnrollmentWindow, WEEKLY_ASSESSMENT_LIMITS as L, type WeeklyAssessmentEligibilityInput } from "@/models/WeeklyAssessment";
 import { getWeeklyAssessmentAttemptModel, createWeeklyAssessmentAttempt, serializeWeeklyAssessmentAttempt, type WeeklyAttemptSource, WeeklyAssessmentAttemptError, saveWeeklyAssessmentAttemptAnswers, submitWeeklyAssessmentAttempt, expireWeeklyAssessmentAttempt, finalizeExpiredWeeklyAssessmentAttempts, serializeWeeklyAssessmentAttemptForAdmin, type WeeklyAssessmentAttemptStatus } from "@/models/WeeklyAssessmentAttempt";
 
 export class WeeklyAssessmentServiceError extends Error {
@@ -37,7 +37,7 @@ async function studentContext(authenticatedStudentId: string) {
   const s = student as unknown as Record<string, unknown>;
   const start = date(s.internshipStartedAt), end = date(s.internshipEndsAt);
   const plan = getWeeklyAssessmentPlanConfig(s.internshipPlanCode);
-  const domain = text(s.internshipTrack || s.selectedInternshipDomain || s.internshipDomain || s.assessmentDomain);
+  const domain = text(s.enrolledDomain) || text(s.internshipTrack) || text(s.selectedInternshipDomain) || text(s.internshipDomain) || text(s.assessmentDomain);
   if (!plan || !start || !end || !normalizeWeeklyAssessmentDomain(domain) || plan.code !== access.plan.code || String(access.mainStudentId) !== session.sub || access.studentId !== authenticatedStudentId || s.dashboardStudentId !== session.identifier || s.dashboardSessionVersion !== session.sessionVersion || !hasStudentMainAdminApproval(student) || s.operationsSyncStatus !== "synced" || s.dashboardMustChangePassword !== false || s.dashboardAccountLocked === true || s.dashboardLoginEnabled !== true || s.dashboardStatus !== "active" || s.internshipStatus !== "active" || s.studentOpsApprovalStatus !== "approved" || s.isActive !== true || s.accountLocked === true || s.journeyExpired === true || start.getTime() !== access.internshipStartedAt?.getTime() || end.getTime() !== access.internshipEndsAt?.getTime() || end.getTime() - start.getTime() !== plan.durationDays * 86400000 || start.getTime() > Date.now() || end.getTime() <= Date.now()) return fail("INVALID_ENROLLMENT", "Verified active enrollment required.", 403);
   const eligibility: WeeklyAssessmentEligibilityInput = { domain, planCode: plan.code, internshipStartedAt: start, internshipEndsAt: end, internshipStatus: "active", dashboardLoginEnabled: true, operationsApproved: true, paymentVerified: true, completedAttempt: false, mainAdminApproved: true, enrollmentSynchronized: true, requiresPasswordChange: false };
   return { id: objectId(session.sub), eligibility };
@@ -77,23 +77,33 @@ export async function listWeeklyAssessments(authenticatedStudentId: string, page
   const filter = { assessmentType: "mcq", scheduleMode: "enrollment", status: "published", isLocked: false, domainKey: normalizeWeeklyAssessmentDomain(ctx.eligibility.domain), eligiblePlanCodes: plan.code, weekNumber: { $in: weeks } };
   const rows = await model.find(filter).select("-questions -tasks -metadata").sort({ weekNumber: 1, _id: 1 }).lean().exec();
   const attempts = await getWeeklyAssessmentAttemptModel();
-  const existing = await attempts.find({ studentId: ctx.id, assessmentId: { $in: rows.map(r => r._id) } }).exec();
+  const existing = await attempts.find({ studentId: ctx.id, domainKey: normalizeWeeklyAssessmentDomain(ctx.eligibility.domain), planCode: plan.code, internshipStartedAt: ctx.eligibility.internshipStartedAt, internshipEndsAt: ctx.eligibility.internshipEndsAt }).sort({ createdAt: -1 }).maxTimeMS(8000).exec();
   const resolved = await Promise.all(existing.map(a => { assertAttemptEnrollment(a, ctx); return retry(() => expire(a)); }));
-  const byAssessment = new Map(resolved.map(a => [String(a.assessmentId), a]));
-  const assessments = rows.flatMap(row => {
-    const serialized = serializeWeeklyAssessmentForStudent(row, now, ctx.eligibility);
-    if (!serialized) return [];
-    const a = byAssessment.get(String(row._id));
-    const eligibility = getWeeklyAssessmentEligibility(row as unknown as Parameters<typeof getWeeklyAssessmentEligibility>[0], { ...ctx.eligibility, completedAttempt: Boolean(a) }, now);
-    const window = getWeeklyAssessmentEnrollmentWindow(ctx.eligibility.internshipStartedAt, ctx.eligibility.internshipEndsAt, row.weekNumber as number);
+  const byWeek = new Map<number, (typeof resolved)[number]>();
+  for (const a of resolved) if (!byWeek.has(a.weekNumber)) byWeek.set(a.weekNumber, a);
+  const published = new Map<number, (typeof rows)[number]>();
+  for (const row of rows) {
+    if (typeof row.weekNumber === "number" && !published.has(row.weekNumber)) published.set(row.weekNumber, row);
+  }
+  const assessments = weeks.map(week => {
+    const row = published.get(week);
+    const a = byWeek.get(week);
+    const window = getWeeklyAssessmentEnrollmentWindow(ctx.eligibility.internshipStartedAt, ctx.eligibility.internshipEndsAt, week)!;
+    const serialized = row ? serializeWeeklyAssessmentForStudent(row, now, ctx.eligibility) : null;
+    const eligibility = row ? getWeeklyAssessmentEligibility(row as unknown as Parameters<typeof getWeeklyAssessmentEligibility>[0], { ...ctx.eligibility, completedAttempt: Boolean(a) }, now) : null;
     const result = a && a.status !== "in-progress" ? serializeWeeklyAssessmentAttempt(a, now) : null;
-    return [{ ...serialized, canStart: eligibility.eligible && !a, eligibility, attemptId: a?.attemptId ?? null, attemptStatus: a?.status ?? null, calendarStatus: a ? (a.status === "in-progress" ? "in-progress" : "completed") : window && now >= window.dueAt ? "missed" : eligibility.eligible ? "available" : "locked", result }];
+    const calendarStatus = a ? (a.status === "in-progress" ? "in-progress" : "completed") : now >= window.dueAt ? "missed" : now < window.startAt ? "locked" : !serialized ? "awaiting-publication" : eligibility?.eligible ? "available" : "locked";
+    return {
+      ...(serialized ?? { id: "", title: `Week ${week} Assessment`, assessmentType: "mcq", weekNumber: week, week, domain: ctx.eligibility.domain, questionCount: L.QUESTION_COUNT, durationMinutes: L.DURATION_MINUTES, startAt: window.startAt.toISOString(), dueAt: window.dueAt.toISOString() }),
+      id: a ? String(a.assessmentId) : serialized?.id ?? "",
+      canStart: Boolean(serialized && eligibility?.eligible && !a),
+      eligibility, attemptId: a?.attemptId ?? null, attemptStatus: a?.status ?? null,
+      calendarStatus, result, answerKeyAvailable: result?.answerKeyAvailable ?? false,
+    };
   });
   const completed = assessments.filter(a => a.result !== null);
-  const sum = (key: "correctAnswers" | "incorrectAnswers" | "unansweredQuestions" | "obtainedMarks" | "totalMarks") => completed.reduce((n, a) => n + (a.result?.[key] ?? 0), 0);
   const total = assessments.length;
-  const round = (n: number) => Math.round(n * 100) / 100;
-  return { assessments: assessments.slice((page - 1) * limit, page * limit), page, limit, total, totalPages: Math.ceil(total / limit), serverTime: now.toISOString(), progress: { scheduledAssessments: weeks.length, publishedAssessments: total, completedAssessments: completed.length, missedAssessments: assessments.filter(a => a.calendarStatus === "missed").length, completionPercentage: weeks.length ? round(completed.length / weeks.length * 100) : 0, averagePercentage: completed.length ? round(completed.reduce((n, a) => n + (a.result?.percentage ?? 0), 0) / completed.length) : 0, correctAnswers: sum("correctAnswers"), incorrectAnswers: sum("incorrectAnswers"), unansweredQuestions: sum("unansweredQuestions"), obtainedMarks: sum("obtainedMarks"), totalMarks: sum("totalMarks") } };
+  return { assessments: assessments.slice((page - 1) * limit, page * limit), page, limit, total, totalPages: Math.ceil(total / limit), serverTime: now.toISOString(), progress: { scheduledAssessments: weeks.length, publishedAssessments: published.size, completedAssessments: completed.length, missedAssessments: assessments.filter(a => a.calendarStatus === "missed").length, completionPercentage: weeks.length ? Math.round(completed.length / weeks.length * 10000) / 100 : 0, pendingReview: completed.filter(a => !a.answerKeyAvailable).length, releasedAnswerKeys: completed.filter(a => a.answerKeyAvailable).length } };
 
 }
 export async function startWeeklyAssessment(authenticatedStudentId: string, assessmentId: string) {
@@ -107,6 +117,8 @@ export async function startWeeklyAssessment(authenticatedStudentId: string, asse
     const row = await model.findOne({ _id: id, assessmentType: "mcq", scheduleMode: "enrollment", status: "published", isLocked: false }).select("+questions.correctOptionIndex").lean().exec();
     if (!row) return fail("ASSESSMENT_NOT_FOUND", "Assessment unavailable.", 404);
     const source = row as unknown as WeeklyAttemptSource;
+    const prior = await attempts.findOne({ studentId: ctx.id, domainKey: normalizeWeeklyAssessmentDomain(ctx.eligibility.domain), weekNumber: source.weekNumber, internshipStartedAt: ctx.eligibility.internshipStartedAt, internshipEndsAt: ctx.eligibility.internshipEndsAt }).maxTimeMS(8000).exec();
+    if (prior) { assertAttemptEnrollment(prior, ctx); return serializeWeeklyAssessmentAttempt(await expire(prior)); }
     const eligibility = getWeeklyAssessmentEligibility(source, ctx.eligibility);
     if (!eligibility.eligible) fail(eligibility.code, eligibility.message, 403);
     const fresh = await studentContext(authenticatedStudentId);
@@ -132,9 +144,6 @@ async function mutate(authenticatedStudentId: string, id: string, input: unknown
     assertAttemptEnrollment(owned, ctx);
     const attempt = await expire(owned);
     if (attempt.status !== "in-progress") return serializeWeeklyAssessmentAttempt(attempt);
-    const model = await getWeeklyAssessmentModel();
-    if (!await model.exists({ _id: attempt.assessmentId, status: "published", isLocked: false, version: attempt.assessmentVersion, scheduleMode: "enrollment", domainKey: attempt.domainKey, eligiblePlanCodes: attempt.planCode })) fail("ASSESSMENT_LOCKED", "Assessment is no longer open.", 409);
-    if (!isWeeklyAssessmentSaturday(new Date())) fail("ASSESSMENT_CLOSED", "Assessments are available only on Saturday IST.", 409);
     assertAttemptEnrollment(attempt, await studentContext(authenticatedStudentId));
     const updated = submit ? await submitWeeklyAssessmentAttempt(ctx.id, id, { answers }) : await saveWeeklyAssessmentAttemptAnswers(ctx.id, id, { answers });
     return serializeWeeklyAssessmentAttempt(updated);

@@ -116,6 +116,8 @@ function isDatabaseConnectionError(error: unknown): boolean {
     details.name === "MongoServerSelectionError" ||
     details.name === "MongoNetworkError" ||
     details.name === "MongoNetworkTimeoutError" ||
+    details.name === "MongoWaitQueueTimeoutError" ||
+    details.name === "MongoPoolClearedError" ||
     text.includes("server selection") ||
     text.includes("connection timed out") ||
     text.includes("failed to connect to")
@@ -395,7 +397,7 @@ function getApplicantDomain(record: JsonRecord): string | null {
   const selected = domain || assessmentDomain || track;
   if (!selected || selected.length > 150 || /[\u0000-\u001f\u007f]/.test(selected)) return null;
   if ([domain, track, assessmentDomain].some(value => value && normalize(value) !== normalize(selected))) return null;
-  if (record.flowVersion === 2 && (!(domain || assessmentDomain) || !track || typeof record.applicantId !== "string" || !record.applicantId.trim())) return null;
+  if (record.flowVersion === 2 && (!(domain || assessmentDomain) || typeof record.applicantId !== "string" || !APPLICANT_ID.test(record.applicantId))) return null;
   return selected;
 }
 

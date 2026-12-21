@@ -251,13 +251,16 @@ function domainKey(value: unknown): string {
 
 function selectionIdentityValid(student: Student): boolean {
   if (student.flowVersion !== 2) return student.flowVersion === undefined || student.flowVersion === 1;
-  const domain = domainKey(student.applicationDomain);
+  const applicationDomain = domainKey(student.applicationDomain);
+  const assessmentDomain = domainKey(student.selectionAssessmentDomain);
+  const domain = applicationDomain || assessmentDomain;
+  const selectedDomain = domainKey(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain);
   const score = student.assessmentScore;
   const threshold = student.assessmentPassingScore;
   return Boolean(domain && student.applicantId && student.applicationId &&
     /^[a-f0-9]{24}$/i.test(student.selectionAssessmentId || "") &&
     /^[a-f0-9]{24}$/i.test(student.selectionAttemptId || "") &&
-    domain === domainKey(student.selectionAssessmentDomain) && domain === domainKey(student.internshipTrack) &&
+    domain === assessmentDomain && domain === selectedDomain &&
     student.reviewEligibility?.domainVerified === true && typeof score === "number" && Number.isInteger(score) &&
     typeof threshold === "number" && Number.isInteger(threshold) && threshold >= 1 && score >= threshold &&
     student.reviewEligibility.passingMarks === threshold);
@@ -952,7 +955,7 @@ export default function StudentAdminApplicationsPage() {
           </div>
 
           <p className="mt-4 text-xs leading-6 text-slate-500">
-            Applicant access: 72 hours from initial credential issuance · Payment checkout: up to 10 minutes ·
+            Applicant access: 72 hours from initial credential issuance · Verified payments remain eligible for server-side admission review ·
             Official assessment and verified payment · Admission subject to authorized review · Separate internship credentials
           </p>
         </section>
@@ -1267,7 +1270,7 @@ export default function StudentAdminApplicationsPage() {
                   <Field label="Source student record ID" value={selected.studentId} />
                   <Field label="Application ID" value={selected.applicationId} />
                   <Field label="Applicant ID (technical assessment only)" value={selected.applicantId} />
-                  <Field label="Approved application domain" value={selected.applicationDomain || domainName(selected)} />
+                  <Field label="Approved application domain" value={selected.applicationDomain || selected.selectionAssessmentDomain || "Not verified"} />
                   <Field
                     label="Permanent Intern ID"
                     value={

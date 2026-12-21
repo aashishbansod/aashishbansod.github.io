@@ -1067,7 +1067,7 @@ function isAssessmentPassed(student: Student): boolean {
   const threshold = student.assessmentPassingScore;
   if (student.assessmentPassed !== true || !["completed", "passed", "evaluated"].includes(normalize(student.assessmentStatus)) || !["passed", "qualified", "selected"].includes(normalize(student.resultStatus)) || typeof score !== "number" || !Number.isInteger(score) || score < 0 || typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 1 || score < threshold) return false;
   if (student.flowVersion === 2) {
-    const domain = domainKey(student.applicationDomain);
+    const domain = domainKey(student.applicationDomain) || domainKey(student.selectionAssessmentDomain);
     return Boolean(student.applicantId && student.applicationId && /^[a-f0-9]{24}$/i.test(student.selectionAssessmentId ?? "") && /^[a-f0-9]{24}$/i.test(student.selectionAttemptId ?? "") && domain && domain === domainKey(student.selectionAssessmentDomain) && domain === domainKey(student.internshipTrack));
   }
   return true;
@@ -2502,7 +2502,7 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose, onRe
           </Section>
           <Section title="Internship plan" icon={<CalendarDays size={18} />}>
             <dl className="grid grid-cols-2 gap-3">
-              <Detail label="Application domain">{safeText(student.applicationDomain, safeText(student.internshipTrack))}</Detail><Detail label="Applicant ID">{safeText(student.applicantId, safeText(student.studentId))}</Detail><Detail label="Track">{safeText(student.internshipTrack)}</Detail><Detail label="Selected plan">{plan ? `${plan.label} · ${plan.days} days` : "Not confirmed"}</Detail>
+              <Detail label="Application domain">{safeText(student.applicationDomain, safeText(student.selectionAssessmentDomain, safeText(student.internshipTrack)))}</Detail><Detail label="Applicant ID">{safeText(student.applicantId, safeText(student.studentId))}</Detail><Detail label="Track">{safeText(student.internshipTrack)}</Detail><Detail label="Selected plan">{plan ? `${plan.label} · ${plan.days} days` : "Not confirmed"}</Detail>
               <Detail label="Expected fee">{plan ? money(plan.amount) : "—"}</Detail><Detail label="Plan validation"><Status value={hasValidPlan(student) ? "Complete" : "Review required"} /></Detail>
               <Detail label="Start date">{dateOnly(student.internshipStartedAt)}</Detail><Detail label="End date">{dateOnly(student.internshipEndsAt)}</Detail>
               <Detail label="Remaining days">{formatCount(period.remainingDays)}</Detail><Detail label="Internship status"><Status value={student.internshipStatus} /></Detail>

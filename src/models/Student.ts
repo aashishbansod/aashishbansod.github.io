@@ -965,7 +965,7 @@ function validReference(value: unknown): boolean {
   return (typeof value === "string" || value instanceof mongoose.Types.ObjectId) && /^[a-f0-9]{24}$/i.test(String(value));
 }
 export function hasMatchingSelectionDomain(student: StudentFlowRecord): boolean {
-  const domain = domainKey(student.applicationDomain);
+  const domain = domainKey(student.applicationDomain) || domainKey(student.selectionAssessmentDomain);
   return Boolean(domain && domain === domainKey(student.internshipTrack) &&
     domain === domainKey(student.selectionAssessmentDomain) &&
     validReference(student.selectionAssessmentId) && validReference(student.selectionAttemptId) &&
@@ -974,7 +974,7 @@ export function hasMatchingSelectionDomain(student: StudentFlowRecord): boolean 
 }
 export function hasMatchingEnrollmentDomain(student: StudentFlowRecord): boolean {
   return hasMatchingSelectionDomain(student) && validReference(student.enrollmentId) &&
-    domainKey(student.enrolledDomain) === domainKey(student.applicationDomain);
+    domainKey(student.enrolledDomain) === (domainKey(student.applicationDomain) || domainKey(student.selectionAssessmentDomain));
 }
 export function canStudentAccessSelectionAssessment(student: StudentFlowRecord, now = new Date()): boolean {
   return canStudentAccessInitialPortal(student, now) &&
@@ -1053,8 +1053,10 @@ export function getStudentSelectionDeadline(student: StudentFlowRecord): Date | 
   if (!validDate(student.internshipSelectionWindowStartedAt) ||
       student.internshipSelectionWindowStartedAt.getTime() !== student.resultDeclaredAt.getTime() ||
       !validDate(student.internshipSelectionDeadlineAt) ||
-      student.internshipSelectionDeadlineAt.getTime() !== deadline) return null;
-  return new Date(deadline);
+      student.internshipSelectionDeadlineAt.getTime() > deadline ||
+      student.internshipSelectionDeadlineAt.getTime() <= student.resultDeclaredAt.getTime()) return null;
+  return new Date(Math.min(student.internshipSelectionDeadlineAt.getTime(),
+    student.flowVersion === 2 && validDate(student.credentialsExpiresAt) ? student.credentialsExpiresAt.getTime() : deadline));
 }
 export function hasStudentValidApplicantCredentials(student: StudentFlowRecord, now = new Date()): boolean {
   if (!validDate(now) || !isFutureDate(student.credentialsExpiresAt, now)) return false;
@@ -1305,7 +1307,7 @@ StudentSchema.pre(
     if (this.resultStatus === "passed" && this.isModified("internshipSelectionWindowStartedAt") && validDate(this.internshipSelectionWindowStartedAt) && !this.internshipSelectionDeadlineAt) {
       this.internshipSelectionDeadlineAt = new Date(this.internshipSelectionWindowStartedAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS);
     }
-    const domain = domainKey(this.applicationDomain);
+    const domain = domainKey(this.applicationDomain) || domainKey(this.selectionAssessmentDomain);
     if (!domain || domain !== domainKey(this.internshipTrack)) this.invalidate("applicationDomain", "Application domain must match internship track.");
     if (this.adminApprovalStatus === "approved" && (!this.applicantId || !this.emailVerified)) this.invalidate("applicantId", "Verified applicant identity is required.");
     if (["in-progress", "submitted", "evaluated", "passed", "failed"].includes(this.assessmentStatus) && !hasMatchingSelectionDomain(this)) this.invalidate("selectionAssessmentId", "Matching selection assessment and attempt are required.");
@@ -1320,7 +1322,7 @@ StudentSchema.pre(
         if (!dates.every(validDate) || dates.some((date, index) => validDate(date) && (date.getTime() > now.getTime() || (index > 0 && validDate(dates[index - 1]) && date.getTime() < (dates[index - 1] as Date).getTime())))) this.invalidate("resultDeclaredAt", "Official result timestamps must be complete and chronological.");
         if (this.assessmentStatus !== this.resultStatus && this.assessmentStatus !== "evaluated") this.invalidate("assessmentStatus", "Assessment and result status must agree.");
         if (this.resultStatus === "failed" && (this.internshipApplicationAllowed || this.internshipStatus !== "locked")) this.invalidate("internshipApplicationAllowed", "Failed selection cannot unlock internship plans.");
-        if (this.resultStatus === "passed" && !getStudentSelectionDeadline(this)) this.invalidate("internshipSelectionDeadlineAt", "Official result requires the exact 72-hour selection window.");
+        if (this.resultStatus === "passed" && !getStudentSelectionDeadline(this)) this.invalidate("internshipSelectionDeadlineAt", "Official result requires a valid selection window of at most 72 hours.");
       }
     }
     if (this.resultStatus === "passed" && !hasStudentPassedAssessment(this)) this.invalidate("resultStatus", "Invalid selection result.");
@@ -1511,7 +1513,8 @@ StudentSchema.pre(
     (!validDate(this.resultDeclaredAt) || !validDate(this.internshipSelectionWindowStartedAt) ||
       !validDate(this.internshipSelectionDeadlineAt) ||
       this.internshipSelectionWindowStartedAt.getTime() !== this.resultDeclaredAt.getTime() ||
-      this.internshipSelectionDeadlineAt.getTime() !== this.resultDeclaredAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS)
+      this.internshipSelectionDeadlineAt.getTime() > this.resultDeclaredAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS ||
+      this.internshipSelectionDeadlineAt.getTime() <= this.resultDeclaredAt.getTime())
   ) {
     this.invalidate("internshipSelectionDeadlineAt", "Selection window must match the official result declaration.");
   }

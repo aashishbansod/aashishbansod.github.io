@@ -21,6 +21,15 @@ import {
   type WeeklyAssessmentStatus,
   type WeeklyAssessmentPlanCode,
 } from "@/models/WeeklyAssessment";
+import {
+  getWeeklyAssessmentAttemptModel,
+  listWeeklyAssessmentAttemptsForAdmin,
+  serializeWeeklyAssessmentAttemptForAdmin,
+  releaseWeeklyAssessmentAnswerKey,
+  WeeklyAssessmentAttemptError,
+  WEEKLY_ASSESSMENT_ATTEMPT_STATUSES,
+  type WeeklyAssessmentAttemptStatus,
+} from "@/models/WeeklyAssessmentAttempt";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -203,6 +212,9 @@ function handleError(
       ),
       requestId,
     );
+  }
+  if (error instanceof WeeklyAssessmentAttemptError) {
+    return failure(requestId, error.statusCode, error.code, error.message);
   }
   if (error instanceof RouteError) {
     return failure(
@@ -464,10 +476,9 @@ async function getActiveMainAdminDomains(): Promise<
   await connectDB();
   const records = await InternshipModel.find({
     status: "active",
-    
   })
     .select(
-      "domain assessmentDomain internshipDomain track planCode status durationDays durationMonths price amount currency priceInPaise amountInPaise",
+      "domain assessmentDomain internshipDomain track planCode status",
     )
     .limit(2001)
     .maxTimeMS(QUERY_TIMEOUT_MS)
@@ -487,8 +498,6 @@ async function getActiveMainAdminDomains(): Promise<
     if (!planCode) {
       continue;
     }
-    const plan = WEEKLY_ASSESSMENT_PLAN_CONFIG[planCode];
-    if (raw.planCode !== planCode || raw.durationDays !== plan.durationDays || raw.durationMonths !== plan.durationMonths || raw.currency !== "INR" || (raw.price ?? raw.amount) !== plan.amount || ![raw.price, raw.amount].every(v => v == null || v === plan.amount) || ![raw.priceInPaise, raw.amountInPaise].every(v => v == null || v === plan.amountInPaise)) continue;
     const candidates = [
       raw.domain,
       raw.assessmentDomain,
@@ -1243,7 +1252,8 @@ function serializeAssessment(
     passingMarks: reusable ? 0 : value.passingMarks ?? 0,
     passingRequired: !reusable && Number(value.passingMarks ?? 0) > 0,
     scheduleMode: reusable ? "enrollment" : "fixed",
-    assessmentDay: "Saturday",
+    assessmentDay: reusable ? null : "Saturday",
+    unlockAfterDays: reusable ? Number(value.weekNumber ?? 1) * 7 : null,
     enrollmentBased: reusable,
     negativeMarking:
       value.negativeMarking === true,
@@ -1340,8 +1350,11 @@ function getPolicyConfiguration() {
     passingMarks: 0,
     totalMarks: 30,
     marksPerQuestion: 1,
-    windowStart: "00:00",
-    windowEndExclusive: "Sunday 00:00",
+    unlockIntervalDays: 7,
+    windowStart: null,
+    windowEndExclusive: null,
+    answerKeyApprovalRequired: true,
+    studentResultVisible: false,
     reusableAcrossPlans: true,
     assessmentType: "mcq",
     questionCount:
@@ -1352,8 +1365,7 @@ function getPolicyConfiguration() {
       WEEKLY_ASSESSMENT_LIMITS.DURATION_MINUTES,
     durationSeconds:
       WEEKLY_ASSESSMENT_LIMITS.DURATION_SECONDS,
-    assessmentDay:
-      WEEKLY_ASSESSMENT_LIMITS.ASSESSMENT_DAY,
+    assessmentDay: null,
     timezone:
       WEEKLY_ASSESSMENT_LIMITS.TIMEZONE,
     maxAttempts: 1,
@@ -1693,6 +1705,47 @@ async function getStatistics(
       statistics.expired,
   };
 }
+async function getSubmissionView(request: NextRequest, administrator: AuthenticatedAdmin, requestId: string): Promise<NextResponse> {
+  const params = request.nextUrl.searchParams;
+  const view = params.get("view");
+  const allowed = new Set(view === "submission" ? ["view", "attemptId"] : ["view", "page", "limit", "assessmentId", "studentId", "domainKey", "planCode", "weekNumber", "status"]);
+  params.forEach((_value, key) => {
+    if (!allowed.has(key) || params.getAll(key).length !== 1) throw new RouteError("Invalid submission query.");
+  });
+  if (view === "submission") {
+    const attemptId = text(params.get("attemptId"), 80, "Attempt ID", 1);
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(attemptId)) throw new RouteError("Invalid attempt ID.");
+    const model = await getWeeklyAssessmentAttemptModel();
+    const attempt = await model.findOne({ attemptId }).select("+answerKey").maxTimeMS(QUERY_TIMEOUT_MS).exec();
+    if (!attempt) throw new RouteError("Assessment attempt not found.", 404, "ATTEMPT_NOT_FOUND");
+    if (attempt.status === "in-progress" || !validDate(attempt.evaluatedAt)) throw new RouteError("Assessment must be finalized before review.", 409, "REVIEW_NOT_READY");
+    const keys = new Map(attempt.answerKey.map(entry => [entry.questionId, entry.correctOptionIndex]));
+    const answers = new Map(attempt.answers.map(entry => [entry.questionId, entry.selectedOptionIndex]));
+    const questions = attempt.questions.map(question => {
+      const correctOptionIndex = keys.get(question.questionId);
+      if (typeof correctOptionIndex !== "number" || !Number.isInteger(correctOptionIndex) || correctOptionIndex < 0 || correctOptionIndex > 3) throw new RouteError("Stored answer key is invalid.", 409, "INVALID_ANSWER_KEY");
+      const selectedOptionIndex = answers.get(question.questionId) ?? null;
+      return { questionId: question.questionId, question: question.question, options: [...question.options], selectedOptionIndex, correctOptionIndex, evaluation: selectedOptionIndex === null ? "unanswered" : selectedOptionIndex === correctOptionIndex ? "correct" : "incorrect" };
+    });
+    return json(requestId, { success: true, data: { attempt: serializeWeeklyAssessmentAttemptForAdmin(attempt), questions, viewer: getViewer(administrator) }, requestId });
+  }
+  const status = params.get("status");
+  if (status && !WEEKLY_ASSESSMENT_ATTEMPT_STATUSES.includes(status as WeeklyAssessmentAttemptStatus)) throw new RouteError("Invalid attempt status.");
+  const rawPlan = params.get("planCode");
+  const planCode = rawPlan ? normalizeWeeklyAssessmentPlanCode(rawPlan) : undefined;
+  if (rawPlan && !planCode) throw new RouteError("Invalid plan.");
+  const data = await listWeeklyAssessmentAttemptsForAdmin({
+    page: queryInteger(params.get("page"), 1, MAX_PAGE, "Page"),
+    limit: queryInteger(params.get("limit"), DEFAULT_LIMIT, MAX_LIMIT, "Page size"),
+    assessmentId: params.get("assessmentId") ?? undefined,
+    studentId: params.get("studentId") ?? undefined,
+    domainKey: params.get("domainKey") ?? undefined,
+    planCode: planCode ?? undefined,
+    weekNumber: params.has("weekNumber") ? integer(params.get("weekNumber"), 1, WEEKLY_ASSESSMENT_LIMITS.MAX_WEEK_NUMBER, "Week") : undefined,
+    status: status ? status as WeeklyAssessmentAttemptStatus : undefined,
+  });
+  return json(requestId, { success: true, data: { ...data, viewer: getViewer(administrator) }, requestId });
+}
 export async function GET(
   request: NextRequest,
 ): Promise<NextResponse> {
@@ -1703,6 +1756,7 @@ export async function GET(
       await authenticate(request);
     const params =
       request.nextUrl.searchParams;
+    if (params.get("view") === "submissions" || params.get("view") === "submission") return await getSubmissionView(request, administrator, requestId);
     const allowed = new Set(["page", "limit", "search", "status", "domain", "domainKey", "planCode", "plan", "assessmentType", "type", "weekNumber", "week", "availability", "assessmentId", "id", "includeQuestions", "includeAnswerKey", "sortBy", "sortOrder"]);
     params.forEach((value, key) => {
       if (!allowed.has(key) || params.getAll(key).length !== 1) throw new RouteError("Invalid or duplicate query parameter.");
@@ -2205,6 +2259,15 @@ export async function POST(
       await authenticate(request);
     if (request.nextUrl.search) throw new RouteError("Mutation query parameters are not supported.");
     const body = await readBody(request);
+    if (body.action === "releaseAnswerKey") {
+      if (Object.keys(body).some(key => !["action", "attemptId"].includes(key))) throw new RouteError("Invalid answer key release fields.");
+      const attemptId = text(body.attemptId, 80, "Attempt ID", 1);
+      const current = await authenticate(request);
+      if (current.id !== administrator.id || !/^[a-fA-F0-9]{24}$/.test(current.id)) throw new RouteError("Administrator identity could not be verified.", 403, "INVALID_ADMIN_IDENTITY");
+      const attempt = await releaseWeeklyAssessmentAnswerKey(attemptId, current.id);
+      return json(requestId, { success: true, message: "Answer key released successfully.", data: { attempt }, requestId });
+    }
+    if (body.action !== undefined && body.action !== "create") throw new RouteError("Unsupported assessment action.");
     const domains =
       await getActiveMainAdminDomains();
     if (domains.length === 0) {

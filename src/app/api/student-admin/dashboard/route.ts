@@ -805,7 +805,7 @@ function deadlineState(
 }
 
 const EVIDENCE_PROJECTION = [
-  "flowVersion", "applicantId", "applicationId", "applicationDomain", "selectionAssessmentDomain", "selectionAssessmentId", "selectionAttemptId", "enrollmentId", "enrolledDomain", "paymentRecordId", "razorpayCheckoutCreatedAt", "paymentRefundId", "dashboardStudentIdNormalized", "mainStudentId", "isEmailVerified", "dashboardSessionVersion", "dashboardCredentialsEmailSentAt", "dashboardSessionRevokedAt", "overallProgressPercentage", "lastSyncedAt", "internshipStatus", "learningStatus", "currentLearningDay", "completedLearningDays", "totalTasksAssigned", "totalTasksSubmitted", "totalTasksApproved", "attendanceDaysPresent", "attendanceDaysAbsent", "weeklyAssessmentScore", "saturdayAssessmentScore", "projectCompletionPercentage", "projectSubmittedAt", "projectReviewedAt", "certificateGeneratedAt",
+  "flowVersion", "applicantId", "applicationId", "applicationDomain", "selectionAssessmentDomain", "selectionAssessmentId", "selectionAttemptId", "enrollmentId", "enrolledDomain", "paymentRecordId", "razorpayCheckoutCreatedAt", "paymentRefundId", "dashboardStudentIdNormalized", "mainStudentId", "studentId", "isEmailVerified", "dashboardSessionVersion", "dashboardCredentialsEmailSentAt", "dashboardSessionRevokedAt", "overallProgressPercentage", "lastSyncedAt", "internshipStatus", "learningStatus", "currentLearningDay", "completedLearningDays", "totalTasksAssigned", "totalTasksSubmitted", "totalTasksApproved", "attendanceDaysPresent", "attendanceDaysAbsent", "weeklyAssessmentScore", "saturdayAssessmentScore", "projectCompletionPercentage", "projectSubmittedAt", "projectReviewedAt", "certificateGeneratedAt",
   "_id", "updatedAt", "applicationStatus", "adminApprovalStatus", "adminApprovedBy", "adminApprovedAt",
   "assessmentStatus", "assessmentScore", "assessmentPassingScore", "resultStatus", "resultDeclaredAt",
   "internshipId", "internshipTrack", "internshipPlan", "internshipPlanCode", "internshipDurationDays", "internshipDurationMonths",
@@ -1253,16 +1253,16 @@ function normalizeStudent(
           ? "checkout_expired"
           : "payment_pending";
   } else if (!operationsApproved) {
-    workflowStage = "operations_review";
+    workflowStage = studentOpsApprovalStatus === "pending" ? "operations_review" : "activation_pending";
   } else if (internshipCompleted) {
     workflowStage = "completed";
-  } else if (internshipPeriodEnded) {
-    workflowStage = "completion_review";
   } else if (
     internshipStatus === "expired" ||
     studentOpsStatus === "expired"
   ) {
     workflowStage = "expired";
+  } else if (internshipPeriodEnded) {
+    workflowStage = "completion_review";
   } else if (
     internshipPeriodConsistent &&
     startMs !== null &&
@@ -2242,7 +2242,7 @@ export async function GET(
     } = statisticsResult;
 
     const currentPageStatistics = {
-      totalStudents: students.filter(student => student.studentOpsApprovalStatus === "approved" && student.paymentRecordConsistent === true).length,
+      totalStudents: students.filter(student => student.applicationStatus === "approved" && student.studentOpsApprovalStatus === "approved" && student.paymentRecordConsistent === true).length,
       activeStudents: students.filter(
         (student) =>
           student.workflowStage === "active",

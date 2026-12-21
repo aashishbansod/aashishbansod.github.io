@@ -108,6 +108,11 @@ function requireDatabaseName(
   }
   return normalized;
 }
+function assertDatabaseIdentity(connection: Connection, expected: string): void {
+  if (connection.db?.databaseName !== expected) {
+    throw new Error("MongoDB connection database identity mismatch.");
+  }
+}
 function isConnectionConnected(
   connection: Connection,
 ): boolean {
@@ -397,6 +402,10 @@ async function connectMainDatabase(): Promise<typeof mongoose> {
 }
 export async function connectDB(): Promise<typeof mongoose> {
   const connected = await connectMainDatabase();
+  assertDatabaseIdentity(connected.connection, requireDatabaseName(
+    readFirstEnv("ADMIN_MONGODB_DATABASE", "MONGODB_DATABASE") || "cybernet_careers",
+    "ADMIN_MONGODB_DATABASE/MONGODB_DATABASE",
+  ));
   if (process.env.PASSWORD_RECOVERY_ENABLED === "true") {
     await ensurePasswordRecoveryIndexes(connected.connection);
   }
@@ -543,17 +552,35 @@ async function connectStudentWithRetry(): Promise<Connection> {
   );
 }
 export async function connectStudentDB(): Promise<Connection> {
+  const expected = requireDatabaseName(
+    readEnv("STUDENT_MONGODB_DATABASE") || "cybernet_student",
+    "STUDENT_MONGODB_DATABASE",
+  );
+  const main = requireDatabaseName(
+    readFirstEnv("ADMIN_MONGODB_DATABASE", "MONGODB_DATABASE") || "cybernet_careers",
+    "ADMIN_MONGODB_DATABASE/MONGODB_DATABASE",
+  );
+  if (expected.toLowerCase() === main.toLowerCase()) {
+    throw new Error("Main and Student Operations database names must be distinct.");
+  }
+  const validate = (connection: Connection): Connection => {
+    if (connection === mongoose.connection) {
+      throw new Error("Student Operations requires an independent MongoDB connection.");
+    }
+    assertDatabaseIdentity(connection, expected);
+    return connection;
+  };
   const cached = studentCache.conn;
   if (cached && isConnectionConnected(cached)) {
-    return cached;
+    return validate(cached);
   }
   if (studentCache.promise) {
-    return studentCache.promise;
+    return validate(await studentCache.promise);
   }
   const pending = connectStudentWithRetry();
   studentCache.promise = pending;
   try {
-    return await pending;
+    return validate(await pending);
   } finally {
     if (studentCache.promise === pending) {
       studentCache.promise = null;

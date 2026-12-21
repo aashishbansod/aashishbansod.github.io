@@ -26,6 +26,7 @@ import {
 } from "@/services/weekly-assessment.service";
 import {
   serializeWeeklyAssessmentAttempt,
+  getReleasedWeeklyAssessmentAnswerKey,
   WeeklyAssessmentAttemptError,
 } from "@/models/WeeklyAssessmentAttempt";
 import { getPaymentStatus } from "@/services/payment.service";
@@ -404,40 +405,35 @@ function weeklyDataResponse(
   data: ReturnType<typeof serializeWeeklyAssessmentAttempt>,
   status = 200,
 ): NextResponse {
-  const result =
-    data.status === "in-progress"
-      ? null
-      : {
-          status: data.resultStatus,
-          attemptStatus: data.status,
-          score: data.obtainedMarks,
-          obtainedMarks: data.obtainedMarks,
-          totalMarks: data.totalMarks,
-          percentage: data.percentage,
-          questionCount: data.questionCount,
-          answeredCount: data.answeredCount,
-          correctAnswers: data.correctAnswers,
-          incorrectAnswers: data.incorrectAnswers,
-          wrongAnswers: data.incorrectAnswers,
-          unansweredQuestions: data.unansweredQuestions,
-          accuracy: data.accuracy,
-          timeTakenSeconds: data.timeTakenSeconds,
-          submittedAt: data.submittedAt,
-          evaluatedAt: data.evaluatedAt,
-          passingCriteriaEnabled: false,
-          evaluationMode: "score-only",
-        };
   return success(
     {
       scope: "weekly",
-      attempt: data,
-      result,
+      attempt: redactWeeklyStudentData(data),
+      result: null,
       serverTime: data.serverTime,
     },
     "Weekly assessment loaded.",
     status,
   );
 }
+const WEEKLY_PRIVATE_FIELDS = new Set([
+  "score", "obtainedMarks", "percentage", "correctAnswers", "incorrectAnswers",
+  "wrongAnswers", "unansweredQuestions", "accuracy", "averagePercentage",
+  "resultStatus", "passed", "passingMarks", "passingScore", "result",
+  "answerKey", "correctOptionIndex", "correctOption", "correctAnswer",
+  "isCorrect", "explanation", "answerExplanation", "answerKeyReleasedBy",
+]);
+function redactWeeklyStudentData(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactWeeklyStudentData);
+  if (value instanceof Date || value instanceof Types.ObjectId) return value;
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !WEEKLY_PRIVATE_FIELDS.has(key))
+      .map(([key, entry]) => [key, redactWeeklyStudentData(entry)]),
+  );
+}
+
 async function handleWeeklyMutation(
   student: StudentContext,
   body: AnyRecord,
@@ -622,7 +618,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       return failure("Request origin rejected.", "INVALID_ORIGIN", 403);
     }
     const params = request.nextUrl.searchParams;
-    const allowedKeys = new Set(["scope", "page", "limit", "attemptId"]);
+    const allowedKeys = new Set(["scope", "page", "limit", "attemptId", "view"]);
     for (const key of params.keys()) {
       if (!allowedKeys.has(key) || params.getAll(key).length !== 1) {
         return failure(
@@ -644,6 +640,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     if (auth.valid === false) return auth.response;
     const studentId = text(auth.student.record.studentId, 150);
     const attemptId = params.get("attemptId");
+    const view = params.get("view");
+    if (view !== null && (view !== "answer-key" || !attemptId)) {
+      return failure("Invalid assessment view.", "INVALID_QUERY", 400);
+    }
     if (attemptId !== null) {
       if (
         params.has("page") ||
@@ -651,6 +651,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         !validAttemptId(attemptId)
       ) {
         return failure("Invalid attempt query.", "INVALID_QUERY", 400);
+      }
+      if (view === "answer-key") {
+        const answerKey = await getReleasedWeeklyAssessmentAnswerKey(auth.student.id, attemptId);
+        return success({ scope: "weekly", answerKey, serverTime: new Date().toISOString() }, "Approved answer key loaded.");
       }
       return weeklyDataResponse(
         await getWeeklyAssessmentAttempt(studentId, attemptId),
@@ -679,7 +683,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const data = await listWeeklyAssessments(studentId, page, limit);
     return success(
       {
-        ...data,
+        ...(redactWeeklyStudentData(data) as AnyRecord),
         scope: "weekly",
         serverTime: new Date().toISOString(),
       },

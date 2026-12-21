@@ -8,11 +8,11 @@ import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/mo
 import Student from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { getStudentTaskModel, getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, listAvailableStudentTasks, serializeStudentTask, StudentTaskModelError, type StudentTaskEnrollment } from "@/models/StudentTask";
-import { submitStudentTask, serializeStudentSubmission, listStudentSubmissions, getStudentSubmissionById, calculateStudentTaskProgress, StudentSubmissionModelError, STUDENT_SUBMISSION_STATUSES, type CreateStudentSubmissionInput } from "@/models/StudentSubmission";
+import { normalizeStudentFrontendCode, submitStudentTask, serializeStudentSubmission, listStudentSubmissions, getStudentSubmissionById, calculateStudentTaskProgress, StudentSubmissionModelError, STUDENT_SUBMISSION_STATUSES, type CreateStudentSubmissionInput } from "@/models/StudentSubmission";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-const MAX_BODY_BYTES = 131072;
+const MAX_BODY_BYTES = 1310720;
 const QUERY_TIMEOUT = 8000;
 const DAY_MS = 86400000;
 type JsonRecord = Record<string, unknown>;
@@ -492,7 +492,7 @@ async function loadEnrollment(
     if (time(mirror[field]) !== time(student[field])) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment dates differ.", 409);
   }
   if (String(mirror.operationsApprovedBy ?? "") !== String(student.studentOpsApprovedBy ?? "") || time(mirror.operationsApprovedAt) !== time(student.studentOpsApprovedAt)) fail("ENROLLMENT_SYNC_REQUIRED", "Operations approval evidence differs.", 409);
-  if (mirror.dashboardCredentialsEmailSent !== true || String(mirror.email).toLowerCase() !== String(student.email).toLowerCase() || normalizeStudentTaskDomain(String(mirror.internshipTrack ?? "")) !== normalizeStudentTaskDomain(String(student.internshipTrack ?? student.selectedInternshipDomain ?? student.internshipDomain ?? ""))) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment identity differs.", 409);
+  if (mirror.dashboardCredentialsEmailSent !== true || String(mirror.email).toLowerCase() !== String(student.email).toLowerCase() || normalizeStudentTaskDomain(String(mirror.internshipTrack ?? "")) !== normalizeStudentTaskDomain(String(student.internshipTrack || student.selectedInternshipDomain || (student.internshipDomain ?? "")))) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment identity differs.", 409);
   const orderId = stringValue(
     student.razorpayOrderId,
     "paymentOrderId",
@@ -534,7 +534,7 @@ async function loadEnrollment(
       String(paymentData.applicationId) !==
         String(student.applicationId)
     ) ||
-    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.internshipTrack ?? student.selectedInternshipDomain ?? student.internshipDomain, "internshipDomain", 160)) ||
+    normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.internshipTrack || student.selectedInternshipDomain || (student.internshipDomain ?? ""), "internshipDomain", 160)) ||
     payment.planCode !== plan.code ||
     payment.planDurationDays !== plan.durationDays ||
     payment.amount !== plan.amount ||
@@ -567,8 +567,8 @@ async function loadEnrollment(
     studentId,
     internId: permanentId,
     domain: stringValue(
-      student.internshipTrack ?? student.selectedInternshipDomain ??
-        student.internshipDomain,
+      student.internshipTrack || student.selectedInternshipDomain ||
+        (student.internshipDomain ?? ""),
       "internshipDomain",
       160,
     ),
@@ -630,7 +630,7 @@ async function authenticate(request: NextRequest) {
   return user;
 }
 function enrollmentMetadata(enrollment: StudentTaskEnrollment) {
-  return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false } };
+  return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { frontendCodeSubmission: true, persistentDrafts: false, pdfPreview: false, fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false } };
 }
 export async function GET(request: NextRequest) {
   const requestId = randomUUID();
@@ -658,7 +658,7 @@ export async function GET(request: NextRequest) {
     }
     if (view === "progress") return success(requestId, { ...meta, progress: await calculateStudentTaskProgress(connection, enrollment) });
     if (taskId) {
-      const task = await getStudentTaskModel(connection).findOne({ taskId, status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), planCode: enrollment.planCode, durationDays: enrollment.durationDays }).maxTimeMS(QUERY_TIMEOUT).exec();
+      const task = await getStudentTaskModel(connection).findOne({ taskId, status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), dayNumber: { $gte: 1, $lte: enrollment.durationDays }, $or: [{ workspaceMode: "frontend" }, { workspaceMode: { $ne: "frontend" }, planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).maxTimeMS(QUERY_TIMEOUT).exec();
       const safe = task ? serializeStudentTask(task, enrollment) : null;
       if (!safe || !safe.access.unlocked) fail("TASK_NOT_FOUND", "Task is unavailable.", 404);
       const submissions = await listStudentSubmissions(connection, enrollment, { taskId, page: 1, limit: 1 });
@@ -679,11 +679,12 @@ export async function POST(request: NextRequest) {
     const session = await authenticate(request);
     if (request.nextUrl.search) fail("INVALID_QUERY", "Submission query parameters are not supported.");
     const body = await readBody(request);
-    allowedFields(body, ["action", "taskId", "idempotencyKey", "text", "links", "repositoryUrl"]);
+    allowedFields(body, ["action", "taskId", "idempotencyKey", "text", "links", "repositoryUrl", "code"]);
     if (body.action !== "submit-task") fail("INVALID_ACTION", "Only submit-task is supported.");
     const input: CreateStudentSubmissionInput = { taskId: stringValue(body.taskId, "taskId", 100), idempotencyKey: stringValue(body.idempotencyKey, "idempotencyKey", 128, 16) };
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(input.taskId)) fail("INVALID_TASK_ID", "Invalid task identifier.");
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(input.idempotencyKey)) fail("INVALID_IDEMPOTENCY_KEY", "Invalid submission request identifier.");
+    if (body.code !== undefined) input.code = normalizeStudentFrontendCode(body.code);
     if (body.text !== undefined) input.text = stringValue(body.text, "text", 30000, 0);
     if (body.repositoryUrl !== undefined) input.repositoryUrl = stringValue(body.repositoryUrl, "repositoryUrl", 2048, 0);
     if (body.links !== undefined) {

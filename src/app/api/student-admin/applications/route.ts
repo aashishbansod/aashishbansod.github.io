@@ -888,7 +888,7 @@ function getReviewEligibility(
     (student.flowVersion === 2 ? passingScore >= 1 : passingScore === 36) &&
     Number.isSafeInteger(score) &&
     score >= passingScore;
-  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
   const domainVerified = student.flowVersion !== 2 || Boolean(domain && cleanString(student.applicantId) && cleanString(student.applicationId) && /^[a-f0-9]{24}$/i.test(String(student.selectionAssessmentId ?? "")) && /^[a-f0-9]{24}$/i.test(String(student.selectionAttemptId ?? "")) && normalizeAssessmentDomain(cleanString(student.selectionAssessmentDomain)) === domain && normalizeAssessmentDomain(cleanString(student.internshipTrack)) === domain);
   if (!domainVerified) reasons.push("ASSESSMENT_IDENTITY_MISMATCH");
   if (!assessmentPassed) {
@@ -1012,7 +1012,7 @@ function getReviewEligibility(
     emailVerified,
     assessmentPassed: assessmentPassed && domainVerified,
     domainVerified,
-    applicationDomain: cleanString(student.applicationDomain || student.internshipTrack),
+    applicationDomain: cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain) || cleanString(student.internshipTrack),
     passingMarks: passingScore,
     validPlan,
     paymentEvidencePresent,
@@ -1517,7 +1517,7 @@ async function validateAssessment(student: JsonObject): Promise<void> {
   const expires = timestamp(student.credentialsExpiresAt);
   const validWindow = declared !== null && deadline !== null && (
     student.flowVersion === 2
-      ? issued !== null && expires !== null && expires === issued + FLOW_LIMITS.ASSESSMENT_CREDENTIALS_DAYS * 86400000 && declared >= issued && deadline <= expires && deadline > declared
+      ? issued !== null && expires !== null && expires === issued + FLOW_LIMITS.ASSESSMENT_CREDENTIALS_DAYS * 86400000 && declared >= issued && deadline <= Math.min(expires, declared + FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600000) && deadline > declared
       : deadline === declared + FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600000
   );
   if (declared === null || declared > Date.now() || started !== declared || !validWindow || deadline === null || selected === null || selected < declared || selected >= deadline) {
@@ -1528,12 +1528,12 @@ async function validateAssessment(student: JsonObject): Promise<void> {
   if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.passed !== true || attempt.totalScore !== student.assessmentScore || attempt.passingMarks !== (student.assessmentPassingScore ?? 36) || timestamp(attempt.resultDeclaredAt) !== declared || !normalizedDomain(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain) || normalizedDomain(attempt.domain) !== normalizedDomain(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain)) {
     throw new RouteError("ASSESSMENT_EVIDENCE_INVALID", "Official assessment evidence does not match the enrollment.", 409);
   }
-  if (student.flowVersion === 2 && (timestamp(attempt.resultSynchronizedAt) !== declared || attempt.flowVersion !== 2 || attempt.assessmentKind !== "selection" || attempt.applicationId !== student.applicationId || attempt.applicantId !== student.applicantId || String(attempt.assessmentRef) !== String(student.selectionAssessmentId) || attempt.domainKey !== normalizeAssessmentDomain(cleanString(student.applicationDomain)) || normalizeAssessmentDomain(cleanString(student.selectionAssessmentDomain)) !== attempt.domainKey || normalizeAssessmentDomain(cleanString(student.internshipTrack)) !== attempt.domainKey)) {
+  if (student.flowVersion === 2 && (timestamp(attempt.resultSynchronizedAt) !== declared || attempt.flowVersion !== 2 || attempt.assessmentKind !== "selection" || attempt.applicationId !== student.applicationId || attempt.applicantId !== student.applicantId || String(attempt.assessmentRef) !== String(student.selectionAssessmentId) || attempt.domainKey !== normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain)) || normalizeAssessmentDomain(cleanString(student.selectionAssessmentDomain)) !== attempt.domainKey || normalizeAssessmentDomain(cleanString(student.internshipTrack)) !== attempt.domainKey)) {
     throw new RouteError("ASSESSMENT_IDENTITY_MISMATCH", "The official selection assessment does not belong to this applicant and domain.", 409);
   }
 }
 async function validateApplication(student: JsonObject): Promise<void> {
-  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+  const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
   const rows = await Application.find({ applicationId: cleanString(student.applicationId) }).limit(2).maxTimeMS(8000).lean().exec();
   const application = rows[0];
   if (rows.length !== 1 || !application || application.flowVersion !== 2 || application.status !== "approved" || application.emailVerified !== true || application.applicantId !== student.applicantId || application.studentId !== student.studentId || String(application.approvedBy ?? "") !== String(student.adminApprovedBy ?? "") || !historicalDate(application.approvedAt) || timestamp(application.approvedAt) !== timestamp(student.adminApprovedAt) || timestamp(application.selectionCompletedAt) !== timestamp(student.resultDeclaredAt) || timestamp(application.paymentPaidAt) !== timestamp(student.paymentCompletedAt) || cleanString(application.email).toLowerCase() !== cleanString(student.email).toLowerCase() || !domain || normalizeAssessmentDomain(application.internshipDomain || application.internshipTrack || "") !== domain || normalizeAssessmentDomain(application.selectionAssessmentDomain || "") !== domain || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || application.assessmentStatus !== "passed" || application.paymentStatus !== "paid" || application.paymentId !== student.razorpayPaymentId || String(application.internshipId) !== String(student.internshipId) || application.planCode !== normalizePlanCode(student.internshipPlanCode || student.internshipPlan) || application.enrollmentReviewStatus !== student.studentOpsApprovalStatus) {
@@ -1559,7 +1559,7 @@ async function validateLedger(student: JsonObject, requireMirror = true): Promis
     throw new RouteError("PAYMENT_RECONCILIATION_REQUIRED", "Payment ledger requires reconciliation.", 409);
   }
   if (student.flowVersion === 2) {
-    const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+    const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
     if (!hasPaymentSelectionIdentity(payment as unknown as Parameters<typeof hasPaymentSelectionIdentity>[0]) || payment.applicantId !== student.applicantId || normalizeAssessmentDomain(cleanString(payment.internship)) !== domain || String(payment.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(payment.selectionAttemptId) !== String(student.selectionAttemptId) || normalizeAssessmentDomain(cleanString(payment.applicationDomain)) !== domain || normalizeAssessmentDomain(cleanString(payment.selectionAssessmentDomain)) !== domain || payment.selectionScore !== student.assessmentScore || payment.selectionPassingMarks !== student.assessmentPassingScore || timestamp(payment.selectionResultDeclaredAt) !== timestamp(student.resultDeclaredAt)) throw new RouteError("PAYMENT_SELECTION_IDENTITY_MISMATCH", "Payment selection identity requires reconciliation.", 409);
 
   } else if (payment.flowVersion === 2) throw new RouteError("PAYMENT_SELECTION_IDENTITY_MISMATCH", "Payment flow identity requires reconciliation.", 409);
@@ -1600,7 +1600,7 @@ async function validateLedger(student: JsonObject, requireMirror = true): Promis
     throw new RouteError("PAYMENT_EVIDENCE_INVALID", "Verified payment ledger does not match the student application.", 422);
   }
     if (student.flowVersion === 2 && requireMirror && student.studentOpsApprovalStatus === "pending") {
-      const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain));
+      const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
       const Model = await getStudentOperationsModel();
       const mirrors = await Model.find({ mainStudentId: String(student._id) }).limit(2).maxTimeMS(8000).lean().exec();
       const mirror = mirrors[0];

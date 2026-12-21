@@ -3074,7 +3074,7 @@ export async function verifyPayment(
       paymentId: payment,
       plan,
       signature,
-    });
+    }).catch(() => ({ duplicate: false, reconciliationRequired: true }));
 
     if (commit.reconciliationRequired) {
       await Payment.updateOne({ orderId: storedOrder, studentId, paymentId: payment, status: "success" }, { $set: { reconciliationRequired: true, reconciliationStatus: "pending", reconciliationReason: "Student payment synchronization requires reconciliation." } }, { runValidators: true }).exec();

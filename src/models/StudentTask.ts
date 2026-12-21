@@ -88,6 +88,7 @@ export const STUDENT_TASK_SUBMISSION_TYPES = [
   "file",
   "repository",
   "mixed",
+  "frontend",
 ] as const;
 
 export const STUDENT_TASK_ACTOR_ROLES = [
@@ -436,6 +437,24 @@ const studentTaskAuditSchema =
 export const studentTaskSchema =
   new Schema(
     {
+      workspaceMode: {
+        type: String,
+        enum: ["legacy", "frontend"],
+        default: "legacy",
+        immutable: true,
+      },
+
+      instructionPdf: {
+        type: new Schema({
+          storageKey: { type: String, required: true, match: /^tasks\/[a-zA-Z0-9_-]{16,128}\.pdf$/ },
+          fileName: { type: String, required: true, maxlength: 200, match: /^[^/\\\\\u0000-\u001f]+\.pdf$/i },
+          sizeBytes: { type: Number, required: true, min: 1, max: 10485760, validate: Number.isSafeInteger },
+          sha256: { type: String, required: true, match: /^[a-f0-9]{64}$/ },
+        }, { _id: false, strict: "throw" }),
+        default: null,
+        select: false,
+      },
+
       taskId: {
         type: String,
         required: true,
@@ -775,7 +794,12 @@ export const studentTaskSchema =
     },
   );
 
-studentTaskSchema.set("toJSON", { transform(_document, value) { delete (value as Record<string, unknown>).auditHistory; return value; } });
+studentTaskSchema.set("toJSON", { transform(_document, value) { delete (value as Record<string, unknown>).auditHistory; delete (value as Record<string, unknown>).instructionPdf; return value; } });
+
+studentTaskSchema.index(
+  { domainKey: 1, dayNumber: 1 },
+  { unique: true, name: "unique_shared_frontend_day", partialFilterExpression: { workspaceMode: "frontend" } },
+);
 
 studentTaskSchema.index(
   {
@@ -1020,6 +1044,18 @@ studentTaskSchema.pre(
       this.invalidate("status", "Publication evidence requires published status.");
     }
 
+    if (this.workspaceMode === "frontend") {
+      if (this.planCode !== "SIX_MONTHS" || this.sequence !== 1 ||
+          this.submissionType !== "frontend" || !this.submissionRequired ||
+          !this.reviewRequired || !this.requiredForCompletion ||
+          !this.allowResubmission || !this.allowLateSubmission) {
+        this.invalidate("workspaceMode", "Invalid shared frontend task configuration.");
+      }
+      if (this.status === "published" && !this.instructionPdf) {
+        this.invalidate("instructionPdf", "A verified task PDF is required.");
+      }
+    }
+
     if (this.status === "published") {
       if (!this.topic?.trim()) this.invalidate("topic", "Published tasks require a topic.");
       if (this.submissionType === "file") {
@@ -1039,7 +1075,7 @@ studentTaskSchema.pre(
       }
 
       if (
-        (this.learningObjectives ?? []).length === 0
+        this.workspaceMode !== "frontend" && (this.learningObjectives ?? []).length === 0
       ) {
         this.invalidate(
           "learningObjectives",
@@ -1048,7 +1084,7 @@ studentTaskSchema.pre(
       }
 
       if (
-        !this.expectedOutcome?.trim()
+        this.workspaceMode !== "frontend" && !this.expectedOutcome?.trim()
       ) {
         this.invalidate(
           "expectedOutcome",
@@ -1057,7 +1093,7 @@ studentTaskSchema.pre(
       }
 
       if (
-        this.reviewRequired &&
+        this.workspaceMode !== "frontend" && this.reviewRequired &&
         (this.evaluationRubric ?? []).length === 0
       ) {
         this.invalidate(
@@ -1240,6 +1276,9 @@ export interface StudentTaskEnrollment {
 }
 
 export interface CreateStudentTaskInput {
+  workspaceMode?: "legacy" | "frontend";
+  instructionPdf?: { storageKey: string; fileName: string; sizeBytes: number; sha256: string };
+
   title: string;
 
   description: string;
@@ -1311,6 +1350,7 @@ export type UpdateStudentTaskInput =
       | "planCode"
       | "dayNumber"
       | "sequence"
+      | "workspaceMode"
     >
   >;
 
@@ -1333,10 +1373,11 @@ export type StudentTaskAccessResult = {
 };
 
 export const STUDENT_TASK_ADMIN_SELECT =
-  "+auditHistory";
+  "+auditHistory +instructionPdf";
 
 export const STUDENT_TASK_STUDENT_SELECT =
   [
+    "workspaceMode",
     "taskId",
     "title",
     "description",
@@ -1461,6 +1502,7 @@ function appendTaskAudit(
 }
 
 const EDITABLE_TASK_FIELDS = [
+  "instructionPdf",
   "title",
   "description",
   "instructions",
@@ -1655,10 +1697,11 @@ export async function createStudentTask(
     "planCode",
     "dayNumber",
     "sequence",
+    "workspaceMode",
   ]);
 
   const plan = getStudentTaskPlan(
-    input.planCode,
+    input.workspaceMode === "frontend" ? "SIX_MONTHS" : input.planCode,
   );
 
   if (!plan) {
@@ -1701,6 +1744,16 @@ export async function createStudentTask(
 
   const task = new model({
     ...input,
+    ...(input.workspaceMode === "frontend" ? {
+      sequence: 1,
+      submissionType: "frontend",
+      submissionRequired: true,
+      reviewRequired: true,
+      requiredForCompletion: true,
+      allowResubmission: true,
+      allowLateSubmission: true,
+      submissionWindowDays: 1,
+    } : {}),
 
     taskId: createTaskId(),
 
@@ -1713,7 +1766,7 @@ export async function createStudentTask(
 
     durationDays: plan.durationDays,
 
-    sequence: input.sequence ?? 1,
+    sequence: input.workspaceMode === "frontend" ? 1 : input.sequence ?? 1,
 
     status: "draft",
 
@@ -2166,10 +2219,7 @@ export function evaluateStudentTaskAccess(
       normalizeStudentTaskDomain(
         enrollment.domain,
       ) ||
-    task.planCode !==
-      enrollment.planCode ||
-    task.durationDays !==
-      enrollment.durationDays
+    (task.workspaceMode !== "frontend" && (task.planCode !== enrollment.planCode || task.durationDays !== enrollment.durationDays))
   ) {
     return denied(
       "TASK_ENROLLMENT_MISMATCH",
@@ -2220,7 +2270,7 @@ export function evaluateStudentTaskAccess(
     return denied("TASK_OUTSIDE_ENROLLMENT");
   }
 
-  const dueTime = Math.min(
+  const dueTime = task.workspaceMode === "frontend" ? end : Math.min(
     end,
     unlockTime +
       task.submissionWindowDays *
@@ -2304,9 +2354,10 @@ export function serializeStudentTask(
 
     domain: task.domain,
 
-    planCode: task.planCode,
+    workspaceMode: task.workspaceMode ?? "legacy",
+    planCode: task.workspaceMode === "frontend" ? enrollment.planCode : task.planCode,
 
-    durationDays: task.durationDays,
+    durationDays: task.workspaceMode === "frontend" ? enrollment.durationDays : task.durationDays,
 
     dayNumber: task.dayNumber,
 
@@ -2485,11 +2536,10 @@ export async function listAvailableStudentTasks(
         enrollment.domain,
       ),
 
-    planCode:
-      enrollment.planCode,
-
-    durationDays:
-      enrollment.durationDays,
+    $or: [
+      { workspaceMode: "frontend" as const },
+      { workspaceMode: { $ne: "frontend" as const }, planCode: enrollment.planCode, durationDays: enrollment.durationDays },
+    ],
 
     status: "published" as const,
 

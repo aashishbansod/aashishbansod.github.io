@@ -75,15 +75,6 @@ type StudentProfile = {
   attendanceMarkedAt: string;
   codingCompleted: number | null;
   codingAssigned: number | null;
-  nextAssessmentDate: string;
-  weeklyAssessmentsCompleted: number | null;
-  weeklyAssessmentsAssigned: number | null;
-  weeklyCompletion: number | null;
-  weeklyAccuracy: number | null;
-  weeklyCorrect: number | null;
-  weeklyIncorrect: number | null;
-  weeklyUnanswered: number | null;
-  weeklyMissed: number | null;
   projectStatus: string;
   projectProgress: number | null;
   certificateStatus: string;
@@ -104,11 +95,7 @@ type StudentProfile = {
   taskFeedAvailable: boolean;
   taskFeedTruncated: boolean;
   taskFeedTotal: number | null;
-  assessmentScheduleVerified: boolean;
-  assessmentStartsAt: string;
-  assessmentEndsAt: string;
   codeExecutionAvailable: boolean;
-  assessmentAttemptAvailable: boolean;
 };
 
 type TaskItem = {
@@ -145,19 +132,19 @@ const PLANS = {
     name: "1 Month",
     days: 30,
     amount: 499,
-    maxWeeks: 5,
+    maxWeeks: 4,
   },
   THREE_MONTHS: {
     name: "3 Months",
     days: 90,
     amount: 999,
-    maxWeeks: 13,
+    maxWeeks: 12,
   },
   SIX_MONTHS: {
     name: "6 Months",
     days: 180,
     amount: 1699,
-    maxWeeks: 26,
+    maxWeeks: 25,
   },
 } as const;
 
@@ -475,10 +462,6 @@ function normalizeProfile(
     source.coding ?? data.coding,
   );
 
-  const assessments = asObject(
-    source.weeklyAssessments ??
-      data.weeklyAssessments,
-  );
 
   const project = asObject(
     source.project ?? data.project,
@@ -498,7 +481,6 @@ function normalizeProfile(
 
   const training = asObject(source.training);
   const taskFeed = asObject(source.tasks);
-  const schedule = asObject(assessments.schedule);
   const authorization = asObject(source.authorization);
   const account = asObject(source.account);
   const sessionExpiresAt = text(account.sessionExpiresAt);
@@ -560,11 +542,7 @@ function normalizeProfile(
   if (!planCode || duration !== PLANS[planCode].days || start === null || end === null || end - start !== duration * DAY_MS || !domain || source.dashboardLoginEnabled !== true || source.dashboardAccountLocked !== false) {
     throw new Error("Your verified enrollment is inconsistent.");
   }
-  const expected = integer(assessments.expectedAssessments);
-  const completed = integer(assessments.completedAssessments);
-  if ((expected !== null && expected > PLANS[planCode].maxWeeks) || (completed !== null && (expected === null || completed > expected))) {
-    throw new Error("Your assessment records are inconsistent.");
-  }
+
   const progressVerified = progress.verified === true && capabilities.liveProgress === true && progress.source === "verified-module-records" && Array.isArray(progress.blockers) && progress.blockers.every(item => typeof item === "string");
   const progressBlockers = Array.isArray(progress.blockers) ? progress.blockers.filter((item): item is string => typeof item === "string").slice(0, 50) : ["PROGRESS_UNAVAILABLE"];
   return {
@@ -679,24 +657,7 @@ function normalizeProfile(
     codingAssigned: integer(
       coding.assigned,
     ),
-    nextAssessmentDate: text(assessments.nextAssessmentDate),
-    assessmentScheduleVerified: asObject(training.assessments).scheduleVerified === true,
-    assessmentStartsAt: text(schedule.startsAt),
-    assessmentEndsAt: text(schedule.endsAt),
     codeExecutionAvailable: capabilities.codeExecution === true && asObject(training.coding).executionAvailable === true,
-    assessmentAttemptAvailable: capabilities.weeklyAssessmentAttempts === true && assessments.attemptAvailable === true,
-    weeklyAssessmentsCompleted: integer(
-      assessments.completedAssessments ?? assessments.completed,
-    ),
-    weeklyAssessmentsAssigned: integer(
-      assessments.expectedAssessments,
-    ),
-    weeklyCompletion: percentage(assessments.completionPercentage ?? progress.weeklyAssessmentCompletionPercentage),
-    weeklyAccuracy: percentage(assessments.accuracy),
-    weeklyCorrect: integer(assessments.correctAnswers),
-    weeklyIncorrect: integer(assessments.incorrectAnswers),
-    weeklyUnanswered: integer(assessments.unansweredQuestions),
-    weeklyMissed: integer(assessments.missedAssessments),
     projectStatus: normalizeStatus(
       project.status,
     ),
@@ -1354,6 +1315,82 @@ function LoadingDashboard() {
   );
 }
 
+function WeeklyAssessmentPanel({ enabled, active, planWeeks }: { enabled: boolean; active: boolean; planWeeks: number | null }) {
+  const [snapshot, setSnapshot] = useState<{ rows: DataRecord[]; received: number; server: number } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    let disposed = false;
+    let pending: AbortController | null = null;
+    const load = async () => {
+      if (disposed || pending || document.visibilityState !== "visible" || !navigator.onLine) return;
+      const controller = new AbortController();
+      pending = controller;
+      const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+      try {
+        const response = await fetch("/api/student/assessment?scope=weekly&page=1&limit=100", { credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal, headers: { Accept: "application/json" } });
+        const root = asObject(await response.json());
+        const data = asObject(root.data);
+        const server = timestamp(text(data.serverTime));
+        if (!response.ok || root.success !== true || !Array.isArray(data.assessments) || server === null || planWeeks === null || data.assessments.length !== planWeeks) throw new Error("Assessment calendar unavailable");
+        const rows = data.assessments.map(asObject);
+        const weeks = new Set(rows.map(row => integer(row.weekNumber)));
+        if (weeks.size !== planWeeks || rows.some(row => { const week = integer(row.weekNumber); return week === null || week < 1 || week > planWeeks || timestamp(text(row.startAt)) === null || timestamp(text(row.dueAt)) === null; })) throw new Error("Invalid assessment calendar");
+        if (!disposed) {
+          setSnapshot({ rows, received: Date.now(), server });
+          setFailed(false);
+        }
+      } catch {
+        if (!disposed) { setSnapshot(null); setFailed(true); }
+      } finally {
+        window.clearTimeout(timeout);
+        pending = null;
+      }
+    };
+    void load();
+    const poll = window.setInterval(() => void load(), 30_000);
+    const tick = window.setInterval(() => setClock(Date.now()), 1000);
+    const refresh = () => void load();
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("online", refresh);
+    return () => {
+      disposed = true;
+      pending?.abort();
+      window.clearInterval(poll);
+      window.clearInterval(tick);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refresh);
+    };
+  }, [enabled, planWeeks]);
+  const fresh = enabled && snapshot !== null && clock - snapshot.received < 90_000 && !failed;
+  const rows = fresh && snapshot ? snapshot.rows : [];
+  const serverNow = snapshot ? snapshot.server + Math.max(0, clock - snapshot.received) : clock;
+  const submitted = rows.filter(row => Boolean(text(row.attemptId)) && ["completed", "submitted", "evaluated", "auto-submitted", "expired"].includes(normalizeStatus(row.attemptStatus)) || row.calendarStatus === "completed");
+  const released = submitted.filter(row => row.answerKeyAvailable === true).length;
+  const available = active ? rows.filter(row => row.canStart === true && row.calendarStatus === "available" && serverNow >= (timestamp(text(row.startAt)) ?? Infinity) && serverNow < (timestamp(text(row.dueAt)) ?? 0)).length : 0;
+  const running = rows.filter(row => row.attemptStatus === "in-progress").length;
+  const awaiting = active ? rows.filter(row => row.calendarStatus === "awaiting-publication").length : 0;
+  const next = active ? rows.filter(row => row.calendarStatus === "locked" && (timestamp(text(row.startAt)) ?? 0) > serverNow).sort((a,b) => (timestamp(text(a.startAt)) ?? 0) - (timestamp(text(b.startAt)) ?? 0))[0] : undefined;
+  const remaining = next ? Math.max(0, Math.ceil(((timestamp(text(next.startAt)) ?? serverNow) - serverNow) / 1000)) : 0;
+  return (
+    <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
+      <SectionHeading title="Weekly assessments" description="30 MCQs · 15 minutes · One attempt per week" icon={GraduationCap} />
+      <div className="mt-5 rounded-2xl border border-blue-100 bg-blue-50 p-4">
+        <p className="text-sm font-bold text-blue-900">{!fresh ? (failed ? "Calendar temporarily unavailable" : "Checking official calendar") : running ? "Assessment in progress" : available ? `${available} assessment(s) available` : awaiting ? "Awaiting Assessment Publication" : next ? `Week ${integer(next.weekNumber)} unlocks next` : "No upcoming unlocks"}</p>
+        {fresh && next && <p className="mt-2 text-sm text-blue-800">{formatDate(text(next.startAt))} · {Math.floor(remaining / 86400)}d {Math.floor(remaining % 86400 / 3600)}h {Math.floor(remaining % 3600 / 60)}m</p>}
+        <p className="mt-2 text-xs text-slate-600">Unlocks after every seven completed internship days. The server confirms eligibility.</p>
+      </div>
+      <div className="mt-5 grid grid-cols-2 gap-3">
+        {[{ label: "Submitted", value: fresh ? submitted.length : null }, { label: "Scheduled weeks", value: planWeeks }, { label: "Awaiting review", value: fresh ? submitted.length - released : null }, { label: "Answer keys released", value: fresh ? released : null }].map(item => <div key={item.label} className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs text-slate-500">{item.label}</p><p className="mt-2 text-xl font-bold text-slate-900">{displayNumber(item.value)}</p></div>)}
+      </div>
+      <div className="mt-5"><ProgressBar label="Assessment completion" value={fresh && planWeeks ? Math.min(100, submitted.length / planWeeks * 100) : null} /></div>
+      {fresh && released > 0 && <p className="mt-4 rounded-xl border border-blue-100 bg-blue-50 p-3 text-sm text-blue-800" role="status">Your approved answer keys are available in assessment history.</p>}
+      {enabled ? <Link prefetch={false} href="/student/assessments" className={`${PRIMARY_BUTTON} mt-5 w-full`}>{active ? "Open assessment workspace" : "View assessment history"}<ArrowRight className="h-4 w-4" /></Link> : <p className="mt-5 text-xs text-slate-500">Assessment access is not currently available.</p>}
+    </article>
+  );
+}
+
 export default function StudentDashboardPage() {
   const [state, setState] =
     useState<DashboardState>({
@@ -1793,13 +1830,6 @@ export default function StudentDashboardPage() {
         profile.approvedTasks
       : null;
 
-  const scheduleStart = timestamp(profile.assessmentStartsAt);
-  const scheduleEnd = timestamp(profile.assessmentEndsAt);
-  const saturday = profile.assessmentScheduleVerified && scheduleStart !== null && scheduleEnd !== null && scheduleEnd > scheduleStart && formatWeekday(scheduleStart) === "Saturday" && scheduleStart >= (timestamp(profile.startedAt) ?? Infinity) && scheduleEnd <= (timestamp(profile.endsAt) ?? 0) && istDate(scheduleStart) === istDate(scheduleEnd - 1) && scheduleEnd > now ? scheduleStart : null;
-
-  const saturdayToday =
-    saturday !== null && istDate(saturday) === istDate(now);
-
   const codingHref =
     profile.capabilities.codingWorkspace === true
       ? "/student/coding"
@@ -1807,7 +1837,7 @@ export default function StudentDashboardPage() {
 
   const assessmentHref =
     profile.capabilities.weeklyAssessmentWorkspace === true
-      ? "/student/assessment"
+      ? "/student/assessments"
       : undefined;
 
   const projectsHref =
@@ -2426,7 +2456,7 @@ export default function StudentDashboardPage() {
                 color="bg-violet-500"
               />
 
-              <ProgressBar label="Weekly assessment completion" value={profile.weeklyCompletion} color="bg-blue-500" />
+
               <ProgressBar
                 label="Project work"
                 value={profile.projectProgress}
@@ -2524,19 +2554,14 @@ export default function StudentDashboardPage() {
 
           <TrainingCard
             title="Weekly assessments"
-            description="Domain-wise Saturday assessments: 30 MCQs, 15 minutes, one attempt. Results are score-only."
-            value={
-              profile.weeklyAssessmentsCompleted !==
-              null
-                ? `${profile.weeklyAssessmentsCompleted} assessments completed`
-                : "Saturday evaluation"
-            }
+            description="Unlocks every seven completed internship days. 30 MCQs, 15 minutes, one attempt."
+            value="Weekly learning calendar"
             icon={GraduationCap}
             tone="orange"
             href={assessmentHref}
             enabled={
               actionsEnabled &&
-              workspace.active &&
+              (workspace.active || workspace.completed) &&
               profile.permissions.assessments ===
                 true &&
               Boolean(assessmentHref)
@@ -2582,126 +2607,7 @@ export default function StudentDashboardPage() {
       </section>
 
       <section className="grid gap-5 xl:grid-cols-2">
-        <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <SectionHeading
-              title="Weekly assessment"
-              description="30 MCQs · 15 minutes · One attempt · Saturday IST · No passing threshold"
-              icon={GraduationCap}
-            />
-
-            <StatusTag
-              value={
-                saturdayToday
-                  ? (scheduleStart !== null && now >= scheduleStart ? "Saturday window" : "Opens today")
-                  : saturday === null ? "Not scheduled" : "Upcoming Saturday"
-              }
-            />
-          </div>
-
-          <div className="mt-5 flex items-center gap-4 rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-white p-4">
-            {saturday !== null && <div className="flex h-[76px] w-[70px] shrink-0 flex-col items-center justify-center overflow-hidden rounded-xl border border-blue-100 bg-white shadow-sm">
-              <div className="w-full bg-blue-600 py-1 text-center text-[10px] font-bold uppercase tracking-wider text-white">
-                {new Intl.DateTimeFormat(
-                  "en-IN",
-                  {
-                    month: "short",
-                    timeZone: TIME_ZONE,
-                  },
-                ).format(saturday ?? now)}
-              </div>
-
-              <span className="flex flex-1 items-center text-2xl font-black text-blue-700">
-                {new Intl.DateTimeFormat(
-                  "en-IN",
-                  {
-                    day: "numeric",
-                    timeZone: TIME_ZONE,
-                  },
-                ).format(saturday ?? now)}
-              </span>
-            </div>}
-
-            <div className="min-w-0">
-              <h3 className="text-sm font-bold text-slate-900">
-                Saturday assessment schedule
-              </h3>
-
-              <p className="mt-1.5 text-xs text-slate-600">
-                {saturday === null ? "Schedule not available" : formatDate(saturday)}
-              </p>
-
-              <p className="mt-2 text-xs leading-5 text-slate-500">
-                {saturday !== null && scheduleEnd !== null ? `${formatTime(saturday)} – ${formatTime(scheduleEnd)} IST. ` : ""}{profile.assessmentAttemptAvailable ? "Open the assessment workspace to confirm eligibility." : "The assessment workspace verifies availability and attempt eligibility."}
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-5 grid grid-cols-2 gap-3">
-            <div className="rounded-xl bg-slate-50 p-4">
-              <p className="text-xs text-slate-500">
-                Assessments completed
-              </p>
-
-              <p className="mt-2 text-xl font-bold text-slate-950">
-                <AnimatedNumber
-                  value={
-                    profile.weeklyAssessmentsCompleted
-                  }
-                />
-              </p>
-            </div>
-
-            <div className="rounded-xl bg-slate-50 p-4">
-              <p className="text-xs text-slate-500">
-                Required assessments
-              </p>
-
-              <p className="mt-2 text-xl font-bold text-slate-950">
-                <AnimatedNumber
-                  value={
-                    profile.weeklyAssessmentsAssigned
-                  }
-                />
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-5 space-y-4">
-            <ProgressBar label="Assessment completion" value={profile.weeklyCompletion} />
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              {[
-                { label: "Correct answers", value: displayNumber(profile.weeklyCorrect) },
-                { label: "Incorrect answers", value: displayNumber(profile.weeklyIncorrect) },
-                { label: "Unanswered", value: displayNumber(profile.weeklyUnanswered) },
-                { label: "Accuracy", value: displayNumber(profile.weeklyAccuracy, "%") },
-                { label: "Missed assessments", value: displayNumber(profile.weeklyMissed) },
-              ].map(item => <div key={item.label} className="rounded-xl border border-slate-100 bg-slate-50 p-3"><p className="text-xs text-slate-500">{item.label}</p><p className="mt-2 text-lg font-bold text-slate-900">{item.value}</p></div>)}
-            </div>
-            <p className="text-xs leading-5 text-slate-500">Completion and accuracy are tracked separately. Weekly scores do not determine pass or fail. Missing verified records are shown as unavailable.</p>
-          </div>
-          {actionsEnabled &&
-          workspace.active &&
-          profile.permissions.assessments ===
-            true &&
-          assessmentHref ? (
-            <Link
-                  prefetch={false}
-              href={assessmentHref}
-              className={`${PRIMARY_BUTTON} mt-5 w-full`}
-            >
-              Open assessment workspace
-
-              <ArrowRight className="h-4 w-4" />
-            </Link>
-          ) : (
-            <div className="mt-5 flex items-center gap-2 text-xs text-slate-500">
-              <LockKeyhole className="h-4 w-4" />
-
-              Assessment access is not currently available.
-            </div>
-          )}
-        </article>
+        <WeeklyAssessmentPanel key={profile.internId} enabled={actionsEnabled && profile.permissions.assessments === true && Boolean(assessmentHref)} active={workspace.active} planWeeks={profile.planCode ? PLANS[profile.planCode].maxWeeks : null} />
 
         <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
           <SectionHeading

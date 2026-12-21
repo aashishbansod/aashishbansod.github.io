@@ -1100,8 +1100,8 @@ function ensureInternshipSelectionDeadline(student: StudentDocument): Date {
   const expiresAt = dateOrNull(student.credentialsExpiresAt);
   if (!issuedAt || !expiresAt || issuedAt > declared || expiresAt.getTime() !== createExpiryDate(MAIN_CREDENTIAL_EXPIRY_DAYS, issuedAt).getTime()) throw conflict();
   const effectiveDeadline = Math.min(officialDeadline, expiresAt.getTime());
-  if (effectiveDeadline <= declared.getTime() || (deadline.getTime() !== officialDeadline && deadline.getTime() !== effectiveDeadline)) throw conflict();
-  return new Date(effectiveDeadline);
+  if (effectiveDeadline <= declared.getTime() || deadline.getTime() <= declared.getTime() || deadline.getTime() > officialDeadline) throw conflict();
+  return new Date(Math.min(deadline.getTime(), effectiveDeadline));
 }
 
 function expireUnpaidSelectionJourney(student: StudentDocument, now = new Date()): void {
@@ -3215,6 +3215,7 @@ export async function recordVerifiedPayment(
     const verifiedStudent = await StudentModel.findOneAndUpdate(
       {
         _id: student._id,
+        updatedAt: student.updatedAt,
         razorpayOrderId: orderId,
         applicationStatus: "approved",
         adminApprovalStatus: "approved",

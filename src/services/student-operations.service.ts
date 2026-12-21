@@ -1178,7 +1178,7 @@ export function assertStudentOperationsPlanSelection(
   }
   const plan = getStudentOperationsPlan(canonical || legacy);
   const startedAt = student.internshipSelectionWindowStartedAt;
-  if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || deadline.getTime() !== (student.flowVersion === 2 && isValidDate(student.credentialsExpiresAt) ? Math.min(startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000, student.credentialsExpiresAt.getTime()) : startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000) || (student.flowVersion === 2 && !isValidDate(student.credentialsExpiresAt)) || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
+  if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || (student.flowVersion === 2 && isValidDate(student.credentialsExpiresAt) ? deadline.getTime() > Math.min(startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000, student.credentialsExpiresAt.getTime()) : deadline.getTime() !== startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000) || (student.flowVersion === 2 && !isValidDate(student.credentialsExpiresAt)) || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
     throw new StudentOperationsServiceError("INVALID_PLAN_SELECTION", "The selected plan or selection window is invalid.", 409);
   }
   return plan;
@@ -1541,7 +1541,7 @@ async function requireAuthoritativeEnrollment(mainStudentId: string, allowPendin
     studentId: student._id,
     ...(snapshot.flowVersion === 2 ? { _id: String(snapshot.selectionAttemptId ?? "") } : {}),
   }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
-  const eligibility = attempt ? getVerifiedAssessmentPlanEligibility(attempt) : null;
+  const eligibility = attempt ? getVerifiedAssessmentPlanEligibility(attempt, new Date(), snapshot.flowVersion === 2 && isValidDate(snapshot.credentialsExpiresAt) ? snapshot.credentialsExpiresAt : undefined) : null;
   const selectedAt = snapshot.internshipSelectionAt;
   const track = normalizeDomain(snapshot.internshipTrack || snapshot.selectedInternshipDomain || snapshot.internshipDomain || snapshot.selectedInternship);
   const assessmentDomain = normalizeDomain(snapshot.assessmentDomain || snapshot.selectedInternshipDomain || snapshot.internshipDomain || snapshot.selectedDomain || snapshot.internshipTrack || snapshot.selectedInternship);
@@ -1561,7 +1561,7 @@ async function requireAuthoritativeEnrollment(mainStudentId: string, allowPendin
   }
   const deadline = snapshot.internshipSelectionDeadlineAt;
   const startedAt = snapshot.internshipSelectionWindowStartedAt;
-  if (!isValidDate(deadline) || !isValidDate(startedAt) || deadline.getTime() !== (snapshot.flowVersion === 2 && isValidDate(snapshot.credentialsExpiresAt) ? Math.min(eligibility.selectionDeadline.getTime(), snapshot.credentialsExpiresAt.getTime()) : eligibility.selectionDeadline.getTime()) || startedAt.getTime() !== attempt.resultDeclaredAt.getTime()) {
+  if (!isValidDate(deadline) || !isValidDate(startedAt) || deadline <= startedAt || selectedAt >= deadline || (snapshot.flowVersion === 2 && !isValidDate(snapshot.credentialsExpiresAt)) || (snapshot.flowVersion === 2 && isValidDate(snapshot.credentialsExpiresAt) ? deadline.getTime() > Math.min(eligibility.selectionDeadline.getTime(), snapshot.credentialsExpiresAt.getTime()) : deadline.getTime() !== eligibility.selectionDeadline.getTime()) || startedAt.getTime() !== attempt.resultDeclaredAt.getTime()) {
     throw new StudentOperationsServiceError("SELECTION_WINDOW_MISMATCH", "The selection window requires Main Admin review.", 409);
   }
   const orderId = snapshot.razorpayOrderId;

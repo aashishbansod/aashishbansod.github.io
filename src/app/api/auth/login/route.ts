@@ -936,6 +936,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
 
     const accountRecord = result.user as unknown as JsonRecord;
+    if (
+      (permanentIdentifier && (portal !== "student-dashboard" || result.user.identifier.toUpperCase() !== identifier.toUpperCase())) ||
+      (applicantIdentifier && (portal !== "student" || typeof accountRecord.applicantId !== "string" ||
+        accountRecord.applicantId.toUpperCase() !== identifier.toUpperCase()))
+    ) {
+      return invalidRequest("Credentials do not match the authorized account.", "AUTH_MODE_MISMATCH", 403, requestId);
+    }
     const applicantDomain = portal === "student" ? getApplicantDomain(accountRecord) : null;
     if (portal === "student" && !applicantDomain) {
       return invalidRequest("Your approved application domain requires verification by Main Admin.", "ACCOUNT_ROLE_NOT_CONFIGURED", 403, requestId);
@@ -997,6 +1004,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
     if (portal === "student" && normalize(result.user.resultStatus) === "passed" && normalize(result.user.paymentStatus) !== "paid") {
       const deadline = Date.parse(result.user.internshipSelectionDeadlineAt ?? "");
+      const originalExpiry = Date.parse(result.user.credentialsExpiresAt ?? "");
+      if (accountRecord.flowVersion === 2 && (!Number.isFinite(originalExpiry) || !Number.isFinite(deadline) || deadline > originalExpiry)) {
+        return invalidRequest("Your internship selection window requires verification by Main Admin.", "SESSION_CHANGED", 409, requestId);
+      }
       const windowRemaining = Math.floor((deadline - Date.now()) / 1000);
       if (!Number.isSafeInteger(windowRemaining) || windowRemaining <= 0) {
         return invalidRequest("Your original 72-hour internship payment window has expired or is invalid.", "CREDENTIALS_EXPIRED", 403, requestId);

@@ -56,7 +56,21 @@ export default function StudentAdminTasksPage() {
   const [pdf, setPdf] = useState<File | null>(null);
   const [pdfUrl, setPdfUrl] = useState("");
   const [showPdf, setShowPdf] = useState(false);
-  useEffect(() => { if (!pdf) { setPdfUrl(""); return; } const url = URL.createObjectURL(pdf); setPdfUrl(url); return () => URL.revokeObjectURL(url); }, [pdf]);
+  useEffect(() => {
+    let url = "";
+    const timer = window.setTimeout(() => {
+      if (!pdf) {
+        setPdfUrl("");
+        return;
+      }
+      url = URL.createObjectURL(pdf);
+      setPdfUrl(url);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [pdf]);
   const [editing, setEditing] = useState<Task | null>(null);
   const [page, setPage] = useState(1);
   const [domain, setDomain] = useState("");

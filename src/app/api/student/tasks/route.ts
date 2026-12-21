@@ -1,6 +1,6 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import mongoose from "mongoose";
 import connectDB, { connectStudentDB } from "@/lib/db";
 import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken, isStudentDashboardSession } from "@/lib/auth";
@@ -630,7 +630,34 @@ async function authenticate(request: NextRequest) {
   return user;
 }
 function enrollmentMetadata(enrollment: StudentTaskEnrollment) {
-  return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { frontendCodeSubmission: true, persistentDrafts: false, pdfPreview: false, fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false } };
+  return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { frontendCodeSubmission: true, persistentDrafts: true, pdfPreview: true, fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false } };
+}
+type TaskConnection = Awaited<ReturnType<typeof database>>;
+type DraftCode = ReturnType<typeof normalizeStudentFrontendCode>;
+type TaskDraft = { _id: string; code: DraftCode; revision: number; attemptCount: number; updatedAt: Date };
+function draftCollection(connection: TaskConnection) {
+  if (!connection.db) fail("DATABASE_UNAVAILABLE", "Student database is unavailable.", 503);
+  return connection.db.collection<TaskDraft>("student_task_code_drafts");
+}
+function draftId(enrollment: StudentTaskEnrollment, taskId: string) {
+  return createHash("sha256").update(JSON.stringify([enrollment.studentId, taskId])).digest("hex");
+}
+async function loadTask(connection: TaskConnection, enrollment: StudentTaskEnrollment, taskId: string) {
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(taskId)) fail("INVALID_TASK_ID", "Invalid task identifier.");
+  const task = await getStudentTaskModel(connection).findOne({ taskId, status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), dayNumber: { $gte: 1, $lte: enrollment.durationDays }, $or: [{ workspaceMode: "frontend" }, { workspaceMode: { $ne: "frontend" }, planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).select("+instructionPdf").maxTimeMS(QUERY_TIMEOUT).exec();
+  if (!task) fail("TASK_NOT_FOUND", "Task is unavailable.", 404);
+  const safe = serializeStudentTask(task, enrollment);
+  if (!safe || !safe.access.unlocked) fail("TASK_NOT_FOUND", "Task is unavailable.", 404);
+  return { task, safe };
+}
+async function readInstructionPdf(connection: TaskConnection, metadata: unknown) {
+  const pdf = record(metadata);
+  if (!connection.db) fail("DATABASE_UNAVAILABLE", "Student database is unavailable.", 503);
+  const stored = await connection.db.collection<{ _id: string; fileName: string; sizeBytes: number; sha256: string; contentBase64: string }>("student_task_instruction_pdfs").findOne({ _id: String(pdf.storageKey), sha256: String(pdf.sha256), sizeBytes: Number(pdf.sizeBytes) }, { maxTimeMS: QUERY_TIMEOUT });
+  if (!stored || stored.sizeBytes < 5 || stored.sizeBytes > 3 * 1024 * 1024 || typeof stored.contentBase64 !== "string" || stored.contentBase64.length > 4194304) fail("PDF_NOT_FOUND", "Task instructions are unavailable.", 404);
+  const bytes = Buffer.from(stored.contentBase64, "base64");
+  if (bytes.length !== stored.sizeBytes || createHash("sha256").update(bytes).digest("hex") !== stored.sha256 || bytes.subarray(0, 5).toString("ascii") !== "%PDF-") fail("PDF_INTEGRITY_FAILED", "Task instructions require verification.", 409);
+  return { fileName: stored.fileName, sizeBytes: stored.sizeBytes, contentBase64: stored.contentBase64 };
 }
 export async function GET(request: NextRequest) {
   const requestId = randomUUID();
@@ -639,7 +666,7 @@ export async function GET(request: NextRequest) {
     const session = await authenticate(request);
     const params = request.nextUrl.searchParams;
     for (const key of params.keys()) if (!["view", "page", "limit", "dayNumber", "taskId", "submissionId", "status"].includes(key) || params.getAll(key).length !== 1) fail("INVALID_QUERY", "Unsupported or duplicate query parameter.");
-    const view = enumValue(params.get("view") ?? "overview", ["overview", "tasks", "submissions", "progress"] as const, "view");
+    const view = enumValue(params.get("view") ?? "overview", ["overview", "tasks", "submissions", "progress", "pdf"] as const, "view");
     const page = queryInteger(params, "page", 1, 10000);
     const limit = queryInteger(params, "limit", 20, 50);
     const taskId = queryString(params, "taskId", 100);
@@ -656,13 +683,18 @@ export async function GET(request: NextRequest) {
       const result = await listStudentSubmissions(connection, enrollment, { page, limit: Math.min(limit, 20), taskId, status });
       return success(requestId, { ...meta, ...result });
     }
+    if (view === "pdf" && !taskId) fail("INVALID_QUERY", "Task identifier is required.");
     if (view === "progress") return success(requestId, { ...meta, progress: await calculateStudentTaskProgress(connection, enrollment) });
     if (taskId) {
-      const task = await getStudentTaskModel(connection).findOne({ taskId, status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), dayNumber: { $gte: 1, $lte: enrollment.durationDays }, $or: [{ workspaceMode: "frontend" }, { workspaceMode: { $ne: "frontend" }, planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).maxTimeMS(QUERY_TIMEOUT).exec();
-      const safe = task ? serializeStudentTask(task, enrollment) : null;
-      if (!safe || !safe.access.unlocked) fail("TASK_NOT_FOUND", "Task is unavailable.", 404);
+      const { task, safe } = await loadTask(connection, enrollment, taskId);
+      if (view === "pdf") {
+        if (!task.instructionPdf) fail("PDF_NOT_FOUND", "Task instructions are unavailable.", 404);
+        return success(requestId, { pdf: await readInstructionPdf(connection, task.instructionPdf) });
+      }
       const submissions = await listStudentSubmissions(connection, enrollment, { taskId, page: 1, limit: 1 });
-      return success(requestId, { ...meta, task: safe, submission: submissions.submissions[0] ?? null });
+      const submission = submissions.submissions[0] ?? null;
+      const draft = safe.submissionType === "frontend" ? await draftCollection(connection).findOne({ _id: draftId(enrollment, taskId), attemptCount: submission?.attemptCount ?? 0 }, { maxTimeMS: QUERY_TIMEOUT }) : null;
+      return success(requestId, { ...meta, task: safe, submission, draft: draft && (!submission || submission.canResubmit) ? { code: draft.code, revision: draft.revision, updatedAt: draft.updatedAt } : null, pdfAvailable: Boolean(task.instructionPdf) });
     }
     const dayNumber = params.has("dayNumber") ? queryInteger(params, "dayNumber", 1, enrollment.durationDays) : undefined;
     const [result, progress] = await Promise.all([
@@ -679,6 +711,35 @@ export async function POST(request: NextRequest) {
     const session = await authenticate(request);
     if (request.nextUrl.search) fail("INVALID_QUERY", "Submission query parameters are not supported.");
     const body = await readBody(request);
+    if (body.action === "save-draft") {
+      allowedFields(body, ["action", "taskId", "code", "revision"]);
+      const taskId = stringValue(body.taskId, "taskId", 100);
+      const revision = integer(body.revision, "revision", 0, Number.MAX_SAFE_INTEGER - 1);
+      const code = normalizeStudentFrontendCode(body.code);
+      if (Object.values(code).some(value => value.includes("\\u0000"))) fail("INVALID_FRONTEND_CODE", "Invalid source code.");
+      const connection = await database();
+      const enrollment = await loadEnrollment(session);
+      assertStudentTaskEnrollment(enrollment);
+      const { safe } = await loadTask(connection, enrollment, taskId);
+      if (safe.submissionType !== "frontend" || !safe.access.canSubmit) fail("DRAFT_NOT_ALLOWED", "Task is not editable.", 409);
+      const submissions = await listStudentSubmissions(connection, enrollment, { taskId, page: 1, limit: 1 });
+      const submission = submissions.submissions[0] ?? null;
+      if (submission && !submission.canResubmit) fail("DRAFT_NOT_ALLOWED", "Task is not editable.", 409);
+      const attemptCount = submission?.attemptCount ?? 0;
+      const collection = draftCollection(connection);
+      const _id = draftId(enrollment, taskId);
+      const updatedAt = new Date();
+      const existing = await collection.findOne({ _id }, { maxTimeMS: QUERY_TIMEOUT });
+      if (!existing) {
+        if (revision !== 0) fail("DRAFT_CONFLICT", "Reload the saved draft.", 409);
+        await collection.insertOne({ _id, code, revision: 1, attemptCount, updatedAt });
+      } else {
+        if (existing.attemptCount > attemptCount || (existing.attemptCount === attemptCount ? existing.revision !== revision : revision !== 0)) fail("DRAFT_CONFLICT", "Reload the saved draft.", 409);
+        const result = await collection.updateOne({ _id, revision: existing.revision, attemptCount: existing.attemptCount }, { $set: { code, revision: revision + 1, attemptCount, updatedAt } });
+        if (result.modifiedCount !== 1) fail("DRAFT_CONFLICT", "Reload the saved draft.", 409);
+      }
+      return success(requestId, { draft: { code, revision: revision + 1, updatedAt } });
+    }
     allowedFields(body, ["action", "taskId", "idempotencyKey", "text", "links", "repositoryUrl", "code"]);
     if (body.action !== "submit-task") fail("INVALID_ACTION", "Only submit-task is supported.");
     const input: CreateStudentSubmissionInput = { taskId: stringValue(body.taskId, "taskId", 100), idempotencyKey: stringValue(body.idempotencyKey, "idempotencyKey", 128, 16) };

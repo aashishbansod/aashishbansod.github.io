@@ -1,6 +1,6 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server";
-import mongoose from "mongoose";
+import mongoose, { type QueryFilter } from "mongoose";
 import { randomUUID, createHash } from "node:crypto";
 import connectDB from "@/lib/db";
 import { connectStudentDB } from "@/lib/db";
@@ -36,6 +36,7 @@ import {
   type CreateStudentTaskInput,
   type UpdateStudentTaskInput,
   type StudentTaskDocument,
+  type IStudentTask,
 } from "@/models/StudentTask";
 import {
   STUDENT_SUBMISSION_STATUSES,
@@ -1670,7 +1671,7 @@ export async function GET(
       "taskId",
       100,
     );
-    const filter = {
+    const filter: QueryFilter<IStudentTask> = {
       ...(domain
         ? {
             domainKey:

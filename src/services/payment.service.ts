@@ -858,12 +858,9 @@ async function getStudent(
 ): Promise<StudentRecord | null> {
   await connectDB();
 
-  const student = await StudentModel
-    .findOne({ studentId })
-    .lean()
-    .exec();
-
-  return student as unknown as StudentRecord | null;
+  const records = await StudentModel.find({ studentId }).limit(2).maxTimeMS(8000).lean().exec();
+  if (records.length > 1) fail("STUDENT_PAYMENT_IDENTITY_CONFLICT", "Student payment identity requires Main Admin review.", 409);
+  return (records[0] ?? null) as unknown as StudentRecord | null;
 }
 
 async function requireStudent(
@@ -1888,6 +1885,8 @@ async function persistPaymentAttempt(
 
   if (
     attempt.amountInPaise !== plan.amountInPaise ||
+    attempt.currency !== plan.currency ||
+    toNumber(payment.amount_refunded) !== 0 ||
     paymentOrderId(payment) !== order
   ) {
     fail(
@@ -2055,6 +2054,9 @@ async function syncSuccessfulPaymentLedger(
       );
     }
 
+    if (!hasVerifiedPaymentEvidence(existing as unknown as IPayment)) {
+      fail("PAYMENT_LEDGER_EVIDENCE_INCOMPLETE", "Existing captured payment evidence requires Main Admin reconciliation. Do not pay again.", 409);
+    }
     return;
   }
 
@@ -2145,7 +2147,8 @@ async function syncSuccessfulPaymentLedger(
     cleanString(latest.paymentId) === id &&
     statusString(latest.status) === "success"
   ) {
-    return;
+    assertLedgerOwnership(latest, student, plan);
+    if (latest.reconciliationRequired !== true && latest.adminReviewStatus !== "rejected" && !["pending", "processing", "failed"].includes(statusString(latest.reconciliationStatus)) && hasVerifiedPaymentEvidence(latest as unknown as IPayment)) return;
   }
 
   fail(

@@ -572,6 +572,7 @@ async function findStudentForMainLogin(
 ): Promise<DatabaseRecord | null> {
   const email = normalizeEmail(identifier);
   const studentId = normalizeStudentId(identifier);
+  if (INTERN_ID.test(studentId)) return null;
   const matches = await StudentModel.find({ $or: [{ studentId }, { applicantId: studentId }, { email }] }).limit(2).maxTimeMS(8000)
     .select("+loginPasswordHash")
     .lean()
@@ -1167,8 +1168,8 @@ async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<Log
     const deadline = dateValue(student.internshipSelectionDeadlineAt)?.getTime();
     const originalExpiry = dateValue(student.credentialsExpiresAt)?.getTime();
     const validDeadline = declared !== undefined && deadline !== undefined && (
-      deadline === declared + 72 * 3600000 ||
-      (student.flowVersion === 2 && originalExpiry !== undefined && deadline === Math.min(originalExpiry, declared + 72 * 3600000))
+      (student.flowVersion !== 2 && deadline === declared + 72 * 3600000) ||
+      (student.flowVersion === 2 && originalExpiry !== undefined && deadline > declared && deadline <= Math.min(originalExpiry, declared + 72 * 3600000))
     );
     if (declared === undefined || declared > now || start !== declared || !validDeadline || deadline === undefined || deadline <= now || student.internshipSelectionWindowExpired === true) {
       return failure("Your original 72-hour internship payment window has expired or is invalid.", "CREDENTIALS_EXPIRED");

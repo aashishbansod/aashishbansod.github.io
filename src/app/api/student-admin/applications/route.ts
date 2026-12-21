@@ -834,7 +834,8 @@ function positiveAmount(value: unknown): boolean {
 }
 function getReviewEligibility(
   student: JsonObject,
-  reviewer: Reviewer
+  reviewer: Reviewer,
+  allowMissingGatewaySnapshot = false
 ): JsonObject {
   const reasons: string[] = [];
   const birth = timestamp(student.dateOfBirth);
@@ -931,11 +932,11 @@ function getReviewEligibility(
   );
   const gatewayEvidenceValid =
     (
-      (student.flowVersion !== 2 && !gatewayOrderStatus) ||
+      ((student.flowVersion !== 2 || allowMissingGatewaySnapshot) && !gatewayOrderStatus) ||
       gatewayOrderStatus === "paid"
     ) &&
     (
-      (student.flowVersion !== 2 && !gatewayPaymentStatus) ||
+      ((student.flowVersion !== 2 || allowMissingGatewaySnapshot) && !gatewayPaymentStatus) ||
       gatewayPaymentStatus === "captured"
     );
   const verifiedAt = timestamp(
@@ -1030,11 +1031,14 @@ async function enrollmentSyncEligibility(student: JsonObject, reviewer: Reviewer
   const reasons = (eligibility.reasons as string[]).filter(reason => !["APPLICATION_ALREADY_REVIEWED", "DASHBOARD_ALREADY_PROVISIONED"].includes(reason));
   const id = String(student._id ?? "");
   if (student.flowVersion === 2 && student.studentOpsApprovalStatus === "pending") {
-    const blockers = reasons.filter(reason => reason !== "ENROLLMENT_SYNC_REQUIRED" && reason !== "APPLICATION_ENROLLMENT_MISMATCH");
+    const missingGatewaySnapshot = !normalizeStatus(student.paymentGatewayOrderStatus) || !normalizeStatus(student.paymentGatewayPaymentStatus);
+    const recoverableSnapshot = missingGatewaySnapshot && (!normalizeStatus(student.paymentGatewayOrderStatus) || normalizeStatus(student.paymentGatewayOrderStatus) === "paid") && (!normalizeStatus(student.paymentGatewayPaymentStatus) || normalizeStatus(student.paymentGatewayPaymentStatus) === "captured");
+    const freshEligibility = getReviewEligibility(student, reviewer, recoverableSnapshot);
+    const blockers = (freshEligibility.reasons as string[]).filter(reason => reason !== "ENROLLMENT_SYNC_REQUIRED" && reason !== "APPLICATION_ENROLLMENT_MISMATCH");
     if (!reviewer.permissions.syncEnrollment) blockers.push("INSUFFICIENT_PERMISSIONS");
     try { await validateAssessment(student); await validateLedger(student, false); }
     catch (error) { if (!(error instanceof RouteError)) throw error; blockers.push(error.code); }
-    let required = student.operationsSyncStatus !== "synced";
+    let required = student.operationsSyncStatus !== "synced" || recoverableSnapshot;
     try { await validateApplication(student); await validateLedger(student); }
     catch (error) { if (!(error instanceof RouteError)) throw error; required = true; }
     return { eligible: blockers.length === 0 && required, canSync: blockers.length === 0 && required, required, synchronized: !required, reasons: [...new Set(blockers)], blockers: [], requiresReason: true };
@@ -1112,12 +1116,29 @@ async function publicListData(
       if (!record) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
       const eligibility = getReviewEligibility(raw, reviewer);
       const reasons = eligibility.reasons as string[];
-      if (eligibility.paymentEvidencePresent === true && eligibility.validPlan === true) {
-        try { await validateLedger(raw); if (raw.flowVersion === 2) await validateApplication(raw); }
-        catch (error) {
+      if (eligibility.validPlan === true && normalizeStatus(raw.paymentStatus) === "paid") {
+        try {
+          await validateLedger(raw, false);
+          if (eligibility.paymentEvidencePresent !== true) reasons.push("PAYMENT_EVIDENCE_REVIEW_REQUIRED");
+        } catch (error) {
           if (!(error instanceof RouteError)) throw error;
           reasons.push(error.code);
-          if (error.code !== "ENROLLMENT_SYNC_REQUIRED" && error.code !== "APPLICATION_ENROLLMENT_MISMATCH") eligibility.paymentEvidencePresent = false;
+          eligibility.paymentEvidencePresent = false;
+        }
+        if (raw.flowVersion === 2) {
+          try { await validateApplication(raw); }
+          catch (error) {
+            if (!(error instanceof RouteError)) throw error;
+            reasons.push(error.code);
+          }
+          if (raw.studentOpsApprovalStatus === "pending" && eligibility.paymentEvidencePresent === true) {
+            try { await validateLedger(raw); }
+            catch (error) {
+              if (!(error instanceof RouteError)) throw error;
+              reasons.push(error.code);
+              if (error.code !== "ENROLLMENT_SYNC_REQUIRED") eligibility.paymentEvidencePresent = false;
+            }
+          }
         }
       }
       if (eligibility.assessmentPassed === true && eligibility.validPlan === true && (eligibility.pendingReview === true || raw.studentOpsApprovalStatus === "approved")) {
@@ -1129,6 +1150,7 @@ async function publicListData(
         }
       }
       if (!["approved", "active"].includes(normalizeStatus(raw.internshipStatus))) reasons.push("INTERNSHIP_NOT_APPROVED");
+      eligibility.reasons = [...new Set(reasons)];
       eligibility.eligible = reasons.length === 0;
       eligibility.canApprove = eligibility.eligible && reviewer.permissions.approveInternships;
       eligibility.canReject = eligibility.eligible && reviewer.permissions.rejectInternships;
@@ -1517,10 +1539,10 @@ async function validateAssessment(student: JsonObject): Promise<void> {
   const expires = timestamp(student.credentialsExpiresAt);
   const validWindow = declared !== null && deadline !== null && (
     student.flowVersion === 2
-      ? issued !== null && expires !== null && expires === issued + FLOW_LIMITS.ASSESSMENT_CREDENTIALS_DAYS * 86400000 && declared >= issued && deadline <= Math.min(expires, declared + FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600000) && deadline > declared
+      ? issued !== null && expires !== null && expires === issued + FLOW_LIMITS.ASSESSMENT_CREDENTIALS_DAYS * 86400000 && declared >= issued && deadline <= declared + FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600000 && Math.min(deadline, expires) > declared
       : deadline === declared + FLOW_LIMITS.PLAN_SELECTION_HOURS * 3600000
   );
-  if (declared === null || declared > Date.now() || started !== declared || !validWindow || deadline === null || selected === null || selected < declared || selected >= deadline) {
+  if (declared === null || declared > Date.now() || started !== declared || !validWindow || deadline === null || selected === null || selected < declared || selected >= deadline || (student.flowVersion === 2 && (expires === null || selected >= expires))) {
     throw new RouteError("ASSESSMENT_RECORD_CONFLICT", "Official assessment selection dates require reconciliation.", 409);
   }
   const Attempt = await getAssessmentAttemptModel();

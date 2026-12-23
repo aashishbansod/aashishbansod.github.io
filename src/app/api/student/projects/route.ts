@@ -5,7 +5,7 @@ import mongoose from "mongoose";
 import { StudentProjectError } from "@/models/StudentProject";
 import { StudentOperationsServiceError } from "@/services/student-operations.service";
 import { StudentTaskModelError, getStudentTaskPlan } from "@/models/StudentTask";
-import type { SubmitProjectInput } from "@/models/ProjectSubmission";
+
 import { listStudentProjects, getStudentProject, submitProject, listMyProjectSubmissions } from "@/services/project.service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -310,7 +310,7 @@ function optionalUrl(value: unknown, field: string) {
   } catch { fail("INVALID_URL", "Valid HTTPS links are required."); }
   return text;
 }
-const capabilities = Object.freeze({ fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false });
+const capabilities = Object.freeze({ fileSubmission: true, directFileUpload: false, requiresVerifiedUpload: true, automaticCertificateApproval: false, automaticProgressSynchronization: false });
 function verifiedPlan(code: unknown, duration: unknown) {
   const plan = getStudentTaskPlan(code);
   if (!plan || plan.code !== code || plan.durationDays !== duration) fail("ENROLLMENT_CHANGED", "Project plan requires verification.", 409);
@@ -334,15 +334,14 @@ export async function GET(request: NextRequest) {
       if (id === null || params.has("page") || params.has("limit")) fail("INVALID_QUERY", "Project detail requires a project ID only.");
       const data = await getStudentProject(request, projectId(id));
       if (!data.project) fail("NOT_FOUND", "Project unavailable.", 404);
-      const plan = verifiedPlan(data.project.planCode, data.project.durationDays);
-      return success(requestId, { ...data, plan, capabilities });
+      const projectPlan = verifiedPlan(data.project.planCode, data.project.durationDays);
+      return success(requestId, { ...data, projectPlan, capabilities });
     }
     if (id !== null || !["library", "submissions"].includes(view)) fail("INVALID_QUERY", "Invalid project view.");
     const page = queryInteger(params, "page", 1, 10000);
     const limit = queryInteger(params, "limit", 20, 100);
     if (view === "submissions") {
       const data = await listMyProjectSubmissions(request, page, limit);
-      for (const submission of data.submissions) verifiedPlan(submission.planCode, submission.durationDays);
       return success(requestId, { ...data, capabilities });
     }
     const data = await listStudentProjects(request, { page, limit });
@@ -356,18 +355,22 @@ export async function POST(request: NextRequest) {
     assertOrigin(request, true);
     if (request.nextUrl.search) fail("INVALID_QUERY", "Submission does not accept query parameters.");
     const body = await readBody(request);
-    allowedFields(body, ["projectId", "idempotencyKey", "repositoryUrl", "demoUrl", "description"]);
-    const idempotencyKey = stringValue(body.idempotencyKey, "idempotencyKey", 128, 16);
-    if (!/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) fail("INVALID_KEY", "Invalid request key.");
-    const input: SubmitProjectInput = {
+    allowedFields(body, ["projectId", "requestId", "idempotencyKey", "storageId", "repositoryUrl", "demoUrl", "description"]);
+    if (body.requestId !== undefined && body.idempotencyKey !== undefined) fail("INVALID_KEY", "Specify one request key.");
+    const requestKey = stringValue(body.requestId ?? body.idempotencyKey, "requestId", 36, 36).toLowerCase();
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(requestKey)) fail("INVALID_KEY", "A UUID request key is required.");
+    const storageId = stringValue(body.storageId, "storageId", 24, 24).toLowerCase();
+    if (!/^[a-f0-9]{24}$/.test(storageId)) fail("INVALID_STORAGE", "A verified ZIP upload ID is required.");
+    const input = {
       projectId: projectId(body.projectId),
-      idempotencyKey,
-      description: stringValue(body.description, "description", 12000, 10),
+      requestId: requestKey,
+      storageId,
+      description: stringValue(body.description, "description", 8000),
       repositoryUrl: optionalUrl(body.repositoryUrl, "repositoryUrl"),
       demoUrl: optionalUrl(body.demoUrl, "demoUrl"),
     };
     const submission = await submitProject(request, input);
-    return success(requestId, { submission, plan: verifiedPlan(submission.planCode, submission.durationDays), capabilities });
+    return success(requestId, { submission, capabilities });
   } catch (error) { return handleError(error, requestId); }
 }
 export async function OPTIONS() {

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { supportsBrowserCoding } from "@/lib/coding-runtime";
 import { useEffect, useState } from "react";
 
 type Row = Record<string, unknown>;
@@ -21,6 +22,7 @@ export default function StudentCodingPage() {
   const [day, setDay] = useState("");
   const [difficulty, setDifficulty] = useState("");
   const [search, setSearch] = useState("");
+  const [language, setLanguage] = useState("");
   const [revision, setRevision] = useState(0);
   const [snapshot, setWorkspace] = useState<Workspace | null>(null);
   const [loading, setLoading] = useState(true);
@@ -57,35 +59,88 @@ export default function StudentCodingPage() {
         if (!Object.prototype.hasOwnProperty.call(plans, str(plan.code)) || plans[str(plan.code)].days !== days || plan.durationDays !== days || plan.amount !== plans[str(plan.code)].price || plan.durationMonths !== plans[str(plan.code)].months || plan.currency !== "INR" || currentDay < 1 || currentDay > days || !domain || !Number.isFinite(Date.parse(ends)) || Date.parse(ends) <= Date.now()) throw new Error("Internship access requires verification.");
         const started = str(data.internshipStartedAt);
         const startTime = Date.parse(started), endTime = Date.parse(ends), checkedAt = Date.now();
-        if (!Number.isFinite(startTime) || endTime - startTime !== days * 86400000 || startTime > checkedAt || typeof capabilities.submission !== "boolean" || typeof capabilities.immediateExecution !== "boolean") throw new Error("Enrollment details require verification.");
+        if (!Number.isFinite(startTime) || endTime - startTime !== days * 86400000 || startTime > checkedAt || typeof capabilities.submission !== "boolean" || typeof capabilities.browserExecution !== "boolean" || capabilities.manualReview !== true) throw new Error("Enrollment details require verification.");
         const raw = data[view];
         if (!Array.isArray(raw)) throw new Error("Invalid coding records.");
         const rows = raw.map(obj);
-        if (rows.length > 20 || new Set(rows.map(row => row._id)).size !== rows.length || rows.some(row => !id(row._id) || int(row.dayNumber) < 1 || int(row.dayNumber) > currentDay || !str(row.language) || (view === "questions" ? row.planCode !== plan.code || row.durationDays !== days || !str(row.title) || !["easy", "medium", "hard"].includes(str(row.difficulty)) || int(row.points) < 1 || !Number.isFinite(Date.parse(str(row.publishedAt))) || Date.parse(str(row.publishedAt)) >= endTime || Date.parse(str(row.publishedAt)) > checkedAt : !id(row.questionId) || !str(row.questionTitle) || int(row.attemptNumber) < 1 || !["pending", "running", "completed", "failed"].includes(str(row.evaluationStatus)) || !Number.isFinite(Date.parse(str(row.submittedAt))) || Date.parse(str(row.submittedAt)) < startTime || Date.parse(str(row.submittedAt)) >= endTime || int(row.score) > int(row.maxScore)))) throw new Error("Coding records require verification.");
+        if (rows.length > 20 || new Set(rows.map(row => row._id)).size !== rows.length || rows.some(row => !id(row._id) || int(row.dayNumber) < 1 || int(row.dayNumber) > currentDay || !str(row.language) || (view === "questions" ? (row.scheduleScope !== "shared" && (row.planCode !== plan.code || row.durationDays !== days)) || (row.scheduleScope === "shared" && int(row.dayNumber) > days) || !str(row.title) || !["easy", "medium", "hard"].includes(str(row.difficulty)) || !Number.isFinite(Date.parse(str(row.publishedAt))) || Date.parse(str(row.publishedAt)) >= endTime || Date.parse(str(row.publishedAt)) > checkedAt : !id(row.questionId) || !str(row.questionTitle) || int(row.attemptNumber) < 1 || !["not-reviewed", "approved", "rework", "rejected"].includes(str(row.reviewStatus)) || !Number.isFinite(Date.parse(str(row.submittedAt))) || Date.parse(str(row.submittedAt)) < startTime || Date.parse(str(row.submittedAt)) >= endTime))) throw new Error("Coding records require verification.");
         const pages = int(pagination.totalPages), total = int(pagination.total);
         if (int(pagination.page) !== page || pagination.limit !== 20 || pages !== Math.ceil(total / 20) || rows.length > total) throw new Error("Invalid pagination.");
         if (!active) return;
         if (page > Math.max(1, pages)) { setPage(Math.max(1, pages)); return; }
-        setWorkspace({ key, verifiedAt: checkedAt, started, price: plans[str(plan.code)].price, domain, plan: str(plan.name), days, currentDay, ends, rows, total, pages, submission: capabilities.submission === true, execution: capabilities.immediateExecution === true });
+        setWorkspace({ key, verifiedAt: checkedAt, started, price: plans[str(plan.code)].price, domain, plan: str(plan.name), days, currentDay, ends, rows, total, pages, submission: capabilities.submission === true, execution: capabilities.browserExecution === true });
       } catch (cause) { if (active) { setWorkspace(null); setError(controller.signal.aborted ? "Request timed out. Please retry." : cause instanceof Error ? cause.message : "Unable to load coding workspace."); } }
       finally { window.clearTimeout(timeout); if (active) setLoading(false); }
     }
     queueMicrotask(() => { if (active) { setLoading(true); setError(""); setUnauthorized(false); void load(); } });
     return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
   }, [view, page, day, revision, key]);
-  const visible = workspace?.rows.filter(row => (view !== "questions" || !difficulty || row.difficulty === difficulty) && [row.title, row.questionTitle, row.questionCode, row.topic, row.language].some(value => str(value).toLowerCase().includes(search.trim().toLowerCase()))) ?? [];
-  function changeView(next: View) { setView(next); setPage(1); setDay(""); setDifficulty(""); setSearch(""); }
-  return <main className="min-h-screen bg-slate-50 text-slate-900"><div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
-    <header className="rounded-3xl border border-blue-200 bg-gradient-to-br from-white via-blue-50 to-white p-6 sm:p-9"><div className="flex flex-wrap justify-between gap-3"><Link href="/student/dashboard" className="text-sm text-blue-700">← Dashboard</Link><button className={control} disabled={loading} onClick={() => setRevision(v => v + 1)}>Refresh</button></div><p className="mt-8 text-xs uppercase tracking-widest text-blue-700">CyberNet Careers · Student Portal</p><h1 className="mt-2 text-3xl font-bold sm:text-4xl">Coding workspace</h1><p className="mt-3 text-slate-600">Practice published challenges for your verified internship plan.</p>{workspace && <p className="mt-5 text-sm text-blue-700">{workspace.domain} · {workspace.plan} · ₹{workspace.price.toLocaleString("en-IN")} · Verified enrollment</p>}</header>
-    {loading && <section role="status" className={panel}>Loading your verified coding workspace…</section>}
-    {error && <section role="alert" className={panel}><h2 className="font-bold">Coding access unavailable</h2><p className="mt-2 break-words text-slate-600">{error}</p><div className="mt-4 flex gap-3"><button className={control} onClick={() => { setDay(""); setPage(1); setRevision(v => v + 1); }}>Retry</button><Link className={control} href={unauthorized ? "/login?mode=student-dashboard" : "/student/dashboard"}>{unauthorized ? "Sign in" : "Dashboard"}</Link></div></section>}
-    {!workspace && !loading && !error && <section role="alert" className={panel}><h2 className="font-semibold">Access verification required</h2><p className="mt-2 text-sm text-slate-600">Your enrollment may have expired or your access needs to be refreshed.</p><button className={`${control} mt-4`} onClick={() => setRevision(v => v + 1)}>Verify access</button></section>}
-    {workspace && !error && <><section className="grid gap-4 sm:grid-cols-3">{[["Training day", `${workspace.currentDay} / ${workspace.days}`], [view === "questions" ? "Published challenges in selection" : "Recorded submissions", String(workspace.total)], ["Internship ends", date(workspace.ends)]].map(([name, value]) => <div key={name} className={panel}><p className="text-sm text-slate-500">{name}</p><p className="mt-2 text-xl font-bold">{value}</p></div>)}</section>
-    <section className={panel}><h2 className="font-semibold">Training calendar</h2><p className="mt-2 text-sm text-slate-500">Unlocked days do not indicate completed challenges.</p><div className="mt-4 grid grid-cols-6 gap-2 sm:grid-cols-12 lg:grid-cols-12 xl:grid-cols-15">{Array.from({length: workspace.days}, (_, i) => i + 1).map(n => <button key={n} disabled={n > workspace.currentDay} aria-label={`Day ${n}${n > workspace.currentDay ? ", locked" : ", unlocked"}`} aria-pressed={view === "questions" && day === String(n)} onClick={() => { setView("questions"); setDay(String(n)); setPage(1); }} className={`rounded-lg border py-2 text-xs disabled:opacity-30 ${view === "questions" && day === String(n) ? "border-blue-600 bg-blue-600 text-white" : "border-slate-200 bg-white"}`}>{n}</button>)}</div></section>
-    {!workspace.execution && <section className={panel}><p className="text-sm text-amber-800">{workspace.submission ? "Submissions are saved for trusted evaluation. Immediate code execution is not available." : "Coding submissions are currently unavailable."} Scores are displayed only from recorded evaluations. Coding attendance and internship completion are not automatically awarded by this page.</p></section>}
-    <section className={panel}><div className="flex flex-wrap gap-2"><button className={control} aria-pressed={view === "questions"} onClick={() => changeView("questions")}>Challenges</button><button className={control} aria-pressed={view === "submissions"} onClick={() => changeView("submissions")}>Submission history</button></div><div className="mt-5 flex flex-wrap gap-3"><input aria-label="Search current page" placeholder="Search current page" maxLength={120} value={search} onChange={e => setSearch(e.target.value)} className={control}/>{view === "questions" && <><select aria-label="Training day" className={control} value={day} onChange={e => { setDay(e.target.value); setPage(1); }}><option value="">All unlocked days</option>{Array.from({length: workspace.currentDay}, (_, i) => <option key={i+1} value={i+1}>Day {i+1}</option>)}</select><select aria-label="Difficulty on current page" className={control} value={difficulty} onChange={e => setDifficulty(e.target.value)}><option value="">All difficulties</option>{["easy","medium","hard"].map(d => <option key={d} value={d}>{d}</option>)}</select></>}</div><p className="mt-3 text-xs text-slate-500">Search and difficulty filters apply to the current page.</p></section>
-    {visible.length === 0 ? <section className={panel}><h2 className="font-semibold">No matching records</h2><p className="mt-2 text-sm text-slate-500">Try another unlocked day, clear filters or check again after publication.</p></section> : <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{visible.map(row => { const questionId = id(view === "questions" ? row._id : row.questionId); return <article key={str(row._id)} className={`${panel} flex flex-col gap-3`}><p className="text-xs font-semibold text-blue-700">Day {str(String(row.dayNumber ?? ""))} · {str(row.questionCode)}</p><h3 className="break-words text-lg font-bold">{str(row.title ?? row.questionTitle)}</h3><p className="text-sm capitalize text-slate-600">{str(row.language)} · {view === "questions" ? label(row.difficulty) : label(row.status)}</p>{view === "questions" ? <><p className="break-words text-sm text-slate-500">{str(row.topic)}</p><p className="text-sm">{String(row.points ?? "—")} points · {String(row.estimatedMinutes ?? "—")} min</p></> : <><p className="text-sm">Attempt {String(row.attemptNumber ?? "—")} · {label(row.evaluationStatus)}</p><p className="text-sm">{row.evaluationStatus === "completed" ? `Score: ${String(row.score ?? "—")} / ${String(row.maxScore ?? "—")}` : "Evaluation not completed"}</p><p className="text-xs text-slate-500">{date(str(row.submittedAt))}</p></>}{questionId && <Link prefetch={false} href={`/student/coding/${questionId}`} className="mt-auto rounded-xl bg-blue-600 text-white px-4 py-3 text-center text-sm font-semibold hover:bg-blue-500">{view === "questions" ? "Open challenge" : "View challenge and attempts"} →</Link>}</article>; })}</section>}
-    <nav aria-label="Coding pages" className="flex flex-wrap items-center justify-between gap-3 text-sm text-slate-500"><span>Page {workspace.pages ? page : 0} of {workspace.pages}</span><div className="flex gap-2"><button className={control} disabled={loading || page <= 1} onClick={() => setPage(p => p - 1)}>Previous</button><button className={control} disabled={loading || page >= workspace.pages} onClick={() => setPage(p => p + 1)}>Next</button></div></nav></>}
-    <footer className="border-t border-slate-200 py-5 text-xs text-slate-500">CyberNet Careers · Student Operations · IST</footer>
-  </div></main>;
+  const visible = workspace?.rows.filter(row => (view !== "questions" || !difficulty || row.difficulty === difficulty) && (!language || row.language === language) && [row.title, row.questionTitle, row.questionCode, row.topic, row.language].some(value => str(value).toLowerCase().includes(search.trim().toLowerCase()))) ?? [];
+  function changeView(next: View) { setView(next); setPage(1); setDay(""); setDifficulty(""); setLanguage(""); setSearch(""); }
+
+  const languages = Array.from(new Set(workspace?.rows.map(row => str(row.language)).filter(Boolean) ?? [])).sort();
+  const reviewLabel = (row: Row) => row.reviewStatus === "approved" ? "Approved" : row.reviewStatus === "rework" || row.reviewStatus === "rejected" ? "Changes requested" : "Pending review";
+  return <main className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <header className="overflow-hidden rounded-3xl bg-gradient-to-br from-slate-950 via-blue-950 to-blue-800 p-6 text-white sm:p-9">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Link href="/student/dashboard" className="text-sm text-blue-200 hover:text-white">← Student dashboard</Link>
+          <button className="rounded-xl border border-white/30 px-4 py-2 text-sm disabled:opacity-40" disabled={loading} onClick={() => setRevision(v => v + 1)}>Refresh workspace</button>
+        </div>
+        <p className="mt-8 text-xs font-semibold uppercase tracking-widest text-blue-200">CyberNet Technology / Training &amp; Evaluation</p>
+        <h1 className="mt-3 text-3xl font-bold tracking-tight sm:text-4xl">Backend coding workspace</h1>
+        <p className="mt-3 max-w-2xl text-sm leading-6 text-blue-100">Build programming skills through daily challenges, structured problem solving and instructor-reviewed solutions.</p>
+        {workspace && <div className="mt-6 flex flex-wrap gap-2">{[workspace.domain, workspace.plan, "Verified enrollment"].map(item => <span key={item} className="rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium">{item}</span>)}</div>}
+      </header>
+      {loading && <section role="status" className={panel}>Verifying your coding workspace…</section>}
+      {error && <section role="alert" className={panel}><h2 className="font-bold">Coding access unavailable</h2><p className="mt-2 break-words text-sm text-slate-600">{error}</p><div className="mt-4 flex flex-wrap gap-3"><button className={control} onClick={() => { setDay(""); setPage(1); setRevision(v => v + 1); }}>Retry</button><Link className={control} href={unauthorized ? "/login?mode=student-dashboard" : "/student/dashboard"}>{unauthorized ? "Sign in" : "Dashboard"}</Link></div></section>}
+      {!workspace && !loading && !error && <section role="alert" className={panel}><h2 className="font-semibold">Access verification required</h2><button className={`${control} mt-4`} onClick={() => setRevision(v => v + 1)}>Verify access</button></section>}
+      {workspace && !error && <>
+        <section className="grid gap-4 sm:grid-cols-3">
+          {[["Current training day", `${workspace.currentDay} / ${workspace.days}`], [view === "questions" ? "Published challenges in selection" : "Recorded submissions", String(workspace.total)], ["Internship ends", date(workspace.ends)]].map(([name,value]) => <div key={name} className={panel}><p className="text-xs font-medium uppercase tracking-wide text-slate-500">{name}</p><p className="mt-3 text-xl font-bold">{value}</p></div>)}
+        </section>
+        <div className="grid items-start gap-5 lg:grid-cols-[280px_minmax(0,1fr)]">
+          <aside className={panel}>
+            <h2 className="font-bold">Training calendar</h2>
+            <p className="mt-2 text-xs leading-5 text-slate-500">Days unlock from your official internship start. Unlocked does not mean completed.</p>
+            <div className="mt-4 grid grid-cols-6 gap-2">{Array.from({length:workspace.days},(_,i)=>i+1).map(n=><button key={n} disabled={n>workspace.currentDay} aria-label={`Day ${n}${n>workspace.currentDay?", locked":", unlocked"}`} aria-pressed={view==="questions"&&day===String(n)} onClick={()=>{setView("questions");setDay(String(n));setPage(1);setLanguage("");}} className={`rounded-lg border py-2 text-xs font-medium disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 ${view==="questions"&&day===String(n)?"border-blue-600 bg-blue-600 text-white":"border-slate-200 bg-white hover:border-blue-400"}`}>{n}</button>)}</div>
+            <button className={`${control} mt-4 w-full`} onClick={()=>{changeView("questions");}}>All unlocked days</button>
+            <div className="mt-5 border-t border-slate-100 pt-4 text-xs leading-5 text-slate-500">Final completion requires Student Admin approval. Rejected solutions may be revised when permitted by the server.</div>
+          </aside>
+          <section className="min-w-0 space-y-4">
+            <div className={panel}>
+              <div className="flex flex-wrap gap-2">{(["questions","submissions"] as const).map(v=><button key={v} aria-pressed={view===v} onClick={()=>changeView(v)} className={`rounded-xl px-4 py-2.5 text-sm font-semibold ${view===v?"bg-blue-600 text-white":"bg-slate-100 text-slate-600"}`}>{v==="questions"?"Challenges":"Submission history"}</button>)}</div>
+              <div className="mt-5 flex flex-wrap gap-2">
+                <input className={`${control} min-w-0 flex-1`} aria-label="Search current page" placeholder="Search challenges…" maxLength={120} value={search} onChange={e=>setSearch(e.target.value)}/>
+                <select className={control} aria-label="Language on current page" value={language} onChange={e=>setLanguage(e.target.value)}><option value="">All languages</option>{languages.map(l=><option key={l}>{l}</option>)}</select>
+                {view==="questions"&&<select className={control} aria-label="Difficulty on current page" value={difficulty} onChange={e=>setDifficulty(e.target.value)}><option value="">All difficulties</option>{["easy","medium","hard"].map(d=><option key={d} value={d}>{d}</option>)}</select>}
+              </div>
+              <p className="mt-3 text-xs text-slate-500">Search, language and difficulty filters apply to the current page.</p>
+            </div>
+            {(!workspace.execution || !workspace.submission) && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">{workspace.submission?"Code submission is available. Browser execution is currently unavailable.":"Coding submissions are currently unavailable."}</div>}
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex items-center justify-between gap-3 border-b border-slate-100 p-5"><h2 className="font-bold">{view==="questions"?(day?`Day ${day} challenges`:"Available challenges"):"Your submissions"}</h2><span className="text-xs text-slate-500">{visible.length} shown</span></div>
+              {visible.length===0?<div className="p-8 text-center"><h3 className="font-semibold">{view==="questions"&&day&&workspace.total===0?"Awaiting challenge publication":"No matching records"}</h3><p className="mt-2 text-sm text-slate-500">{view==="questions"&&day&&workspace.total===0?"Your Student Admin has not published a challenge for this day yet.":"Choose another day or clear your filters."}</p><button className={`${control} mt-4`} onClick={()=>{setSearch("");setLanguage("");setDifficulty("");}}>Clear filters</button></div>:<div className="divide-y divide-slate-100">{visible.map(row=>{
+                const questionId=id(view==="questions"?row._id:row.questionId);
+                const difficultyLabel=label(row.difficulty);
+                const status=reviewLabel(row);
+                return <article key={str(row._id)} className="flex flex-col gap-4 p-5 hover:bg-slate-50 sm:flex-row sm:items-center">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-sm font-bold text-blue-700">{String(row.dayNumber).padStart(2,"0")}</div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs text-slate-500">Day {String(row.dayNumber)} · {str(row.questionCode)}</p>
+                    <h3 className="mt-1 break-words font-semibold">{str(row.title??row.questionTitle)}</h3>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs"><span className="rounded-md bg-slate-100 px-2 py-1 font-medium">{str(row.language)}</span>{view==="questions"&&<span className="rounded-md bg-slate-100 px-2 py-1 text-slate-600">{workspace.execution && supportsBrowserCoding(str(row.language)) ? "Browser run available" : "Manual submission only"}</span>}{view==="questions"?<span className={`rounded-md px-2 py-1 capitalize ${difficultyLabel==="easy"?"bg-emerald-50 text-emerald-700":difficultyLabel==="medium"?"bg-amber-50 text-amber-800":"bg-rose-50 text-rose-700"}`}>{difficultyLabel}</span>:<span className={`rounded-md px-2 py-1 ${status==="Approved"?"bg-emerald-50 text-emerald-700":status==="Changes requested"?"bg-rose-50 text-rose-700":"bg-amber-50 text-amber-800"}`}>{status}</span>}</div>
+                    {view==="questions"?<p className="mt-2 break-words text-xs text-slate-500">{str(row.topic)} · {String(row.estimatedMinutes??"—")} min estimated</p>:<><p className="mt-2 text-xs text-slate-500">Attempt {String(row.attemptNumber)} · {date(str(row.submittedAt))}</p>{status==="Changes requested"&&str(row.reviewNotes)&&<p className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{str(row.reviewNotes)}</p>}</>}
+                  </div>
+                  {questionId&&<Link prefetch={false} href={`/student/coding/${questionId}`} className="shrink-0 rounded-xl bg-blue-600 px-4 py-2.5 text-center text-sm font-semibold text-white hover:bg-blue-700">{view==="questions"?"Solve challenge":status==="Approved"?"View solution":status==="Changes requested"?"Review & revise":"View submission"} →</Link>}
+                </article>;
+              })}</div>}
+              <nav aria-label="Coding pages" className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 p-4 text-sm text-slate-500"><span>Page {workspace.pages?page:0} of {workspace.pages}</span><div className="flex gap-2"><button className={control} disabled={loading||page<=1} onClick={()=>{setLanguage("");setPage(p=>p-1);}}>Previous</button><button className={control} disabled={loading||page>=workspace.pages} onClick={()=>{setLanguage("");setPage(p=>p+1);}}>Next</button></div></nav>
+            </div>
+          </section>
+        </div>
+      </>}
+      <footer className="border-t border-slate-200 py-5 text-xs text-slate-500">CyberNet Technology · Student Operations · IST</footer>
+    </div>
+  </main>;
 }

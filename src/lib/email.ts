@@ -115,7 +115,7 @@ export async function verifyMailConnection(): Promise<void> {
   try {
     await transporter.verify();
     console.info("CyberNet Careers SMTP connection verified.");
-  } catch (error) {
+  } catch {
     console.error(
       "CyberNet Careers SMTP verification failed:",
       "SMTP operation failed",

@@ -8,6 +8,7 @@ import {
 } from "mongoose";
 
 import { connectStudentDB } from "@/lib/db";
+import { getWeeklyAssessmentEnrollmentWindow } from "@/models/WeeklyAssessment";
 
 export const CERTIFICATE_STATUSES = [
   "issued",
@@ -269,19 +270,10 @@ export function getCertificatePlans(): CertificatePlan[] {
 export function getCertificateExpectedWeeklyAssessments(planCode: unknown, startedAt: Date, endsAt: Date): number {
   const plan = getCertificatePlan(planCode);
   if (!plan || !isValidDate(startedAt) || !isValidDate(endsAt)) return 0;
-  const day = CERTIFICATE_LIMITS.DAY_MS;
-  const offset = 330 * 60000;
-  const start = startedAt.getTime();
-  const end = endsAt.getTime();
-  if (end - start !== plan.durationDays * day) return 0;
-  const midnight = Math.floor((start + offset) / day) * day;
-  const first = midnight + ((6 - new Date(midnight).getUTCDay() + 7) % 7) * day - offset;
+  if (endsAt.getTime() - startedAt.getTime() !== plan.durationDays * CERTIFICATE_LIMITS.DAY_MS) return 0;
   let count = 0;
-  for (let index = 0; index < plan.maximumWeekNumber; index++) {
-    const saturday = first + index * 7 * day;
-    const opens = Math.max(start, saturday);
-    const closes = Math.min(end, saturday + day);
-    if (start + index * 7 * day < end && opens < Math.min(end, start + (index + 1) * 7 * day) && closes - opens >= 900000) count++;
+  for (let week = 1; week <= plan.maximumWeekNumber; week++) {
+    if (getWeeklyAssessmentEnrollmentWindow(startedAt, endsAt, week)) count++;
   }
   return count;
 }
@@ -2400,7 +2392,7 @@ certificateSchema.pre("validate", function () {
     if (plan && evidence && isValidDate(this.internshipStartedAt) && isValidDate(this.internshipEndsAt)) {
       const expected = getCertificateExpectedWeeklyAssessments(plan.code, this.internshipStartedAt, this.internshipEndsAt);
       if (expected === 0 || evidence.totalRequiredWeeklyAssessments !== expected || evidence.totalCompletedWeeklyAssessments !== expected) {
-        this.invalidate("eligibilityEvidence", "All enrollment-specific Saturday assessments must be completed.");
+        this.invalidate("eligibilityEvidence", "All enrollment-specific required weekly assessments must be completed.");
       }
     }
 

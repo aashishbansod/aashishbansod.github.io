@@ -11,7 +11,13 @@ import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import Internship from "@/models/Internship";
 import { getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, type StudentTaskEnrollment } from "@/models/StudentTask";
 import { StudentProjectError, getStudentProjectModel, createStudentProject, updateStudentProject, publishStudentProject, archiveStudentProject, listAvailableStudentProjects, serializeStudentProject, STUDENT_PROJECT_STATUSES, type StudentProjectActor, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
-import { submitStudentProject, reviewStudentProjectSubmission, listStudentProjectSubmissions, listAdminProjectSubmissions, getProjectSubmissionModel, serializeProjectSubmission, type SubmitProjectInput, type ReviewProjectInput, type ProjectSubmissionStatus } from "@/models/ProjectSubmission";
+import { submitStudentProject, reviewStudentProjectSubmission, getStudentProjectSubmissionModel, serializeProjectSubmission, type SubmitProjectInput, type VerifiedProjectArchive } from "@/models/StudentProjectSubmission";
+import { Types } from "mongoose";
+import type { Connection } from "mongoose";
+
+type ProjectSubmissionStatus = "submitted" | "approved" | "rejected";
+type ProjectUploadInput = SubmitProjectInput & { projectId: string; storageId: string };
+type ReviewProjectInput = { submissionId: string; version: number; decision: "approved" | "rejected"; feedback?: string };
 
 const QUERY_TIMEOUT = 8000;
 const DAY_MS = 86400000;
@@ -139,7 +145,6 @@ async function loadEnrollment(
     !/^[a-f0-9]{24}$/i.test(String(student.studentOpsApprovedBy ?? "")) ||
     dateValue(student.studentOpsApprovedAt, "operationsApproval") > startedAt ||
     student.accountLocked === true ||
-    student.journeyExpired === true ||
     student.applicationStatus !== "approved" ||
     student.adminApprovalStatus !== "approved" ||
     (
@@ -156,9 +161,6 @@ async function loadEnrollment(
     );
   }
   if (student.lockedUntil != null && dateValue(student.lockedUntil, "lockedUntil").getTime() > Date.now()) fail("ACCOUNT_LOCKED", "Student account is locked.", 403);
-  for (const value of [student.journeyExpiresAt, student.credentialsExpiresAt]) {
-    if (value != null && dateValue(value, "accessExpiry").getTime() <= Date.now()) fail("ACCESS_EXPIRED", "Student access has expired.", 403);
-  }
   const orderId = stringValue(
     student.razorpayOrderId,
     "paymentOrderId",
@@ -230,7 +232,7 @@ async function loadEnrollment(
   const operations = await getStudentOperationsModel();
   const mirrors = await operations.find({ mainStudentId: studentId }).limit(2).maxTimeMS(QUERY_TIMEOUT).lean().exec();
   const mirror = mirrors[0];
-  if (mirrors.length !== 1 || !mirror || !hasStudentOperationsMainAdminApproval(mirror) || !hasStudentOperationsApproval(mirror) || !hasStudentOperationsVerifiedPayment(mirror) || mirror.dashboardStudentId !== permanentId || mirror.studentId !== student.studentId || mirror.applicationId !== student.applicationId || mirror.internshipPlanCode !== plan.code || mirror.internshipDurationDays !== plan.durationDays || mirror.razorpayOrderId !== orderId || mirror.razorpayPaymentId !== paymentId || String(mirror.adminApprovedBy) !== String(student.adminApprovedBy) || String(mirror.operationsApprovedBy) !== String(student.studentOpsApprovedBy) || dateValue(mirror.internshipStartedAt, "mirrorStart").getTime() !== startedAt.getTime() || dateValue(mirror.internshipEndsAt, "mirrorEnd").getTime() !== endsAt.getTime() || normalizeStudentTaskDomain(mirror.internshipTrack) !== normalizeStudentTaskDomain(stringValue(student.selectedInternshipDomain ?? student.internshipDomain, "domain", 160))) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment requires Main Admin reconciliation.", 409);
+  if (mirrors.length !== 1 || !mirror || !hasStudentOperationsMainAdminApproval(mirror) || !hasStudentOperationsApproval(mirror) || !hasStudentOperationsVerifiedPayment(mirror) || mirror.dashboardStudentId !== permanentId || mirror.studentId !== student.studentId || String(mirror.applicationId) !== String(student.applicationId) || mirror.internshipPlanCode !== plan.code || mirror.internshipDurationDays !== plan.durationDays || mirror.razorpayOrderId !== orderId || mirror.razorpayPaymentId !== paymentId || String(mirror.adminApprovedBy) !== String(student.adminApprovedBy) || String(mirror.operationsApprovedBy) !== String(student.studentOpsApprovedBy) || dateValue(mirror.internshipStartedAt, "mirrorStart").getTime() !== startedAt.getTime() || dateValue(mirror.internshipEndsAt, "mirrorEnd").getTime() !== endsAt.getTime() || normalizeStudentTaskDomain(mirror.internshipTrack) !== normalizeStudentTaskDomain(stringValue(student.selectedInternshipDomain ?? student.internshipDomain, "domain", 160))) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment requires Main Admin reconciliation.", 409);
   return {
     studentId,
     internId: permanentId,
@@ -300,7 +302,7 @@ async function studentContext(request: NextRequest) {
   const plan = getStudentTaskPlan(access.plan.code);
   const start = dateValue(access.internshipStartedAt, "internshipStartedAt");
   const end = dateValue(access.internshipEndsAt, "internshipEndsAt");
-  if (rows.length !== 1 || !mirror || !plan || !isStudentOperationsSessionValid(mirror, session.sessionVersion, issuedAt, now) || !canStudentOperationsAccessTrainingModule(mirror, "projects", now) || mirror.dashboardStudentId !== session.identifier || mirror.studentId !== access.studentId || mirror.applicationId !== access.applicationId || mirror.internshipPlanCode !== plan.code || mirror.internshipDurationDays !== plan.durationDays || mirror.paymentAmount !== plan.amount || dateValue(mirror.internshipStartedAt, "mirrorStart").getTime() !== start.getTime() || dateValue(mirror.internshipEndsAt, "mirrorEnd").getTime() !== end.getTime() || session.exp * 1000 > end.getTime() || session.exp * 1000 <= now.getTime()) fail("ENROLLMENT_CHANGED", "Project enrollment requires verification.", 409);
+  if (rows.length !== 1 || !mirror || !plan || !isStudentOperationsSessionValid(mirror, session.sessionVersion, issuedAt, now) || !canStudentOperationsAccessTrainingModule(mirror, "projects", now) || mirror.dashboardStudentId !== session.identifier || mirror.studentId !== access.studentId || String(mirror.applicationId) !== String(access.applicationId) || mirror.internshipPlanCode !== plan.code || mirror.internshipDurationDays !== plan.durationDays || mirror.paymentAmount !== plan.amount || dateValue(mirror.internshipStartedAt, "mirrorStart").getTime() !== start.getTime() || dateValue(mirror.internshipEndsAt, "mirrorEnd").getTime() !== end.getTime() || session.exp * 1000 <= now.getTime()) fail("ENROLLMENT_CHANGED", "Project enrollment requires verification.", 409);
   const enrollment: StudentTaskEnrollment = { studentId: session.sub, internId: session.identifier, domain: stringValue(mirror.internshipTrack, "domain", 160), planCode: plan.code, durationDays: plan.durationDays, internshipStartedAt: start, internshipEndsAt: end, internshipStatus: "active", dashboardStatus: "active", dashboardLoginEnabled: true, dashboardAccountLocked: false, mainAdminApproved: true, assessmentPassed: true, paymentVerified: true, paymentReconciliationRequired: false, paymentRefundAmount: 0, studentOperationsApproved: true };
   assertStudentTaskEnrollment(enrollment, now);
   return { connection, enrollment };
@@ -318,20 +320,31 @@ async function assertCatalog(domain: string, planCode: string) {
   const key = normalizeStudentTaskDomain(domain);
   const plan = getStudentTaskPlan(planCode);
   if (!key || !plan || plan.code !== planCode) fail("INVALID_PLAN", "Invalid domain or plan.");
-  const rows = await Internship.find({ status: "active", planCode: plan.code }).select("domain assessmentDomain internshipDomain track durationDays durationMonths price amount currency priceInPaise amountInPaise").limit(2001).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  const rows = await Internship.find({ status: "active" }).select("domain assessmentDomain internshipDomain track").limit(2001).maxTimeMS(QUERY_TIMEOUT).lean().exec();
   if (rows.length > 2000) fail("CATALOG_LIMIT", "Catalog requires administrator review.", 503);
-  if (!rows.some(row => { const item = row as unknown as JsonRecord; return item.durationDays === plan.durationDays && item.durationMonths === plan.durationMonths && item.currency === "INR" && (item.price ?? item.amount) === plan.amount && [item.price, item.amount].every(v => v == null || v === plan.amount) && [item.priceInPaise, item.amountInPaise].every(v => v == null || v === plan.amountInPaise) && [item.domain, item.assessmentDomain, item.internshipDomain, item.track].some(value => typeof value === "string" && normalizeStudentTaskDomain(value) === key); })) fail("CATALOG_UNAVAILABLE", "An active Main Admin internship plan is required.", 409);
+  if (!rows.some(row => { const item = row as unknown as JsonRecord; return [item.domain, item.assessmentDomain, item.internshipDomain, item.track].some(value => typeof value === "string" && normalizeStudentTaskDomain(value) === key); })) fail("CATALOG_UNAVAILABLE", "An active Main Admin internship domain is required.", 409);
+}
+
+async function verifiedFile(connection: Connection, storageId: string, kind: "pdf" | "zip", ownerId: string, projectId?: string): Promise<VerifiedProjectArchive> {
+  if (typeof storageId !== "string" || !/^[a-f0-9]{24}$/.test(storageId) || !connection.db) fail("INVALID_STORAGE", "Invalid uploaded file.");
+  const file = await connection.db.collection("project_uploads.files").findOne({ _id: new Types.ObjectId(storageId), "metadata.kind": kind, "metadata.ownerId": ownerId, "metadata.validationStatus": "verified", ...(projectId ? { "metadata.projectId": projectId } : {}) }, { maxTimeMS: QUERY_TIMEOUT });
+  const max = (kind === "pdf" ? 10 : 50) * 1024 * 1024;
+  if (!file || typeof file.filename !== "string" || file.filename.length > 180 || /[\\/\x00-\x1f]/.test(file.filename) || !file.filename.toLowerCase().endsWith(`.${kind}`) || !Number.isSafeInteger(file.length) || file.length < 1 || file.length > max || typeof file.metadata?.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.metadata.sha256)) fail("UPLOAD_NOT_VERIFIED", "A validated private upload is required.", 409);
+  return { storageId, fileName: file.filename, sizeBytes: file.length, sha256: file.metadata.sha256 };
 }
 
 export async function createProject(request: NextRequest, input: CreateStudentProjectInput) {
-  const { connection } = await adminContext(request);
+  const { connection, actor } = await adminContext(request);
   await assertCatalog(input.domain, input.planCode);
-  return (await createStudentProject(connection, await adminActor(request), input)).toObject();
+  const document = input.document ? await verifiedFile(connection, input.document.storageId, "pdf", actor.id) : undefined;
+  return (await createStudentProject(connection, await adminActor(request), { ...input, ...(document ? { document } : {}) })).toObject();
 }
 
 export async function updateProject(request: NextRequest, id: string, version: number, input: UpdateStudentProjectInput) {
   const { connection } = await adminContext(request);
-  return (await updateStudentProject(connection, await adminActor(request), projectKey(id), version, input)).toObject();
+  const actor = await adminActor(request);
+  const document = input.document ? await verifiedFile(connection, input.document.storageId, "pdf", actor.id) : undefined;
+  return (await updateStudentProject(connection, actor, projectKey(id), version, { ...input, ...(document ? { document } : {}) })).toObject();
 }
 
 export async function publishProject(request: NextRequest, id: string, version: number) {
@@ -376,41 +389,50 @@ export async function listStudentProjects(request: NextRequest, options: { page?
 export async function getStudentProject(request: NextRequest, id: string) {
   const { connection, enrollment } = await studentContext(request);
   const model = await getStudentProjectModel(connection);
-  const project = await model.findOne({ projectId: projectKey(id), status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), planCode: enrollment.planCode, durationDays: enrollment.durationDays }).maxTimeMS(QUERY_TIMEOUT).exec();
+  const project = await model.findOne({ projectId: projectKey(id), status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain),  $or: [{ scheduleScope: "shared" }, { planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).select("+document").maxTimeMS(QUERY_TIMEOUT).exec();
   const safe = project && serializeStudentProject(project, enrollment);
   if (!safe) fail("NOT_FOUND", "Project unavailable.", 404);
-  const submissions = await getProjectSubmissionModel(connection);
-  const submission = await submissions.findOne({ projectId: id, studentId: enrollment.studentId, internId: enrollment.internId, domainKey: normalizeStudentTaskDomain(enrollment.domain), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt }).select("+attempts").maxTimeMS(QUERY_TIMEOUT).exec();
+  const submissions = await getStudentProjectSubmissionModel(connection);
+  const submission = await submissions.findOne({ projectId: id, studentId: enrollment.studentId, internId: enrollment.internId, domainKey: normalizeStudentTaskDomain(enrollment.domain), planCode: enrollment.planCode, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt }).select("+attempts").maxTimeMS(QUERY_TIMEOUT).exec();
   return { project: safe, submission: submission ? serializeProjectSubmission(submission) : null };
 }
 
-export async function submitProject(request: NextRequest, input: SubmitProjectInput) {
+export async function submitProject(request: NextRequest, input: ProjectUploadInput) {
   assertStudentAdminRequestOrigin(request);
   const { connection, enrollment } = await studentContext(request);
-  return submitStudentProject(connection, enrollment, input);
+  if (!input || typeof input !== "object") fail("INVALID_INPUT", "Invalid submission.");
+  const id = projectKey(input.projectId);
+  return submitStudentProject(connection, enrollment, id, { requestId: input.requestId, description: input.description, repositoryUrl: input.repositoryUrl, demoUrl: input.demoUrl }, () => verifiedFile(connection, input.storageId, "zip", enrollment.studentId, id));
 }
 
 export async function listMyProjectSubmissions(request: NextRequest, page = 1, limit = 20) {
   const { connection, enrollment } = await studentContext(request);
   pagination(page, limit);
-  return listStudentProjectSubmissions(connection, enrollment, page, limit);
+  const model = getStudentProjectSubmissionModel(connection);
+  const filter = { studentId: enrollment.studentId, internId: enrollment.internId, internshipStartedAt: enrollment.internshipStartedAt };
+  const [rows, total] = await Promise.all([model.find(filter).select("+attempts").sort({ lastSubmittedAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).exec(), model.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec()]);
+  return { submissions: rows.map(serializeProjectSubmission), total, page, limit, totalPages: Math.ceil(total / limit) };
 }
 
 export async function listProjectReviews(request: NextRequest, options: { page?: number; limit?: number; status?: ProjectSubmissionStatus } = {}) {
-  const { connection, actor } = await adminContext(request, true);
-  const result = await listAdminProjectSubmissions(connection, actor, options);
+  const { connection } = await adminContext(request, true);
+  const { page, limit } = pagination(options.page, options.limit);
+  if (options.status !== undefined && !["submitted", "approved", "rejected"].includes(options.status)) fail("INVALID_STATUS", "Invalid submission status.");
+  const filter = options.status ? { status: options.status } : {};
+  const model = getStudentProjectSubmissionModel(connection);
+  const [rows, total] = await Promise.all([model.find(filter).select("+attempts").sort({ lastSubmittedAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).exec(), model.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec()]);
   await adminActor(request, true);
-  return result;
+  return { submissions: rows.map(row => ({ ...serializeProjectSubmission(row), studentId: row.studentId, internId: row.internId, domainKey: row.domainKey, planCode: row.planCode })), total, page, limit, totalPages: Math.ceil(total / limit) };
 }
 
 export async function reviewProject(request: NextRequest, input: ReviewProjectInput) {
   const { connection } = await adminContext(request, true);
-  if (!input || typeof input.submissionId !== "string" || !/^CN-PS-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(input.submissionId)) fail("INVALID_SUBMISSION", "Invalid submission ID.");
-  const model = await getProjectSubmissionModel(connection);
+  if (!input || typeof input.submissionId !== "string" || !/^CN-PS-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/i.test(input.submissionId)) fail("INVALID_SUBMISSION", "Invalid submission ID.");
+  const model = getStudentProjectSubmissionModel(connection);
   const submission = await model.findOne({ submissionId: input.submissionId }).select("studentId").maxTimeMS(QUERY_TIMEOUT).exec();
   if (!submission) fail("NOT_FOUND", "Submission not found.", 404);
-  const enrollment = await loadEnrollment(String(submission.studentId));
-  return reviewStudentProjectSubmission(connection, await adminActor(request, true), enrollment, input);
+  await loadEnrollment(String(submission.studentId));
+  return reviewStudentProjectSubmission(connection, await adminActor(request, true), input.submissionId, input.version, input.decision, input.feedback);
 }
 
 const projectService = { createProject, updateProject, publishProject, archiveProject, listAdminProjects, listStudentProjects, getStudentProject, submitProject, listMyProjectSubmissions, listProjectReviews, reviewProject };

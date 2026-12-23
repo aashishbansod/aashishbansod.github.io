@@ -46,12 +46,32 @@ const httpsUrl = (value: string) => {
   try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password && value.length <= 2048; } catch { return false; }
 };
 const unique = (values: string[]) => new Set(values.map(v => v.normalize("NFKC").trim().toLowerCase())).size === values.length;
+export const STUDENT_PROJECT_TYPES = ["mini", "final"] as const;
+export const STUDENT_PROJECT_PDF_MAX_BYTES = 10 * 1024 * 1024;
+export const STUDENT_PROJECT_ZIP_MAX_BYTES = 50 * 1024 * 1024;
+export interface StudentProjectDocumentInput {
+  storageId: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+}
+const projectPdfSchema = new Schema({
+  storageId: { type: String, required: true, match: /^[a-fA-F0-9]{24}$/ },
+  fileName: { type: String, required: true, maxlength: 180, validate: (v: string) => /^[^\\\\/\\x00-\\x1f]+\\.pdf$/i.test(v) },
+  sizeBytes: { type: Number, required: true, validate: integer(1, STUDENT_PROJECT_PDF_MAX_BYTES) },
+  sha256: { type: String, required: true, match: /^[a-f0-9]{64}$/ },
+  contentType: { type: String, enum: ["application/pdf"], default: "application/pdf" }
+}, { _id: false, strict: "throw" });
 const milestoneSchema = new Schema({ title: text(180), description: text(4000), dueDay: { type: Number, required: true, validate: integer(1, 180) } }, { _id: false, strict: "throw" });
 const rubricSchema = new Schema({ criterion: text(180), description: text(2000), maximumPoints: { type: Number, required: true, validate: integer(1, 1000) } }, { _id: false, strict: "throw" });
 const resourceSchema = new Schema({ title: text(180), url: { type: String, required: true, validate: httpsUrl } }, { _id: false, strict: "throw" });
 
 export const studentProjectSchema = new Schema({
   projectId: { type: String, required: true, immutable: true, match: /^CN-PRJ-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/, default: () => `CN-PRJ-${randomUUID().toUpperCase()}` },
+  projectType: { type: String, enum: STUDENT_PROJECT_TYPES, default: "final", immutable: true },
+  scheduleScope: { type: String, enum: ["plan", "shared"], default: "plan", immutable: true },
+  document: { type: projectPdfSchema, default: undefined, select: false },
+  zipRequired: { type: Boolean, default: true },
   title: text(180),
   description: text(12000),
   instructions: text(16000),
@@ -69,13 +89,13 @@ export const studentProjectSchema = new Schema({
   milestones: { type: [milestoneSchema], default: [] },
   resources: { type: [resourceSchema], default: [] },
   evaluationRubric: { type: [rubricSchema], default: [] },
-  maximumPoints: { type: Number, required: true, validate: integer(1, 1000) },
-  passingPoints: { type: Number, required: true, validate: integer(1, 1000) },
-  repositoryRequired: { type: Boolean, default: true },
+  maximumPoints: { type: Number, required: true, default: 100, validate: integer(1, 1000) },
+  passingPoints: { type: Number, required: true, default: 1, validate: integer(1, 1000) },
+  repositoryRequired: { type: Boolean, default: false },
   demoRequired: { type: Boolean, default: false },
   requiredForCompletion: { type: Boolean, default: true },
   allowResubmission: { type: Boolean, default: true },
-  maximumAttempts: { type: Number, default: 3, validate: integer(1, 10) },
+  maximumAttempts: { type: Number, default: 10, validate: integer(1, 100) },
   status: { type: String, enum: STUDENT_PROJECT_STATUSES, default: "draft", required: true },
   createdBy: { ...text(128), immutable: true },
   updatedBy: text(128),
@@ -94,6 +114,8 @@ const authorized = new WeakSet<object>();
 studentProjectSchema.pre("validate", function () {
   const plan = getStudentProjectPlan(this.planCode);
   if (!plan || plan.code !== this.planCode || plan.durationDays !== this.durationDays || this.unlockDay > this.dueDay || this.dueDay > this.durationDays) this.invalidate("planCode", "Invalid project plan or schedule.");
+  if (this.scheduleScope === "shared" && (this.durationDays !== 30 || this.dueDay > 30)) this.invalidate("scheduleScope", "Shared projects must fit the shortest plan.");
+  if (this.schemaVersion >= 2 && this.zipRequired !== true) this.invalidate("zipRequired", "ZIP submission is required.");
   if (!this.domainKey || this.domainKey !== normalizeStudentProjectDomain(this.domain)) this.invalidate("domainKey", "Invalid domain identity.");
   if (this.passingPoints > this.maximumPoints) this.invalidate("passingPoints", "Passing points exceed maximum points.");
   if (!this.allowResubmission && this.maximumAttempts !== 1) this.invalidate("maximumAttempts", "Resubmission is disabled.");
@@ -104,8 +126,8 @@ studentProjectSchema.pre("validate", function () {
   if (!Array.isArray(this.milestones) || this.milestones.length > 20 || !unique(this.milestones.map(m => m.title)) || this.milestones.some((m, i) => m.dueDay < this.unlockDay || m.dueDay > this.dueDay || (i > 0 && m.dueDay < this.milestones[i - 1].dueDay))) this.invalidate("milestones", "Invalid milestone schedule.");
   if (!Array.isArray(this.resources) || this.resources.length > 20 || !unique(this.resources.map(r => r.url))) this.invalidate("resources", "Invalid resources.");
   if (!Array.isArray(this.evaluationRubric) || this.evaluationRubric.length > 20 || !unique(this.evaluationRubric.map(r => r.criterion)) || (this.evaluationRubric.length > 0 && this.evaluationRubric.reduce((sum, r) => sum + r.maximumPoints, 0) !== this.maximumPoints)) this.invalidate("evaluationRubric", "Invalid evaluation rubric.");
-  if (this.status === "published" && (!this.publishedBy || !this.publishedAt || this.publishedAt.getTime() > Date.now() || !this.learningObjectives?.length || !this.deliverables?.length || !this.evaluationRubric?.length || !this.milestones?.length)) this.invalidate("status", "Publication requirements are incomplete.");
-  if (this.status !== "published" && (this.publishedAt || this.publishedBy)) this.invalidate("publishedAt", "Unexpected publication evidence.");
+  if (this.status === "published" && (!this.publishedBy || !this.publishedAt || this.publishedAt.getTime() > Date.now() || (this.schemaVersion >= 2 && !this.document))) this.invalidate("status", "Publication requirements are incomplete.");
+  if (this.status === "draft" && (this.publishedAt || this.publishedBy)) this.invalidate("publishedAt", "Unexpected publication evidence.");
   if (this.status !== "archived" && (this.archivedAt || this.archivedBy || this.archiveReason)) this.invalidate("archivedAt", "Unexpected archive evidence.");
   if (this.status === "archived" && (!this.archivedBy || !this.archivedAt || this.archivedAt.getTime() > Date.now() || !this.archiveReason || this.archiveReason.length < 5)) this.invalidate("status", "Archive evidence required.");
 });
@@ -129,10 +151,10 @@ export async function ensureStudentProjectIndexes(connection?: Connection): Prom
 export interface CreateStudentProjectInput {
   title: string; description: string; instructions: string; domain: string; planCode: StudentProjectPlanCode; unlockDay: number; dueDay: number; sequence?: number; difficulty: StudentProjectDifficulty;
   learningObjectives?: string[]; deliverables?: string[]; technologies?: string[]; milestones?: { title: string; description: string; dueDay: number }[]; resources?: { title: string; url: string }[]; evaluationRubric?: { criterion: string; description: string; maximumPoints: number }[];
-  maximumPoints: number; passingPoints: number; repositoryRequired?: boolean; demoRequired?: boolean; requiredForCompletion?: boolean; allowResubmission?: boolean; maximumAttempts?: number;
+  projectType?: typeof STUDENT_PROJECT_TYPES[number]; scheduleScope?: "plan" | "shared"; document?: StudentProjectDocumentInput; maximumPoints?: number; passingPoints?: number; repositoryRequired?: boolean; demoRequired?: boolean; requiredForCompletion?: boolean; allowResubmission?: boolean; maximumAttempts?: number;
 }
-export type UpdateStudentProjectInput = Partial<Omit<CreateStudentProjectInput, "domain" | "planCode" | "unlockDay" | "sequence">>;
-const editable = ["title", "description", "instructions", "dueDay", "difficulty", "learningObjectives", "deliverables", "technologies", "milestones", "resources", "evaluationRubric", "maximumPoints", "passingPoints", "repositoryRequired", "demoRequired", "requiredForCompletion", "allowResubmission", "maximumAttempts"] as const;
+export type UpdateStudentProjectInput = Partial<Omit<CreateStudentProjectInput, "domain" | "planCode" | "unlockDay" | "sequence" | "projectType" | "scheduleScope">>;
+const editable = ["document", "title", "description", "instructions", "dueDay", "difficulty", "learningObjectives", "deliverables", "technologies", "milestones", "resources", "evaluationRubric", "maximumPoints", "passingPoints", "repositoryRequired", "demoRequired", "requiredForCompletion", "allowResubmission", "maximumAttempts"] as const;
 function validateInput(input: object, keys: readonly string[]) { if (!input || typeof input !== "object" || Array.isArray(input) || (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null) || Object.keys(input).some(k => !keys.includes(k))) throw new StudentProjectError("INVALID_INPUT", "Unsupported project fields."); }
 async function saveProject(doc: StudentProjectDocument) {
   authorized.add(doc);
@@ -140,18 +162,19 @@ async function saveProject(doc: StudentProjectDocument) {
 }
 export async function createStudentProject(connection: Connection, actor: StudentProjectActor, input: CreateStudentProjectInput) {
   assertStudentProjectActor(actor);
-  validateInput(input, [...editable, "domain", "planCode", "unlockDay", "sequence"]);
+  validateInput(input, [...editable, "domain", "planCode", "unlockDay", "sequence", "projectType", "scheduleScope"]);
   const plan = getStudentProjectPlan(input.planCode);
   if (!plan || plan.code !== input.planCode || typeof input.domain !== "string" || !normalizeStudentProjectDomain(input.domain)) throw new StudentProjectError("INVALID_PLAN", "Valid domain and plan required.");
+  if (input.scheduleScope === "shared" && plan.durationDays !== 30) throw new StudentProjectError("INVALID_PLAN", "Shared projects use the 30-day plan as their schedule anchor.");
   const model = await getStudentProjectModel(connection);
   const indexes = await model.collection.indexes();
   if (!indexes.some(index => index.unique === true && Object.keys(index.key).length === 1 && index.key.projectId === 1 && !index.partialFilterExpression && !index.sparse) || !indexes.some(index => index.unique === true && Object.keys(index.key).join(",") === "domainKey,planCode,unlockDay,sequence" && Object.values(index.key).every(value => value === 1) && !index.partialFilterExpression && !index.sparse)) throw new StudentProjectError("INDEX_REQUIRED", "Project indexes require deployment verification.", 503);
-  return saveProject(new model({ ...input, domainKey: normalizeStudentProjectDomain(input.domain), durationDays: plan.durationDays, status: "draft", createdBy: actor.id, updatedBy: actor.id }));
+  return saveProject(new model({ ...input, domainKey: normalizeStudentProjectDomain(input.domain), durationDays: plan.durationDays, schemaVersion: 2, status: "draft", createdBy: actor.id, updatedBy: actor.id }));
 }
 async function loadDraft(connection: Connection, projectId: string, expectedVersion: number) {
   if (typeof projectId !== "string" || !/^CN-PRJ-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(projectId) || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) throw new StudentProjectError("INVALID_ID", "Valid project ID and version required.");
   const model = await getStudentProjectModel(connection);
-  const doc = await model.findOne({ projectId }).maxTimeMS(8000).exec();
+  const doc = await model.findOne({ projectId }).select("+document").maxTimeMS(8000).exec();
   if (!doc) throw new StudentProjectError("NOT_FOUND", "Project not found.", 404);
   if (doc.status !== "draft" || doc.get("__v") !== expectedVersion) throw new StudentProjectError("PROJECT_CONFLICT", "Project is locked or has changed.", 409);
   return doc;
@@ -181,7 +204,7 @@ export function evaluateStudentProjectAccess(project: IStudentProject, enrollmen
   if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new StudentProjectError("INVALID_DATE", "Invalid project access time.");
   assertStudentTaskEnrollment(enrollment, now);
   const currentDay = getStudentTaskCurrentDay(enrollment, now) ?? 0;
-  const allowed = project.status === "published" && !!project.publishedAt && project.publishedAt <= now && project.publishedAt < enrollment.internshipEndsAt && Number.isSafeInteger(project.unlockDay) && Number.isSafeInteger(project.dueDay) && project.unlockDay >= 1 && project.dueDay >= project.unlockDay && project.dueDay <= enrollment.durationDays && project.domainKey === normalizeStudentProjectDomain(enrollment.domain) && project.planCode === enrollment.planCode && project.durationDays === enrollment.durationDays && project.unlockDay <= currentDay;
+  const allowed = project.status === "published" && !!project.publishedAt && project.publishedAt <= now && project.publishedAt < enrollment.internshipEndsAt && Number.isSafeInteger(project.unlockDay) && Number.isSafeInteger(project.dueDay) && project.unlockDay >= 1 && project.dueDay >= project.unlockDay && project.dueDay <= enrollment.durationDays && project.domainKey === normalizeStudentProjectDomain(enrollment.domain) && (project.scheduleScope === "shared" || (project.planCode === enrollment.planCode && project.durationDays === enrollment.durationDays)) && project.unlockDay <= currentDay;
   const unlockAt = new Date(Math.max(enrollment.internshipStartedAt.getTime() + (project.unlockDay - 1) * 86400000, project.publishedAt?.getTime() ?? 0));
   const dueAt = new Date(Math.min(enrollment.internshipEndsAt.getTime(), enrollment.internshipStartedAt.getTime() + project.dueDay * 86400000));
   return { allowed, currentDay, unlockAt, dueAt, overdue: now >= dueAt, canSubmit: allowed && enrollment.internshipStatus === "active" && enrollment.dashboardStatus === "active" && now >= unlockAt && now < dueAt };
@@ -190,7 +213,7 @@ export function serializeStudentProject(project: IStudentProject, enrollment: St
   const access = evaluateStudentProjectAccess(project, enrollment, now);
   if (!access.allowed) return null;
   const { projectId, title, description, instructions, domain, planCode, durationDays, unlockDay, dueDay, sequence, difficulty, learningObjectives, deliverables, technologies, milestones, resources, evaluationRubric, maximumPoints, passingPoints, repositoryRequired, demoRequired, requiredForCompletion, allowResubmission, maximumAttempts } = project;
-  return { projectId, title, description, instructions, domain, planCode, durationDays, unlockDay, dueDay, sequence, difficulty, learningObjectives, deliverables, technologies, milestones, resources, evaluationRubric, maximumPoints, passingPoints, repositoryRequired, demoRequired, requiredForCompletion, allowResubmission, maximumAttempts, access };
+  return { projectId, title, description, instructions, domain, planCode, durationDays, unlockDay, dueDay, sequence, difficulty, learningObjectives, deliverables, technologies, milestones, resources, evaluationRubric, maximumPoints, passingPoints, repositoryRequired, demoRequired, requiredForCompletion, allowResubmission, maximumAttempts, projectType: project.projectType, scheduleScope: project.scheduleScope, zipRequired: project.zipRequired, document: project.document ? { fileName: project.document.fileName, sizeBytes: project.document.sizeBytes, contentType: project.document.contentType } : null, access };
 }
 export async function listAvailableStudentProjects(connection: Connection, enrollment: StudentProjectEnrollment, options: { page?: number; limit?: number } = {}, now = new Date()) {
   if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new StudentProjectError("INVALID_DATE", "Invalid project access time.");
@@ -199,8 +222,19 @@ export async function listAvailableStudentProjects(connection: Connection, enrol
   const page = options.page ?? 1, limit = options.limit ?? 20;
   if (!Number.isSafeInteger(page) || page < 1 || page > 10000 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new StudentProjectError("INVALID_PAGINATION", "Invalid pagination.");
   const model = await getStudentProjectModel(connection);
-  const filter = { domainKey: normalizeStudentProjectDomain(enrollment.domain), planCode: enrollment.planCode, durationDays: enrollment.durationDays, status: "published" as const, publishedAt: { $lte: now, $lt: enrollment.internshipEndsAt }, unlockDay: { $gte: 1, $lte: currentDay }, dueDay: { $lte: enrollment.durationDays }, $expr: { $gte: ["$dueDay", "$unlockDay"] } };
-  const [records, total] = await Promise.all([model.find(filter).sort({ unlockDay: 1, sequence: 1, _id: 1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(8000).exec(), model.countDocuments(filter).maxTimeMS(8000).exec()]);
+  const filter = {
+    domainKey: normalizeStudentProjectDomain(enrollment.domain),
+    $or: [
+      { scheduleScope: "shared" as const },
+      { planCode: enrollment.planCode, durationDays: enrollment.durationDays }
+    ],
+    status: "published" as const,
+    publishedAt: { $lte: now, $lt: enrollment.internshipEndsAt },
+    unlockDay: { $gte: 1, $lte: currentDay },
+    dueDay: { $lte: enrollment.durationDays },
+    $expr: { $gte: ["$dueDay", "$unlockDay"] }
+  };
+  const [records, total] = await Promise.all([model.find(filter).select("+document").sort({ unlockDay: 1, sequence: 1, _id: 1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(8000).exec(), model.countDocuments(filter).maxTimeMS(8000).exec()]);
   return { projects: records.map(record => serializeStudentProject(record, enrollment, now)).filter(value => value !== null), total, page, limit, totalPages: Math.ceil(total / limit), currentDay, planCode: enrollment.planCode, durationDays: enrollment.durationDays, generatedAt: now.toISOString() };
 }
 export default getStudentProjectModel;

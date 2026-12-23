@@ -9,6 +9,10 @@
     {
       "path": "/api/cron/invitation-email",
       "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/cron/coding-evaluation",
+      "schedule": "0 4 * * *"
     }
   ],
   "functions": {
@@ -17,6 +21,9 @@
     },
     "src/app/api/cron/invitation-email/route.ts": {
       "maxDuration": 60
+    },
+    "src/app/api/cron/coding-evaluation/route.ts": {
+      "maxDuration": 180
     }
   }
 }

@@ -1,30 +1,9 @@
-import mongoose from "mongoose";
-import {
-  GridFSBucket,
-  ObjectId,
-} from "mongodb";
+import "server-only";
+import mongoose, { type Connection } from "mongoose";
+import { GridFSBucket, ObjectId } from "mongodb";
 import { Readable } from "node:stream";
-
-// ============================================================
-// CYBERNET CAREERS
-// GRIDFS DOCUMENT STORAGE
-// ============================================================
-//
-// Server-side only.
-//
-// Features:
-// - MongoDB GridFS upload
-// - MongoDB GridFS delete
-// - Safe ObjectId validation
-// - File validation
-// - Metadata support
-// - Proper stream error handling
-// - TypeScript compatible with mongodb GridFSBucket
-// ============================================================
-
-// ============================================================
-// TYPES
-// ============================================================
+import { pipeline } from "node:stream/promises";
+import { createHash } from "node:crypto";
 
 export interface GridFSUploadResult {
   fileId: string;
@@ -33,385 +12,103 @@ export interface GridFSUploadResult {
   size: number;
 }
 
-export type GridFSMetadata =
-  Record<string, unknown>;
+export type GridFSMetadata = Record<string, unknown>;
+export type ProjectFileKind = "pdf" | "zip";
 
-// ============================================================
-// CONFIGURATION
-// ============================================================
+export interface ProjectUploadResult extends GridFSUploadResult {
+  sha256: string;
+  validationStatus: "pending";
+}
 
-const GRIDFS_BUCKET_NAME =
-  "careerDocuments";
-
-const DEFAULT_CONTENT_TYPE =
-  "application/octet-stream";
-
-const MAX_FILENAME_LENGTH = 255;
-
-// ============================================================
-// GET GRIDFS BUCKET
-// ============================================================
+const LEGACY_BUCKET = "careerDocuments";
+const PROJECT_BUCKET = "project_uploads";
+const PROJECT_LIMITS = { pdf: 10 * 1024 * 1024, zip: 50 * 1024 * 1024 } as const;
+const PROJECT_TYPES = { pdf: "application/pdf", zip: "application/zip" } as const;
 
 export function getGridFSBucket(): GridFSBucket {
   const db = mongoose.connection.db;
-
-  if (!db) {
-    throw new Error(
-      "MongoDB database connection is not ready."
-    );
-  }
-
-  return new GridFSBucket(db, {
-    bucketName: GRIDFS_BUCKET_NAME,
-  });
+  if (!db) throw new Error("MongoDB database connection is not ready.");
+  return new GridFSBucket(db, { bucketName: LEGACY_BUCKET });
 }
 
-// ============================================================
-// NORMALIZE FILENAME
-// ============================================================
-
-function normalizeFilename(
-  filename: string
-): string {
-  if (
-    typeof filename !== "string"
-  ) {
-    throw new Error(
-      "Filename is required."
-    );
+export function getProjectGridFSBucket(connection: Connection): GridFSBucket {
+  const db = connection.db;
+  const expected = process.env.STUDENT_MONGODB_DATABASE || "cybernet_student";
+  if (!db || connection.readyState !== 1 || connection === mongoose.connection || db.databaseName !== expected) {
+    throw new Error("Student storage connection is not ready.");
   }
+  return new GridFSBucket(db, { bucketName: PROJECT_BUCKET });
+}
 
-  const cleaned =
-    filename
-      .trim()
-      .replace(/[\r\n]/g, "")
-      .replace(/[<>:"/\\|?*\x00-\x1F]/g, "_");
-
-  if (!cleaned) {
-    throw new Error(
-      "Filename cannot be empty."
-    );
-  }
-
-  if (
-    cleaned.length >
-    MAX_FILENAME_LENGTH
-  ) {
-    throw new Error(
-      `Filename cannot exceed ${MAX_FILENAME_LENGTH} characters.`
-    );
-  }
-
+function normalizeFilename(filename: string, max = 255): string {
+  if (typeof filename !== "string") throw new Error("Filename is required.");
+  const cleaned = filename.trim().replace(/[\r\n]/g, "").replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_");
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned.length > max) throw new Error("Invalid filename.");
   return cleaned;
 }
 
-// ============================================================
-// NORMALIZE CONTENT TYPE
-// ============================================================
-
-function normalizeContentType(
-  contentType: string
-): string {
-  if (
-    typeof contentType !== "string" ||
-    !contentType.trim()
-  ) {
-    return DEFAULT_CONTENT_TYPE;
-  }
-
-  const normalized =
-    contentType
-      .trim()
-      .toLowerCase();
-
-  // Basic MIME type validation.
-  if (
-    !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(
-      normalized
-    )
-  ) {
-    return DEFAULT_CONTENT_TYPE;
-  }
-
-  return normalized;
+function normalizeContentType(value: string): string {
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(normalized) ? normalized : "application/octet-stream";
 }
 
-// ============================================================
-// UPLOAD TO GRIDFS
-// ============================================================
-
-export async function uploadToGridFS(
-  file: File,
-  filename: string,
-  metadata: GridFSMetadata = {}
-): Promise<GridFSUploadResult> {
-  // ----------------------------------------------------------
-  // Validate file
-  // ----------------------------------------------------------
-
-  if (!(file instanceof File)) {
-    throw new Error(
-      "A valid File is required."
-    );
-  }
-
-  const safeFilename =
-    normalizeFilename(filename);
-
-  // ----------------------------------------------------------
-  // Convert File to Buffer
-  // ----------------------------------------------------------
-
-  const arrayBuffer =
-    await file.arrayBuffer();
-
-  const buffer =
-    Buffer.from(arrayBuffer);
-
-  if (buffer.length === 0) {
-    throw new Error(
-      "Cannot upload an empty file."
-    );
-  }
-
-  // ----------------------------------------------------------
-  // Content type
-  // ----------------------------------------------------------
-
-  const contentType =
-    normalizeContentType(
-      file.type
-    );
-
-  // ----------------------------------------------------------
-  // Prepare GridFS metadata
-  //
-  // `contentType` is stored inside metadata because
-  // GridFSBucketWriteStreamOptions does NOT accept a
-  // top-level `contentType` property.
-  // ----------------------------------------------------------
-
-  const gridFSMetadata = {
-    ...metadata,
-
-    contentType,
-
-    originalFilename:
-      safeFilename,
-
-    uploadedAt:
-      new Date(),
-  };
-
-  // ----------------------------------------------------------
-  // Get GridFS bucket
-  // ----------------------------------------------------------
-
-  const bucket =
-    getGridFSBucket();
-
-  // ----------------------------------------------------------
-  // Create upload stream
-  // ----------------------------------------------------------
-
-  const uploadStream =
-    bucket.openUploadStream(
-      safeFilename,
-      {
-        metadata:
-          gridFSMetadata,
-      }
-    );
-
-  // ----------------------------------------------------------
-  // Convert Buffer to Readable Stream
-  // ----------------------------------------------------------
-
-  const readable =
-    Readable.from(buffer);
-
-  // ----------------------------------------------------------
-  // Upload
-  // ----------------------------------------------------------
-
-  await new Promise<void>(
-    (resolve, reject) => {
-      let settled = false;
-
-      const cleanup = () => {
-        readable.removeListener(
-          "error",
-          onError
-        );
-
-        uploadStream.removeListener(
-          "error",
-          onError
-        );
-
-        uploadStream.removeListener(
-          "finish",
-          onFinish
-        );
-      };
-
-      const onFinish = () => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        cleanup();
-        resolve();
-      };
-
-      const onError = (
-        error: Error
-      ) => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        cleanup();
-
-        reject(error);
-      };
-
-      readable.on(
-        "error",
-        onError
-      );
-
-      uploadStream.on(
-        "error",
-        onError
-      );
-
-      uploadStream.on(
-        "finish",
-        onFinish
-      );
-
-      readable.pipe(
-        uploadStream
-      );
-    }
-  );
-
-  // ----------------------------------------------------------
-  // Validate generated file ID
-  // ----------------------------------------------------------
-
-  if (!uploadStream.id) {
-    throw new Error(
-      "GridFS upload completed but no file ID was returned."
-    );
-  }
-
-  // ----------------------------------------------------------
-  // Return upload information
-  // ----------------------------------------------------------
-
-  return {
-    fileId:
-      uploadStream.id.toString(),
-
-    filename:
-      safeFilename,
-
-    contentType,
-
-    size:
-      buffer.length,
-  };
+export function isValidGridFSFileId(fileId: string): boolean {
+  return typeof fileId === "string" && /^[a-f0-9]{24}$/i.test(fileId.trim());
 }
 
-// ============================================================
-// DELETE FROM GRIDFS
-// ============================================================
-
-export async function deleteFromGridFS(
-  fileId: string
-): Promise<void> {
-  // ----------------------------------------------------------
-  // Validate file ID
-  // ----------------------------------------------------------
-
-  if (
-    typeof fileId !== "string" ||
-    !fileId.trim()
-  ) {
-    throw new Error(
-      "GridFS file ID is required."
-    );
-  }
-
-  const normalizedFileId =
-    fileId.trim();
-
-  if (
-    !ObjectId.isValid(
-      normalizedFileId
-    )
-  ) {
-    throw new Error(
-      "Invalid GridFS file ID."
-    );
-  }
-
-  // ----------------------------------------------------------
-  // Get GridFS bucket
-  // ----------------------------------------------------------
-
-  const bucket =
-    getGridFSBucket();
-
-  // ----------------------------------------------------------
-  // Delete file
-  // ----------------------------------------------------------
-
-  await bucket.delete(
-    new ObjectId(
-      normalizedFileId
-    )
-  );
+export function toGridFSObjectId(fileId: string): ObjectId {
+  if (!isValidGridFSFileId(fileId)) throw new Error("Invalid GridFS file ID.");
+  return new ObjectId(fileId.trim());
 }
 
-// ============================================================
-// CHECK GRIDFS FILE ID
-// ============================================================
-
-export function isValidGridFSFileId(
-  fileId: string
-): boolean {
-  return (
-    typeof fileId === "string" &&
-    ObjectId.isValid(
-      fileId.trim()
-    )
-  );
+async function writeFile(bucket: GridFSBucket, filename: string, buffer: Buffer, metadata: GridFSMetadata): Promise<string> {
+  const stream = bucket.openUploadStream(filename, { metadata });
+  try {
+    await pipeline(Readable.from([buffer]), stream);
+    return stream.id.toString();
+  } catch (error) {
+    try { await stream.abort(); } catch {}
+    try { await bucket.delete(stream.id); } catch {}
+    throw error;
+  }
 }
 
-// ============================================================
-// CONVERT STRING TO OBJECT ID
-// ============================================================
+export async function uploadToGridFS(file: File, filename: string, metadata: GridFSMetadata = {}): Promise<GridFSUploadResult> {
+  if (!(file instanceof File) || file.size < 1) throw new Error("A nonempty File is required.");
+  const safeFilename = normalizeFilename(filename);
+  const buffer = Buffer.from(await file.arrayBuffer());
+  const contentType = normalizeContentType(file.type);
+  const fileId = await writeFile(getGridFSBucket(), safeFilename, buffer, {
+    ...metadata, contentType, originalFilename: safeFilename, uploadedAt: new Date()
+  });
+  return { fileId, filename: safeFilename, contentType, size: buffer.length };
+}
 
-export function toGridFSObjectId(
-  fileId: string
-): ObjectId {
-  if (
-    typeof fileId !== "string" ||
-    !ObjectId.isValid(
-      fileId.trim()
-    )
-  ) {
-    throw new Error(
-      "Invalid GridFS file ID."
-    );
-  }
+export async function deleteFromGridFS(fileId: string): Promise<void> {
+  await getGridFSBucket().delete(toGridFSObjectId(fileId));
+}
 
-  return new ObjectId(
-    fileId.trim()
-  );
+function validateOwner(ownerId: string): void {
+  if (typeof ownerId !== "string" || !ownerId.trim() || ownerId.length > 128 || /[\x00-\x1f\x7f]/.test(ownerId)) throw new Error("Invalid storage owner.");
+}
+
+export async function stageProjectUpload(
+  connection: Connection,
+  input: { kind: ProjectFileKind; ownerId: string; projectId?: string; filename: string; buffer: Buffer }
+): Promise<ProjectUploadResult> {
+  const { kind, ownerId, projectId, buffer } = input;
+  if (kind !== "pdf" && kind !== "zip") throw new Error("Unsupported project file type.");
+  validateOwner(ownerId);
+  if ((kind === "zip" || projectId !== undefined) && (!projectId || !/^[a-f0-9]{24}$/.test(projectId))) throw new Error("Invalid project ID.");
+  const filename = normalizeFilename(input.filename, 180);
+  if (!filename.toLowerCase().endsWith(`.${kind}`) || !Buffer.isBuffer(buffer) || buffer.length < 5 || buffer.length > PROJECT_LIMITS[kind]) throw new Error("Invalid project file.");
+  if (kind === "pdf" && buffer.subarray(0, 5).toString("ascii") !== "%PDF-") throw new Error("Invalid PDF signature.");
+  if (kind === "zip" && buffer.readUInt32LE(0) !== 0x04034b50) throw new Error("Invalid ZIP signature.");
+  const sha256 = createHash("sha256").update(buffer).digest("hex");
+  const contentType = PROJECT_TYPES[kind];
+  const fileId = await writeFile(getProjectGridFSBucket(connection), filename, buffer, {
+    kind, ownerId, ...(projectId ? { projectId } : {}), contentType,
+    originalFilename: filename, sha256, validationStatus: "pending", uploadedAt: new Date()
+  });
+  return { fileId, filename, contentType, size: buffer.length, sha256, validationStatus: "pending" };
 }

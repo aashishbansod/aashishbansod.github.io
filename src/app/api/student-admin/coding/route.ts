@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { type Connection, type Model } from "mongoose";
 import { getCodingQuestionModel, type CodingQuestionDocument } from "@/models/CodingQuestion";
+import { getCodingSubmissionModel } from "@/models/CodingSubmission";
 import connectDB from "@/lib/db";
 import Internship, { INTERNSHIP_PLAN_PRICES } from "@/models/Internship";
 import {
@@ -114,9 +115,16 @@ const ALLOWED_QUESTION_FIELDS = new Set([
   "estimatedMinutes",
   "maxAttempts",
   "allowResubmission",
+  "scheduleScope",
+  "timeLimitMs",
+  "memoryLimitMb",
 ]);
 const QUESTION_PROJECTION = {
   _id: 1,
+  scheduleScope: 1,
+  domainKey: 1,
+  timeLimitMs: 1,
+  memoryLimitMb: 1,
   title: 1,
   track: 1,
   topic: 1,
@@ -661,7 +669,7 @@ async function authorize(request: NextRequest, publication = false) {
 function attemptPolicy(input: JsonRecord) {
   const allowResubmission = input.allowResubmission === undefined ? true : input.allowResubmission;
   if (typeof allowResubmission !== "boolean") throw new CodingApiError(422, "INVALID_POLICY", "Invalid resubmission policy.");
-  const maxAttempts = input.maxAttempts === undefined ? (allowResubmission ? 10 : 1) : validateInteger(input.maxAttempts, "Maximum attempts", 1, 100);
+  const maxAttempts = input.maxAttempts === undefined ? (allowResubmission ? 0 : 1) : validateInteger(input.maxAttempts, "Maximum attempts", 0, 100);
   if (!allowResubmission && maxAttempts !== 1) throw new CodingApiError(422, "INVALID_POLICY", "Disabled resubmission requires one attempt.");
   return { allowResubmission, maxAttempts, estimatedMinutes: input.estimatedMinutes === undefined ? 30 : validateInteger(input.estimatedMinutes, "Estimated minutes", 1, 1440) };
 }
@@ -671,10 +679,7 @@ async function ensureUniqueSlotIndex(Question: Model<CodingQuestionRecord>): Pro
   if (!promise) {
     promise = (async () => {
       await Question.createIndexes();
-      await Question.collection.createIndex(
-        { track: 1, durationDays: 1, dayNumber: 1 },
-        { name: "uniq_coding_canonical_slot", unique: true, collation: { locale: "en", strength: 2 } },
-      );
+      await Question.collection.createIndex({ domainKey: 1, dayNumber: 1 }, { name: "uniq_shared_coding_slot", unique: true, partialFilterExpression: { scheduleScope: "shared", status: { $in: ["draft", "published"] } } });
     })();
     indexPromises.set(connection, promise);
   }
@@ -1129,32 +1134,12 @@ function buildQuestionFilter(
       track: exactRegex(filters.track),
     });
   }
-  if (filters.planCode) {
-    const plan = PLAN_CONFIG[filters.planCode];
-    conditions.push({
-      durationDays: plan.durationDays,
-      $or: [
-        {
-          planCode: plan.code,
-        },
-        {
-          planCode: {
-            $exists: false,
-          },
-        },
-        {
-          planCode: null,
-        },
-        {
-          planCode: "",
-        },
-      ],
-    });
-  }
-  if (filters.durationDays !== null) {
-    conditions.push({
-      durationDays: filters.durationDays,
-    });
+  const requestedDays = filters.planCode ? PLAN_CONFIG[filters.planCode].durationDays : filters.durationDays;
+  if (requestedDays !== null) {
+    conditions.push({ $or: [
+      { scheduleScope: "shared", dayNumber: { $lte: requestedDays } },
+      { scheduleScope: { $ne: "shared" }, durationDays: requestedDays },
+    ] });
   }
   if (filters.dayNumber !== null) {
     conditions.push({
@@ -1200,67 +1185,6 @@ function buildQuestionFilter(
   return {
     $and: conditions,
   };
-}
-function catalogNumberMatches(
-  value: unknown,
-  expected: number,
-): boolean {
-  if (
-    value === undefined ||
-    value === null
-  ) {
-    return true;
-  }
-  return (
-    typeof value === "number" &&
-    Number.isFinite(value) &&
-    value === expected
-  );
-}
-function isCanonicalCatalogRecord(
-  row: JsonRecord,
-  plan: Plan,
-): boolean {
-  if (
-    safeText(row.status, 30).toLowerCase() !==
-    "active"
-  ) {
-    return false;
-  }
-  const currency = safeText(
-    row.currency,
-    10,
-  ).toUpperCase();
-  if (currency !== "INR") {
-    return false;
-  }
-  if (row.durationDays !== plan.durationDays || row.durationMonths !== plan.durationMonths || (row.price ?? row.amount) !== plan.amount) return false;
-  return (
-    catalogNumberMatches(
-      row.durationDays,
-      plan.durationDays,
-    ) &&
-    catalogNumberMatches(
-      row.durationMonths,
-      plan.durationMonths,
-    ) &&
-    catalogNumberMatches(
-      row.price,
-      plan.amount,
-    ) &&
-    catalogNumberMatches(
-      row.amount,
-      plan.amount,
-    ) &&
-    catalogNumberMatches(
-      row.priceInPaise,
-      plan.amountInPaise,
-    ) &&
-    catalogNumberMatches(
-      row.amountInPaise,
-      plan.amountInPaise,
-    )
-  );
 }
 async function loadCatalogDomains(): Promise<
   CatalogDomain[]
@@ -1312,14 +1236,11 @@ async function loadCatalogDomains(): Promise<
         row.track,
       180,
     );
-    const plan = getPlan(
-      row.planCode ??
-        row.internshipPlanCode,
-    );
+    const plan = getPlan(row.planCode ?? row.internshipPlanCode) ?? getPlanByDays(integerValue(row.durationDays));
     if (
       !name ||
       !plan ||
-      !isCanonicalCatalogRecord(row, plan)
+      safeText(row.status, 30).toLowerCase() !== "active"
     ) {
       continue;
     }
@@ -1345,7 +1266,7 @@ async function loadCatalogDomains(): Promise<
 }
 async function validateCatalogEligibility(
   track: string,
-  planCode: PlanCode,
+  planCode?: PlanCode,
 ): Promise<CatalogDomain> {
   const domains = await loadCatalogDomains();
   const key = normalizeKey(track);
@@ -1359,7 +1280,7 @@ async function validateCatalogEligibility(
       "The selected internship domain is not available in the active Main Admin catalog.",
     );
   }
-  if (!domain.plans.has(planCode)) {
+  if (planCode && !domain.plans.has(planCode)) {
     throw new CodingApiError(
       422,
       "PLAN_NOT_AVAILABLE",
@@ -1446,7 +1367,7 @@ function validateQuestion(
     );
   }
   const durationDays = validateInteger(
-    input.durationDays,
+    input.durationDays ?? 180,
     "Internship duration",
     1,
     180,
@@ -1481,9 +1402,9 @@ function validateQuestion(
     durationPlan.durationDays,
   );
   const points = validateInteger(
-    input.points,
+    input.points ?? 0,
     "Maximum points",
-    1,
+    0,
     1000,
   );
   const problemStatement = validateText(
@@ -1520,7 +1441,6 @@ function validateQuestion(
     input.sampleInput,
     "Sample input",
     {
-      required: true,
       max: 5000,
       preserveWhitespace: true,
     },
@@ -1529,7 +1449,6 @@ function validateQuestion(
     input.sampleOutput,
     "Expected output",
     {
-      required: true,
       max: 5000,
       preserveWhitespace: true,
     },
@@ -1610,6 +1529,10 @@ function serializeQuestion(
     30,
   ).toLowerCase();
   return {
+    scheduleScope: row.scheduleScope === "shared" ? "shared" : "plan",
+    domainKey: safeText(row.domainKey, 150),
+    timeLimitMs: integerValue(row.timeLimitMs) ?? 2000,
+    memoryLimitMb: integerValue(row.memoryLimitMb) ?? 128,
     questionCode: safeText(row.questionCode, 80),
     version: integerValue(row.version),
     starterCode: safeText(row.starterCode, 20000, true),
@@ -1754,10 +1677,12 @@ function getCapabilities() {
     questionPublication: true,
     questionEditing: true,
     questionArchiving: true,
-    hiddenTestCases: true,
+    hiddenTestCases: false,
+    manualReview: true,
+    automaticEvaluation: false,
     secureCodeExecution: false,
     studentAnalyticsAvailable: false,
-    studentSubmissionIntegration: false,
+    studentSubmissionIntegration: true,
     automaticAttendance: false,
     automaticDayUnlocking: false,
     studentDashboardSynchronization: false,
@@ -1771,9 +1696,8 @@ function getUnavailableData() {
         "Student coding progress data is not connected to this endpoint.",
     },
     submissions: {
-      available: false,
-      reason:
-        "Submission storage and execution results require a verified student coding service.",
+      available: true,
+      reason: "Submission review is available through the submissions view.",
     },
     attendance: {
       available: false,
@@ -1911,6 +1835,8 @@ async function getPlanStatistics(
     _id: {
       durationDays: number;
       status: string;
+      scope?: string;
+      day?: number;
     };
     count: number;
   }>([
@@ -1959,6 +1885,8 @@ async function getPlanStatistics(
         _id: {
           durationDays: "$durationDays",
           status: "$status",
+          scope: "$scheduleScope",
+          day: "$dayNumber",
         },
         count: {
           $sum: 1,
@@ -1974,8 +1902,7 @@ async function getPlanStatistics(
     (plan) => {
       const matching = records.filter(
         (row) =>
-          row._id.durationDays ===
-          plan.durationDays,
+          row._id.scope === "shared" ? (row._id.day ?? 181) <= plan.durationDays : row._id.durationDays === plan.durationDays,
       );
       const totalQuestions = matching.reduce(
         (total, row) =>
@@ -2016,52 +1943,24 @@ async function getPlanStatistics(
     },
   );
 }
-async function assertQuestionSlotAvailable(
-  Question: Model<CodingQuestionRecord>,
-  domain: CatalogDomain,
-  question: ValidatedQuestion,
-): Promise<void> {
-  const cursor = Question.find({
-    durationDays: question.durationDays,
-    dayNumber: question.dayNumber,
-  })
-    .select({
-      _id: 1,
-      track: 1,
-        })
-    .maxTimeMS(QUERY_TIMEOUT)
-    .lean()
-    .cursor({
-      batchSize: 100,
-    });
-  let inspected = 0;
-  try {
-    for await (const value of cursor) {
-      inspected += 1;
-      if (inspected > MAX_CATALOG_RECORDS) {
-        throw new CodingApiError(
-          503,
-          "QUESTION_SLOT_VALIDATION_LIMIT",
-          "The existing question slot could not be safely validated.",
-        );
-      }
-      const row = asRecord(value);
-      const storedKey =
-        safeText(row.trackKey, 180) ||
-        normalizeKey(
-          safeText(row.track, 180),
-        );
-      if (storedKey === domain.key) {
-        throw new CodingApiError(
-          409,
-          "DUPLICATE_QUESTION",
-          "A question already exists for this internship domain, plan and day.",
-        );
-      }
-    }
-  } finally {
-    await cursor.close();
-  }
+function validateLanguageForDomain(domain: CatalogDomain, language: string): void {
+  const key = domain.key;
+  const allowed = /full stack|fullstack|mern/.test(key) ? ["JavaScript", "TypeScript", "SQL", ...(/java/.test(key) ? ["Java"] : [])]
+    : /java/.test(key) ? ["Java", "SQL"]
+    : /python|data science|machine learning|artificial intelligence|data analy/.test(key) ? ["Python", "SQL"]
+    : /backend|back end|software/.test(key) ? [...LANGUAGES]
+    : [];
+  if (!allowed.includes(language)) throw new CodingApiError(422, "DOMAIN_LANGUAGE_NOT_ALLOWED", "Language is not configured for this internship domain.");
+}
+function executionPolicy(input: JsonRecord) {
+  return {
+    timeLimitMs: validateInteger(input.timeLimitMs ?? 2000, "Time limit", 100, 10000),
+    memoryLimitMb: validateInteger(input.memoryLimitMb ?? 128, "Memory limit", 32, 512),
+  };
+}
+async function assertQuestionSlotAvailable(Question: Model<CodingQuestionRecord>, domain: CatalogDomain, question: ValidatedQuestion): Promise<void> {
+  const existing = await Question.exists({ scheduleScope: "shared", domainKey: domain.key, dayNumber: question.dayNumber, status: { $in: ["draft", "published"] } }).maxTimeMS(QUERY_TIMEOUT);
+  if (existing) throw new CodingApiError(409, "DUPLICATE_QUESTION", "A shared challenge already exists for this domain and day.");
 }
 export async function GET(
   request: NextRequest,
@@ -2071,6 +1970,32 @@ export async function GET(
     const administrator =
       await authorize(request);
     if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "")) throw new CodingApiError(403, "INVALID_ORIGIN", "Cross-site requests are not allowed.");
+    if (request.nextUrl.searchParams.get("view") === "submissions") {
+      const params = request.nextUrl.searchParams;
+      for (const key of params.keys()) if (!["view", "page", "limit", "id"].includes(key) || params.getAll(key).length !== 1) throw new CodingApiError(400, "INVALID_QUERY", "Invalid submission query.");
+      const Submission = await getCodingSubmissionModel();
+      const id = params.get("id");
+      const page = queryInteger(params.get("page"), "Page", 1, MAX_PAGE, 1);
+      const limit = queryInteger(params.get("limit"), "Limit", 1, MAX_LIMIT, DEFAULT_LIMIT);
+      const projection = "totalTestCases maxScore submissionId studentName dashboardStudentId questionId questionTitle track language attemptNumber status evaluationStatus reviewStatus reviewNotes reviewedAt submittedAt isLatestAttempt passedTestCases";
+      let data: unknown;
+      if (id) {
+        if (!/^[a-f0-9]{24}$/i.test(id)) throw new CodingApiError(422, "INVALID_ID", "Invalid submission ID.");
+        const record = await Submission.findById(id).select(projection + " +sourceCode").maxTimeMS(QUERY_TIMEOUT).lean().exec();
+        if (!record) throw new CodingApiError(404, "SUBMISSION_NOT_FOUND", "Submission not found.");
+        data = { submission: record };
+      } else {
+        const filter = { isLatestAttempt: true };
+        const [records, total] = await Promise.all([
+          Submission.find(filter).select(projection).sort({ submittedAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+          Submission.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec(),
+        ]);
+        data = { submissions: records, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } };
+      }
+      const current = await authorize(request);
+      if (current.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+      return jsonResponse({ success: true, data, requestId }, 200, requestId);
+    }
     const filters = parseFilters(request);
     const Question = await getQuestionModel();
     const query = buildQuestionFilter(filters);
@@ -2221,8 +2146,9 @@ export async function GET(
               QUESTION_STATUSES,
             defaultQuestionStatus:
               "draft",
-            maximumPoints: 1000,
-            minimumPoints: 1,
+            maximumPoints: 0,
+            minimumPoints: 0,
+            reviewMode: "manual",
             requiresMainAdminApproval:
               true,
             requiresVerifiedPaymentForStudent:
@@ -2285,12 +2211,11 @@ export async function POST(
       );
     }
     const question = validateQuestion(
-      body.question,
+      { ...body.question, durationDays: 180, planCode: "SIX_MONTHS" },
     );
     const domain =
       await validateCatalogEligibility(
         question.track,
-        question.planCode,
       );
     const Question =
       await getQuestionModel();
@@ -2302,7 +2227,8 @@ export async function POST(
       domain,
       question,
     );
-    await validateCatalogEligibility(domain.name, question.planCode);
+    await validateCatalogEligibility(domain.name);
+    validateLanguageForDomain(domain, question.language);
     const currentAdministrator = await authorize(request);
     if (currentAdministrator.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
     const administratorId = validateText(
@@ -2316,6 +2242,9 @@ export async function POST(
       },
     );
     const created = await Question.create({
+      scheduleScope: "shared",
+      domainKey: domain.key,
+      ...executionPolicy(body.question),
       title: question.title,
       track: domain.name,
       topic: question.topic,
@@ -2326,8 +2255,7 @@ export async function POST(
         question.durationDays,
       dayNumber:
         question.dayNumber,
-      points:
-        question.points,
+      points: 0,
       problemStatement:
         question.problemStatement,
       inputFormat:
@@ -2342,9 +2270,11 @@ export async function POST(
         question.sampleOutput,
       explanation:
         question.explanation,
-      testCases: validateTestCases(body.question.testCases, question.points),
+      testCases: [],
       starterCode: validateText(body.question.starterCode, "Starter code", { max: 20000, preserveWhitespace: true }),
       ...attemptPolicy(body.question),
+      allowResubmission: true,
+      maxAttempts: 0,
       status: "draft",
       createdBy:
         administratorId,
@@ -2438,6 +2368,29 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
     assertRequestOrigin(request);
     const administrator = await authorize(request);
     const body = await readJson(request);
+    if (body.action === "review-submission") {
+      assertAllowedFields(body, new Set(["action", "id", "decision", "reason"]));
+      if (typeof body.id !== "string" || !/^[a-f0-9]{24}$/i.test(body.id)) throw new CodingApiError(422, "INVALID_ID", "Invalid submission ID.");
+      if (body.decision !== "approved" && body.decision !== "rejected") throw new CodingApiError(422, "INVALID_DECISION", "Invalid review decision.");
+      const reason = validateText(body.reason, "Review reason", { required: body.decision === "rejected", max: 5000 });
+      const Submission = await getCodingSubmissionModel();
+      const doc = await Submission.findById(body.id).select("+testResults +sourceCode +sourceCodeHash +idempotencyKey").maxTimeMS(QUERY_TIMEOUT).exec();
+      if (!doc) throw new CodingApiError(404, "SUBMISSION_NOT_FOUND", "Submission not found.");
+      const manual = doc.totalTestCases === 0 && doc.maxScore === 0;
+      const eligible = manual
+        ? doc.status === "submitted" && doc.evaluationStatus === "pending"
+        : ["completed", "failed"].includes(doc.evaluationStatus);
+      if (!doc.isLatestAttempt || doc.reviewStatus !== "not-reviewed" || !eligible) throw new CodingApiError(409, "REVIEW_UNAVAILABLE", "Only current eligible submissions awaiting review can be reviewed.");
+      if (!manual && body.decision === "approved" && doc.status !== "accepted") throw new CodingApiError(422, "TESTS_NOT_PASSED", "Historical evaluated submissions must satisfy their original approval policy.");
+      const current = await authorize(request);
+      if (current.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+      doc.reviewStatus = body.decision;
+      doc.reviewNotes = reason;
+      doc.reviewedBy = validateText(current.adminId || current.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
+      doc.reviewedAt = new Date();
+      await doc.save();
+      return jsonResponse({ success: true, data: { id: String(doc._id), reviewStatus: doc.reviewStatus, reviewedAt: doc.reviewedAt }, requestId }, 200, requestId);
+    }
     assertAllowedFields(body, new Set(["action", "id", "expectedVersion", "question"]));
     if (typeof body.id !== "string" || !/^[a-f0-9]{24}$/i.test(body.id)) throw new CodingApiError(422, "INVALID_ID", "Invalid question ID.");
     const expectedVersion = validateInteger(body.expectedVersion, "Version", 1, 999999);
@@ -2450,18 +2403,26 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
     const actor = validateText(administrator.adminId || administrator.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
     if (body.action === "update-question") {
       if (!isRecord(body.question)) throw new CodingApiError(422, "INVALID_QUESTION", "Question object required.");
-      const updated = validateQuestion(body.question);
+      const updated = validateQuestion(doc.scheduleScope === "shared" ? { ...body.question, durationDays: 180, planCode: "SIX_MONTHS" } : body.question);
       if (normalizeKey(updated.track) !== normalizeKey(doc.track) || updated.durationDays !== doc.durationDays || updated.dayNumber !== doc.dayNumber) throw new CodingApiError(409, "IMMUTABLE_SLOT", "Question schedule cannot be changed.");
-      await validateCatalogEligibility(doc.track, updated.planCode);
+      const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : updated.planCode);
+      validateLanguageForDomain(domain, updated.language);
+      doc.set(executionPolicy({ timeLimitMs: doc.timeLimitMs, memoryLimitMb: doc.memoryLimitMb, ...body.question }));
       doc.set({ ...updated, track: doc.track, ...attemptPolicy({ allowResubmission: doc.allowResubmission, maxAttempts: doc.maxAttempts, estimatedMinutes: doc.estimatedMinutes, ...body.question }) });
-      if (body.question.testCases !== undefined) doc.set("testCases", validateTestCases(body.question.testCases, updated.points));
+      if (doc.scheduleScope === "shared") {
+        doc.set({ points: 0, testCases: [], allowResubmission: true, maxAttempts: 0 });
+      } else if (body.question.testCases !== undefined) {
+        doc.set("testCases", validateTestCases(body.question.testCases, updated.points));
+      }
       if (body.question.starterCode !== undefined) doc.set("starterCode", validateText(body.question.starterCode, "Starter code", { max: 20000, preserveWhitespace: true }));
     } else {
       if (body.question !== undefined) throw new CodingApiError(400, "UNSUPPORTED_FIELDS", "Question content is not allowed for this action.");
       if (body.action === "publish-question") {
         const plan = getPlanByDays(doc.durationDays);
         if (!plan || doc.planCode !== plan.code) throw new CodingApiError(422, "INVALID_PLAN", "Canonical plan required.");
-        await validateCatalogEligibility(doc.track, plan.code);
+        const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : plan.code);
+        validateLanguageForDomain(domain, doc.language);
+        if (doc.scheduleScope === "shared") doc.set({ points: 0, testCases: [], allowResubmission: true, maxAttempts: 0 });
         doc.status = "published";
         doc.publishedBy = actor;
         doc.publishedAt = new Date();

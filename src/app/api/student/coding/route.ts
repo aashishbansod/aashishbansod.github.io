@@ -1,4 +1,5 @@
 import "server-only";
+import { prepareBrowserCodingExecution, validateManualCodingSubmission, CodingServiceError } from "@/services/coding.service";
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID, createHash } from "node:crypto";
 import mongoose from "mongoose";
@@ -12,6 +13,7 @@ import { getStudentOperationsModel, canStudentOperationsAccessTrainingModule, is
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const maxDuration = 60;
 const MAX_BODY_BYTES = 131072;
 const QUERY_TIMEOUT = 8000;
 const DAY_MS = 86400000;
@@ -345,8 +347,8 @@ async function authenticate(request: NextRequest) {
   if (!user || user.role !== "student" || user.sessionType !== "student-dashboard" || !/^[a-f0-9]{24}$/i.test(user.sub) || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(user.identifier) || typeof user.sessionVersion !== "number" || !Number.isSafeInteger(user.sessionVersion) || user.sessionVersion < 0 || user.exp * 1000 <= Date.now()) fail("INVALID_SESSION", "Invalid student dashboard session.", 401);
   return { ...user, sessionVersion: user.sessionVersion };
 }
-const QUESTION_FIELDS = "_id questionCode title track topic difficulty language planCode durationDays dayNumber points estimatedMinutes problemStatement inputFormat outputFormat constraints sampleInput sampleOutput starterCode tags allowResubmission maxAttempts version publishedAt";
-const SUBMISSION_FIELDS = "_id submissionId questionId questionCode questionTitle dayNumber language attemptNumber status evaluationStatus reviewStatus score maxScore scorePercentage submittedAt evaluatedAt passedTestCases failedTestCases totalTestCases questionVersion";
+const QUESTION_FIELDS = "_id questionCode title track topic difficulty language planCode durationDays dayNumber points estimatedMinutes problemStatement inputFormat outputFormat constraints sampleInput sampleOutput starterCode tags allowResubmission maxAttempts version publishedAt scheduleScope timeLimitMs memoryLimitMb";
+const SUBMISSION_FIELDS = "_id submissionId questionId questionCode questionTitle dayNumber language attemptNumber status evaluationStatus reviewStatus score maxScore scorePercentage submittedAt evaluatedAt passedTestCases failedTestCases totalTestCases questionVersion reviewNotes reviewedAt";
 function exact(value: string) { return new RegExp("^" + value.trim().split(/\s+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+") + "$", "i"); }
 function objectId(value: unknown) { const id = stringValue(value, "questionId", 24, 24); if (!/^[a-f0-9]{24}$/i.test(id)) fail("INVALID_ID", "Invalid question identifier."); return id; }
 async function context(session: Awaited<ReturnType<typeof authenticate>>) {
@@ -368,11 +370,11 @@ async function context(session: Awaited<ReturnType<typeof authenticate>>) {
   const identity = { studentId: operation.studentId, fullName: operation.fullName, email: operation.email };
   const currentDay = Math.min(plan.durationDays, Math.floor((now.getTime() - startedAt.getTime()) / DAY_MS) + 1);
   const owner = { mainStudentId: studentId, studentOperationsId: String(operation._id), dashboardStudentId: session.identifier, planCode: plan.code, durationDays: plan.durationDays, submittedAt: { $gte: startedAt, $lt: endsAt } };
-  const scope = { track: exact(domain), planCode: plan.code, durationDays: plan.durationDays, status: "published" as const, publishedAt: { $lte: now, $lt: endsAt }, dayNumber: { $gte: 1, $lte: currentDay } };
-  return { enrollment, identity, currentDay, owner, scope, meta: { plan, domain, currentDay, durationDays: plan.durationDays, internshipStartedAt: startedAt, internshipEndsAt: endsAt, capabilities: { submission: true, immediateExecution: false, automaticProgressSynchronization: false } } };
+  const scope = { track: exact(domain), $or: [{ scheduleScope: "shared" as const, domainKey: domain.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase() }, { scheduleScope: "plan" as const, planCode: plan.code, durationDays: plan.durationDays }], status: "published" as const, publishedAt: { $lte: now, $lt: endsAt }, dayNumber: { $gte: 1, $lte: currentDay } };
+  return { enrollment, identity, currentDay, owner, scope, meta: { plan, domain, currentDay, durationDays: plan.durationDays, internshipStartedAt: startedAt, internshipEndsAt: endsAt, capabilities: { submission: true, immediateExecution: false, browserExecution: true, manualReview: true, automaticEvaluation: false, automaticProgressSynchronization: false } } };
 }
 function handleError(error: unknown, requestId: string) {
-  if (error instanceof RouteError || error instanceof StudentTaskModelError || error instanceof StudentOperationsServiceError) return failure(requestId, error.code, error.message, error.statusCode);
+  if (error instanceof CodingServiceError || error instanceof RouteError || error instanceof StudentTaskModelError || error instanceof StudentOperationsServiceError) return failure(requestId, error.code, error.message, error.statusCode);
   if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) return failure(requestId, "VALIDATION_FAILED", "Invalid coding data.", 400);
   if (error && typeof error === "object" && "code" in error && error.code === 11000) return failure(requestId, "SUBMISSION_CONFLICT", "Refresh and retry with the same request identifier.", 409);
   console.error("[student/coding]", requestId, error instanceof Error ? error.name : "UnknownError");
@@ -393,17 +395,18 @@ export async function GET(request: NextRequest) {
     const Questions = await getCodingQuestionModel();
     const Submissions = await getCodingSubmissionModel();
     if (id) {
-      const question = await Questions.findOne({ ...ctx.scope, _id: id }).select(QUESTION_FIELDS).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+      const question = await Questions.findOne({ ...ctx.scope, _id: new mongoose.Types.ObjectId(id) }).select(QUESTION_FIELDS + " +document +testCases").maxTimeMS(QUERY_TIMEOUT).lean().exec();
       if (!question) fail("QUESTION_NOT_FOUND", "Coding question unavailable.", 404);
-      const submissions = await Submissions.find({ ...ctx.owner, questionId: id }).select(SUBMISSION_FIELDS).sort({ attemptNumber: -1 }).limit(50).maxTimeMS(QUERY_TIMEOUT).lean().exec();
-      return success(requestId, { ...ctx.meta, question, submissions });
+      const submissions = await Submissions.find({ ...ctx.owner, questionId: id }).select(SUBMISSION_FIELDS + " +sourceCode").sort({ attemptNumber: -1 }).limit(50).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+      const { document, testCases, ...publicQuestion } = question;
+      return success(requestId, { ...ctx.meta, question: { ...publicQuestion, document: document ? { fileName: document.fileName, sizeBytes: document.sizeBytes } : null, sampleTestCases: (testCases ?? []).filter(item => item.isHidden === false).map(item => ({ input: item.input, expectedOutput: item.expectedOutput })) }, submissions });
     }
     if (view === "submissions") {
       const [submissions, total] = await Promise.all([Submissions.find(ctx.owner).select(SUBMISSION_FIELDS).sort({ submittedAt: -1, _id: -1 }).skip((page-1)*limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).lean().exec(), Submissions.countDocuments(ctx.owner).maxTimeMS(QUERY_TIMEOUT).exec()]);
       return success(requestId, { ...ctx.meta, submissions, pagination: { page, limit, total, totalPages: Math.ceil(total/limit) } });
     }
     const day = params.has("dayNumber") ? queryInteger(params, "dayNumber", 1, ctx.currentDay) : undefined;
-    const filter = { ...ctx.scope, ...(day ? { dayNumber: { $eq: day, $lte: ctx.currentDay } } : {}) };
+    const filter = { ...ctx.scope, ...(day ? { dayNumber: { $eq: day } } : {}) };
     const [questions, total] = await Promise.all([Questions.find(filter).select(QUESTION_FIELDS).sort({ dayNumber: 1, _id: 1 }).skip((page-1)*limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).lean().exec(), Questions.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec()]);
     return success(requestId, { ...ctx.meta, questions, pagination: { page, limit, total, totalPages: Math.ceil(total/limit) } });
   } catch (error) { return handleError(error, requestId); }
@@ -415,6 +418,24 @@ export async function POST(request: NextRequest) {
     const session = await authenticate(request);
     const studentId = session.sub;
     const body = await readBody(request);
+    if (body.action === "run-code") {
+      allowedFields(body, ["action", "questionId", "language", "sourceCode", "input"]);
+      const id = objectId(body.questionId);
+      const language = enumValue(body.language, SUBMISSION_LANGUAGES, "language");
+      const sourceCode = body.sourceCode;
+      const input = body.input ?? "";
+      if (typeof sourceCode !== "string" || !sourceCode.trim() || sourceCode.includes("\\0") || Buffer.byteLength(sourceCode, "utf8") > 100000) fail("INVALID_CODE", "Invalid source code or size.");
+      if (typeof input !== "string" || input.includes("\\0") || Buffer.byteLength(input, "utf8") > 20000) fail("INVALID_INPUT", "Invalid execution input.");
+      const ctx = await context(session);
+      const Questions = await getCodingQuestionModel();
+      const Submissions = await getCodingSubmissionModel();
+      const question = await Questions.findOne({ ...ctx.scope, _id: new mongoose.Types.ObjectId(id) }).select("language timeLimitMs memoryLimitMb version").maxTimeMS(QUERY_TIMEOUT).lean().exec();
+      if (!question || question.language !== language) fail("QUESTION_UNAVAILABLE", "Question or language unavailable.", 409);
+      const previous = await Submissions.findOne({ ...ctx.owner, questionId: id }).sort({ attemptNumber: -1 }).select("reviewStatus").maxTimeMS(QUERY_TIMEOUT).lean().exec();
+      if (previous && !["rejected", "rework"].includes(previous.reviewStatus)) fail("ATTEMPT_RESTRICTED", "Execution is unavailable while a submission is locked.", 409);
+      const execution = prepareBrowserCodingExecution({ language, sourceCode, input, timeLimitMs: question.timeLimitMs ?? 2000, memoryLimitMb: question.memoryLimitMb ?? 128 });
+      return success(requestId, { executionPolicy: execution, executionPerformed: false, executionMode: "browser" });
+    }
     allowedFields(body, ["action", "questionId", "language", "sourceCode", "idempotencyKey"]);
     if (body.action !== "submit-code") fail("INVALID_ACTION", "Only submit-code is supported.");
     const id = objectId(body.questionId);
@@ -426,8 +447,8 @@ export async function POST(request: NextRequest) {
     const ctx = await context(session);
     const Questions = await getCodingQuestionModel();
     const Submissions = await getCodingSubmissionModel();
-    const question = await Questions.findOne({ ...ctx.scope, _id: id }).select("+testCases").maxTimeMS(QUERY_TIMEOUT).exec();
-    if (!question || question.language !== language || !question.testCases?.length) fail("QUESTION_UNAVAILABLE", "Question or language unavailable.", 409);
+    const question = await Questions.findOne({ ...ctx.scope, _id: new mongoose.Types.ObjectId(id) }).select("+testCases").maxTimeMS(QUERY_TIMEOUT).exec();
+    if (!question || question.language !== language) fail("QUESTION_UNAVAILABLE", "Question or language unavailable.", 409);
     const indexes = await Submissions.collection.indexes();
     if (!["uniq_coding_submission_idempotency", "uniq_coding_student_question_attempt"].every(name => indexes.some(index => index.name === name && index.unique === true))) fail("INDEX_REQUIRED", "Submission storage requires initialization.", 503);
     const idempotencyKey = createHash("sha256").update(studentId + ":" + key).digest("hex");
@@ -438,18 +459,19 @@ export async function POST(request: NextRequest) {
       const safe = await Submissions.findById(existing._id).select(SUBMISSION_FIELDS).maxTimeMS(QUERY_TIMEOUT).lean().exec();
       return success(requestId, { submission: safe, replayed: true });
     }
-    const previous = await Submissions.findOne({ studentOperationsId: ctx.owner.studentOperationsId, questionId: id }).sort({ attemptNumber: -1 }).maxTimeMS(QUERY_TIMEOUT).exec();
-    if (previous && (!question.allowResubmission || previous.attemptNumber >= Math.min(100, question.maxAttempts || 10) || ["pending", "running"].includes(previous.evaluationStatus) || previous.status === "accepted")) fail("ATTEMPT_RESTRICTED", "Another attempt is not available.", 409);
+    const previous = await Submissions.findOne({ studentOperationsId: ctx.owner.studentOperationsId, questionId: id }).sort({ attemptNumber: -1 }).select("+sourceCode +sourceCodeHash +testResults +idempotencyKey").maxTimeMS(QUERY_TIMEOUT).exec();
+    if (previous && (!question.allowResubmission || (question.maxAttempts > 0 && previous.attemptNumber >= question.maxAttempts) || !["rejected", "rework"].includes(previous.reviewStatus))) fail("ATTEMPT_RESTRICTED", "Another attempt is not available.", 409);
     if (previous && (previous.submittedAt < ctx.enrollment.internshipStartedAt || previous.questionVersion !== question.version)) fail("ENROLLMENT_CONFLICT", "Prior enrollment requires reconciliation.", 409);
     const fresh = await context(session);
     if (fresh.owner.studentOperationsId !== ctx.owner.studentOperationsId || fresh.enrollment.internshipStartedAt.getTime() !== ctx.enrollment.internshipStartedAt.getTime() || fresh.enrollment.planCode !== ctx.enrollment.planCode) fail("ENROLLMENT_CHANGED", "Enrollment changed. Retry.", 409);
-    if (!await Questions.exists({ ...fresh.scope, _id: id, version: question.version }).maxTimeMS(QUERY_TIMEOUT)) fail("QUESTION_CHANGED", "Question changed. Refresh and retry.", 409);
-    const submission = await Submissions.create({ idempotencyKey, studentOperationsId: ctx.owner.studentOperationsId, mainStudentId: studentId, studentId: stringValue(ctx.identity.studentId, "studentId", 80), dashboardStudentId: ctx.owner.dashboardStudentId, studentName: stringValue(ctx.identity.fullName, "studentName", 120, 2), studentEmail: stringValue(ctx.identity.email, "email", 254), questionId: question._id, questionCode: question.questionCode, questionTitle: question.title, track: question.track, planCode: ctx.enrollment.planCode, durationDays: ctx.enrollment.durationDays, questionVersion: question.version, dayNumber: question.dayNumber, attemptNumber: (previous?.attemptNumber ?? 0) + 1, language, sourceCode, totalTestCases: question.testCases.length, maxScore: question.points, status: "submitted", evaluationStatus: "pending", isLatestAttempt: true, isPractice: false });
+    if (!await Questions.exists({ ...fresh.scope, _id: new mongoose.Types.ObjectId(id), version: question.version }).maxTimeMS(QUERY_TIMEOUT)) fail("QUESTION_CHANGED", "Question changed. Refresh and retry.", 409);
+    validateManualCodingSubmission({ language, sourceCode });
+    const submission = await Submissions.create({ idempotencyKey, studentOperationsId: ctx.owner.studentOperationsId, mainStudentId: studentId, studentId: stringValue(ctx.identity.studentId, "studentId", 80), dashboardStudentId: ctx.owner.dashboardStudentId, studentName: stringValue(ctx.identity.fullName, "studentName", 120, 2), studentEmail: stringValue(ctx.identity.email, "email", 254), questionId: question._id, questionCode: question.questionCode, questionTitle: question.title, track: question.track, planCode: ctx.enrollment.planCode, durationDays: ctx.enrollment.durationDays, questionVersion: question.version, dayNumber: question.dayNumber, attemptNumber: (previous?.attemptNumber ?? 0) + 1, language, sourceCode, totalTestCases: 0, maxScore: 0, status: "submitted", evaluationStatus: "pending", isLatestAttempt: true, isPractice: false });
     if (previous) {
       try { previous.isLatestAttempt = false; await previous.save(); } catch { console.error("[student/coding] latest attempt projection requires reconciliation", requestId); }
     }
     const safe = await Submissions.findById(submission._id).select(SUBMISSION_FIELDS).maxTimeMS(QUERY_TIMEOUT).lean().exec();
-    return success(requestId, { submission: safe, message: "Submission saved for trusted evaluation.", executionPerformed: false }, 201);
+    return success(requestId, { submission: safe, message: "Submission saved. Awaiting Student Admin review.", executionPerformed: false }, 201);
   } catch (error) { return handleError(error, requestId); }
 }
 export async function OPTIONS() { return new NextResponse(null, { status: 204, headers: { ...headers(randomUUID()), Allow: "GET, POST, OPTIONS" } }); }

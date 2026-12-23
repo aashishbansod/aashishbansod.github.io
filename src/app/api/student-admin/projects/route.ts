@@ -6,7 +6,8 @@ import { StudentTaskModelError } from "@/models/StudentTask";
 import Internship from "@/models/Internship";
 import { requireStudentAdminPermissions, isStudentAdminAuthError, createStudentAdminAuthErrorResponse } from "@/lib/student-admin-auth";
 import { StudentProjectError, STUDENT_PROJECT_PLAN_CONFIG, STUDENT_PROJECT_STATUSES, normalizeStudentProjectDomain, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
-import { PROJECT_SUBMISSION_STATUSES, type ProjectSubmissionStatus, type ReviewProjectInput } from "@/models/ProjectSubmission";
+const PROJECT_SUBMISSION_STATUSES = ["submitted", "approved", "rejected"] as const;
+type ProjectSubmissionStatus = typeof PROJECT_SUBMISSION_STATUSES[number];
 import { createProject, updateProject, publishProject, archiveProject, listAdminProjects, listProjectReviews, reviewProject } from "@/services/project.service";
 
 export const runtime = "nodejs";
@@ -233,8 +234,8 @@ async function readJson(
 }
 
 
-const editable = ["title", "description", "instructions", "dueDay", "difficulty", "learningObjectives", "deliverables", "technologies", "milestones", "resources", "evaluationRubric", "maximumPoints", "passingPoints", "repositoryRequired", "demoRequired", "requiredForCompletion", "allowResubmission", "maximumAttempts"];
-const createFields = [...editable, "domain", "planCode", "unlockDay", "sequence"];
+const editable = ["document", "title", "description", "instructions", "dueDay", "difficulty", "learningObjectives", "deliverables", "technologies", "milestones", "resources", "evaluationRubric", "maximumPoints", "passingPoints", "repositoryRequired", "demoRequired", "requiredForCompletion", "allowResubmission", "maximumAttempts"];
+const createFields = [...editable, "domain", "planCode", "unlockDay", "sequence", "projectType", "scheduleScope"];
 function fields(body: JsonRecord, allowed: string[]) { if (Object.keys(body).some(key => !allowed.includes(key))) fail("Unsupported request field."); }
 function text(value: unknown, max: number): string { if (typeof value !== "string" || !value.trim() || value.length > max || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(value)) fail("Invalid text value."); return value.trim(); }
 function integer(value: unknown, min: number, max: number): number { if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) fail("Invalid integer value."); return value; }
@@ -245,10 +246,16 @@ function projectInput(body: JsonRecord, creating: boolean) {
   fields(body, keys);
   if (!Object.keys(body).length) fail("Project fields required.");
   const result: JsonRecord = {};
-  const strings: Record<string, number> = { title: 180, description: 12000, instructions: 16000, domain: 180, difficulty: 20, planCode: 20 };
+  const strings: Record<string, number> = { title: 180, description: 12000, instructions: 16000, domain: 180, difficulty: 20, planCode: 20, projectType: 10, scheduleScope: 10 };
   const numbers: Record<string, number> = { unlockDay: 180, dueDay: 180, sequence: 100, maximumPoints: 1000, passingPoints: 1000, maximumAttempts: 10 };
   for (const [key, value] of Object.entries(body)) {
-    if (Object.prototype.hasOwnProperty.call(strings, key)) result[key] = text(value, strings[key]);
+    if (key === "document") {
+      const doc = recordOf(value); if (!doc) fail("Invalid PDF metadata.");
+      fields(doc, ["storageId", "fileName", "sizeBytes", "sha256"]);
+      const storageId = text(doc.storageId, 24), fileName = text(doc.fileName, 180), sha256 = text(doc.sha256, 64);
+      if (!/^[a-f0-9]{24}$/.test(storageId) || !/^[a-f0-9]{64}$/.test(sha256) || (!/\.pdf$/i.test(fileName) || fileName.includes("/") || fileName.includes("\\") || /[\x00-\x1f]/.test(fileName))) fail("Invalid PDF metadata.");
+      result[key] = { storageId, fileName, sha256, sizeBytes: integer(doc.sizeBytes, 1, 10 * 1024 * 1024) };
+    } else if (Object.prototype.hasOwnProperty.call(strings, key)) result[key] = text(value, strings[key]);
     else if (Object.prototype.hasOwnProperty.call(numbers, key)) result[key] = integer(value, 1, numbers[key]);
     else if (["repositoryRequired", "demoRequired", "requiredForCompletion", "allowResubmission"].includes(key)) { if (typeof value !== "boolean") fail("Invalid boolean value."); result[key] = value; }
     else {
@@ -262,11 +269,14 @@ function projectInput(body: JsonRecord, creating: boolean) {
       });
     }
   }
-  if (creating) for (const key of ["title", "description", "instructions", "domain", "planCode", "unlockDay", "dueDay", "difficulty", "maximumPoints", "passingPoints"]) if (!(key in result)) fail(`Missing ${key}.`);
+  if (creating) for (const key of ["title", "description", "instructions", "domain", "planCode", "unlockDay", "dueDay", "difficulty"]) if (!(key in result)) fail(`Missing ${key}.`);
   if (result.planCode !== undefined && !Object.prototype.hasOwnProperty.call(STUDENT_PROJECT_PLAN_CONFIG, String(result.planCode))) fail("Invalid plan.");
+  if (result.projectType !== undefined && !["mini", "final"].includes(String(result.projectType))) fail("Invalid project type.");
+  if (result.scheduleScope !== undefined && !["plan", "shared"].includes(String(result.scheduleScope))) fail("Invalid schedule scope.");
   if (result.difficulty !== undefined && !["beginner", "intermediate", "advanced"].includes(String(result.difficulty))) fail("Invalid difficulty.");
   if (result.planCode !== undefined) {
     const plan = STUDENT_PROJECT_PLAN_CONFIG[result.planCode as keyof typeof STUDENT_PROJECT_PLAN_CONFIG];
+    if (result.scheduleScope === "shared" && plan.durationDays !== 30) fail("Shared projects require the 30-day schedule anchor.");
     if (Number(result.unlockDay) > plan.durationDays || Number(result.dueDay) > plan.durationDays) fail("Project schedule exceeds the selected plan.");
   }
   if (typeof result.unlockDay === "number" && typeof result.dueDay === "number" && result.unlockDay > result.dueDay) fail("Invalid project schedule.");
@@ -276,12 +286,20 @@ function projectInput(body: JsonRecord, creating: boolean) {
   return result;
 }
 function queryInt(value: string | null, fallback: number, max: number) { if (value === null) return fallback; if (!/^\d+$/.test(value)) fail("Invalid pagination."); return integer(Number(value), 1, max); }
-function publicProject(value: unknown) { const row = recordOf(value); if (!row) fail("Invalid project response.", 500); const { __v, ...rest } = row; return { ...rest, id: row.projectId, version: __v }; }
+function publicProject(value: unknown) { const row = recordOf(value); if (!row) fail("Invalid project response.", 500); const { __v, document, ...rest } = row; const pdf = recordOf(document); return { ...rest, ...(pdf ? { document: { fileName: pdf.fileName, sizeBytes: pdf.sizeBytes, contentType: "application/pdf" } } : {}), id: row.projectId, version: __v }; }
 async function catalog() {
-  const rows = await Internship.find({ status: "active" }).select("domain assessmentDomain internshipDomain track planCode durationDays durationMonths price amount currency priceInPaise amountInPaise").limit(2001).maxTimeMS(8000).lean().exec();
+  const rows = await Internship.find({ status: "active" }).select("domain assessmentDomain internshipDomain track").limit(2001).maxTimeMS(8000).lean().exec();
   if (rows.length > 2000) fail("Catalog requires administrator review.", 503);
   const domains = new Map<string, { name: string; key: string; eligiblePlanCodes: string[] }>();
-  for (const raw of rows) { const row = raw as unknown as JsonRecord; const code = String(row.planCode); const plan = STUDENT_PROJECT_PLAN_CONFIG[code as keyof typeof STUDENT_PROJECT_PLAN_CONFIG]; if (!Object.prototype.hasOwnProperty.call(STUDENT_PROJECT_PLAN_CONFIG, code) || !plan || plan.durationDays !== row.durationDays || plan.durationMonths !== row.durationMonths || row.currency !== "INR" || (row.price ?? row.amount) !== plan.amount || ![row.price, row.amount].every(v => v == null || v === plan.amount) || ![row.priceInPaise, row.amountInPaise].every(v => v == null || v === plan.amountInPaise)) continue; for (const name of [row.domain, row.assessmentDomain, row.internshipDomain, row.track]) { if (typeof name !== "string") continue; const key = normalizeStudentProjectDomain(name); if (!key) continue; const item = domains.get(key) ?? { name, key, eligiblePlanCodes: [] }; if (!item.eligiblePlanCodes.includes(code)) item.eligiblePlanCodes.push(code); domains.set(key, item); } }
+  for (const raw of rows) {
+    const row = raw as unknown as JsonRecord;
+    for (const name of [row.domain, row.assessmentDomain, row.internshipDomain, row.track]) {
+      if (typeof name !== "string") continue;
+      const key = normalizeStudentProjectDomain(name);
+      if (!key || domains.has(key)) continue;
+      domains.set(key, { name, key, eligiblePlanCodes: Object.keys(STUDENT_PROJECT_PLAN_CONFIG) });
+    }
+  }
   return [...domains.values()].sort((a,b) => a.name.localeCompare(b.name));
 }
 export async function GET(request: NextRequest) {
@@ -304,7 +322,7 @@ export async function GET(request: NextRequest) {
     if (status !== "all" && !(reviews ? (PROJECT_SUBMISSION_STATUSES as readonly string[]) : (STUDENT_PROJECT_STATUSES as readonly string[])).includes(status)) fail("Invalid status.");
     await connectDB();
     const domains = await catalog();
-    const common = { domains, activeDomains: domains, plans: Object.values(STUDENT_PROJECT_PLAN_CONFIG), permissions: { manage: true, evaluate: canEvaluate, publish: admin.effectivePermissions.settings === true, archive: admin.effectivePermissions.settings === true }, capabilities: { automaticAssignment: true, manualAssignment: false, privateArchiveUpload: false, automaticCompletion: false, automaticProgressSynchronization: false, automaticCertificateApproval: false }, generatedAt: new Date().toISOString() };
+    const common = { domains, activeDomains: domains, plans: Object.values(STUDENT_PROJECT_PLAN_CONFIG), permissions: { manage: true, evaluate: canEvaluate, publish: admin.effectivePermissions.settings === true, archive: admin.effectivePermissions.settings === true }, capabilities: { automaticAssignment: true, manualAssignment: false, privateArchiveUpload: false, manualReview: true, pdfMetadata: true, automaticCompletion: false, automaticProgressSynchronization: false, automaticCertificateApproval: false }, generatedAt: new Date().toISOString() };
     if (reviews) { const result = await listProjectReviews(request, { page, limit, status: status === "all" ? undefined : status as ProjectSubmissionStatus }); return ok(id, { ...common, ...result, records: result.submissions, assignments: result.submissions, pagination: { page, limit, total: result.total, totalPages: result.totalPages } }); }
     const result = await listAdminProjects(request, { page, limit, status: status === "all" ? undefined : status as StudentProjectStatus, domain: q.has("domain") ? text(q.get("domain"), 180) : undefined, planCode: q.has("planCode") ? text(q.get("planCode"), 20) : undefined });
     const projects = result.projects.map(publicProject);
@@ -332,13 +350,16 @@ export async function PATCH(request: NextRequest) {
     const { action, ...body } = await readJson(request);
     if (action === "review-submission") {
       await requireStudentAdminPermissions(request, ["internships", "manageInternshipProjects", "evaluateInternshipProjects"]);
-      fields(body, ["submissionId", "expectedVersion", "reviewAction", "feedback", "rubricScores"]);
+      fields(body, ["submissionId", "expectedVersion", "reviewAction", "feedback"]);
       const reviewAction = text(body.reviewAction, 30);
-      if (!["start-review", "approve", "reject", "request-revision"].includes(reviewAction)) fail("Invalid review action.");
-      const input: ReviewProjectInput = { submissionId: text(body.submissionId, 42), expectedVersion: version(body), action: reviewAction as ReviewProjectInput["action"] };
-      if (!/^CN-PS-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(input.submissionId)) fail("Invalid submission ID.");
-      if (reviewAction !== "start-review") { input.feedback = text(body.feedback, 8000); if (!Array.isArray(body.rubricScores) || body.rubricScores.length < 1 || body.rubricScores.length > 20) fail("Rubric scores required."); input.rubricScores = body.rubricScores.map(item => { const row = recordOf(item); if (!row) fail("Invalid rubric score."); fields(row, ["criterion", "points"]); return { criterion: text(row.criterion, 180), points: integer(row.points, 0, 1000) }; }); } else if (body.feedback !== undefined || body.rubricScores !== undefined) fail("Review scores are not accepted when starting review.");
-      return ok(id, { submission: await reviewProject(request, input) });
+      if (!["approve", "reject", "request-revision"].includes(reviewAction)) fail("Invalid review action.");
+      const submissionId = text(body.submissionId, 42);
+      if (!/^CN-PS-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(submissionId)) fail("Invalid submission ID.");
+      const decision = reviewAction === "approve" ? "approved" : "rejected";
+      const feedback = decision === "rejected" || body.feedback !== undefined && body.feedback !== "" ? text(body.feedback, 4000) : "";
+      if (decision === "rejected" && feedback.length < 5) fail("Rejection reason must contain at least five characters.");
+      const submission = await reviewProject(request, { submissionId, version: version(body), decision, feedback });
+      return ok(id, { submission });
     }
     if (!["update-project", "publish-project", "archive-project"].includes(String(action))) fail("Invalid project action.");
     const key = projectId(body), expectedVersion = version(body);

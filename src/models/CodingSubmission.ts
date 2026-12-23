@@ -5,6 +5,7 @@ import {
   type Connection,
   type InferSchemaType,
   type Model,
+  Types,
 } from "mongoose";
 import { connectStudentDB } from "@/lib/student-db";
 import { getCodingPlanCode } from "./CodingQuestion";
@@ -209,6 +210,7 @@ const codingSubmissionSchema = new Schema(
       immutable: true,
     },
     questionCode: {
+      immutable: true,
       type: String,
       trim: true,
       uppercase: true,
@@ -219,6 +221,7 @@ const codingSubmissionSchema = new Schema(
       default: "",
     },
     questionTitle: {
+      immutable: true,
       type: String,
       required: [true, "Question title is required."],
       trim: true,
@@ -256,7 +259,7 @@ const codingSubmissionSchema = new Schema(
       type: Number,
       required: true,
       min: [1, "Attempt number must be at least 1."],
-      max: [10000, "Attempt number is too large."],
+      max: [Number.MAX_SAFE_INTEGER, "Attempt number is too large."],
       default: 1,
       validate: {
         validator: Number.isInteger,
@@ -373,6 +376,7 @@ const codingSubmissionSchema = new Schema(
       default: 0,
     },
     compileOutput: {
+      select: false,
       type: String,
       maxlength: [
         MAX_OUTPUT_LENGTH,
@@ -381,6 +385,7 @@ const codingSubmissionSchema = new Schema(
       default: "",
     },
     runtimeOutput: {
+      select: false,
       type: String,
       maxlength: [
         MAX_OUTPUT_LENGTH,
@@ -389,6 +394,7 @@ const codingSubmissionSchema = new Schema(
       default: "",
     },
     errorMessage: {
+      select: false,
       type: String,
       maxlength: [
         MAX_ERROR_LENGTH,
@@ -412,6 +418,12 @@ const codingSubmissionSchema = new Schema(
       required: true,
       default: Date.now,
       immutable: true,
+    },
+    evaluationRunId: {
+      type: String,
+      select: false,
+      maxlength: 128,
+      default: "",
     },
     evaluationStartedAt: {
       type: Date,
@@ -581,7 +593,7 @@ codingSubmissionSchema.pre(
       this.invalidate("planCode", "Submission plan, duration and day must match.");
     }
     if (this.isNew || this.isModified("sourceCode")) {
-      if (typeof this.sourceCode !== "string" || !this.sourceCode.trim() || Buffer.byteLength(this.sourceCode, "utf8") > MAX_CODE_LENGTH) {
+      if (typeof this.sourceCode !== "string" || !this.sourceCode.trim() || this.sourceCode.includes("\0") || Buffer.byteLength(this.sourceCode, "utf8") > MAX_CODE_LENGTH) {
         this.invalidate("sourceCode", "Invalid source code.");
       } else {
         this.sourceCodeHash = createHash("sha256").update(this.sourceCode, "utf8").digest("hex");
@@ -590,21 +602,24 @@ codingSubmissionSchema.pre(
     if (this.isNew && (!this.idempotencyKey || !/^[A-Za-z0-9_-]{16,128}$/.test(this.idempotencyKey))) {
       this.invalidate("idempotencyKey", "A valid idempotency key is required.");
     }
-    if (this.isNew && (this.status !== "submitted" || this.evaluationStatus !== "pending" || this.reviewStatus !== "not-reviewed" || this.score !== 0 || this.passedTestCases !== 0 || this.failedTestCases !== 0 || this.evaluatedAt || this.reviewedAt || this.evaluationStartedAt || this.testResults?.length)) {
-      this.invalidate("status", "New submissions must await trusted evaluation.");
+    if (this.isNew && (this.status !== "submitted" || this.evaluationStatus !== "pending" || this.reviewStatus !== "not-reviewed" || this.score !== 0 || this.scorePercentage !== 0 || this.passedTestCases !== 0 || this.failedTestCases !== 0 || this.evaluatedAt || this.reviewedAt || this.evaluationStartedAt || this.evaluationRunId || this.testResults?.length)) {
+      this.invalidate("status", "New submissions must await manual review.");
     }
-    if (!Number.isSafeInteger(this.attemptNumber) || this.attemptNumber < 1 || this.attemptNumber > 100) this.invalidate("attemptNumber", "Invalid attempt number.");
+    if (!Number.isSafeInteger(this.attemptNumber) || this.attemptNumber < 1 || this.attemptNumber > Number.MAX_SAFE_INTEGER) this.invalidate("attemptNumber", "Invalid attempt number.");
     if (!Number.isSafeInteger(this.questionVersion) || this.questionVersion < 1 || this.questionVersion > 1000000) this.invalidate("questionVersion", "Invalid question version.");
-    if (this.isNew && (this.totalTestCases < 1 || this.maxScore < 1 || this.maxScore > 1000 || this.reviewedBy || this.reviewNotes || this.lastExecutionAt || this.compileOutput || this.runtimeOutput || this.errorMessage || this.executionTimeMs !== 0 || this.memoryUsedKb !== 0 || !this.isLatestAttempt)) this.invalidate("status", "Invalid initial submission evidence.");
+    if (this.isNew && (this.totalTestCases !== 0 || this.maxScore !== 0 || this.reviewedBy || this.reviewNotes || this.lastExecutionAt || this.compileOutput || this.runtimeOutput || this.errorMessage || this.executionTimeMs !== 0 || this.memoryUsedKb !== 0 || !this.isLatestAttempt)) this.invalidate("status", "Invalid initial submission evidence.");
+    const manualReview = this.totalTestCases === 0 && this.maxScore === 0;
+    if (manualReview && (this.evaluationStatus !== "pending" || this.status !== "submitted" || this.score !== 0 || this.passedTestCases !== 0 || this.failedTestCases !== 0 || this.evaluatedAt || this.evaluationStartedAt || this.evaluationRunId || this.testResults?.length)) this.invalidate("evaluationStatus", "Manual submissions cannot contain automatic evaluation evidence.");
     const now = Date.now();
     for (const date of [this.submittedAt, this.evaluationStartedAt, this.evaluatedAt, this.reviewedAt, this.lastExecutionAt]) {
       if (date && (!Number.isFinite(date.getTime()) || date.getTime() > now || (this.submittedAt && date < this.submittedAt))) this.invalidate("submittedAt", "Invalid submission chronology.");
     }
     if (this.evaluatedAt && (!this.evaluationStartedAt || this.evaluatedAt < this.evaluationStartedAt)) this.invalidate("evaluatedAt", "Evaluation chronology is invalid.");
-    if (this.reviewedAt && (!this.evaluatedAt || this.reviewedAt < this.evaluatedAt)) this.invalidate("reviewedAt", "Review must follow evaluation.");
+    if (!manualReview && this.reviewedAt && (!this.evaluatedAt || this.reviewedAt < this.evaluatedAt)) this.invalidate("reviewedAt", "Review must follow evaluation.");
     if (this.isNew || this.isModified("testResults") || this.isModified("status") || this.isModified("score") || this.isModified("evaluationStatus") || ["totalTestCases", "passedTestCases", "failedTestCases", "maxScore", "reviewStatus"].some(path => this.isModified(path))) {
       const results = this.testResults;
-      if (!Array.isArray(results)) {
+      if (manualReview && results === undefined) {
+      } else if (!Array.isArray(results)) {
         this.invalidate("testResults", "Load test results before evaluation updates.");
       } else {
         const indices = new Set<number>();
@@ -628,7 +643,7 @@ codingSubmissionSchema.pre(
     if (["submitted", "queued"].includes(this.status) && this.evaluationStatus !== "pending") this.invalidate("evaluationStatus", "Queued submissions must be pending.");
     if (this.status === "running" && (this.evaluationStatus !== "running" || !this.evaluationStartedAt)) this.invalidate("evaluationStatus", "Running submissions require execution evidence.");
     if (["accepted", "wrong-answer"].includes(this.status) && this.evaluationStatus !== "completed") this.invalidate("evaluationStatus", "Final results require completed evaluation.");
-    if (this.reviewStatus !== "not-reviewed" && (!this.reviewNotes?.trim() || !["completed", "failed"].includes(this.evaluationStatus))) this.invalidate("reviewStatus", "Review requires final evaluation and notes.");
+    if (this.reviewStatus !== "not-reviewed" && ((this.reviewStatus !== "approved" && !this.reviewNotes?.trim()) || (!manualReview && !["completed", "failed"].includes(this.evaluationStatus)))) this.invalidate("reviewStatus", "Review requires eligible submission evidence and a reason for rejection or rework.");
     if (this.reviewStatus === "not-reviewed" && (this.reviewedAt || this.reviewedBy || this.reviewNotes)) this.invalidate("reviewStatus", "Unexpected review evidence.");
     if (!Number.isInteger(this.score) || !Number.isInteger(this.maxScore)) this.invalidate("score", "Scores must be integers.");
     this.scorePercentage = this.maxScore > 0 ? Math.round(this.score / this.maxScore * 10000) / 100 : 0;
@@ -722,7 +737,7 @@ codingSubmissionSchema.pre(
     }
     if (
       this.reviewStatus === "approved" &&
-      this.status !== "accepted"
+      !manualReview && this.status !== "accepted"
     ) {
       this.invalidate(
         "reviewStatus",
@@ -731,6 +746,38 @@ codingSubmissionSchema.pre(
     }
   },
 );
+codingSubmissionSchema.pre("save", async function () {
+  if (this.isNew) return;
+  const model = this.constructor as Model<CodingSubmissionDocument>;
+  const previous = await model.findById(this._id)
+    .select("status evaluationStatus reviewStatus isLatestAttempt totalTestCases maxScore __v")
+    .lean().maxTimeMS(8000).exec();
+  if (!previous || Reflect.get(previous, "__v") !== this.get("__v")) {
+    throw new Error("Submission changed; reload before updating.");
+  }
+  if (previous.totalTestCases === 0 && previous.maxScore === 0) {
+    const allowed = new Set(["reviewStatus", "reviewNotes", "reviewedAt", "reviewedBy", "isLatestAttempt", "updatedAt"]);
+    if (this.modifiedPaths().some(path => !allowed.has(path))) throw new Error("Manual submission evidence is immutable.");
+  }
+  if (previous.reviewStatus !== "not-reviewed") {
+    const changed = this.modifiedPaths().filter(path => !["isLatestAttempt", "updatedAt"].includes(path));
+    if (changed.length || (previous.reviewStatus === "approved" && this.isModified("isLatestAttempt"))) {
+      throw new Error("Reviewed submission evidence is immutable.");
+    }
+  }
+  if (["completed", "failed"].includes(previous.evaluationStatus)) {
+    const allowed = new Set(["reviewStatus", "reviewNotes", "reviewedAt", "reviewedBy", "isLatestAttempt", "updatedAt"]);
+    if (this.modifiedPaths().some(path => !allowed.has(path))) {
+      throw new Error("Final evaluation evidence is immutable.");
+    }
+  }
+  if (!previous.isLatestAttempt && this.isLatestAttempt) {
+    throw new Error("Historical attempts cannot become current.");
+  }
+  if (this.reviewStatus !== "not-reviewed" && !previous.isLatestAttempt) {
+    if (this.isModified("reviewStatus")) throw new Error("Only current attempts may be reviewed.");
+  }
+});
 codingSubmissionSchema.index({ studentOperationsId: 1, questionId: 1, attemptNumber: 1 }, { unique: true, name: "uniq_coding_student_question_attempt" });
 codingSubmissionSchema.pre(["updateOne", "updateMany", "findOneAndUpdate", "replaceOne", "findOneAndReplace", "deleteOne", "deleteMany", "findOneAndDelete"], function () {
   throw new Error("Coding submissions require validated document mutations.");
@@ -751,13 +798,13 @@ export const CODING_SUBMISSION_PLAN_CONFIG = Object.freeze({
 });
 codingSubmissionSchema.set("toJSON", {
   transform(_doc, ret) {
-    for (const key of ["testResults", "sourceCode", "sourceCodeHash", "idempotencyKey", "metadata", "compileOutput", "runtimeOutput", "errorMessage"]) Reflect.deleteProperty(ret, key);
+    for (const key of ["testResults", "sourceCode", "sourceCodeHash", "idempotencyKey", "metadata", "evaluationRunId", "compileOutput", "runtimeOutput", "errorMessage"]) Reflect.deleteProperty(ret, key);
     return ret;
   },
 });
 export type CodingSubmissionDocument = InferSchemaType<
   typeof codingSubmissionSchema
->;
+> & { _id: Types.ObjectId };
 const modelRegistry = new WeakMap<
   Connection,
   Model<CodingSubmissionDocument>

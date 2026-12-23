@@ -1,106 +1,143 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 type Row = Record<string, unknown>;
-type Project = { id: string; title: string; description: string; domain: string; difficulty: string; unlockDay: number; dueDay: number; points: number; technologies: string[]; dueAt: string; canSubmit: boolean; overdue: boolean; required: boolean };
-type Submission = { id: string; projectId: string; status: string; attempts: number; maximumAttempts: number; feedback: string; score: number | null; points: number };
-type Library = { projects: Project[]; total: number; totalPages: number; currentDay: number; duration: number; plan: string };
-type History = { submissions: Submission[]; total: number; totalPages: number };
-const plans: Record<string, { name: string; days: number; amount: number; months: number }> = { ONE_MONTH: { name: "1 Month", days: 30, amount: 499, months: 1 }, THREE_MONTHS: { name: "3 Months", days: 90, amount: 999, months: 3 }, SIX_MONTHS: { name: "6 Months", days: 180, amount: 1699, months: 6 } };
-const labels: Record<string, string> = { pending: "Pending review", "under-review": "Under review", approved: "Approved", rejected: "Rejected", "revision-required": "Revision required" };
-const panel = "rounded-2xl border border-blue-100 bg-white shadow-sm p-5 sm:p-6";
-const button = "rounded-xl border border-blue-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-blue-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-40";
-function object(v: unknown): Row { if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("Invalid server response."); return v as Row; }
-function text(v: unknown): string { return typeof v === "string" ? v : ""; }
-function integer(v: unknown, min = 0): number { if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min) throw new Error("Invalid server data."); return v; }
-function rows(v: unknown): Row[] { if (!Array.isArray(v)) throw new Error("Invalid server records."); return v.map(object); }
-function projectId(v: unknown): string { const id = text(v); if (!/^CN-PRJ-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(id)) throw new Error("Invalid project identifier."); return id; }
-function date(v: string): string { const d = new Date(v); return Number.isFinite(d.getTime()) ? new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(d) + " IST" : "Unavailable"; }
-class ApiError extends Error { constructor(message: string, readonly status: number) { super(message); } }
-async function request(query: string, signal: AbortSignal): Promise<Row> { const response = await fetch(`/api/student/projects?${query}`, { credentials: "same-origin", cache: "no-store", redirect: "error", headers: { Accept: "application/json" }, signal }); const raw: unknown = await response.json().catch(() => null); const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Row : {}; if (!response.ok || body.success !== true) throw new ApiError(text(body.message) || "Unable to load projects.", response.status); const data = object(body.data); const capabilities = object(data.capabilities); if (capabilities.fileSubmission !== false || capabilities.automaticCertificateApproval !== false || capabilities.automaticProgressSynchronization !== false) throw new Error("Project capabilities require verification."); return data; }
-function requiredText(value: unknown, max: number): string {
-  if (typeof value !== "string" || !value.trim() || value.length > max) throw new Error("Invalid project text.");
-  return value;
+const CHUNK = 2 * 1024 * 1024;
+const panel = "rounded-2xl border border-blue-100 bg-white p-5 shadow-sm";
+const button = "rounded-xl border border-blue-200 px-4 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-40";
+const primary = "rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-40";
+const field = "mt-2 w-full rounded-xl border border-slate-200 p-3 text-sm";
+function row(v: unknown): Row { if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("Invalid server response."); return v as Row; }
+function text(v: unknown) { return typeof v === "string" ? v : ""; }
+function rows(v: unknown): Row[] { if (!Array.isArray(v)) throw new Error("Invalid records."); return v.map(row); }
+function date(v: unknown) { const d = new Date(text(v)); return Number.isFinite(d.getTime()) ? d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST" : "Unavailable"; }
+function id(v: unknown) { const s = text(v); if (!/^CN-PRJ-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(s)) throw new Error("Invalid project ID."); return s; }
+function message(e: unknown) { return e instanceof Error ? e.message : "Request failed."; }
+async function api(url: string, init: RequestInit = {}) {
+  const response = await fetch(url, { ...init, credentials: "same-origin", cache: "no-store", redirect: "error", signal: init.signal ?? AbortSignal.timeout(90000) });
+  const body = row(await response.json());
+  if (!response.ok || body.success !== true) throw new Error(text(body.message) || text(body.code) || "Request failed.");
+  return row(body.data);
 }
-function boolean(value: unknown): boolean {
-  if (typeof value !== "boolean") throw new Error("Invalid project access state.");
-  return value;
-}
-function timestamp(value: unknown): string {
-  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) throw new Error("Invalid project date.");
-  return value;
-}
-function verifyPlan(code: unknown, duration: unknown) {
-  if (typeof code !== "string" || !Object.prototype.hasOwnProperty.call(plans, code) || plans[code].days !== duration) throw new Error("Internship plan mismatch.");
-  return plans[code];
-}
-function pagination(data: Row, count: number) {
-  const total = integer(data.total), totalPages = integer(data.totalPages), page = integer(data.page, 1), limit = integer(data.limit, 1);
-  if (limit !== 20 || count > limit || count > total || totalPages !== Math.ceil(total / limit) || (page > totalPages && count !== 0)) throw new Error("Invalid pagination response.");
-  return { total, totalPages };
-}
-function library(data: Row): Library {
-  const plan = text(data.planCode), duration = integer(data.durationDays, 1), currentDay = integer(data.currentDay, 1);
-  const expected = verifyPlan(plan, duration), serverPlan = object(data.plan);
-  if (currentDay > duration || serverPlan.code !== plan || serverPlan.durationDays !== duration || serverPlan.durationMonths !== expected.months || serverPlan.amount !== expected.amount || serverPlan.amountInPaise !== expected.amount * 100 || serverPlan.currency !== "INR") throw new Error("Internship plan verification failed.");
-  const projects = rows(data.projects).map((p): Project => {
-    const a = object(p.access), unlockDay = integer(p.unlockDay, 1), dueDay = integer(p.dueDay, 1);
-    const dueAt = timestamp(a.dueAt), unlockAt = timestamp(a.unlockAt), canSubmit = boolean(a.canSubmit), overdue = boolean(a.overdue);
-    if (p.planCode !== plan || p.durationDays !== duration || unlockDay > currentDay || dueDay < unlockDay || dueDay > duration || a.allowed !== true || a.currentDay !== currentDay || (canSubmit && (overdue || Date.parse(unlockAt) >= Date.parse(dueAt)))) throw new Error("Project access mismatch.");
-    const difficulty = requiredText(p.difficulty, 20), points = integer(p.maximumPoints, 1);
-    if (!["beginner", "intermediate", "advanced"].includes(difficulty) || points > 1000 || !Array.isArray(p.technologies) || p.technologies.length > 20) throw new Error("Invalid project configuration.");
-    return { id: projectId(p.projectId), title: requiredText(p.title, 180), description: requiredText(p.description, 12000), domain: requiredText(p.domain, 180), difficulty, unlockDay, dueDay, points, technologies: p.technologies.map(t => requiredText(t, 500)), dueAt, canSubmit, overdue, required: boolean(p.requiredForCompletion) };
-  });
-  if (new Set(projects.map(p => p.id)).size !== projects.length) throw new Error("Duplicate project records.");
-  return { projects, ...pagination(data, projects.length), currentDay, duration, plan };
-}
-function submission(p: Row): Submission {
-  verifyPlan(p.planCode, p.durationDays);
-  const attempts = rows(p.attempts), last = attempts[attempts.length - 1], status = text(p.status);
-  const count = integer(p.attemptCount, 1), maximumAttempts = integer(p.maximumAttempts, 1), points = integer(p.maximumPoints, 1), id = text(p.submissionId);
-  if (!/^CN-PS-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(id) || !Object.prototype.hasOwnProperty.call(labels, status) || count !== attempts.length || count > maximumAttempts || maximumAttempts > 10 || points > 1000 || last?.status !== status) throw new Error("Invalid submission evidence.");
-  attempts.forEach((a, i) => { if (a.attemptNumber !== i + 1 || !Object.prototype.hasOwnProperty.call(labels, text(a.status))) throw new Error("Invalid attempt history."); timestamp(a.submittedAt); });
-  const score = last.score == null ? null : integer(last.score);
-  if (score !== null && score > points) throw new Error("Invalid project score.");
-  return { id, projectId: projectId(p.projectId), status, attempts: count, maximumAttempts, feedback: text(last.feedback), score, points };
-}
-function historyData(data: Row): History {
-  const submissions = rows(data.submissions).map(submission);
-  if (new Set(submissions.map(s => s.id)).size !== submissions.length) throw new Error("Duplicate submission records.");
-  return { submissions, ...pagination(data, submissions.length) };
-}
-export default function StudentProjectsPage() {
-  const [view, setView] = useState<"library" | "submissions">("library");
-  const [page, setPage] = useState(1);
+function status(v: unknown) { return ({ submitted: "Pending review", approved: "Approved", rejected: "Rejected" } as Record<string,string>)[text(v)] || "Not submitted"; }
+
+function Workspace({ projectId, onClose, onSubmitted }: { projectId: string; onClose: () => void; onSubmitted: () => void }) {
+  const [detail, setDetail] = useState<Row | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [description, setDescription] = useState("");
+  const [repository, setRepository] = useState("");
+  const [demo, setDemo] = useState("");
+  const [pdf, setPdf] = useState("");
   const [refresh, setRefresh] = useState(0);
-  const [result, setResult] = useState<{ key: string; library?: Library; history?: History; error?: string; status?: number } | null>(null);
-  const [search, setSearch] = useState("");
-  const [difficulty, setDifficulty] = useState("all");
-  const [windowFilter, setWindowFilter] = useState("all");
+  const operation = useRef<AbortController | null>(null);
+  const objectUrl = useRef("");
+  const pending = useRef<{ file: File; uploadId: string; requestId: string; storageId?: string } | null>(null);
   useEffect(() => {
-    const revalidate = () => { if (document.visibilityState === "visible") setRefresh(n => n + 1); };
-    const interval = window.setInterval(revalidate, 60000);
-    document.addEventListener("visibilitychange", revalidate);
-    window.addEventListener("focus", revalidate);
-    return () => { window.clearInterval(interval); document.removeEventListener("visibilitychange", revalidate); window.removeEventListener("focus", revalidate); };
-  }, []);
+    const c = new AbortController();
+    api(`/api/student/projects?view=detail&projectId=${encodeURIComponent(projectId)}`, { signal: c.signal }).then(d => { if (!c.signal.aborted) { setDetail(d); setError(""); } }).catch(e => { if (!c.signal.aborted) setError(message(e)); });
+    return () => c.abort();
+  }, [projectId, refresh]);
+  useEffect(() => () => { operation.current?.abort(); if (objectUrl.current) URL.revokeObjectURL(objectUrl.current); }, []);
+  const project = detail?.project ? row(detail.project) : null;
+  const submission = detail?.submission ? row(detail.submission) : null;
+  const attempts = submission ? rows(submission.attempts) : [];
+  const canSubmit = project && row(project.access).canSubmit === true && (!submission || (submission.status === "rejected" && project.allowResubmission === true && attempts.length < Number(project.maximumAttempts)));
+  async function documentFile(download: boolean) {
+    if (operation.current || !project?.document) return;
+    const c = new AbortController(); operation.current = c; setBusy(true); setError(""); setProgress("Loading PDF…");
+    try {
+      const doc = row(project.document), size = Number(doc.sizeBytes);
+      if (!Number.isSafeInteger(size) || size < 5 || size > 10 * 1024 * 1024) throw new Error("Invalid PDF size.");
+      const url = `/api/student/projects/document?projectId=${encodeURIComponent(projectId)}`;
+      const parts: ArrayBuffer[] = [];
+      for (let start = 0; start < size; start += CHUNK) {
+        const end = Math.min(size, start + CHUNK) - 1;
+        const r = await fetch(url, { credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.any([c.signal, AbortSignal.timeout(90000)]), headers: { Range: `bytes=${start}-${end}` } });
+        if (r.status !== 206 || r.headers.get("content-range") !== `bytes ${start}-${end}/${size}` || r.headers.get("content-type")?.split(";")[0] !== "application/pdf") throw new Error("PDF access or integrity check failed.");
+        const bytes = await r.arrayBuffer(); if (bytes.byteLength !== end - start + 1) throw new Error("Incomplete PDF.");
+        parts.push(bytes); setProgress(`Loading PDF · ${Math.round((end + 1) / size * 100)}%`);
+      }
+      if (c.signal.aborted) return;
+      const blob = new Blob(parts, { type: "application/pdf" });
+      if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
+      const href = URL.createObjectURL(blob); objectUrl.current = href; setPdf(href);
+      if (download) { const a = document.createElement("a"); a.href = href; a.download = text(doc.fileName) || "project.pdf"; a.click(); }
+    } catch (e) { if (!c.signal.aborted) setError(message(e)); } finally { operation.current = null; if (!c.signal.aborted) { setBusy(false); setProgress(""); } }
+  }
+  async function submit() {
+    if (operation.current || !canSubmit || !file) return;
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,175}\\.zip$/i.test(file.name) || file.size < 22 || file.size > 50 * 1024 * 1024) { setError("Choose a valid ZIP file up to 50 MB with a simple filename."); return; }
+    if (!description.trim() || description.length > 8000 || (project?.repositoryRequired === true && !repository.trim()) || (project?.demoRequired === true && !demo.trim())) { setError("Complete all required submission fields."); return; }
+    for (const value of [repository, demo]) { if (value.trim()) { try { const u = new URL(value.trim()); if (u.protocol !== "https:" || u.username || u.password || u.port) throw new Error(); } catch { setError("Enter valid HTTPS links."); return; } } }
+    if (!window.confirm("Submit this project for Student Admin review? It will be read-only while pending.")) return;
+    const c = new AbortController(); operation.current = c; setBusy(true); setError("");
+    try {
+      if (!pending.current || pending.current.file !== file) pending.current = { file, uploadId: crypto.randomUUID(), requestId: crypto.randomUUID() };
+      const job = pending.current;
+      const query = new URLSearchParams({ projectId, uploadId: job.uploadId, filename: file.name, size: String(file.size) });
+      const signal = () => AbortSignal.any([c.signal, AbortSignal.timeout(90000)]);
+      if (!job.storageId) {
+        const count = Math.ceil(file.size / CHUNK);
+        for (let index = 0; index < count; index++) {
+          setProgress(`Uploading ZIP · ${Math.round(index / count * 100)}%`);
+          await api(`/api/student/projects/upload?${query}&action=chunk&index=${index}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file.slice(index * CHUNK, (index + 1) * CHUNK), signal: signal() });
+        }
+        setProgress("Validating ZIP archive…");
+        const result = await api(`/api/student/projects/upload?${query}&action=complete`, { method: "POST", signal: signal() });
+        const storageId = text(result.storageId);
+        if (!/^[a-f0-9]{24}$/.test(storageId)) throw new Error("Invalid upload confirmation.");
+        job.storageId = storageId;
+      }
+      setProgress("Submitting for review…");
+      await api("/api/student/projects", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId, requestId: job.requestId, storageId: job.storageId, description: description.trim(), repositoryUrl: repository.trim(), demoUrl: demo.trim() }), signal: signal() });
+      pending.current = null; setFile(null); setDescription(""); setRepository(""); setDemo(""); setDetail(null); setRefresh(n => n + 1); onSubmitted();
+    } catch (e) { if (!c.signal.aborted) setError(message(e) + " Refresh status before retrying if the submission may have completed."); } finally { operation.current = null; if (!c.signal.aborted) { setBusy(false); setProgress(""); } }
+  }
+  return <section className={panel}>
+    <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-xl font-bold">{text(project?.title) || "Project workspace"}</h2><button className={button} disabled={busy} onClick={onClose}>Close workspace</button></div>
+    {error && <p role="alert" className="mt-4 rounded-xl bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+    {!project && !error && <p role="status" className="mt-4">Loading project…</p>}
+    {project && <div className="mt-5 grid gap-6 lg:grid-cols-2">
+      <div className="space-y-4"><p className="text-sm text-blue-700">{text(project.domain)} · {text(project.projectType)}</p><p className="whitespace-pre-wrap break-words text-sm">{text(project.description)}</p><p className="whitespace-pre-wrap break-words text-sm">{text(project.instructions)}</p><p className="text-sm text-slate-500">Due: {date(row(project.access).dueAt)}</p>
+      {project.document ? <div className="rounded-xl border border-blue-100 p-4"><p className="font-semibold">Project instructions PDF</p><p className="my-2 break-all text-sm">{text(row(project.document).fileName)}</p><div className="flex flex-wrap gap-2"><button className={button} disabled={busy} onClick={() => void documentFile(false)}>Load PDF</button><button className={button} disabled={busy} onClick={() => void documentFile(true)}>Download PDF</button>{pdf && <a className={button} href={pdf} target="_blank" rel="noopener noreferrer">Open PDF preview</a>}</div></div> : <p className="text-sm text-slate-500">No PDF attached.</p>}
+      </div>
+      <div className="space-y-4"><div className="rounded-xl bg-blue-50 p-4"><p className="text-xs text-slate-500">Review status</p><p className="font-bold">{status(submission?.status)}</p></div>
+      {attempts.map((a,i) => <div key={i} className="rounded-xl border border-slate-200 p-3 text-sm"><p className="font-semibold">Attempt {i+1} · {status(a.status)}</p><p className="text-slate-500">{date(a.submittedAt)}</p>{text(a.feedback) && <p className="mt-2 whitespace-pre-wrap break-words">{text(a.feedback)}</p>}</div>)}
+      {canSubmit ? <form className="space-y-3" onSubmit={e => { e.preventDefault(); void submit(); }}><label className="block text-sm font-semibold">Project ZIP (max 50 MB)<input className={field} type="file" accept=".zip,application/zip" disabled={busy} required={!file} onChange={e => { setFile(e.target.files?.[0] ?? null); pending.current = null; }} /></label><label className="block text-sm font-semibold">Submission description<textarea className={field} value={description} onChange={e => setDescription(e.target.value)} required maxLength={8000} disabled={busy}/></label><label className="block text-sm">Repository URL<input className={field} type="url" value={repository} onChange={e => setRepository(e.target.value)} required={project.repositoryRequired === true} disabled={busy}/></label><label className="block text-sm">Demo URL<input className={field} type="url" value={demo} onChange={e => setDemo(e.target.value)} required={project.demoRequired === true} disabled={busy}/></label><button className={primary} disabled={busy || !file}>{submission ? "Resubmit project" : "Submit final project"}</button></form> : <p className="text-sm text-slate-500">Submission is currently read-only.</p>}
+      <button className={button} disabled={busy} onClick={() => setRefresh(n => n + 1)}>Refresh review status</button></div>
+    </div>}
+    {progress && <p className="mt-4 text-sm font-semibold text-blue-700" role="status">{progress}</p>}
+  </section>;
+}
+
+export default function StudentProjectsPage() {
+  const [view,setView] = useState<"library"|"submissions">("library");
+  const [page,setPage] = useState(1);
+  const [refresh,setRefresh] = useState(0);
+  const [selected,setSelected] = useState("");
+  const [search,setSearch] = useState("");
+  const [result,setResult] = useState<{ key:string; data?:Row; error?:string } | null>(null);
   const key = `${view}:${page}:${refresh}`;
-  useEffect(() => { const controller = new AbortController(); let active = true; const timer = window.setTimeout(() => controller.abort(), 30000); async function load() { try { const data = await request(`view=${view}&page=${page}&limit=20`, controller.signal); if (data.page !== page) throw new Error("Page response mismatch."); const value = view === "library" ? { library: library(data) } : { history: historyData(data) }; if (active) setResult({ key, ...value }); } catch (error) { if (active) setResult({ key, error: controller.signal.aborted ? "Request timed out. Please retry." : error instanceof Error ? error.message : "Unable to load projects.", status: error instanceof ApiError ? error.status : undefined }); } finally { window.clearTimeout(timer); } } void load(); return () => { active = false; controller.abort(); window.clearTimeout(timer); }; }, [view, page, key]);
+  useEffect(() => {
+    const c = new AbortController();
+    api(`/api/student/projects?view=${view}&page=${page}&limit=20`, { signal: c.signal }).then(data => { if (!c.signal.aborted) { rows(data[view === "library" ? "projects" : "submissions"]).forEach(p => id(p.projectId)); setResult({ key,data }); } }).catch(e => { if (!c.signal.aborted) setResult({key,error:message(e)}); });
+    return () => c.abort();
+  },[view,page,key]);
   const current = result?.key === key ? result : null;
-  const data = current?.library;
-  const history = current?.history;
-  const totalPages = data?.totalPages ?? history?.totalPages ?? 0;
-  const query = search.trim().toLowerCase();
-  const projects = data?.projects.filter(p => `${p.title} ${p.domain} ${p.description} ${p.technologies.join(" ")}`.toLowerCase().includes(query) && (difficulty === "all" || p.difficulty === difficulty) && (windowFilter === "all" || (windowFilter === "open" ? p.canSubmit : windowFilter === "closed" ? p.overdue : !p.canSubmit && !p.overdue))) ?? [];
-  return <main className="mx-auto max-w-7xl space-y-6 p-4 text-slate-900 sm:p-6 lg:p-8">
-    <header className="flex flex-wrap items-start justify-between gap-4 rounded-3xl border border-blue-100 bg-gradient-to-br from-white to-blue-50 p-6 sm:p-8"><div><Link href="/student/dashboard" className="text-sm text-blue-700 hover:underline">← Dashboard</Link><h1 className="mt-3 text-3xl font-bold tracking-tight">Internship projects</h1><p className="mt-2 max-w-2xl text-sm text-slate-500">Build practical projects in your enrolled domain, submit your work and receive evaluation feedback.</p></div><button className={button} onClick={() => setRefresh(n => n + 1)}>Refresh</button></header>
-    <div className="flex flex-wrap gap-2" aria-label="Project views">{(["library", "submissions"] as const).map(v => <button key={v} aria-pressed={view === v} className={`${button} ${view === v ? "border-blue-500 bg-blue-50 text-blue-700" : ""}`} onClick={() => { setView(v); setPage(1); setSearch(""); setDifficulty("all"); setWindowFilter("all"); }}>{v === "library" ? "Project library" : "My submissions"}</button>)}</div>
-    {!current && <div className={panel} role="status">Loading your verified project workspace…</div>}
-    {current?.error && <section className={panel} role="alert"><h2 className="font-semibold text-rose-700">{current.status === 401 ? "Session required" : current.status === 403 ? "Project access unavailable" : "Unable to load workspace"}</h2><p className="mt-2 text-sm text-slate-700">{current.error}</p><div className="mt-4 flex flex-wrap gap-3"><button className={button} onClick={() => setRefresh(n => n + 1)}>Retry</button><Link className={button} href="/student/dashboard">Dashboard</Link></div></section>}
-    {data && <><section className="grid gap-4 sm:grid-cols-3">{[["Enrolled plan", `${plans[data.plan].name} · ₹${plans[data.plan].amount.toLocaleString("en-IN")}`], ["Internship day", `${data.currentDay} / ${data.duration}`], ["Available projects", String(data.total)]].map(([label, value]) => <div className={panel} key={label}><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-2xl font-bold">{value}</p></div>)}</section><div className={panel}><p className="text-sm text-slate-700">Projects are assigned automatically by your verified internship plan and domain. Only authorized, published projects that are unlocked for your enrollment are shown. Submission deadlines and review eligibility are enforced by the server.</p><label className="mt-4 block text-sm font-medium" htmlFor="project-search">Search this page</label><input id="project-search" value={search} onChange={e => setSearch(e.target.value)} maxLength={150} placeholder="Title, domain or technology" className="mt-2 w-full rounded-xl border border-blue-200 bg-white p-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400" /><div className="mt-4 grid gap-3 sm:grid-cols-2"><label className="text-sm font-medium">Difficulty<select value={difficulty} onChange={e => setDifficulty(e.target.value)} className="mt-2 block w-full rounded-xl border border-blue-200 bg-white p-3"><option value="all">All levels</option><option value="beginner">Beginner</option><option value="intermediate">Intermediate</option><option value="advanced">Advanced</option></select></label><label className="text-sm font-medium">Submission window<select value={windowFilter} onChange={e => setWindowFilter(e.target.value)} className="mt-2 block w-full rounded-xl border border-blue-200 bg-white p-3"><option value="all">All windows</option><option value="open">Open</option><option value="closed">Deadline passed</option><option value="readonly">Read only</option></select></label></div><p className="mt-3 text-xs text-slate-500">Showing {projects.length} of {data.projects.length} projects on this page.</p></div><div className="grid gap-4 lg:grid-cols-2">{projects.map(p => <article key={p.id} className={panel}><div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs font-semibold uppercase tracking-wide text-blue-700">{p.domain}</span><span className={`rounded-full px-3 py-1 text-xs font-medium ${p.overdue ? "bg-amber-50 text-amber-800" : p.canSubmit ? "bg-emerald-50 text-emerald-800" : "bg-slate-100 text-slate-600"}`}>{p.overdue ? "Deadline passed" : p.canSubmit ? "Submission window open" : "Read only"}</span></div><h2 className="mt-3 text-xl font-semibold break-words">{p.title}</h2><p className="mt-2 line-clamp-3 break-words text-sm text-slate-500">{p.description}</p><div className="mt-4 flex flex-wrap gap-2 text-xs text-slate-700">{[p.difficulty, `${p.points} points`, `Days ${p.unlockDay}–${p.dueDay}`, p.required ? "Required" : "Optional", ...p.technologies.slice(0, 6)].map((t,i) => <span key={`${i}-${t}`} className="rounded-lg bg-slate-100 px-2 py-1">{t}</span>)}</div><p className="mt-4 text-sm text-slate-500">Due: {date(p.dueAt)}</p><Link href={`/student/projects/${encodeURIComponent(p.id)}`} className="mt-5 inline-flex rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 focus-visible:ring-2 focus-visible:ring-blue-300">View project details →</Link></article>)}</div>{projects.length === 0 && <div className={panel}>{(query || difficulty !== "all" || windowFilter !== "all") ? "No matching projects on this page." : "No unlocked projects on this page yet."}</div>}</>}
-    {history && <section className="space-y-4"><h2 className="text-xl font-semibold">Submission history ({history.total})</h2>{history.submissions.length === 0 && <div className={panel}>No submissions on this page.</div>}{history.submissions.map(s => <article key={s.id} className={panel}><div className="flex flex-wrap justify-between gap-2"><h3 className="break-all font-semibold">{s.projectId}</h3><span className="rounded-full bg-slate-100 px-3 py-1 text-sm">{labels[s.status]}</span></div><p className="mt-3 text-sm text-slate-500">Attempts: {s.attempts} / {s.maximumAttempts}{s.score !== null ? ` · Score: ${s.score} / ${s.points}` : ""}</p>{s.feedback && <p className="mt-3 whitespace-pre-wrap break-words text-sm text-slate-700">{s.feedback}</p>}<Link href={`/student/projects/${encodeURIComponent(s.projectId)}`} className="mt-4 inline-block text-sm font-medium text-blue-700 hover:underline">View project and review →</Link></article>)}</section>}
-    {(data || history) && (totalPages > 1 || page > 1) && <nav aria-label="Pagination" className="flex items-center justify-between gap-3"><button className={button} disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>Previous</button><span className="text-sm text-slate-500">Page {page} of {Math.max(1, totalPages)}</span><button className={button} disabled={page >= totalPages || page >= 10000} onClick={() => setPage(p => p + 1)}>Next</button></nav>}
+  const data = current?.data;
+  const items = data ? rows(data[view === "library" ? "projects" : "submissions"]) : [];
+  const filtered = items.filter(p => `${text(p.title)} ${text(p.domain)} ${text(p.projectId)}`.toLowerCase().includes(search.toLowerCase()));
+  return <main className="mx-auto max-w-7xl space-y-5 p-4 text-slate-900 sm:p-6">
+    <header className="rounded-3xl bg-gradient-to-br from-slate-900 to-blue-900 p-7 text-white"><Link href="/student/dashboard" className="text-sm text-blue-200">Back to dashboard</Link><h1 className="mt-3 text-3xl font-bold">Internship Projects</h1><p className="mt-2 text-sm text-blue-100">Build practical projects in your enrolled domain and submit your work for manual review.</p></header>
+    <div className="flex flex-wrap gap-2">{(["library","submissions"] as const).map(v => <button key={v} className={view === v ? primary : button} aria-pressed={view === v} onClick={() => { setView(v); setPage(1); setSearch(""); }}>{v === "library" ? "Project library" : "My submissions"}</button>)}<button className={button} onClick={() => setRefresh(n => n+1)}>Refresh</button></div>
+    {selected && <Workspace key={selected} projectId={selected} onClose={() => setSelected("")} onSubmitted={() => setRefresh(n => n+1)}/>}
+    {!current && <p role="status" className={panel}>Loading verified projects…</p>}
+    {current?.error && <p role="alert" className={panel}>{current.error}</p>}
+    {data && <><div className="grid gap-3 sm:grid-cols-3">{[["Records",String(data.total ?? 0)],["Internship day",view === "library" ? `${data.currentDay} / ${data.durationDays}` : "—"],["Review process","Manual approval"]].map(([label,value]) => <div key={label} className={panel}><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-xl font-bold">{value}</p></div>)}</div><input aria-label="Search current page" className={field} placeholder="Search current page" value={search} onChange={e => setSearch(e.target.value)}/><div className="grid gap-4 lg:grid-cols-2">{filtered.map(p => <article key={text(p.submissionId) || id(p.projectId)} className={panel}><p className="text-xs font-semibold uppercase text-blue-700">{text(p.domain) || "Project submission"}</p><h2 className="mt-2 break-words text-xl font-bold">{text(p.title) || id(p.projectId)}</h2><p className="mt-2 line-clamp-3 text-sm text-slate-600">{text(p.description)}</p><p className="mt-3 text-sm">{view === "library" ? `${text(p.projectType)} · Day ${p.unlockDay} · ${row(p.access).canSubmit === true ? "Open" : "Read only"}` : status(p.status)}</p><button className={primary+" mt-4"} disabled={!!selected} onClick={() => setSelected(id(p.projectId))}>Open project workspace</button></article>)}</div>{!filtered.length && <p className={panel}>No matching records. Projects appear when published and unlocked for your enrollment.</p>}<nav className="flex items-center justify-between"><button className={button} disabled={page<=1} onClick={() => setPage(n=>n-1)}>Previous</button><span className="text-sm">Page {page} of {Math.max(1,Number(data.totalPages)||0)}</span><button className={button} disabled={page>=Number(data.totalPages)} onClick={() => setPage(n=>n+1)}>Next</button></nav></>}
   </main>;
 }

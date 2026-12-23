@@ -1,16 +1,18 @@
 "use client";
 
 import Link from "next/link";
+import { runBrowserCoding, supportsBrowserCoding, type BrowserExecutionResult } from "@/lib/coding-runtime";
+import Editor from "@monaco-editor/react";
+import type { OnMount } from "@monaco-editor/react";
 import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 type Row = Record<string, unknown>;
-type Workspace = { question: Row; attempts: Row[]; domain: string; plan: string; days: number; day: number; ends: number; submission: boolean };
+type Workspace = { question: Row; attempts: Row[]; domain: string; plan: string; days: number; day: number; ends: number; submission: boolean; immediateExecution: boolean };
 type Pending = { sourceCode: string; idempotencyKey: string };
 const plans: Record<string, number> = { ONE_MONTH: 30, THREE_MONTHS: 90, SIX_MONTHS: 180 };
-const languages = ["JavaScript", "TypeScript", "Java", "Python", "C", "C++", "SQL"];
-const panel = "rounded-2xl border border-slate-800 bg-slate-900 p-5 sm:p-6";
-const button = "rounded-xl border border-slate-700 px-4 py-2.5 text-sm font-medium focus-visible:ring-2 focus-visible:ring-blue-400 disabled:cursor-not-allowed disabled:opacity-40";
+const panel = "rounded-2xl border border-slate-800 bg-slate-900 text-slate-100 p-5 sm:p-6";
+const button = "rounded-xl border border-slate-500 px-4 py-2.5 text-sm font-medium focus-visible:ring-2 focus-visible:ring-blue-400 disabled:cursor-not-allowed disabled:opacity-40";
 function object(value: unknown): Row { if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid server response."); return value as Row; }
 function text(value: unknown): string { return typeof value === "string" ? value : ""; }
 function integer(value: unknown): number { if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("Invalid server data."); return value; }
@@ -26,20 +28,42 @@ function parse(data: Row, id: string): Workspace {
   const question = object(data.question), plan = object(data.plan), capabilities = object(data.capabilities);
   const days = integer(data.durationDays), day = integer(data.currentDay), ends = Date.parse(text(data.internshipEndsAt));
   const code = text(plan.code), domain = text(data.domain);
-  if (!Object.prototype.hasOwnProperty.call(plans, code) || plans[code] !== days || day < 1 || day > days || !domain || !Number.isFinite(ends) || ends <= Date.now() || question._id !== id || question.planCode !== code || question.durationDays !== days || integer(question.dayNumber) < 1 || integer(question.dayNumber) > day || !languages.includes(text(question.language)) || !text(question.title) || integer(question.maxAttempts) < 1) throw new Error("Challenge access requires verification.");
+  if (!Object.prototype.hasOwnProperty.call(plans, code) || plans[code] !== days || day < 1 || day > days || !domain || !Number.isFinite(ends) || ends <= Date.now() || question._id !== id || (question.scheduleScope !== "shared" && (question.planCode !== code || question.durationDays !== days)) || integer(question.dayNumber) < 1 || integer(question.dayNumber) > day || !text(question.language) || !text(question.title) || integer(question.maxAttempts) < 0) throw new Error("Challenge access requires verification.");
   if (!Array.isArray(data.submissions)) throw new Error("Invalid attempt history.");
   const attempts = data.submissions.map(object);
   if (attempts.some(a => a.questionId !== id || integer(a.attemptNumber) < 1)) throw new Error("Invalid attempt history.");
   attempts.sort((a,b) => integer(b.attemptNumber) - integer(a.attemptNumber));
-  return { question, attempts, domain, plan: text(plan.name), days, day, ends, submission: capabilities.submission === true };
+  return { question, attempts, domain, plan: text(plan.name), days, day, ends, submission: capabilities.submission === true, immediateExecution: capabilities.browserExecution === true };
 }
 function Section({ title, value }: { title: string; value: unknown }) {
   if (!text(value)) return null;
   return <section className="space-y-2"><h3 className="text-sm font-semibold text-slate-300">{title}</h3><pre className="whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-4 text-sm leading-relaxed text-slate-200">{text(value)}</pre></section>;
 }
+function editorLanguage(value: unknown): string {
+  const language = text(value).toLowerCase().trim().replace(/[ _-]+/g, "");
+  const mapping: Record<string, string> = { java: "java", python: "python", python3: "python", javascript: "javascript", nodejs: "javascript", node: "javascript", typescript: "typescript", c: "c", cpp: "cpp", "c++": "cpp", csharp: "csharp", "c#": "csharp", sql: "sql", mysql: "sql", postgresql: "pgsql", r: "r", go: "go", golang: "go", rust: "rust", php: "php", ruby: "ruby", kotlin: "kotlin", swift: "swift" };
+  return mapping[language] ?? "plaintext";
+}
+
 function CodingWorkspace({ id }: { id: string }) {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [source, setSource] = useState("");
+  const [editorTheme, setEditorTheme] = useState<"vs-dark" | "vs">("vs-dark");
+  const [expanded, setExpanded] = useState(false);
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const mountEditor: OnMount = editor => { editorRef.current = editor; };
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setExpanded(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [expanded]);
+  useEffect(() => { editorRef.current?.layout(); }, [expanded]);
+  const [instructions, setInstructions] = useState(false);
+  const [input, setInput] = useState("");
+  const [running, setRunning] = useState(false);
+  const [execution, setExecution] = useState<BrowserExecutionResult | null>(null);
+  const runLock = useRef(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -71,22 +95,52 @@ function CodingWorkspace({ id }: { id: string }) {
         const next = parse(data, id);
         if (!active) return;
         setWorkspace(next);
-        if (!initialized.current) { setSource(text(next.question.starterCode)); initialized.current = true; }
+        if (!initialized.current) { setSource(text(next.attempts[0]?.sourceCode) || text(next.question.starterCode)); initialized.current = true; }
       } catch (cause) { if (active) setError(controller.signal.aborted ? "Request timed out. Refresh to retry." : cause instanceof Error ? cause.message : "Unable to load challenge."); }
       finally { window.clearTimeout(timeout); if (active) setLoading(false); }
     })();
     return () => { active = false; controller.abort(); window.clearTimeout(timeout); };
   }, [id, revision]);
   const question = workspace?.question;
+  const documentName = question?.document ? text(object(question.document).fileName) : "";
   const latest = workspace?.attempts[0];
   const used = latest ? integer(latest.attemptNumber) : 0;
   const max = question ? integer(question.maxAttempts) : 0;
-  const blocked = !!latest && (question?.allowResubmission !== true || used >= max || ["pending", "running"].includes(text(latest.evaluationStatus)) || latest.status === "accepted");
+  const blocked = !!latest && (question?.allowResubmission !== true || (max > 0 && used >= max) || !["rejected", "rework"].includes(text(latest.reviewStatus)));
   const bytes = new TextEncoder().encode(source).length;
   const valid = !!source.trim() && !source.includes("\0") && bytes <= 100000;
-  const canSubmit = !!workspace?.submission && clock?.ends === workspace.ends && workspace.ends > clock.now && !loading && !busy && (pending !== null || (!blocked && valid));
+  const canSubmit = !!workspace?.submission && clock?.ends === workspace.ends && workspace.ends > clock.now && !loading && !busy && !running && (pending !== null || (!blocked && valid));
+  const inputValid = !input.includes("\0") && new TextEncoder().encode(input).length <= 20000;
+  const runtimeAvailable = supportsBrowserCoding(text(question?.language));
+  const editorReadOnly = busy || running || pending !== null || blocked || !workspace?.submission || clock?.ends !== workspace?.ends || (workspace?.ends ?? 0) <= (clock?.now ?? 0);
+  const canRun = !!workspace?.immediateExecution && clock?.ends === workspace.ends && workspace.ends > clock.now && !loading && !busy && !running && !blocked && !pending && valid && inputValid && runtimeAvailable;
+  async function runCode() {
+    if (!canRun || !question || runLock.current || submitting.current) return;
+    runLock.current = true;
+    setRunning(true); setExecution(null); setError(""); setNotice("");
+    const controller = new AbortController();
+    postController.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 85000);
+    try {
+      const result = await request("/api/student/coding", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ action: "run-code", questionId: id, language: question.language, sourceCode: source, input }) }, controller.signal);
+      const policy = object(result.executionPolicy);
+      const language = text(question.language);
+      const expectedRuntime = language === "SQL" ? "sqlite" : language.toLowerCase();
+      if (!supportsBrowserCoding(language) || result.executionMode !== "browser" || result.executionPerformed !== false || policy.trusted !== false || policy.language !== language || policy.runtime !== expectedRuntime || policy.sourceCode !== source || policy.input !== input) throw new Error("Browser execution authorization unavailable.");
+      const limit = integer(policy.timeLimitMs);
+      if (limit < 100 || limit > 10000) throw new Error("Invalid execution limit.");
+      const output = await runBrowserCoding({ language, sourceCode: source, input, timeoutMs: language === "JavaScript" ? limit + 1500 : Math.min(60000, limit + 45000), signal: controller.signal });
+      if (mounted.current) setExecution(output);
+    } catch (cause) {
+      if (mounted.current) setError(controller.signal.aborted ? "Execution cancelled or timed out. Run again to retry." : cause instanceof Error ? cause.message : "Execution failed.");
+    } finally {
+      window.clearTimeout(timeout);
+      runLock.current = false;
+      if (mounted.current) setRunning(false);
+    }
+  }
   async function submit() {
-    if (!workspace || !question || !canSubmit || submitting.current) return;
+    if (!workspace || !question || !canSubmit || submitting.current || runLock.current) return;
     submitting.current = true; setBusy(true); setError(""); setNotice("");
     const controller = new AbortController(); postController.current = controller;
     const timeout = window.setTimeout(() => controller.abort(), 30000);
@@ -97,20 +151,18 @@ function CodingWorkspace({ id }: { id: string }) {
       if (!mounted.current) return;
       const saved = object(result.submission);
       if (saved.questionId !== id || !text(saved.submissionId)) throw new Error("Submission confirmation unavailable. Retry the same request.");
-      setPending(null); setNotice("Submission saved for trusted evaluation. No code was executed here."); reload();
+      setPending(null); setNotice("Submission saved. Awaiting Student Admin review."); reload();
     } catch (cause) { if (mounted.current) setError(controller.signal.aborted ? "Submission confirmation timed out. Retry the same request to avoid duplicates." : cause instanceof Error ? cause.message : "Submission failed. Retry the same request."); }
     finally { window.clearTimeout(timeout); submitting.current = false; if (mounted.current) setBusy(false); }
   }
-  return <main className="min-h-screen bg-slate-950 text-slate-100"><div className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
-    <header className="flex flex-wrap items-center justify-between gap-3"><Link href="/student/coding" className="text-sm font-medium text-blue-300 hover:underline">← Coding challenges</Link><button className={button} disabled={loading || busy} onClick={reload}>Refresh status</button></header>
-    {error && <div role="alert" className="rounded-xl border border-red-900 bg-red-950/40 p-4 text-sm text-red-200">{error} <Link href="/student/login" className="underline">Student login</Link></div>}
-    {notice && <div role="status" className="rounded-xl border border-emerald-800 bg-emerald-950/40 p-4 text-sm text-emerald-200">{notice}</div>}
+  return <main className="min-h-screen bg-slate-50 text-slate-900"><div className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+    <header className="flex flex-wrap items-center justify-between gap-3"><Link href="/student/coding" className="text-sm font-medium text-blue-700 hover:underline">← Coding challenges</Link><button className={button} disabled={loading || busy || running} onClick={reload}>Refresh status</button></header>
+    {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">{error} <Link href="/login" className="underline">Student login</Link></div>}
+    {notice && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">{notice}</div>}
     {loading && <div role="status" className={panel}>Loading verified challenge…</div>}
     {workspace && question && !loading && <>
-      <section className={panel}><p className="text-xs font-semibold uppercase tracking-widest text-blue-300">{workspace.domain} · {workspace.plan}</p><h1 className="mt-2 break-words text-2xl font-bold sm:text-3xl">{text(question.title)}</h1><p className="mt-3 text-sm text-slate-400">Day {integer(question.dayNumber)} of {workspace.days} · Training day {workspace.day} · {label(question.difficulty)} · {integer(question.points)} points</p><p className="mt-2 text-xs text-slate-400">Internship ends {formatDate(new Date(workspace.ends).toISOString())}</p></section>
-      <div className="grid gap-6 lg:grid-cols-2"><article className={`${panel} space-y-5 min-w-0`}><h2 className="text-lg font-semibold">Problem statement</h2><p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-200">{text(question.problemStatement)}</p><Section title="Input format" value={question.inputFormat}/><Section title="Output format" value={question.outputFormat}/><Section title="Constraints" value={question.constraints}/><Section title="Sample input" value={question.sampleInput}/><Section title="Sample output" value={question.sampleOutput}/></article>
-      <section className={`${panel} space-y-4 min-w-0`}><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">Code editor</h2><span className="rounded-lg bg-slate-800 px-3 py-1 text-sm">{text(question.language)}</span></div><p className="text-sm text-slate-400">Language is assigned by the challenge. Attempts used: {used} / {max}.</p><label htmlFor="source" className="sr-only">Source code</label><textarea id="source" spellCheck={false} autoCapitalize="off" autoCorrect="off" disabled={busy || pending !== null} value={source} onChange={e => setSource(e.target.value)} className="min-h-[360px] w-full resize-y rounded-xl border border-slate-700 bg-slate-950 p-4 font-mono text-sm leading-6 text-slate-100 focus-visible:ring-2 focus-visible:ring-blue-400"/><p className={`text-xs ${bytes > 100000 ? "text-red-300" : "text-slate-400"}`}>{bytes.toLocaleString()} / 100,000 bytes</p><p className="text-sm text-amber-200">Immediate execution is unavailable. Submissions are saved for trusted evaluation.</p>{blocked && <p className="text-sm text-slate-400">Another attempt is not currently available.</p>}{pending && <p className="text-sm text-amber-200">An unconfirmed request is retained. Retry it unchanged, or refresh and check attempt history before discarding it.</p>}<div className="flex flex-wrap gap-2"><button className={`${button} bg-blue-600 text-white`} disabled={!canSubmit} onClick={() => void submit()}>{busy ? "Submitting…" : pending ? "Retry same submission" : "Submit code"}</button><button className={button} disabled={busy || !!pending} onClick={() => { if (window.confirm("Replace your editor contents with the starter code?")) setSource(text(question.starterCode)); }}>Reset editor</button>{pending && <button className={button} disabled={busy} onClick={() => { if (window.confirm("Discard the retry identifier? Check attempt history first; the previous request may already have been saved.")) { setPending(null); reload(); } }}>Discard retry</button>}</div></section></div>
-      <section className={panel}><h2 className="text-lg font-semibold">Recent submissions</h2>{workspace.attempts.length === 0 ? <p className="mt-4 text-sm text-slate-400">No submissions yet.</p> : <div className="mt-4 overflow-x-auto"><table className="w-full text-left text-sm"><thead className="text-slate-400"><tr>{["Attempt", "Status", "Evaluation", "Review", "Score", "Submitted"].map(h => <th key={h} scope="col" className="whitespace-nowrap p-3">{h}</th>)}</tr></thead><tbody>{workspace.attempts.map(a => <tr key={text(a.submissionId)} className="border-t border-slate-800"><td className="p-3">{integer(a.attemptNumber)}</td><td className="p-3 capitalize">{label(a.status)}</td><td className="p-3 capitalize">{label(a.evaluationStatus)}</td><td className="p-3 capitalize">{label(a.reviewStatus)}</td><td className="p-3">{a.evaluationStatus === "completed" ? `${integer(a.score)} / ${integer(a.maxScore)}` : "Pending"}</td><td className="whitespace-nowrap p-3">{formatDate(a.submittedAt)}</td></tr>)}</tbody></table></div>}</section>
+      <section className={panel}><p className="text-xs font-semibold uppercase tracking-widest text-blue-300">{workspace.domain} · {workspace.plan}</p><h1 className="mt-2 break-words text-2xl font-bold sm:text-3xl">{text(question.title)}</h1><p className="mt-3 text-sm text-slate-400">Day {integer(question.dayNumber)} of {workspace.days} · Training day {workspace.day} · {label(question.difficulty)}</p><p className="mt-2 text-xs text-slate-400">Internship ends {formatDate(new Date(workspace.ends).toISOString())}</p></section>
+      <div className="flex flex-wrap gap-2"><button className={button} aria-expanded={instructions} onClick={() => setInstructions(v => !v)}>{instructions ? "Hide instructions" : "Problem instructions"}</button><button className={button} disabled title="Secure PDF retrieval is not configured">PDF document</button>{documentName && <span className="self-center text-xs text-slate-500">{documentName}</span>}</div>{instructions && <article className={`${panel} space-y-5 min-w-0`}><h2 className="text-lg font-semibold">Problem statement</h2><p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-200">{text(question.problemStatement)}</p><Section title="Input format" value={question.inputFormat}/><Section title="Output format" value={question.outputFormat}/><Section title="Constraints" value={question.constraints}/><Section title="Sample input" value={question.sampleInput}/><Section title="Sample output" value={question.sampleOutput}/></article>}<div className="grid gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"><section className={`${panel} space-y-4 min-w-0 ${expanded ? "fixed inset-2 z-50 overflow-auto shadow-2xl" : ""}`}><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">Code editor</h2><span className="rounded-lg bg-slate-800 px-3 py-1 text-sm">{text(question.language)}</span></div><p className="text-sm text-slate-400">Language is assigned by the challenge. Attempts used: {used} / {max === 0 ? "Unlimited" : max}.</p><div className="flex flex-wrap items-center gap-2"><button type="button" className={button} onClick={() => setEditorTheme(v => v === "vs-dark" ? "vs" : "vs-dark")}>{editorTheme === "vs-dark" ? "Light editor" : "Dark editor"}</button><button type="button" className={button} aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>{expanded ? "Exit expanded editor" : "Expand editor"}</button><button type="button" className={button} onClick={() => editorRef.current?.focus()}>Focus editor</button></div><div className="overflow-hidden rounded-xl border border-slate-700"><Editor height={expanded ? "calc(100dvh - 230px)" : "520px"} language={editorLanguage(question.language)} theme={editorTheme} value={source} onMount={mountEditor} onChange={value => { if (!editorReadOnly) { setSource(value ?? ""); setExecution(null); } }} loading={<div role="status" className="p-5 text-sm">Loading code editor…</div>} options={{ readOnly: editorReadOnly, domReadOnly: editorReadOnly, ariaLabel: "Source code", automaticLayout: true, minimap: { enabled: false }, fontSize: 14, lineNumbers: "on", tabSize: 4, insertSpaces: true, wordWrap: "on", scrollBeyondLastLine: false, padding: { top: 12, bottom: 12 }, renderWhitespace: "selection", quickSuggestions: true, suggestOnTriggerCharacters: true, accessibilitySupport: "auto" }}/></div><p className={`text-xs ${bytes > 100000 ? "text-red-300" : "text-slate-400"}`}>{bytes.toLocaleString()} / 100,000 bytes</p>{blocked && <p className="text-sm text-slate-400">Another attempt is not currently available.</p>}{pending && <p className="text-sm text-amber-200">An unconfirmed request is retained. Retry it unchanged, or refresh and check attempt history before discarding it.</p>}</section><section className={`${panel} space-y-4 min-w-0`}><h2 className="text-lg font-semibold">Execution console</h2><button className={`${button} w-full bg-blue-600 text-white`} disabled={!canRun} onClick={() => void runCode()}>{running ? "Running…" : "Run Code"}</button><label htmlFor="stdin" className="block text-sm font-medium">{question.language === "SQL" ? "Database setup SQL (optional)" : "Custom input"}</label><textarea id="stdin" value={input} onChange={e => { setInput(e.target.value); setExecution(null); }} disabled={running || busy} maxLength={20000} className="min-h-24 w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-sm"/><h3 className="text-sm font-semibold">Console output</h3>{!workspace.immediateExecution && <p className="text-sm text-amber-200">Browser execution is not authorized.</p>}{!runtimeAvailable && <p className="text-sm text-amber-200">Browser execution is not supported for this language yet. You can still submit your source code for manual review.</p>}{!inputValid && <p className="text-sm text-red-300">Input exceeds 20,000 bytes or contains invalid characters.</p>}{execution ? <div role="status" className="space-y-3"><p className="font-semibold capitalize">{execution.verdict === "accepted" ? "Execution completed" : label(execution.verdict)}</p><p className="text-xs text-slate-400">{integer(execution.executionTimeMs)} ms (browser elapsed time)</p><pre className="min-h-28 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-4 text-sm">{text(execution.stdout) || "No standard output."}</pre><Section title="Standard error" value={execution.stderr}/><Section title="Compiler output" value={execution.compileOutput}/><p className="text-xs text-slate-400">Local practice output only. Student Admin reviews your submitted source code.</p></div> : <pre className="min-h-28 whitespace-pre-wrap rounded-xl bg-slate-950 p-4 text-sm text-slate-400">{running ? "Loading runtime and executing code…" : "Run your code to see output."}</pre>}<h3 className="text-sm font-semibold">Sample test cases</h3>{Array.isArray(question.sampleTestCases) && question.sampleTestCases.map((item, i) => { const sample = object(item); return <div key={i} className="space-y-2 rounded-xl border border-slate-700 p-3"><p className="text-xs text-slate-400">Case {i+1} · Not run</p><Section title="Input" value={sample.input}/><Section title="Expected output" value={sample.expectedOutput}/></div>; })}{latest && <div className="rounded-xl border border-slate-700 p-3"><p className="text-sm font-semibold">Review: {label(latest.reviewStatus)}</p><Section title="Reviewer feedback" value={latest.reviewNotes}/></div>}<div className="flex flex-wrap gap-2"><button className={`${button} bg-blue-600 text-white`} disabled={!canSubmit} onClick={() => void submit()}>{busy ? "Submitting…" : pending ? "Retry same submission" : "Submit solution"}</button><button className={button} disabled={busy || running || !!pending || blocked} onClick={() => { if (window.confirm("Replace your editor contents with the starter code?")) { setSource(text(question.starterCode)); setExecution(null); } }}>Reset editor</button>{pending && <button className={button} disabled={busy} onClick={() => { if (window.confirm("Discard the retry identifier? Check attempt history first; the previous request may already have been saved.")) { setPending(null); reload(); } }}>Discard retry</button>}</div></section></div><section className={panel}><h2 className="text-lg font-semibold">Recent submissions</h2>{workspace.attempts.length === 0 ? <p className="mt-4 text-sm text-slate-400">No submissions yet.</p> : <div className="mt-4 overflow-x-auto"><table className="w-full text-left text-sm"><thead className="text-slate-400"><tr>{["Attempt", "Review", "Submitted"].map(h => <th key={h} scope="col" className="whitespace-nowrap p-3">{h}</th>)}</tr></thead><tbody>{workspace.attempts.map(a => <tr key={text(a.submissionId)} className="border-t border-slate-800"><td className="p-3">{integer(a.attemptNumber)}</td><td className="p-3 capitalize">{label(a.reviewStatus)}</td><td className="whitespace-nowrap p-3">{formatDate(a.submittedAt)}</td></tr>)}</tbody></table></div>}</section>
     </>}
   </div></main>;
 }

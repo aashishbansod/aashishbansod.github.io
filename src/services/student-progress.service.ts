@@ -11,7 +11,7 @@ import { getStudentOperationsModel, getStudentOperationsAttendanceDate, hasStude
 import { getCodingQuestionModel } from "@/models/CodingQuestion";
 import { getCodingSubmissionModel } from "@/models/CodingSubmission";
 import { getStudentProjectModel } from "@/models/StudentProject";
-import { getProjectSubmissionModel } from "@/models/ProjectSubmission";
+import { getStudentProjectSubmissionModel } from "@/models/StudentProjectSubmission";
 const QUERY_TIMEOUT = 8000;
 const DAY_MS = 86400000;
 type JsonRecord = Record<string, unknown>;
@@ -519,61 +519,71 @@ async function operationsProgress(enrollment: Awaited<ReturnType<typeof loadEnro
 async function codingProgress(enrollment: StudentTaskEnrollment, operationsId: string, now: Date) {
   const [questions, submissions] = await Promise.all([getCodingQuestionModel(), getCodingSubmissionModel()]);
   const [catalog, attempts] = await Promise.all([
-    questions.find({ planCode: enrollment.planCode, durationDays: enrollment.durationDays, status: "published" }).select("_id track dayNumber version points publishedAt language +testCases").limit(5001).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
-    submissions.find({ mainStudentId: enrollment.studentId, studentOperationsId: operationsId, dashboardStudentId: enrollment.internId, planCode: enrollment.planCode, durationDays: enrollment.durationDays, status: "accepted", evaluationStatus: "completed", submittedAt: { $gte: enrollment.internshipStartedAt, $lt: enrollment.internshipEndsAt } }).select("questionId questionVersion track dayNumber language submittedAt evaluatedAt totalTestCases passedTestCases failedTestCases score maxScore reviewStatus +testResults").limit(5001).maxTimeMS(QUERY_TIMEOUT).lean().exec()
+    questions.find({ status: "published", dayNumber: { $lte: enrollment.durationDays }, $or: [{ scheduleScope: "shared" }, { planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).select("_id track dayNumber version publishedAt language questionCode").limit(5001).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+    submissions.find({ mainStudentId: enrollment.studentId, studentOperationsId: operationsId, dashboardStudentId: enrollment.internId, planCode: enrollment.planCode, durationDays: enrollment.durationDays, isLatestAttempt: true, isPractice: false, submittedAt: { $gte: enrollment.internshipStartedAt, $lt: enrollment.internshipEndsAt } }).select("questionId questionCode questionVersion track dayNumber language submittedAt reviewedAt reviewedBy reviewStatus status evaluationStatus totalTestCases maxScore").limit(5001).maxTimeMS(QUERY_TIMEOUT).lean().exec()
   ]);
   if (catalog.length > 5000 || attempts.length > 5000) fail("CODING_RECORD_LIMIT", "Coding records require reconciliation.", 409);
   const domain = normalizeStudentTaskDomain(enrollment.domain);
   const required = catalog.filter(q => normalizeStudentTaskDomain(q.track) === domain);
-  const attemptsByQuestion = new Map<string, (typeof attempts)[number][]>();
-  for (const attempt of attempts) {
-    const key = String(attempt.questionId);
-    const group = attemptsByQuestion.get(key) ?? [];
-    group.push(attempt);
-    attemptsByQuestion.set(key, group);
-  }
   const solved = new Set<string>();
-  const blockers: string[] = [];
-  for (const q of required) {
-    const unlock = enrollment.internshipStartedAt.getTime() + (q.dayNumber - 1) * DAY_MS;
-    if (!Number.isSafeInteger(q.dayNumber) || q.dayNumber < 1 || q.dayNumber > enrollment.durationDays || !(q.publishedAt instanceof Date) || !Number.isFinite(q.publishedAt.getTime()) || q.publishedAt > now || !q.testCases?.length || !Number.isSafeInteger(q.points) || q.points <= 0 || q.testCases.reduce((sum, test) => sum + test.points, 0) !== q.points) { blockers.push("INVALID_CODING_CURRICULUM"); continue; }
-    if ((attemptsByQuestion.get(String(q._id)) ?? []).some(a => String(a.questionId) === String(q._id) && a.questionVersion === q.version && normalizeStudentTaskDomain(a.track) === domain && a.dayNumber === q.dayNumber && a.language === q.language && a.submittedAt instanceof Date && a.submittedAt.getTime() >= Math.max(unlock, q.publishedAt!.getTime()) && a.evaluatedAt instanceof Date && a.evaluatedAt >= a.submittedAt && a.evaluatedAt <= now && a.reviewStatus !== "rejected" && a.reviewStatus !== "rework" && a.totalTestCases === q.testCases.length && a.passedTestCases === a.totalTestCases && a.failedTestCases === 0 && a.score === q.points && a.maxScore === q.points && a.testResults?.length === a.totalTestCases && new Set(a.testResults.map(t => t.testCaseIndex)).size === a.totalTestCases && a.testResults.every(t => t.passed === true && Number.isInteger(t.testCaseIndex) && t.testCaseIndex >= 0 && t.testCaseIndex < a.totalTestCases && t.pointsAwarded === q.testCases?.[t.testCaseIndex]?.points))) solved.add(String(q._id));
+  const blockers = new Set<string>();
+  const days = new Set<number>();
+  const groups = new Map<string, (typeof attempts)[number][]>();
+  for (const a of attempts) {
+    const key = String(a.questionId);
+    const group = groups.get(key) ?? [];
+    group.push(a);
+    groups.set(key, group);
   }
-  return { required: required.length, solved: solved.size, percentage: percent(solved.size, required.length), completed: required.length > 0 && solved.size === required.length && !blockers.length, blockers };
+  for (const q of required) {
+    if (!Number.isSafeInteger(q.dayNumber) || q.dayNumber < 1 || q.dayNumber > enrollment.durationDays || !(q.publishedAt instanceof Date) || !Number.isFinite(q.publishedAt.getTime()) || q.publishedAt > now || q.publishedAt >= enrollment.internshipEndsAt) { blockers.add("INVALID_CODING_CURRICULUM"); continue; }
+    if (days.has(q.dayNumber)) blockers.add("DUPLICATE_CODING_CURRICULUM");
+    days.add(q.dayNumber);
+    const group = groups.get(String(q._id)) ?? [];
+    if (group.length > 1) { blockers.add("DUPLICATE_CODING_SUBMISSION"); continue; }
+    const a = group[0];
+    if (!a || a.reviewStatus !== "approved") continue;
+    const unlock = enrollment.internshipStartedAt.getTime() + (q.dayNumber - 1) * DAY_MS;
+    const manual = a.status === "submitted" && a.evaluationStatus === "pending" && a.totalTestCases === 0 && a.maxScore === 0;
+    if (!manual || a.questionVersion !== q.version || a.questionCode !== q.questionCode || normalizeStudentTaskDomain(a.track) !== domain || a.dayNumber !== q.dayNumber || a.language !== q.language || !(a.submittedAt instanceof Date) || !Number.isFinite(a.submittedAt.getTime()) || a.submittedAt.getTime() < Math.max(unlock, q.publishedAt.getTime()) || !(a.reviewedAt instanceof Date) || !Number.isFinite(a.reviewedAt.getTime()) || a.reviewedAt < a.submittedAt || a.reviewedAt > now || !a.reviewedBy) { blockers.add("UNVERIFIED_CODING_APPROVAL"); continue; }
+    solved.add(String(q._id));
+  }
+  if (days.size !== enrollment.durationDays) blockers.add("CODING_CURRICULUM_INCOMPLETE");
+  return { required: enrollment.durationDays, solved: solved.size, percentage: percent(solved.size, enrollment.durationDays), completed: solved.size === enrollment.durationDays && blockers.size === 0, blockers: [...blockers] };
 }
 
 async function projectProgress(connection: Awaited<ReturnType<typeof database>>, enrollment: StudentTaskEnrollment, now: Date) {
-  const [projects, submissions] = await Promise.all([getStudentProjectModel(connection), getProjectSubmissionModel(connection)]);
-  const owner = { domainKey: normalizeStudentTaskDomain(enrollment.domain), planCode: enrollment.planCode, durationDays: enrollment.durationDays };
+  const [projects, submissions] = await Promise.all([getStudentProjectModel(connection), getStudentProjectSubmissionModel(connection)]);
+  const domainKey = normalizeStudentTaskDomain(enrollment.domain);
   const [catalog, attempts] = await Promise.all([
-    projects.find({ ...owner, status: "published", requiredForCompletion: true }).limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
-    submissions.find({ ...owner, studentId: enrollment.studentId, internId: enrollment.internId, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt }).select("+attempts").limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec()
+    projects.find({ domainKey, status: "published", requiredForCompletion: true, $or: [{ scheduleScope: "shared" }, { planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).select("+document").limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+    submissions.find({ domainKey, planCode: enrollment.planCode, studentId: enrollment.studentId, internId: enrollment.internId, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt }).select("+attempts").limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec()
   ]);
   if (catalog.length > 1000 || attempts.length > 1000) fail("PROJECT_RECORD_LIMIT", "Project records require reconciliation.", 409);
-  const attemptsByProject = new Map<string, (typeof attempts)[number][]>();
-  for (const attempt of attempts) {
-    const key = String(attempt.projectId);
-    const group = attemptsByProject.get(key) ?? [];
-    group.push(attempt);
-    attemptsByProject.set(key, group);
+  const groups = new Map<string, (typeof attempts)[number][]>();
+  for (const a of attempts) {
+    const group = groups.get(a.projectId) ?? [];
+    group.push(a);
+    groups.set(a.projectId, group);
   }
   let approved = 0;
-  const blockers: string[] = [];
-  const seenProjects = new Set<string>();
+  const blockers = new Set<string>();
+  const seen = new Set<string>();
   for (const project of catalog) {
-    const projectKey = String(project.projectId);
-    if (seenProjects.has(projectKey)) { blockers.push("DUPLICATE_PROJECT_CATALOG"); continue; }
-    seenProjects.add(projectKey);
-    const matches = attemptsByProject.get(String(project.projectId)) ?? [];
-    if (matches.length > 1) { blockers.push("DUPLICATE_PROJECT_SUBMISSION"); continue; }
+    if (seen.has(project.projectId)) { blockers.add("DUPLICATE_PROJECT_CATALOG"); continue; }
+    seen.add(project.projectId);
+    if (!Number.isSafeInteger(project.unlockDay) || !Number.isSafeInteger(project.dueDay) || project.unlockDay < 1 || project.dueDay < project.unlockDay || project.dueDay > enrollment.durationDays || !(project.publishedAt instanceof Date) || !Number.isFinite(project.publishedAt.getTime()) || project.publishedAt > now || project.publishedAt >= enrollment.internshipEndsAt || !project.document || !/^[a-f0-9]{64}$/.test(project.document.sha256) || !/^[a-f0-9]{24}$/i.test(project.document.storageId)) { blockers.add("INVALID_PROJECT_CURRICULUM"); continue; }
+    const matches = groups.get(project.projectId) ?? [];
+    if (matches.length > 1) { blockers.add("DUPLICATE_PROJECT_SUBMISSION"); continue; }
     const a = matches[0];
-    const last = a?.attempts?.[a.attempts.length - 1];
-    if (!a || !last || a.status !== "approved" || last.status !== "approved") continue;
-    const rubric = project.evaluationRubric;
-    if (String(a.projectObjectId) !== String(project._id) || a.projectVersion !== project.__v || a.maximumPoints !== project.maximumPoints || a.passingPoints !== project.passingPoints || !(project.publishedAt instanceof Date) || !Number.isFinite(project.publishedAt.getTime()) || project.publishedAt > now || !last.reviewerId || !(last.reviewedAt instanceof Date) || !(last.submittedAt instanceof Date) || !(a.unlockAt instanceof Date) || !(a.dueAt instanceof Date) || last.submittedAt < project.publishedAt || last.submittedAt < a.unlockAt || last.submittedAt >= a.dueAt || last.reviewedAt < last.submittedAt || last.reviewedAt > now || typeof last.score !== "number" || !Number.isFinite(last.score) || last.score < project.passingPoints || last.score > project.maximumPoints || !Array.isArray(last.rubricScores) || !Array.isArray(rubric) || last.rubricScores.length !== rubric.length || !last.rubricScores.every((r: { criterion: string; points: number }, i: number) => r.criterion === rubric[i].criterion && Number.isFinite(r.points) && r.points >= 0 && r.points <= rubric[i].maximumPoints) || last.rubricScores.reduce((sum: number, r: { criterion: string; points: number }) => sum + r.points, 0) !== last.score) { blockers.push("UNVERIFIED_PROJECT_APPROVAL"); continue; }
+    if (!a || a.status !== "approved") continue;
+    const last = a.attempts?.[a.attempts.length - 1];
+    const unlock = Math.max(project.publishedAt.getTime(), enrollment.internshipStartedAt.getTime() + (project.unlockDay - 1) * DAY_MS);
+    const due = Math.min(enrollment.internshipEndsAt.getTime(), enrollment.internshipStartedAt.getTime() + project.dueDay * DAY_MS);
+    if (!last || last.status !== "approved" || String(a.projectObjectId) !== String(project._id) || a.projectVersion !== project.__v || !last.reviewedBy || !["Main Admin", "Student Operations Admin"].includes(String(last.reviewedByRole)) || !(last.submittedAt instanceof Date) || !Number.isFinite(last.submittedAt.getTime()) || last.submittedAt.getTime() < unlock || last.submittedAt.getTime() >= due || !(last.reviewedAt instanceof Date) || !Number.isFinite(last.reviewedAt.getTime()) || last.reviewedAt < last.submittedAt || last.reviewedAt > now || !(a.approvedAt instanceof Date) || a.approvedAt.getTime() !== last.reviewedAt.getTime() || !last.zip || !/^[a-f0-9]{24}$/i.test(last.zip.storageId) || !/^[a-f0-9]{64}$/.test(last.zip.sha256) || !Number.isSafeInteger(last.zip.sizeBytes) || last.zip.sizeBytes < 1 || last.zip.sizeBytes > 50 * 1024 * 1024) { blockers.add("UNVERIFIED_PROJECT_APPROVAL"); continue; }
     approved++;
   }
-  return { required: catalog.length, approved, percentage: percent(approved, catalog.length), completed: catalog.length > 0 && approved === catalog.length && !blockers.length, blockers };
+  return { required: catalog.length, approved, percentage: percent(approved, catalog.length), completed: catalog.length > 0 && approved === catalog.length && blockers.size === 0, blockers: [...blockers] };
 }
 
 function assertProgressEnrollment(enrollment: StudentTaskEnrollment): void {

@@ -14,7 +14,7 @@ export const STUDENT_INTERNSHIP_PLANS = {
     name: "1 Month",
     months: 1,
     days: 30,
-    maximumWeekNumber: 5,
+    maximumWeekNumber: 4,
     amount: 499,
     amountInPaise: 49900,
   },
@@ -24,7 +24,7 @@ export const STUDENT_INTERNSHIP_PLANS = {
     name: "3 Months",
     months: 3,
     days: 90,
-    maximumWeekNumber: 13,
+    maximumWeekNumber: 12,
     amount: 999,
     amountInPaise: 99900,
   },
@@ -34,7 +34,7 @@ export const STUDENT_INTERNSHIP_PLANS = {
     name: "6 Months",
     months: 6,
     days: 180,
-    maximumWeekNumber: 26,
+    maximumWeekNumber: 25,
     amount: 1699,
     amountInPaise: 169900,
   },
@@ -1000,7 +1000,8 @@ export function hasStudentMainAdminApproval(
     student.adminApprovalStatus === "approved" &&
     validReference(student.adminApprovedBy) &&
     validDate(student.adminApprovedAt) &&
-    student.adminApprovedAt.getTime() <= Date.now()
+    student.adminApprovedAt.getTime() <= Date.now() &&
+    (student.flowVersion !== 2 || (student.emailVerified === true && validDate(student.emailVerifiedAt) && student.emailVerifiedAt.getTime() <= student.adminApprovedAt.getTime() && /^CN-APP-[A-F0-9]{24}$/.test(student.applicantId ?? "")))
   );
 }
 export function hasStudentPassedAssessment(
@@ -1099,7 +1100,7 @@ export function getStudentApplicantDeadline(student: StudentFlowRecord): Date | 
 export function canStudentRetryPayment(student: StudentFlowRecord, now = new Date()): boolean {
   if (!canStudentSelectInternshipPlan(student, now)) return false;
   if (!student.razorpayOrderId && !student.paymentAttemptGroupId) {
-    return student.paymentStatus !== "pending" && ["none", "cancelled", "failed", "expired", "superseded"].includes(student.checkoutLifecycleStatus ?? "none");
+    return ["unpaid", "failed"].includes(student.paymentStatus ?? "") && ["none", "cancelled", "failed", "expired", "superseded"].includes(student.checkoutLifecycleStatus ?? "none");
   }
   return ["cancelled", "failed", "expired", "superseded"].includes(student.checkoutLifecycleStatus ?? "") &&
     student.paymentGatewayOrderStatus === "created" &&
@@ -1124,6 +1125,8 @@ export function canStudentSelectInternshipPlan(
     student.internshipApplicationAllowed === true &&
     canStudentAccessInitialPortal(student, now) &&
     !student.paymentReconciliationRequired &&
+    (student.paymentRefundAmount ?? 0) === 0 &&
+    !["authorized", "captured", "refunded"].includes(student.paymentGatewayPaymentStatus ?? "") &&
     !student.razorpayPaymentId &&
     !student.paymentCompletedAt &&
     !student.paymentVerifiedAt &&
@@ -1181,9 +1184,9 @@ export function canStudentUseCheckout(
   return (
     canStudentStartCheckout(student, now) &&
     student.paymentStatus === "pending" &&
-    Boolean(student.razorpayOrderId) &&
+    /^order_[A-Za-z0-9]+$/.test(student.razorpayOrderId ?? "") &&
     Boolean(student.paymentAttemptGroupId) &&
-    !["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(student.checkoutLifecycleStatus ?? "none") &&
+    (student.flowVersion === 2 ? ["created", "pending"].includes(student.checkoutLifecycleStatus ?? "") : !["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(student.checkoutLifecycleStatus ?? "none")) &&
     validDate(student.razorpayCheckoutCreatedAt) &&
     validDate(student.razorpayCheckoutExpiresAt) &&
     student.razorpayCheckoutCreatedAt.getTime() <= now.getTime() &&
@@ -1220,9 +1223,10 @@ export function canStudentActivateDashboard(
     hasStudentVerifiedPayment(student) &&
     student.studentOpsApprovalStatus === "approved" &&
     (student.flowVersion !== 2 || (hasMatchingEnrollmentDomain(student) && Boolean(student.initialCredentialsRevokedAt) && student.loginEnabled === false)) &&
-    Boolean(student.studentOpsApprovedBy) &&
+    validReference(student.studentOpsApprovedBy) &&
     validDate(student.studentOpsApprovedAt) &&
     student.studentOpsApprovedAt.getTime() <= Date.now() &&
+    (student.flowVersion !== 2 || (validDate(student.paymentVerifiedAt) && student.studentOpsApprovedAt.getTime() >= student.paymentVerifiedAt.getTime())) &&
     student.studentOpsStatus !== "suspended" &&
     student.studentOpsStatus !== "completed" &&
     student.studentOpsStatus !== "expired" &&
@@ -1339,12 +1343,14 @@ StudentSchema.pre(
   ) {
   const now = new Date();
   if (this.flowVersion === 2) {
+    if (this.isNew && this.adminApprovalStatus === "approved" && (!this.credentialsGenerated || !this.loginEnabled || !this.loginPasswordHash)) this.invalidate("credentialsGenerated", "Approved applicant creation requires initial credentials.");
+    if (this.isNew && (this.paymentStatus !== "unpaid" || this.studentOpsApprovalStatus !== "pending" || this.dashboardCredentialsGenerated || this.dashboardLoginEnabled || this.dashboardStudentId || this.enrollmentId)) this.invalidate("paymentStatus", "New applicants cannot contain final enrollment evidence.");
     if (this.resultStatus === "passed" && this.isModified("internshipSelectionWindowStartedAt") && validDate(this.internshipSelectionWindowStartedAt) && !this.internshipSelectionDeadlineAt) {
       this.internshipSelectionDeadlineAt = new Date(this.internshipSelectionWindowStartedAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS);
     }
     const domain = domainKey(this.applicationDomain) || domainKey(this.selectionAssessmentDomain);
     if (!domain || domain !== domainKey(this.internshipTrack)) this.invalidate("applicationDomain", "Application domain must match internship track.");
-    if (this.adminApprovalStatus === "approved" && (!this.applicantId || !this.emailVerified)) this.invalidate("applicantId", "Verified applicant identity is required.");
+    if (this.adminApprovalStatus === "approved" && !hasStudentMainAdminApproval(this)) this.invalidate("applicantId", "Verified applicant identity is required.");
     if (["in-progress", "submitted", "evaluated", "passed", "failed"].includes(this.assessmentStatus) && !hasMatchingSelectionDomain(this)) this.invalidate("selectionAssessmentId", "Matching selection assessment and attempt are required.");
     const selectionChanged = this.isNew || ["assessmentStatus", "assessmentAttemptCount", "assessmentStartedAt", "assessmentSubmittedAt", "assessmentEvaluatedAt", "resultStatus", "resultDeclaredAt", "resultVisibleAt", "assessmentScore", "assessmentPassingScore", "selectionAssessmentId", "selectionAttemptId", "selectionAssessmentDomain", "internshipApplicationAllowed"].some(path => this.isModified(path));
     if (selectionChanged && ["in-progress", "submitted", "evaluated", "passed", "failed"].includes(this.assessmentStatus)) {
@@ -1919,6 +1925,19 @@ StudentSchema.pre(
   }
   },
 );
+StudentSchema.pre("save", async function (this: mongoose.HydratedDocument<StudentDocument>) {
+  if (this.isNew || this.flowVersion !== 2 || !["credentialsGeneratedAt", "credentialsExpiresAt", "applicantId", "applicationId"].some(path => this.isModified(path))) return;
+  const previous = await StudentModel.findById(this._id).select("credentialsGeneratedAt credentialsExpiresAt applicantId applicationId").session(this.$session() ?? null).lean().exec();
+  if (!previous) throw new Error("Original applicant identity could not be verified.");
+  const original: StudentFlowRecord = previous;
+  for (const path of ["credentialsGeneratedAt", "credentialsExpiresAt"] as const) {
+    if (validDate(original[path]) && (!validDate(this[path]) || original[path].getTime() !== this[path].getTime())) throw new Error("Original applicant credential timestamps cannot be changed.");
+  }
+  for (const path of ["applicantId", "applicationId"] as const) {
+    if (original[path] && original[path] !== this[path]) throw new Error("Original applicant identity cannot be changed.");
+  }
+});
+
 StudentSchema.pre(
   ["updateOne", "updateMany", "findOneAndUpdate"],
   function validateStudentUpdate() {
@@ -1934,6 +1953,9 @@ StudentSchema.pre(
     }
   },
 );
+StudentSchema.pre(["replaceOne", "findOneAndReplace"], function () {
+  throw new Error("Student record replacement is not permitted.");
+});
 StudentSchema.index({ selectionAttemptId: 1 }, { unique: true, partialFilterExpression: { flowVersion: 2, selectionAttemptId: { $type: "objectId" } } });
 StudentSchema.index({ applicantId: 1 }, { unique: true, sparse: true });
 StudentSchema.index({ applicationDomain: 1, adminApprovalStatus: 1, assessmentStatus: 1 });

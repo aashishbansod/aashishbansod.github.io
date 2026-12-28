@@ -1,5 +1,4 @@
 "use client";
-
 import {
   Activity,
   AlertCircle,
@@ -34,7 +33,6 @@ import {
   useRef,
   useState,
 } from "react";
-
 type ApplicationRecord = {
   _id?: string;
   id?: string;
@@ -69,7 +67,6 @@ type ApplicationRecord = {
   resume?: string;
   [key: string]: unknown;
 };
-
 type ApiResponse = {
   success?: boolean;
   code?: string;
@@ -88,15 +85,12 @@ type ApiResponse = {
     hasPreviousPage?: boolean;
   };
 };
-
 type Status = "all" | "pending" | "under_review" | "approved" | "rejected" | "unknown";
 type Action = "approve" | "reject" | "under_review" | "pending" | "resend_credentials";
-
 type ActionDialog = {
   application: ApplicationRecord;
   action: "reject";
 };
-
 const PAGE_SIZE = 25;
 const STATUS_OPTIONS: { value: Status; label: string }[] = [
   { value: "all", label: "All applications" },
@@ -105,14 +99,12 @@ const STATUS_OPTIONS: { value: Status; label: string }[] = [
   { value: "approved", label: "Approved" },
   { value: "rejected", label: "Rejected" },
 ];
-
 function text(value: unknown, fallback = "—"): string {
   if (typeof value === "string" && value.trim()) return value.trim();
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
   if (typeof value === "boolean") return value ? "Yes" : "No";
   return fallback;
 }
-
 function firstText(values: unknown[], fallback = "—"): string {
   for (const value of values) {
     const result = text(value, "");
@@ -120,24 +112,19 @@ function firstText(values: unknown[], fallback = "—"): string {
   }
   return fallback;
 }
-
 function getId(application: ApplicationRecord): string {
   const id = text(application.applicationId, "");
   return /^[A-Z0-9_-]{1,50}$/i.test(id) ? id : "";
 }
-
 function getName(application: ApplicationRecord): string {
   return firstText([application.fullName, application.name], "Unnamed applicant");
 }
-
 function getEmail(application: ApplicationRecord): string {
   return text(application.email);
 }
-
 function getPhone(application: ApplicationRecord): string {
   return firstText([application.phone, application.mobile]);
 }
-
 function getDomain(application: ApplicationRecord): string {
   return firstText([
     application.domain,
@@ -146,7 +133,6 @@ function getDomain(application: ApplicationRecord): string {
     application.internship,
   ]);
 }
-
 function getCollege(application: ApplicationRecord): string {
   return firstText([
     application.collegeUniversity,
@@ -154,7 +140,6 @@ function getCollege(application: ApplicationRecord): string {
     application.university,
   ]);
 }
-
 function getBranch(application: ApplicationRecord): string {
   return firstText([
     application.branchStream,
@@ -162,52 +147,45 @@ function getBranch(application: ApplicationRecord): string {
     application.stream,
   ]);
 }
-
 function getCourse(application: ApplicationRecord): string {
   return text(application.course);
 }
-
 function getStatus(application: ApplicationRecord): Status {
   const normalized = text(application.status, "unknown")
     .toLowerCase()
     .replace(/[\s-]+/g, "_");
-
   return STATUS_OPTIONS.some((item) => item.value === normalized)
     ? (normalized as Status)
     : "unknown";
 }
-
+function validVerification(application: ApplicationRecord): boolean {
+  const stamp = Date.parse(text(application.emailVerifiedAt, ""));
+  return application.emailVerified === true && Number.isFinite(stamp) && stamp <= Date.now();
+}
 function canRegenerate(application: ApplicationRecord): boolean {
   if (getStatus(application) !== "approved" || isAdmissionProtected(application)) return false;
-  if (application.flowVersion !== 2) return Boolean(text(application.studentId, ""));
-  const issued = Date.parse(text(application.approvedAt, ""));
-  const expires = Date.parse(text(application.credentialsExpiresAt, ""));
-  const deadline = Number.isFinite(expires) ? expires : issued + 72 * 60 * 60 * 1000;
-  return Boolean(text(application.applicantId, "")) && application.applicantAccessStatus === "active" && Number.isFinite(deadline) && deadline > Date.now();
+  if (application.flowVersion !== 2) return false;
+  const issued = Date.parse(text(application.applicantCredentialsIssuedAt, ""));
+  const expires = Date.parse(text(application.applicantCredentialsExpiresAt, ""));
+  return Boolean(text(application.applicantId, "")) && application.applicantAccessStatus === "active" && Number.isFinite(issued) && issued <= Date.now() && expires - issued === 72 * 60 * 60 * 1000 && expires > Date.now();
 }
-
 function isAdmissionProtected(application: ApplicationRecord): boolean {
-  return ["paid", "verified", "captured", "refunded", "partially_refunded", "refund_pending", "reconciliation_required"].includes(text(application.paymentStatus, "").toLowerCase().replace(/[\\s-]+/g, "_")) ||
-    ["approved", "rejected"].includes(text(application.enrollmentReviewStatus, "").toLowerCase()) ||
-    ["active", "generated"].includes(text(application.finalAccountStatus, "").toLowerCase()) ||
+  return ["paid", "verified", "captured", "refunded", "partially_refunded", "refund_pending", "reconciliation_required"].includes(text(application.paymentStatus, "").toLowerCase().replace(/[\s-]+/g, "_")) ||
+    ["approved", "rejected", "completed"].includes(text(application.enrollmentReviewStatus, "").toLowerCase()) ||
+    ["active", "generated", "approved"].includes(text(application.finalAccountStatus, "").toLowerCase()) ||
     Boolean(text(application.finalStudentId, ""));
-
 }
-
 function prettyStatus(value: unknown): string {
   return text(value, "Unknown")
     .replace(/[_-]+/g, " ")
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
-
 function formatDate(value: unknown): string {
   if (!(typeof value === "string" || value instanceof Date) || !value) {
     return "Date unavailable";
   }
-
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return "Date unavailable";
-
   return new Intl.DateTimeFormat("en-IN", {
     day: "2-digit",
     month: "short",
@@ -216,7 +194,6 @@ function formatDate(value: unknown): string {
     minute: "2-digit",
   }).format(date);
 }
-
 function safeSkills(value: unknown): string {
   if (Array.isArray(value)) {
     const values = value.filter(
@@ -225,12 +202,10 @@ function safeSkills(value: unknown): string {
     );
     return values.length ? values.join(", ") : "—";
   }
-
   return typeof value === "string" && value.trim()
     ? value.trim()
     : "—";
 }
-
 function statusStyles(status: Status): string {
   switch (status) {
     case "approved":
@@ -243,7 +218,6 @@ function statusStyles(status: Status): string {
       return "border-blue-200 bg-blue-50 text-blue-700";
   }
 }
-
 function statusIcon(status: Status) {
   switch (status) {
     case "approved":
@@ -256,7 +230,6 @@ function statusIcon(status: Status) {
       return <Activity className="h-3 w-3" />;
   }
 }
-
 async function readJson(response: Response): Promise<ApiResponse> {
   try {
     const value: unknown = await response.json();
@@ -267,13 +240,11 @@ async function readJson(response: Response): Promise<ApiResponse> {
     return {};
   }
 }
-
 function errorMessage(payload: ApiResponse, fallback: string): string {
   return typeof payload.message === "string" && payload.message.trim()
     ? payload.message
     : fallback;
 }
-
 function Detail({
   label,
   value,
@@ -298,7 +269,6 @@ function Detail({
     </div>
   );
 }
-
 function MetricCard({
   label,
   value,
@@ -318,7 +288,6 @@ function MetricCard({
     emerald: "bg-emerald-50 text-emerald-600",
     rose: "bg-rose-50 text-rose-600",
   };
-
   return (
     <article className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_2px_10px_rgba(15,23,42,0.035)] transition hover:-translate-y-0.5 hover:shadow-md sm:p-5">
       <div className="flex items-center justify-between gap-3">
@@ -335,7 +304,6 @@ function MetricCard({
     </article>
   );
 }
-
 function StatusBadge({ status }: { status: Status }) {
   return (
     <span
@@ -346,7 +314,6 @@ function StatusBadge({ status }: { status: Status }) {
     </span>
   );
 }
-
 function ApplicantAvatar({ name }: { name: string }) {
   const initials = name
     .trim()
@@ -355,14 +322,12 @@ function ApplicantAvatar({ name }: { name: string }) {
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase() ?? "")
     .join("");
-
   return (
     <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-cyan-500 text-xs font-black text-white shadow-sm shadow-blue-600/15">
       {initials || "CN"}
     </span>
   );
 }
-
 export default function AdminApplicationsPage() {
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
   const [total, setTotal] = useState(0);
@@ -373,6 +338,16 @@ export default function AdminApplicationsPage() {
   const [query, setQuery] = useState("");
   const mutationLock = useRef(false);
   const [authorized, setAuthorized] = useState(false);
+  const [freshAt, setFreshAt] = useState(0);
+  const [now, setNow] = useState(0);
+  const [loadedKey, setLoadedKey] = useState("");
+  const [loading, setLoading] = useState(true);
+  const viewKey = JSON.stringify([page, statusFilter, query]);
+  const ready = authorized && !loading && loadedKey === viewKey && query === search.trim() && freshAt > 0 && now - freshAt < 90000;
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
   useEffect(() => {
     const timer = window.setTimeout(() => { setPage(1); setQuery(search.trim()); }, 350);
     return () => window.clearTimeout(timer);
@@ -380,7 +355,6 @@ export default function AdminApplicationsPage() {
   const [selected, setSelected] = useState<ApplicationRecord | null>(null);
   const [dialog, setDialog] = useState<ActionDialog | null>(null);
   const [reason, setReason] = useState("");
-  const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -388,52 +362,44 @@ export default function AdminApplicationsPage() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const requestRef = useRef<AbortController | null>(null);
   const requestSequence = useRef(0);
-
   const loadApplications = useCallback(
-    async (options?: { signal?: AbortSignal; silent?: boolean }) => {
+    async () => {
       requestRef.current?.abort();
-
       const controller = new AbortController();
       requestRef.current = controller;
       const signal = controller.signal;
       const timeout = window.setTimeout(() => controller.abort(), 20000);
       const sequence = ++requestSequence.current;
-
-      if (!options?.silent) setLoading(true);
+      setLoading(true);
+      setFreshAt(0);
       setError("");
-
       try {
         const params = new URLSearchParams({
           page: String(page),
           limit: String(PAGE_SIZE),
         });
-
         if (statusFilter !== "all") params.set("status", statusFilter);
         if (query) params.set("search", query);
-
         const response = await fetch(
           `/api/admin/applications?${params.toString()}`,
           {
             method: "GET",
             credentials: "same-origin",
             cache: "no-store",
+            redirect: "error",
             headers: { Accept: "application/json" },
             signal,
           },
         );
-
         const payload = await readJson(response);
         if (sequence !== requestSequence.current || signal.aborted) return;
-
         if (response.status === 401) {
           window.location.replace("/login?next=%2Fadmin%2Fapplications");
           return;
         }
-
         if (response.status === 403) {
           throw new Error("You are not authorized to view applications.");
         }
-
         if (!response.ok || payload.success !== true) {
           throw new Error(
             errorMessage(
@@ -442,12 +408,14 @@ export default function AdminApplicationsPage() {
             ),
           );
         }
-
         if (sequence !== requestSequence.current || signal.aborted) return;
-
         if (!Array.isArray(payload.data)) throw new Error("Invalid application response.");
-        const rows = payload.data.filter((row) => row && typeof row === "object" && getId(row));
+        const rows = payload.data;
+        if (rows.some(row => !row || typeof row !== "object" || !getId(row)) || new Set(rows.map(getId)).size !== rows.length || rows.length > PAGE_SIZE) throw new Error("Invalid or duplicate application records.");
         setAuthorized(true);
+        setFreshAt(Date.now());
+        setNow(Date.now());
+        setLoadedKey(JSON.stringify([page, statusFilter, query]));
         setApplications(rows);
         setTotal(
           typeof payload.total === "number" && Number.isFinite(payload.total)
@@ -456,7 +424,6 @@ export default function AdminApplicationsPage() {
               ? Math.max(0, payload.pagination.total)
               : rows.length,
         );
-
         const nextTotalPages =
           typeof payload.pagination?.totalPages === "number" &&
           Number.isFinite(payload.pagination.totalPages)
@@ -464,7 +431,6 @@ export default function AdminApplicationsPage() {
             : rows.length
               ? 1
               : 0;
-
         setTotalPages(nextTotalPages);
         if (page > Math.max(1, nextTotalPages)) setPage(Math.max(1, nextTotalPages));
         setSelected((current) => {
@@ -494,39 +460,32 @@ export default function AdminApplicationsPage() {
     },
     [page, statusFilter, query],
   );
-
   useEffect(() => {
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (!cancelled) void loadApplications();
     }, 0);
-
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       requestRef.current?.abort();
     };
   }, [loadApplications]);
-
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         searchInputRef.current?.focus();
       }
-
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !mutationLock.current) {
         setDialog(null);
         setSelected(null);
       }
     };
-
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
-
   const filteredApplications = applications;
-
   const counts = useMemo(() => {
     const result = {
       pending: 0,
@@ -534,33 +493,28 @@ export default function AdminApplicationsPage() {
       approved: 0,
       rejected: 0,
     };
-
     for (const application of applications) {
       const status = getStatus(application);
       if (status !== "all" && status !== "unknown") result[status] += 1;
     }
-
     return result;
   }, [applications]);
-
   const performAction = async (
     application: ApplicationRecord,
     action: Action,
     actionReason = "",
   ) => {
     const id = getId(application);
-
     if (!id) {
       setError("This application has no usable ID. Refresh the list and try again.");
       return;
     }
-
-    if (mutationLock.current || !authorized || loading || query !== search.trim()) return;
+    if (mutationLock.current || !ready || Date.now() - freshAt >= 90000) return;
     const status = getStatus(application);
     const current = applications.find(row => getId(row) === id);
     if (!current || isAdmissionProtected(current) || getStatus(current) !== status) return;
     if (action === "resend_credentials" ? !canRegenerate(current) : !["pending", "under_review"].includes(status)) return;
-    if (action === "approve" && (application.emailVerified !== true || application.consentTerms !== true || application.consentPrivacy !== true || application.consentDeclaration !== true)) {
+    if (action === "approve" && (current.emailVerified !== true || !validVerification(current) || current.consentTerms !== true || current.consentPrivacy !== true || current.consentDeclaration !== true)) {
       setError("Verified email and all applicant consents are required.");
       return;
     }
@@ -575,15 +529,16 @@ export default function AdminApplicationsPage() {
     setError("");
     setNotice("");
     setNoticeWarning(false);
-
     try {
       let response: Response;
-
+      const signal = AbortSignal.timeout(45000);
       if (action === "approve" || action === "reject" || action === "resend_credentials") {
         response = await fetch("/api/admin/applications", {
           method: "POST",
+          signal,
           credentials: "same-origin",
           cache: "no-store",
+            redirect: "error",
           headers: {
             "Content-Type": "application/json",
             Accept: "application/json",
@@ -599,8 +554,10 @@ export default function AdminApplicationsPage() {
       } else {
         response = await fetch("/api/admin/applications", {
           method: "PATCH",
+          signal,
           credentials: "same-origin",
           cache: "no-store",
+            redirect: "error",
           headers: {
             "Content-Type": "application/json",
             Accept: "application/json",
@@ -608,10 +565,10 @@ export default function AdminApplicationsPage() {
           body: JSON.stringify({ applicationId: id, status: action }),
         });
       }
-
       const payload = await readJson(response);
-
       if (!response.ok || payload.success !== true) {
+        const requestId = response.headers.get("X-Request-Id");
+        if (requestId && /^[a-zA-Z0-9-]{1,80}$/.test(requestId)) payload.message = `${errorMessage(payload, "Application action failed.")} Reference: ${requestId}`;
         if (response.status === 401 || response.status === 403) {
           setAuthorized(false); setApplications([]); setSelected(null); setDialog(null);
           if (response.status === 401) window.location.replace("/login?next=%2Fadmin%2Fapplications");
@@ -623,7 +580,6 @@ export default function AdminApplicationsPage() {
           ),
         );
       }
-
       const credentialAction = action === "approve" || action === "resend_credentials";
       const details = payload.data && !Array.isArray(payload.data) ? payload.data : undefined;
       const accepted = payload.emailStatus === "accepted" || details?.credentialsSent === true;
@@ -633,9 +589,9 @@ export default function AdminApplicationsPage() {
       setSelected(null);
       setDialog(null);
       setReason("");
-
-      await loadApplications({ silent: true });
+      await loadApplications();
     } catch (cause) {
+      setFreshAt(0);
       setError(
         cause instanceof Error ? `${cause.message} Refresh and verify the saved status before retrying.` : "Action outcome uncertain. Refresh before retrying.",
       );
@@ -644,8 +600,8 @@ export default function AdminApplicationsPage() {
       setBusyId("");
     }
   };
-
   const exportCurrentPage = () => {
+    if (!ready || mutationLock.current || Date.now() - freshAt >= 90000) return;
     const rows = filteredApplications;
     const headers = [
       "Application ID",
@@ -660,7 +616,6 @@ export default function AdminApplicationsPage() {
       "Status",
       "Applied At",
     ];
-
     const values = rows.map((application) => [
       getId(application),
       getName(application),
@@ -674,15 +629,13 @@ export default function AdminApplicationsPage() {
       getStatus(application),
       text(application.createdAt, ""),
     ]);
-
     const escapeCsv = (value: string) => {
-      const safe = /^[\s]*[=+@-]|^[\t\r\n]/.test(value) ? "'" + value : value;
+      const safe = /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(value) ? "'" + value : value;
       return `"${safe.replace(/"/g, '""')}"`;
     };
     const csv = [headers, ...values]
       .map((row) => row.map((value) => escapeCsv(String(value))).join(","))
       .join("\r\n");
-
     const blob = new Blob(["\uFEFF", csv], {
       type: "text/csv;charset=utf-8;",
     });
@@ -695,10 +648,8 @@ export default function AdminApplicationsPage() {
     anchor.remove();
     URL.revokeObjectURL(url);
   };
-
   const startRecord = total === 0 || applications.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const endRecord = Math.min((page - 1) * PAGE_SIZE + applications.length, total);
-
   return (
     <main className="min-h-full bg-[#f1f5f9] px-4 py-6 text-slate-900 sm:px-6 lg:px-8 lg:py-8">
       <div className="mx-auto max-w-[1500px] space-y-6">
@@ -715,12 +666,11 @@ export default function AdminApplicationsPage() {
               Review verified applicant profiles and authorize assessment access. Enrollment and dashboard activation remain separate controlled stages.
             </p>
           </div>
-
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={exportCurrentPage}
-              disabled={!authorized || filteredApplications.length === 0 || loading || query !== search.trim()}
+              disabled={!ready || Boolean(busyId) || filteredApplications.length === 0}
               className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Download className="h-4 w-4" />
@@ -737,7 +687,6 @@ export default function AdminApplicationsPage() {
             </button>
           </div>
         </header>
-
         <section className="rounded-2xl bg-slate-950 p-5 text-white">
           <p className="text-xs font-bold uppercase tracking-widest text-cyan-300">Main Admin · Recruitment control</p>
           <div className="mt-4 grid gap-3 sm:grid-cols-3">
@@ -774,7 +723,6 @@ export default function AdminApplicationsPage() {
             tone="rose"
           />
         </section>
-
         <section className="rounded-[22px] border border-slate-200/80 bg-white p-4 shadow-[0_2px_10px_rgba(15,23,42,0.03)] sm:p-5">
           <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-end">
             <div className="relative min-w-0 flex-1">
@@ -800,7 +748,6 @@ export default function AdminApplicationsPage() {
                 )}
               </div>
             </div>
-
             <div className="flex flex-wrap items-end gap-2">
               <label className="min-w-[190px] flex-1 lg:flex-none">
                 <span className="mb-2 block text-[11px] font-extrabold uppercase tracking-[0.12em] text-slate-500">
@@ -825,7 +772,6 @@ export default function AdminApplicationsPage() {
                   <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 </span>
               </label>
-
               <button
                 type="button"
                 onClick={() => {
@@ -839,7 +785,6 @@ export default function AdminApplicationsPage() {
               </button>
             </div>
           </div>
-
           <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-100 pt-4">
             {STATUS_OPTIONS.map((option) => {
               const active = statusFilter === option.value;
@@ -862,12 +807,10 @@ export default function AdminApplicationsPage() {
               );
             })}
           </div>
-
           <p className="mt-3 text-[11px] text-slate-400">
             Showing {filteredApplications.length} records on this page · {total.toLocaleString("en-IN")} total matching records · Search covers all matching server records.
           </p>
         </section>
-
         {error && (
           <div
             role="alert"
@@ -886,7 +829,6 @@ export default function AdminApplicationsPage() {
             </button>
           </div>
         )}
-
         {notice && (
           <div
             role="status"
@@ -905,7 +847,6 @@ export default function AdminApplicationsPage() {
             </button>
           </div>
         )}
-
         <section
           aria-label="Applications list"
           className="overflow-hidden rounded-[22px] border border-slate-200/80 bg-white shadow-[0_2px_10px_rgba(15,23,42,0.03)]"
@@ -921,10 +862,9 @@ export default function AdminApplicationsPage() {
             </div>
             <span className="inline-flex w-fit items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1.5 text-[10px] font-bold text-slate-500">
               <Activity className="h-3 w-3" />
-              {loading ? "Synchronizing" : authorized ? "Server synchronized" : "Unavailable"}
+              {loading ? "Synchronizing" : ready ? "Server synchronized" : authorized ? "Refresh required" : "Unavailable"}
             </span>
           </div>
-
           {loading ? (
             <div className="space-y-3 p-5" aria-live="polite" role="status">
               {[1, 2, 3, 4, 5].map((item) => (
@@ -982,7 +922,6 @@ export default function AdminApplicationsPage() {
                       const rowKey =
                         id ||
                         `${getEmail(application)}-${text(application.createdAt, String(index))}`;
-
                       return (
                         <tr
                           key={rowKey}
@@ -1039,13 +978,12 @@ export default function AdminApplicationsPage() {
                             <div className="flex items-center justify-end gap-2">
                               <button
                                 type="button"
-                                onClick={() => setSelected(application)}
+                                disabled={!ready || Boolean(busyId)} onClick={() => setSelected(application)}
                                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] font-bold text-slate-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
                               >
                                 <Eye className="h-3.5 w-3.5" />
                                 View
                               </button>
-
                             </div>
                           </td>
                         </tr>
@@ -1054,7 +992,6 @@ export default function AdminApplicationsPage() {
                   </tbody>
                 </table>
               </div>
-
               <div className="flex flex-col justify-between gap-3 border-t border-slate-100 px-4 py-4 sm:flex-row sm:items-center sm:px-5">
                 <p className="text-xs text-slate-500">
                   Showing <strong className="text-slate-800">{startRecord}–{endRecord}</strong> of{" "}
@@ -1092,7 +1029,6 @@ export default function AdminApplicationsPage() {
             </>
           )}
         </section>
-
         {selected && (
           <div
             className="fixed inset-0 z-[70] flex justify-end bg-slate-950/40 backdrop-blur-[2px]"
@@ -1134,7 +1070,6 @@ export default function AdminApplicationsPage() {
                   <X className="h-4 w-4" />
                 </button>
               </div>
-
               <div className="flex-1 space-y-6 overflow-y-auto px-5 py-6 sm:px-7">
                 <div className="flex flex-wrap items-center gap-2">
                   <StatusBadge status={getStatus(selected)} />
@@ -1143,7 +1078,6 @@ export default function AdminApplicationsPage() {
                     {formatDate(selected.createdAt)}
                   </span>
                 </div>
-
                 <section>
                   <h3 className="mb-3 flex items-center gap-2 text-xs font-extrabold uppercase tracking-[0.14em] text-slate-500">
                     <CircleUserRound className="h-4 w-4 text-blue-600" />
@@ -1164,7 +1098,6 @@ export default function AdminApplicationsPage() {
                     />
                   </dl>
                 </section>
-
                 <section className="border-t border-slate-100 pt-5">
                   <h3 className="mb-3 flex items-center gap-2 text-xs font-extrabold uppercase tracking-[0.14em] text-slate-500">
                     <Building2 className="h-4 w-4 text-blue-600" />
@@ -1180,7 +1113,6 @@ export default function AdminApplicationsPage() {
                     />
                   </dl>
                 </section>
-
                 <section className="border-t border-slate-100 pt-5">
                   <h3 className="mb-3 flex items-center gap-2 text-xs font-extrabold uppercase tracking-[0.14em] text-slate-500">
                     <BriefcaseBusiness className="h-4 w-4 text-blue-600" />
@@ -1191,7 +1123,7 @@ export default function AdminApplicationsPage() {
                     <Detail label="Internal student reference" value={text(selected.studentId)} />
                      <Detail label="Applicant ID" value={text(selected.applicantId)} />
                      <Detail label="Applicant access" value={prettyStatus(selected.applicantAccessStatus)} />
-                     <Detail label="Recorded credential expiry" value={formatDate(selected.credentialsExpiresAt)} />
+                     <Detail label="Recorded credential expiry" value={formatDate(selected.applicantCredentialsExpiresAt)} />
                      <Detail label="Internship plan ID" value={text(selected.internshipId, "Not selected")} />
                      <Detail label="Passing marks" value={text(selected.selectionPassingMarks, "Not recorded")} />
                      <Detail label="Enrollment review" value={prettyStatus(selected.enrollmentReviewStatus)} />
@@ -1224,19 +1156,17 @@ export default function AdminApplicationsPage() {
                     ) : null}
                   </dl>
                 </section>
-
                 <section className="rounded-2xl border border-blue-100 bg-blue-50 p-4 text-sm text-slate-700">
                   <h3 className="font-bold text-blue-900">Enrollment workflow</h3>
-                  <p className="mt-2 leading-6">Application approval → Domain assessment (configured passing marks) → plan selection within the original 72-hour credential window → verified payment → Student Admin admission approval → separate permanent Intern ID and welcome email → dashboard activation.</p>
+                  <p className="mt-2 leading-6">Application approval → Domain assessment (90 marks, 90 minutes, 36 passing marks) → plan selection within the original 72-hour credential window → verified payment → Student Admin admission approval → separate permanent Intern ID and welcome email → dashboard activation.</p>
                   <p className="mt-2 text-xs">Application records do not establish payment verification, selection expiry or dashboard activation. Review those in the corresponding admin modules.</p>
                 </section>
               </div>
-
               <div className="border-t border-slate-100 bg-white px-5 py-4 sm:px-7">
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    disabled={!authorized || loading || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected)) || selected.emailVerified !== true || selected.consentTerms !== true || selected.consentPrivacy !== true || selected.consentDeclaration !== true}
+                    disabled={!ready || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected)) || !validVerification(selected) || selected.consentTerms !== true || selected.consentPrivacy !== true || selected.consentDeclaration !== true}
                     onClick={() => void performAction(selected, "approve")}
                     className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-700 disabled:opacity-50"
                   >
@@ -1249,7 +1179,7 @@ export default function AdminApplicationsPage() {
                   </button>
                   <button
                     type="button"
-                    disabled={!authorized || loading || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected))}
+                    disabled={!ready || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected))}
                     onClick={() => { setReason(""); setDialog({ application: selected, action: "reject" }); }}
                     className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-white px-4 py-2.5 text-xs font-bold text-rose-700 transition hover:bg-rose-50 disabled:opacity-50"
                   >
@@ -1258,7 +1188,7 @@ export default function AdminApplicationsPage() {
                   </button>
                   <button
                     type="button"
-                    disabled={!authorized || loading || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected)) || getStatus(selected) === "under_review"}
+                    disabled={!ready || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected)) || getStatus(selected) === "under_review"}
                     onClick={() => void performAction(selected, "under_review")}
                     className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-white px-4 py-2.5 text-xs font-bold text-amber-700 transition hover:bg-amber-50 disabled:opacity-50"
                   >
@@ -1267,7 +1197,7 @@ export default function AdminApplicationsPage() {
                   </button>
                   <button
                     type="button"
-                    disabled={!authorized || loading || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected)) || getStatus(selected) === "pending"}
+                    disabled={!ready || Boolean(busyId) || isAdmissionProtected(selected) || !["pending", "under_review"].includes(getStatus(selected)) || getStatus(selected) === "pending"}
                     onClick={() => void performAction(selected, "pending")}
                     className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
                   >
@@ -1276,7 +1206,7 @@ export default function AdminApplicationsPage() {
                   </button>
                 </div>
                 {canRegenerate(selected) && (
-                  <button type="button" disabled={!authorized || loading || Boolean(busyId)} onClick={() => void performAction(selected, "resend_credentials")} className="mt-3 rounded-xl border border-blue-200 px-4 py-2 text-xs font-bold text-blue-700 disabled:opacity-50">Regenerate &amp; email assessment credentials</button>
+                  <button type="button" disabled={!ready || Boolean(busyId)} onClick={() => void performAction(selected, "resend_credentials")} className="mt-3 rounded-xl border border-blue-200 px-4 py-2 text-xs font-bold text-blue-700 disabled:opacity-50">Regenerate &amp; email assessment credentials</button>
                 )}
                 <p className="mt-3 text-[10px] leading-5 text-slate-400">
                   All status changes are submitted to the secured admin API. The server remains responsible for permissions, applicant credential issuance and email delivery. Verified paid admission is handled by Student Admin.
@@ -1285,7 +1215,6 @@ export default function AdminApplicationsPage() {
             </section>
           </div>
         )}
-
         {dialog && (
           <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/50 px-4 py-6 backdrop-blur-[2px]">
             <section
@@ -1318,7 +1247,6 @@ export default function AdminApplicationsPage() {
                   <X className="h-4 w-4" />
                 </button>
               </div>
-
               <label className="mt-5 block">
                 <span className="mb-2 block text-xs font-bold text-slate-700">
                   Rejection reason
@@ -1335,7 +1263,6 @@ export default function AdminApplicationsPage() {
                   {reason.length}/1000
                 </span>
               </label>
-
               <div className="mt-5 flex justify-end gap-2">
                 <button
                   type="button"
@@ -1347,7 +1274,7 @@ export default function AdminApplicationsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!authorized || loading || Boolean(busyId) || reason.trim().length < 3}
+                  disabled={!ready || Boolean(busyId) || reason.trim().length < 3}
                   onClick={() =>
                     void performAction(
                       dialog.application,

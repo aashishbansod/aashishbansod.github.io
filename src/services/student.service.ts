@@ -1760,6 +1760,22 @@ export async function approveApplication(
           throw new StudentServiceError("INVALID_APPLICATION_PROFILE", "Required application profile fields are missing.", 400);
         }
 
+        const profileFields = [
+          ["fullName", cleanString(application.fullName), 2, 120],
+          ["email", normalizeEmail(application.email), 3, 254],
+          ["phone", cleanString(application.phone).replace(/[\s()-]/g, ""), 7, 16],
+          ["collegeUniversity", cleanString(application.collegeUniversity), 1, 200],
+          ["course", cleanString(application.course), 1, 120],
+          ["branchStream", cleanString(application.branchStream), 1, 120],
+          ["graduationYear", cleanString(application.graduationYear), 0, 50],
+          ["internshipTrack", cleanString(application.internshipTrack), 1, 150],
+        ] as const;
+        const invalidFields = profileFields.filter(([, value, min, max]) => value.length < min || value.length > max).map(([field]) => field);
+        if (invalidFields.length || !/^\+?[0-9]{7,15}$/.test(profileFields[2][1]) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(profileFields[1][1])) {
+          throw new StudentServiceError("INVALID_APPLICATION_PROFILE", "Application profile does not satisfy student account requirements. Review name, email, phone, institution, course, branch, year and domain.", 400);
+        }
+        const verifiedAt = dateOrNull(application.emailVerifiedAt);
+        if (!verifiedAt || verifiedAt > new Date()) throw new StudentServiceError("EMAIL_VERIFICATION_EVIDENCE_REQUIRED", "Valid email verification evidence is required before approval.", 409);
         const existing =
           await StudentModel.findOne({
             $or: [
@@ -1826,8 +1842,7 @@ export async function approveApplication(
               true,
 
             emailVerifiedAt:
-              application.emailVerifiedAt ||
-              now,
+              verifiedAt,
 
             phone:
               cleanString(
@@ -1896,6 +1911,8 @@ export async function approveApplication(
             assessmentStatus:
               "not-started",
 
+            assessmentScore: null,
+            assessmentAttemptCount: 0,
             assessmentPassingScore:
               DEFAULT_PASSING_SCORE,
 
@@ -2065,7 +2082,7 @@ export async function approveApplication(
     } catch (syncError) {
       console.error(
         "[StudentService] Initial Student Operations mirror sync failed:",
-        syncError,
+        { name: syncError instanceof Error ? syncError.name : "UnknownError" },
       );
     }
 
@@ -5491,7 +5508,7 @@ function handleServiceError<T = never>(
   }
 
   if (error instanceof mongoose.Error.ValidationError) {
-    console.error(context, { name: error.name, fields: Object.keys(error.errors) });
+    console.error(context, { name: error.name, fields: Object.entries(error.errors).map(([path, issue]) => ({ path, kind: issue.kind, name: issue.name })) });
     return { success: false, code: "INVALID_STUDENT_DATA", message: "Student data failed validation. Review the application details." };
   }
 

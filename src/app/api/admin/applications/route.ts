@@ -7,6 +7,7 @@ import {
   GET as approvalGET,
   POST as approvalPOST,
   PATCH as approvalPATCH,
+  HEAD as approvalHEAD,
 } from "../approval/route";
 
 export const runtime = "nodejs";
@@ -16,8 +17,6 @@ export const fetchCache = "force-no-store";
 
 const ALLOWED_METHODS = "GET, HEAD, POST, PATCH, OPTIONS";
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
-const MAX_JSON_DEPTH = 32;
-const MAX_JSON_FIELDS = 1024;
 
 type SupportedMethod = "GET" | "POST" | "PATCH";
 
@@ -65,6 +64,7 @@ function mergeVaryHeaders(headers: Headers): void {
   values.set("cookie", "Cookie");
   values.set("authorization", "Authorization");
   values.set("origin", "Origin");
+  values.set("sec-fetch-site", "Sec-Fetch-Site");
 
   headers.set("Vary", Array.from(values.values()).join(", "));
 }
@@ -83,6 +83,7 @@ function responseHeaders(input?: HeadersInit): Headers {
   headers.set("CDN-Cache-Control", "no-store");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
   headers.set("X-Permitted-Cross-Domain-Policies", "none");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
@@ -98,6 +99,7 @@ function responseHeaders(input?: HeadersInit): Headers {
   );
 
   headers.set("Allow", ALLOWED_METHODS);
+  if (!headers.has("X-Request-Id")) headers.set("X-Request-Id", randomUUID());
 
   headers.delete("X-Powered-By");
   headers.delete("Server");
@@ -177,7 +179,7 @@ function hasValidMutationOrigin(
     ?.trim()
     .toLowerCase();
 
-  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+  if (fetchSite && fetchSite !== "same-origin") {
     return false;
   }
 
@@ -223,7 +225,7 @@ function hasValidMutationOrigin(
     }
     const target = request.nextUrl.origin;
     if (process.env.NODE_ENV !== "production" && request.nextUrl.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)) allowed.add(target);
-    return allowed.has(target) && parsedOrigin.origin === target;
+    return allowed.has(target) && origin === target && parsedOrigin.origin === target;
   } catch {
     return false;
   }
@@ -281,6 +283,7 @@ function validateContentLength(
 function validateMutationRequest(
   request: NextRequest,
 ): NextResponse | null {
+  if (request.nextUrl.search) return errorResponse("Mutation query parameters are not supported.", 400, "INVALID_QUERY");
   if (!hasValidMutationOrigin(request)) {
     return errorResponse(
       "Request origin is not allowed.",
@@ -301,6 +304,11 @@ function validateMutationRequest(
       415,
       "UNSUPPORTED_MEDIA_TYPE",
     );
+  }
+
+  const charset = request.headers.get("content-type")?.split(";").slice(1) ?? [];
+  if (charset.some(part => /^\s*charset\s*=/i.test(part) && !/^\s*charset\s*=\s*(?:utf-8|"utf-8")\s*$/i.test(part))) {
+    return errorResponse("UTF-8 JSON is required.", 415, "UNSUPPORTED_CHARSET");
   }
 
   const contentEncoding = request.headers
@@ -336,65 +344,6 @@ function validateMutationRequest(
   }
 
   return validateContentLength(request);
-}
-
-async function validateBodySize(
-  request: NextRequest,
-): Promise<NextResponse | null> {
-  const clonedRequest = request.clone();
-  const reader = clonedRequest.body?.getReader();
-  if (!reader) return errorResponse("A JSON request body is required.", 400, "EMPTY_REQUEST_BODY");
-  const chunks: Uint8Array[] = [];
-  let receivedBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      receivedBytes += value.byteLength;
-      if (receivedBytes > MAX_REQUEST_BODY_BYTES) {
-        void reader.cancel().catch(() => undefined);
-        void request.body?.cancel().catch(() => undefined);
-        return errorResponse("Request body exceeds the allowed size.", 413, "REQUEST_BODY_TOO_LARGE");
-      }
-      chunks.push(value);
-    }
-    if (!receivedBytes) return errorResponse("A JSON request body is required.", 400, "EMPTY_REQUEST_BODY");
-    const declaredLength = request.headers.get("content-length");
-    if (declaredLength !== null && Number(declaredLength) !== receivedBytes) {
-      return errorResponse("Request content length does not match the body.", 400, "INVALID_CONTENT_LENGTH");
-    }
-    const bytes = new Uint8Array(receivedBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return errorResponse("A JSON object is required.", 400, "INVALID_REQUEST_BODY");
-    }
-    const pending: Array<{ value: unknown; depth: number }> = [{ value: parsed, depth: 0 }];
-    let fieldCount = 0;
-    while (pending.length) {
-      const entry = pending.pop();
-      if (!entry) break;
-      const { value, depth } = entry;
-      if (depth > MAX_JSON_DEPTH) return errorResponse("Request body is too deeply nested.", 400, "INVALID_REQUEST_BODY");
-      if (!value || typeof value !== "object") continue;
-      for (const [key, child] of Object.entries(value)) {
-        fieldCount += 1;
-        if (fieldCount > MAX_JSON_FIELDS || key.startsWith("$") || key.includes(".") || ["__proto__", "constructor", "prototype"].includes(key)) {
-          return errorResponse("Invalid request field.", 400, "INVALID_REQUEST_BODY");
-        }
-        if (child && typeof child === "object") pending.push({ value: child, depth: depth + 1 });
-      }
-    }
-    return null;
-  } catch {
-    return errorResponse("Unable to read a valid JSON request body.", 400, "INVALID_REQUEST_BODY");
-  } finally {
-    reader.releaseLock();
-  }
 }
 
 function logUnexpectedError(
@@ -439,6 +388,12 @@ async function delegate(
 ): Promise<NextResponse> {
   const requestId = randomUUID();
   try {
+    const site = request.headers.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") {
+      const rejected = errorResponse("Request origin is not allowed.", 403, "INVALID_ORIGIN");
+      rejected.headers.set("X-Request-Id", requestId);
+      return headOnly ? normalizeDelegatedResponse(rejected, true) : rejected;
+    }
     if (method === "POST" || method === "PATCH") {
       const validationFailure =
         validateMutationRequest(request);
@@ -448,31 +403,37 @@ async function delegate(
         return validationFailure;
       }
 
-      const bodySizeFailure =
-        await validateBodySize(request);
 
-      if (bodySizeFailure) {
-        bodySizeFailure.headers.set("X-Request-Id", requestId);
-        return bodySizeFailure;
-      }
     }
 
     const response = await handler(request);
+    const delegatedId = response.headers.get("X-Request-Id");
+    const correlationId = delegatedId && /^[a-f0-9-]{36}$/i.test(delegatedId) ? delegatedId : requestId;
 
     if (!(response instanceof Response)) {
       throw new TypeError("Invalid delegated response.");
     }
 
+    if (response.status >= 400 && response.status < 500) {
+      let code = "DELEGATED_REQUEST_REJECTED";
+      try {
+        const payload: unknown = await response.clone().json();
+        if (payload && typeof payload === "object" && "code" in payload && typeof payload.code === "string" && /^[A-Z0-9_-]{1,64}$/.test(payload.code)) code = payload.code;
+      } catch {
+        code = "DELEGATED_REQUEST_REJECTED";
+      }
+      console.warn("[ADMIN_APPLICATIONS_DELEGATED_REJECTION]", { requestId: correlationId, method, status: response.status, code, operation: "approval-route" });
+    }
     if (response.status >= 500) {
       console.error("[ADMIN_APPLICATIONS_DELEGATED_FAILURE]", {
-        requestId,
+        requestId: correlationId,
         method,
         status: response.status,
         operation: "approval-route",
       });
     }
     const normalized = normalizeDelegatedResponse(response, headOnly);
-    normalized.headers.set("X-Request-Id", requestId);
+    normalized.headers.set("X-Request-Id", correlationId);
     return normalized;
   } catch (error) {
     logUnexpectedError(method, error);
@@ -507,7 +468,7 @@ export async function HEAD(
   request: NextRequest,
 ): Promise<NextResponse> {
   return delegate(
-    approvalGET,
+    approvalHEAD,
     request,
     "GET",
     true,

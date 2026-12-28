@@ -65,7 +65,7 @@ const PAYMENT_STATUSES = [
   "paid",
   "failed",
 ] as const;
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+.[^\s@]+$/;
 const PHONE_REGEX = /^\+[1-9]\d{6,14}$/;
 export type EnrollmentReviewStatus = "not_ready" | "pending" | "on_hold" | "approved" | "rejected";
 export type ApplicantAccessStatus = "pending" | "active" | "closed";
@@ -180,7 +180,6 @@ function createApplicationId(): string {
   return `CN-${new Date().getFullYear()}-${crypto.randomInt(100000, 1000000)}`;
 }
 type ApplicantAccessRecord = Pick<IApplication, "flowVersion" | "status" | "emailVerified" | "applicantId" | "applicantAccessStatus" | "applicantCredentialsIssuedAt" | "applicantCredentialsExpiresAt" | "paymentStatus" | "finalAccountStatus">;
-
 export function getApplicationApplicantDeadline(application: ApplicantAccessRecord): Date | null {
   const issued = application.applicantCredentialsIssuedAt;
   const expires = application.applicantCredentialsExpiresAt;
@@ -189,11 +188,10 @@ export function getApplicationApplicantDeadline(application: ApplicantAccessReco
       expires.getTime() - issued.getTime() !== APPLICANT_ACCESS_VALIDITY_MS) return null;
   return new Date(expires.getTime());
 }
-
 export function canApplicationApplicantAccess(application: ApplicantAccessRecord, now = new Date()): boolean {
   const deadline = getApplicationApplicantDeadline(application);
   return Boolean(application.flowVersion === 2 && application.status === "approved" &&
-    application.emailVerified && application.applicantId &&
+    application.emailVerified === true && /^CN-APP-[A-F0-9]{24}$/.test(application.applicantId ?? "") &&
     application.applicantAccessStatus === "active" &&
     application.paymentStatus !== "paid" &&
     (!application.finalAccountStatus || application.finalAccountStatus === "not_created") &&
@@ -202,14 +200,13 @@ export function canApplicationApplicantAccess(application: ApplicantAccessRecord
     application.applicantCredentialsIssuedAt.getTime() <= now.getTime() &&
     deadline.getTime() > now.getTime());
 }
-
 const applicationSchema = new Schema<IApplication>(
   {
     flowVersion: { type: Number, enum: [1, 2], default: undefined, immutable: true },
     applicantId: { type: String, trim: true, maxlength: 80 },
     applicantAccessStatus: { type: String, enum: ["pending", "active", "closed"] },
-    applicantCredentialsIssuedAt: { type: Date, immutable: true },
-    applicantCredentialsExpiresAt: { type: Date, immutable: true },
+    applicantCredentialsIssuedAt: { type: Date },
+    applicantCredentialsExpiresAt: { type: Date },
     approvedBy: { type: Schema.Types.ObjectId },
     approvedAt: { type: Date },
     selectionAssessmentId: { type: Schema.Types.ObjectId, ref: "Assessment" },
@@ -239,7 +236,7 @@ const applicationSchema = new Schema<IApplication>(
       type: String,
       required: true,
       trim: true,
-      minlength: 3,
+      minlength: 2,
       maxlength: 120,
     },
     email: {
@@ -646,18 +643,17 @@ applicationSchema.pre("validate", function () {
       a.finalStudentId.toUpperCase() === a.studentId?.toUpperCase())) {
     fail("finalStudentId", "Permanent intern identity must be independent of applicant credentials.");
   }
-  if (credentialDeadline && a.isModified("planSelectedAt") && historical(a.planSelectedAt) &&
+  if (credentialDeadline && historical(a.planSelectedAt) &&
       a.planSelectedAt.getTime() >= credentialDeadline.getTime()) {
     fail("planSelectedAt", "Plan selection cannot extend the original applicant credential window.");
   }
-
   if (!domain(a.internshipTrack) || domain(a.internshipDomain) !== domain(a.internshipTrack)) {
     fail("internshipDomain", "Selected domain must match the application domain.");
   }
-  if (approved && (!a.emailVerified || !a.approvedBy || !historical(a.approvedAt) || !a.applicantId || !a.studentId)) {
+  if (approved && (!a.emailVerified || !historical(a.emailVerifiedAt) || !a.approvedBy || !historical(a.approvedAt) || a.emailVerifiedAt.getTime() > a.approvedAt.getTime() || !/^CN-APP-[A-F0-9]{24}$/.test(a.applicantId ?? "") || !a.studentId)) {
     fail("status", "Verified email, approval actor, timestamp and applicant ID are required.");
   }
-  if (a.applicantAccessStatus === "active" && !approved) {
+  if (a.applicantAccessStatus === "active" && (!approved || !credentialDeadline)) {
     fail("applicantAccessStatus", "Application approval is required.");
   }
   if (a.assessmentStatus !== "not_started") {
@@ -668,7 +664,7 @@ applicationSchema.pre("validate", function () {
       fail("assessmentDeadline", "Valid assessment timing is required.");
     }
   }
-  if (a.assessmentStatus !== "not_started" && (!Number.isInteger(a.selectionPassingMarks) || (a.selectionPassingMarks ?? 0) < 1 || (a.selectionPassingMarks ?? 91) > 90)) {
+  if (a.assessmentStatus !== "not_started" && a.selectionPassingMarks !== 36) {
     fail("selectionPassingMarks", "Valid published passing marks are required.");
   }
   if (a.assessmentStatus === "active" && (a.selectionCompletedAt != null || a.selectionAssessmentMarks != null || a.assessmentScore != null)) {
@@ -692,7 +688,7 @@ applicationSchema.pre("validate", function () {
       fail("paymentStatus", "A failed checkout requires a selected plan.");
     }
   }
-  if (a.planCode && (!approved || !passed || !a.internshipId || !a.planSelectedAt)) {
+  if (a.planCode && (!approved || !passed || !credentialDeadline || !a.internshipId || !a.planSelectedAt)) {
     fail("planCode", "A qualified applicant and selected internship are required.");
   }
   if (a.planCode && (!historical(a.planSelectedAt) || !historical(a.selectionCompletedAt) || a.planSelectedAt < a.selectionCompletedAt || a.planSelectedAt.getTime() >= a.selectionCompletedAt.getTime() + 72 * 3600_000)) {
@@ -722,8 +718,39 @@ applicationSchema.pre("validate", function () {
     fail("finalAccountStatus", "Final account requires enrollment approval.");
   }
 });
+applicationSchema.pre("save", async function () {
+  if (this.isNew || !["applicantCredentialsIssuedAt", "applicantCredentialsExpiresAt", "planCode", "price", "priceInPaise", "paymentId", "paymentPaidAt"].some(path => this.isModified(path))) return;
+  const model = this.constructor as Model<IApplication>;
+  const previous = await model.findById(this._id).select("applicantCredentialsIssuedAt applicantCredentialsExpiresAt paymentStatus paymentId paymentPaidAt planCode price priceInPaise").session(this.$session() ?? null).lean().exec();
+  if (!previous) throw new Error("Application no longer exists.");
+  for (const path of ["applicantCredentialsIssuedAt", "applicantCredentialsExpiresAt"] as const) {
+    if (previous[path] && previous[path]?.getTime() !== this[path]?.getTime()) throw new Error("Original applicant credential timing cannot change.");
+  }
+  if (previous.paymentStatus === "paid" || previous.paymentId || previous.paymentPaidAt) {
+    for (const path of ["planCode", "price", "priceInPaise", "paymentId"] as const) {
+      if (previous[path] !== this[path]) throw new Error("Verified payment evidence locks enrollment details.");
+    }
+    if (previous.paymentPaidAt?.getTime() !== this.paymentPaidAt?.getTime()) throw new Error("Payment timestamp cannot change.");
+  }
+});
 applicationSchema.pre(["updateOne", "updateMany", "findOneAndUpdate"], function () {
   if (Array.isArray(this.getUpdate())) throw new Error("Aggregation pipeline updates are not permitted for applications.");
+  const update = this.getUpdate() as Record<string, unknown> | null;
+  if (!update) return;
+  const protectedTiming = ["applicantCredentialsIssuedAt", "applicantCredentialsExpiresAt"];
+  const set = (update.$set ?? {}) as Record<string, unknown>;
+  const touchesTiming = protectedTiming.some(path => Object.prototype.hasOwnProperty.call(set, path));
+  for (const [operator, value] of Object.entries(update)) {
+    if (operator === "$set" || !value || typeof value !== "object") continue;
+    if (Object.keys(value).some(path => protectedTiming.includes(path)) || (operator === "$rename" && Object.values(value).some(path => typeof path === "string" && protectedTiming.includes(path)))) throw new Error("Applicant credential timing cannot be removed or renamed.");
+  }
+  if (protectedTiming.some(path => Object.prototype.hasOwnProperty.call(update, path))) throw new Error("Use guarded credential issuance.");
+  if (touchesTiming) {
+    const issued = set.applicantCredentialsIssuedAt;
+    const expires = set.applicantCredentialsExpiresAt;
+    if (!(issued instanceof Date) || !(expires instanceof Date) || !Number.isFinite(issued.getTime()) || issued.getTime() > Date.now() || expires.getTime() - issued.getTime() !== APPLICANT_ACCESS_VALIDITY_MS) throw new Error("Invalid original credential window.");
+    this.setQuery({ $and: [this.getFilter(), { applicantCredentialsIssuedAt: null, applicantCredentialsExpiresAt: null }] });
+  }
   this.setOptions({ runValidators: true, context: "query" });
 });
 applicationSchema.index({ assessmentStatus: 1, assessmentDeadline: 1 });

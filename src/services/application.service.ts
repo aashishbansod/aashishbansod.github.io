@@ -17,7 +17,7 @@ import {
   type StudentActor,
 } from "@/services/student.service";
 const APPLICATION_ID_PREFIX = "CN-APP";
-const APPLICATION_ID_RANDOM_LENGTH = 10;
+const APPLICATION_ID_RANDOM_LENGTH = 24;
 const APPLICATION_ID_ATTEMPTS = 40;
 const VERIFICATION_TOKEN_TTL_SECONDS = 30 * 60;
 const MAX_TOKEN_LENGTH = 4000;
@@ -26,7 +26,7 @@ const PROTECTED_PAYMENT_STATES = new Set(["paid", "success", "captured", "comple
 const MAX_NAME_LENGTH = 120;
 const MAX_EMAIL_LENGTH = 254;
 const MAX_PHONE_LENGTH = 30;
-const MAX_FIELD_LENGTH = 250;
+const MAX_FIELD_LENGTH = 200;
 const MAX_TEXT_LENGTH = 500;
 const MAX_REASON_LENGTH = 1000;
 const MAX_SEARCH_LENGTH = 120;
@@ -237,17 +237,18 @@ function dateOrUndefined(
 function getOriginalCredentialWindow(application: Record<string, unknown>, student: Record<string, unknown>): { issuedAt: Date; expiresAt: Date } {
   const storedIssued = dateOrUndefined(application.applicantCredentialsIssuedAt);
   const storedExpiry = dateOrUndefined(application.applicantCredentialsExpiresAt);
-  const issuedAt = storedIssued ?? dateOrUndefined(student.credentialsGeneratedAt);
-  const expiresAt = storedExpiry ?? dateOrUndefined(student.credentialsExpiresAt);
+  const studentIssued = dateOrUndefined(student.credentialsGeneratedAt);
+  const studentExpiry = dateOrUndefined(student.credentialsExpiresAt);
+  const issuedAt = storedIssued ?? studentIssued;
+  const expiresAt = storedExpiry ?? studentExpiry;
   const approvedAt = dateOrUndefined(application.approvedAt);
   if (Boolean(storedIssued) !== Boolean(storedExpiry) || !issuedAt || !expiresAt || !approvedAt ||
       issuedAt.getTime() < approvedAt.getTime() || issuedAt.getTime() > Date.now() ||
-      expiresAt.getTime() - issuedAt.getTime() !== APPLICANT_CREDENTIAL_TTL_MS) {
+      expiresAt.getTime() - issuedAt.getTime() !== APPLICANT_CREDENTIAL_TTL_MS || !studentExpiry || studentExpiry.getTime() !== expiresAt.getTime()) {
     throw new ApplicationServiceError("CREDENTIAL_TIMING_CONFLICT", "Original applicant credential timestamps require reconciliation.", 409);
   }
   return { issuedAt, expiresAt };
 }
-
 function isValidEmail(
   email: string,
 ): boolean {
@@ -752,10 +753,14 @@ export async function createApplication(
     }
     if (!/^\+[1-9]\d{6,14}$/.test(phone)) throw new ApplicationServiceError("INVALID_PHONE", "A valid international phone number is required.");
     if (!Array.isArray(input.skills) || input.skills.length < 1 || input.skills.length > 20 || input.skills.some(skill => typeof skill !== "string" || !skill.trim() || skill.trim().length > 80)) throw new ApplicationServiceError("INVALID_SKILLS", "Select between 1 and 20 valid skills.");
-    const skills = [...new Set(input.skills.map(skill => skill.trim()))];
+    const skills = [...new Map(input.skills.map(skill => [skill.trim().toLowerCase(), skill.trim()])).values()];
     if (await ApplicationDb.exists({ email })) return { success: false, message: "An application already exists for this email address.", code: "APPLICATION_ALREADY_EXISTS" };
     if (input.sendVerificationEmail !== false) { getVerificationSecret(); getApplicationBaseUrl(); }
-    const domain = cleanString(input.internshipTrack, MAX_FIELD_LENGTH);
+    const domain = cleanString(input.internshipTrack, 120);
+    for (const [field, value, min, max] of [["fullName", input.fullName, 3, 120], ["email", input.email, 3, 254], ["collegeUniversity", input.collegeUniversity, 2, 200], ["course", input.course, 2, 120], ["branchStream", input.branchStream, 2, 120], ["internshipTrack", input.internshipTrack, 2, 120]] as const) {
+      if (typeof value !== "string" || value.trim().length < min || value.trim().length > max || /[\u0000-\u001f\u007f]/.test(value)) throw new ApplicationServiceError("INVALID_APPLICATION_PROFILE", `Invalid ${field}.`);
+    }
+    if (typeof input.graduationYear !== "string" || !/^\d{4}$/.test(input.graduationYear.trim()) || Number(input.graduationYear) < 2020 || Number(input.graduationYear) > 2050) throw new ApplicationServiceError("INVALID_GRADUATION_YEAR", "Graduation year must be between 2020 and 2050.");
     if (!normalizeAssessmentDomain(domain)) throw new ApplicationServiceError("INVALID_DOMAIN", "A valid internship domain is required.");
     const applicationId =
       await generateUniqueApplicationId();
@@ -984,7 +989,7 @@ export async function submitApplication(
           "CONSENT_REQUIRED",
       };
     }
-    const updated = await ApplicationDb.findOneAndUpdate({ _id: application._id, status: application.status, emailVerified: true, consentTerms: true, consentPrivacy: true, consentDeclaration: true }, { $set: { status: "pending" } }, { new: true, runValidators: true }).exec();
+    const updated = await ApplicationDb.findOneAndUpdate({ _id: application._id, status: application.status, emailVerified: true, consentTerms: true, consentPrivacy: true, consentDeclaration: true }, { $set: { status: "under_review" } }, { new: true, runValidators: true }).exec();
     if (!updated) throw new ApplicationServiceError("APPLICATION_STATE_CHANGED", "Application state changed. Please retry.", 409);
     return {
       success: true,
@@ -1052,7 +1057,7 @@ export async function verifyApplicationEmail(
     const currentStatus = normalizeStatus(application.status);
     if (application.emailVerified === true) return { success: true, message: "Email is already verified.", code: "EMAIL_ALREADY_VERIFIED", data: sanitizeApplication(asDatabaseRecord(application.toObject())) };
     if (!["draft", "pending", "submitted", "under_review"].includes(currentStatus)) throw new ApplicationServiceError("INVALID_APPLICATION_STATE", "Application cannot be verified in its current state.", 409);
-    const updated = await ApplicationDb.findOneAndUpdate({ _id: application._id, email: verified.email, status: application.status, emailVerified: { $ne: true } }, { $set: { emailVerified: true, emailVerifiedAt: new Date(), ...(currentStatus === "draft" ? { status: "pending" } : {}) } }, { new: true, runValidators: true }).exec();
+    const updated = await ApplicationDb.findOneAndUpdate({ _id: application._id, email: verified.email, status: application.status, emailVerified: { $ne: true } }, { $set: { emailVerified: true, emailVerifiedAt: new Date(), ...( ["draft", "pending", "submitted"].includes(currentStatus) ? { status: "under_review" } : {}) } }, { new: true, runValidators: true }).exec();
     if (!updated) throw new ApplicationServiceError("APPLICATION_STATE_CHANGED", "Application state changed. Please retry.", 409);
     try {
       const confirmation = await sendNotificationEmail({
@@ -1443,7 +1448,7 @@ export async function getApplicationStats():
         .exec(),
       ApplicationDb
         .countDocuments({
-          status: "submitted" as never,
+          status: { $in: ["submitted", "under_review"] } as never,
         })
         .exec(),
       ApplicationDb
@@ -1524,6 +1529,9 @@ export async function approveApplication(
       };
     }
     await ensureDatabase();
+    if (!/^[a-fA-F0-9]{24}$/.test(safeActor.id)) throw new ApplicationServiceError("UNAUTHORIZED", "Invalid administrator identity.", 401);
+    const authorized = await AdminModel.exists({ _id: safeActor.id, role: safeActor.role, isActive: true, isEmailVerified: true, "permissions.applications": true });
+    if (!authorized) throw new ApplicationServiceError("FORBIDDEN", "Main Admin application permission is required.", 403);
     const application =
       await ApplicationDb
         .findOne({
@@ -1605,6 +1613,8 @@ export async function approveApplication(
     if (!isValidEmail(normalizeEmail(record.email))) {
       throw new ApplicationServiceError("INVALID_EMAIL", "Applicant email is invalid.");
     }
+    const verifiedAt = dateOrUndefined(record.emailVerifiedAt);
+    if (!verifiedAt || verifiedAt.getTime() > Date.now()) throw new ApplicationServiceError("EMAIL_VERIFICATION_EVIDENCE_REQUIRED", "Valid email verification evidence is required before approval.", 409);
     const linked = await StudentModel.exists({ $or: [{ applicationId }, { email: normalizeEmail(record.email) }] });
     if (linked) {
       throw new ApplicationServiceError("STUDENT_IDENTITY_CONFLICT", "An existing linked account requires reconciliation.", 409);
@@ -1614,12 +1624,12 @@ export async function approveApplication(
       "applicantId", "studentId", "finalStudentId", "enrollmentId",
       "applicantCredentialsIssuedAt", "applicantCredentialsExpiresAt",
       "approvedAt", "approvedBy", "selectionAssessmentId", "selectionAttemptId",
-      "selectionAssessmentDomain", "selectionAssessmentMarks", "selectionCompletedAt",
-      "assessmentScore", "planSelectedAt", "planCode", "selectedDuration",
-      "internshipId", "paymentId", "paymentPaidAt", "paymentVerifiedAt",
+      "selectionAssessmentDomain", "selectionCompletedAt",
+      "planSelectedAt", "planCode", "selectedDuration",
+      "internshipId", "paymentId", "paymentPaidAt", "paymentVerifiedAt", "assessmentStartedAt", "assessmentDeadline", "durationMonths", "price", "priceInPaise",
       "razorpayPaymentId", "razorpayOrderId", "enrollmentReviewedAt", "enrollmentReviewedBy",
     ];
-    if (evidenceFields.some(field => !empty(record[field])) ||
+    if ([record.assessmentScore, record.selectionAssessmentMarks].some(value => !empty(value) && value !== 0) || evidenceFields.some(field => !empty(record[field])) ||
         !["", "pending"].includes(normalizeStatus(record.applicantAccessStatus)) ||
         !["", "not_started", "not-started"].includes(normalizeStatus(record.assessmentStatus)) ||
         !["", "pending", "not_required", "unpaid"].includes(normalizeStatus(record.paymentStatus)) ||
@@ -1634,7 +1644,7 @@ export async function approveApplication(
       record.assessmentStatus !== "not_started" ||
       record.enrollmentReviewStatus !== "not_ready" ||
       record.finalAccountStatus !== "not_created" ||
-      !record.internshipDomain || status === "submitted";
+      !record.internshipDomain || status === "submitted" || record.paymentStatus !== "not_required";
     if (needsReconciliation) {
       if (!/^[a-fA-F0-9]{24}$/.test(safeActor.id)) {
         throw new ApplicationServiceError("UNAUTHORIZED", "Invalid administrator identity.", 401);
@@ -1645,15 +1655,15 @@ export async function approveApplication(
       const raw = asDatabaseRecord(rawDocument);
       if (!rawDocument || raw.status !== record.status || raw.email !== record.email ||
           raw.emailVerified !== true || raw.consentTerms !== true || raw.consentPrivacy !== true || raw.consentDeclaration !== true ||
-          evidenceFields.some(field => !empty(raw[field])) ||
+          [raw.assessmentScore, raw.selectionAssessmentMarks].some(value => !empty(value) && value !== 0) || evidenceFields.some(field => !empty(raw[field])) ||
           ["flowVersion", "applicantAccessStatus", "assessmentStatus", "paymentStatus", "enrollmentReviewStatus", "finalAccountStatus", "internshipDomain", "internshipTrack", "internshipEligible"].some(field => !Object.is(raw[field], record[field]))) {
         throw new ApplicationServiceError("APPLICATION_STATE_CHANGED", "Application state changed. Please refresh and retry.", 409);
       }
-      const snapshotFields = [...evidenceFields, "flowVersion", "applicantAccessStatus", "assessmentStatus", "paymentStatus", "enrollmentReviewStatus", "finalAccountStatus", "internshipDomain", "internshipTrack", "internshipEligible", "updatedAt"];
+      const snapshotFields = [...evidenceFields, "assessmentScore", "selectionAssessmentMarks", "flowVersion", "applicantAccessStatus", "assessmentStatus", "paymentStatus", "enrollmentReviewStatus", "finalAccountStatus", "internshipDomain", "internshipTrack", "internshipEligible", "emailVerifiedAt", "updatedAt"];
       const snapshot = Object.fromEntries(snapshotFields.map(field => [field, raw[field] === undefined ? { $exists: false } : { $eq: raw[field] }]));
       const reconciled = await ApplicationDb.collection.updateOne(
         { _id: application._id, status: application.status, email: application.email, emailVerified: true, consentTerms: true, consentPrivacy: true, consentDeclaration: true, ...snapshot },
-        { $set: { flowVersion: 2, applicantAccessStatus: "pending", assessmentStatus: "not_started", enrollmentReviewStatus: "not_ready", finalAccountStatus: "not_created", internshipDomain: cleanString(record.internshipTrack, MAX_FIELD_LENGTH), status: status === "submitted" ? "pending" : status, updatedAt: new Date() } },
+        { $set: { flowVersion: 2, applicantAccessStatus: "pending", assessmentStatus: "not_started", paymentStatus: "not_required", internshipEligible: false, enrollmentReviewStatus: "not_ready", finalAccountStatus: "not_created", internshipDomain: cleanString(record.internshipTrack, MAX_FIELD_LENGTH), status: status === "submitted" ? "under_review" : status, updatedAt: new Date() } },
       );
       if (reconciled.matchedCount !== 1) {
         throw new ApplicationServiceError("APPLICATION_STATE_CHANGED", "Application state changed. Please refresh and retry.", 409);
@@ -1665,7 +1675,10 @@ export async function approveApplication(
       sendCredentials:
         input?.sendCredentials !== false,
     });
-    if (!result.success) return result;
+    if (!result.success) {
+      if (result.code === "INVALID_STUDENT_DATA") console.error("[ApplicationService] Applicant creation validation failed", { code: result.code, stage: "student-approval" });
+      return result;
+    }
     {
       const [approved, student] = await Promise.all([
         ApplicationDb.findOne({ applicationId }).lean().exec(),
@@ -1677,8 +1690,8 @@ export async function approveApplication(
       const approvedRecord = asDatabaseRecord(approved);
       const window = getOriginalCredentialWindow(approvedRecord, asDatabaseRecord(student));
       if (!approvedRecord.applicantCredentialsIssuedAt && !approvedRecord.applicantCredentialsExpiresAt) {
-        const synchronized = await ApplicationDb.collection.updateOne(
-          { _id: approved._id, status: "approved", flowVersion: 2, applicantId: approved.applicantId,
+        const synchronized = await ApplicationDb.updateOne(
+          { _id: approved._id, status: "approved", flowVersion: 2, applicantId: approved.applicantId, applicantAccessStatus: "active", paymentStatus: "not_required",
             applicantCredentialsIssuedAt: null, applicantCredentialsExpiresAt: null },
           { $set: { applicantCredentialsIssuedAt: window.issuedAt, applicantCredentialsExpiresAt: window.expiresAt, updatedAt: new Date() } },
         );
@@ -1736,6 +1749,9 @@ export async function rejectApplication(
       };
     }
     await ensureDatabase();
+    if (!/^[a-fA-F0-9]{24}$/.test(safeActor.id)) throw new ApplicationServiceError("UNAUTHORIZED", "Invalid administrator identity.", 401);
+    const authorized = await AdminModel.exists({ _id: safeActor.id, role: safeActor.role, isActive: true, isEmailVerified: true, "permissions.applications": true });
+    if (!authorized) throw new ApplicationServiceError("FORBIDDEN", "Main Admin application permission is required.", 403);
     const application =
       await ApplicationDb
         .findOne({
@@ -1881,6 +1897,9 @@ export async function resendCredentials(
         safeActor.role,
     };
     await ensureDatabase();
+    if (!/^[a-fA-F0-9]{24}$/.test(safeActor.id)) throw new ApplicationServiceError("UNAUTHORIZED", "Invalid administrator identity.", 401);
+    const authorized = await AdminModel.exists({ _id: safeActor.id, role: safeActor.role, isActive: true, isEmailVerified: true, "permissions.applications": true });
+    if (!authorized) throw new ApplicationServiceError("FORBIDDEN", "Main Admin application permission is required.", 403);
     const students = await StudentModel.find({ $or: [{ studentId }, { applicantId: studentId }] }).limit(2).lean().exec();
     if (students.length !== 1) throw new ApplicationServiceError("STUDENT_IDENTITY_CONFLICT", "A unique student account is required.", 409);
     const student = students[0];
@@ -2024,7 +2043,11 @@ function handleApplicationError<
         error.code,
     };
   }
-  if (error instanceof Error && error.name === "ValidationError") return { success: false, message: "Application details failed validation.", code: "VALIDATION_ERROR" };
+  if (error instanceof Error && error.name === "ValidationError") {
+    const fields = asDatabaseRecord(asDatabaseRecord(error).errors);
+    console.error(context, { name: error.name, fields: Object.keys(fields).filter(field => /^[a-zA-Z0-9_.]{1,120}$/.test(field)).slice(0, 50) });
+    return { success: false, message: "Application details failed validation.", code: "VALIDATION_ERROR" };
+  }
   if (
     isDuplicateKeyError(
       error,

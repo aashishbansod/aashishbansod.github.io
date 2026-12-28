@@ -206,6 +206,8 @@ export interface DashboardStatusInput {
 
 export interface CompleteInternshipInput {
   studentId: string;
+  adminToken?: string;
+  expectedEvidenceDigest?: string;
   actor?: StudentActor;
 }
 
@@ -661,6 +663,7 @@ async function syncStudentOperationsRecord(
     paymentReconciledBy: objectIdString(ledger?.adminReviewedBy),
     paymentReconciledAt: dateOrNull(ledger?.adminReviewedAt),
     dashboardSessionVersion: numberValue(student.dashboardSessionVersion),
+    isEmailVerified: student.emailVerified === true,
     emailVerifiedAt: dateOrNull(student.emailVerifiedAt),
     dashboardCredentialsEmailSent: student.dashboardCredentialsEmailSent === true,
     dashboardCredentialsEmailSentAt: dateOrNull(student.dashboardCredentialsEmailSentAt),
@@ -1556,17 +1559,14 @@ export async function listStudents(
 
     if (search) {
       const escaped =
-        search.replace(
+        search.slice(0, 120).replace(
           /[.*+?^${}()|[\]\\]/g,
           "\\$&",
         );
 
       const regex =
         new RegExp(
-          escaped.slice(
-            0,
-            120,
-          ),
+          escaped,
           "i",
         );
 
@@ -2593,7 +2593,8 @@ export async function submitAssessmentResult(
       return { success: false, message: "Official finalized assessment evidence is required.", code: "ASSESSMENT_EVIDENCE_INVALID" };
     }
     const official = getAssessmentPlanEligibility(attempt);
-    const deadline = official.selectionDeadline;
+    const credentialDeadline = dateOrNull(student.credentialsExpiresAt);
+    const deadline = official.selectionDeadline && student.flowVersion === 2 && credentialDeadline ? new Date(Math.min(official.selectionDeadline.getTime(), credentialDeadline.getTime())) : official.selectionDeadline;
     const previousDeadline = dateOrNull(student.internshipSelectionDeadlineAt);
     if (student.isActive === false || student.accountLocked === true || student.loginEnabled !== true || (student.flowVersion === 2 && (!dateOrNull(student.credentialsExpiresAt) || dateOrNull(student.credentialsExpiresAt)!.getTime() <= Date.now())) || student.journeyExpired === true || student.internshipSelectionWindowExpired === true || !isStatus(student.paymentStatus, "unpaid") || student.internshipSelectionAt || student.internshipPlanCode || student.razorpayOrderId || student.razorpayPaymentId || (passed && (!deadline || (previousDeadline && previousDeadline < deadline)))) {
       return { success: false, message: "Student lifecycle requires reconciliation.", code: "ASSESSMENT_RECORD_CONFLICT" };
@@ -2696,7 +2697,7 @@ export async function abandonInternshipSelection(input: { studentId: string }): 
     const credentialsDeadline = dateOrNull(student.credentialsExpiresAt);
     const journeyDeadline = dateOrNull(student.journeyExpiresAt);
     if (student.flowVersion === 2 && (!credentialsDeadline || credentialsDeadline <= now || (student.journeyExpiresAt != null && (!journeyDeadline || journeyDeadline <= now)))) throw new StudentServiceError("SELECTION_WINDOW_EXPIRED", "Applicant access has expired.", 409);
-    if (!canStudentAccessInitialPortal(student, now) || student.paymentReconciliationRequired || !isStatus(student.paymentStatus, "unpaid", "pending", "failed", "expired") || student.razorpayPaymentId || student.paymentVerifiedAt || student.paymentCompletedAt || student.paymentRefundedAt) {
+    if (deadline <= now || student.studentOpsApprovalStatus !== "pending" || student.dashboardLoginEnabled === true || student.dashboardCredentialsGenerated === true || !canStudentAccessInitialPortal(student, now) || student.paymentReconciliationRequired || !isStatus(student.paymentStatus, "unpaid", "pending", "failed", "expired") || student.razorpayPaymentId || student.paymentVerifiedAt || student.paymentCompletedAt || student.paymentRefundedAt) {
       throw new StudentServiceError("SELECTION_NOT_REPLACEABLE", "The current selection cannot be released.", 409);
     }
     const orderId = cleanString(student.razorpayOrderId);
@@ -2705,7 +2706,7 @@ export async function abandonInternshipSelection(input: { studentId: string }): 
       if (!orderId || !groupId) throw new StudentServiceError("PAYMENT_ORDER_CONFLICT", "Checkout identity requires reconciliation.", 409);
       const records = await Payment.find({ orderId }).limit(2).session(session).maxTimeMS(8000).lean().exec();
       const ledger = records[0];
-      if (records.length !== 1 || !ledger || (ledger.studentId !== student.studentId && ledger.studentId !== objectIdString(student._id)) || ledger.applicationId !== student.applicationId || ledger.attemptGroupId !== groupId || normalizeEmail(ledger.email) !== normalizeEmail(student.email) || String(ledger.internshipId) !== String(student.internshipId) || !hasClosedUnpaidCheckoutEvidence(ledger, now)) {
+      if (records.length !== 1 || !ledger || (ledger.studentId !== student.studentId && ledger.studentId !== objectIdString(student._id)) || ledger.applicationId !== student.applicationId || ledger.attemptGroupId !== groupId || normalizeEmail(ledger.email) !== normalizeEmail(student.email) || String(ledger.internshipId) !== String(student.internshipId) || !hasClosedUnpaidCheckoutEvidence(ledger, now) || !dateOrNull(ledger.gatewayClosureCheckedAt) || dateOrNull(ledger.gatewayClosureCheckedAt)!.getTime() > now.getTime() || now.getTime() - dateOrNull(ledger.gatewayClosureCheckedAt)!.getTime() > 60000) {
         throw new StudentServiceError("PAYMENT_ORDER_ALREADY_CREATED", "Verified unpaid checkout closure is required before selecting another plan.", 409);
       }
     }
@@ -2719,10 +2720,10 @@ export async function abandonInternshipSelection(input: { studentId: string }): 
       const released = await ApplicationModel.updateOne({ _id: application._id, updatedAt: application.updatedAt, paymentStatus: { $ne: "paid" }, paymentId: { $in: [null, ""] }, enrollmentReviewStatus: "not_ready" }, { $unset: { internshipId: 1, internshipTitle: 1, planCode: 1, selectedDuration: 1, durationMonths: 1, price: 1, priceInPaise: 1, planSelectedAt: 1 }, $set: { paymentStatus: "pending" } }, { session, runValidators: true }).exec();
       if (released.matchedCount !== 1) throw new StudentServiceError("APPLICATION_SELECTION_SYNC_REQUIRED", "Application changed during checkout release.", 409);
     }
-    const atomicFilter: Record<string, unknown> = { _id: student._id, updatedAt: student.updatedAt, internshipSelectionDeadlineAt: { $gt: now }, paymentStatus: { $in: ["unpaid", "pending", "failed", "expired"] }, paymentReconciliationRequired: { $ne: true }, razorpayPaymentId: { $in: [null, ""] } };
+    const atomicFilter: Record<string, unknown> = { _id: student._id, updatedAt: student.updatedAt, internshipSelectionDeadlineAt: { $gt: now }, ...(student.flowVersion === 2 ? { credentialsExpiresAt: { $gt: now }, initialCredentialsRevokedAt: null } : {}), studentOpsApprovalStatus: "pending", dashboardLoginEnabled: { $ne: true }, dashboardCredentialsGenerated: { $ne: true }, paymentStatus: { $in: ["unpaid", "pending", "failed", "expired"] }, paymentReconciliationRequired: { $ne: true }, razorpayPaymentId: { $in: [null, ""] } };
     const updated = await StudentModel.findOneAndUpdate(atomicFilter, { $set: {
-      internshipId: "", internshipPlan: "", internshipPlanCode: "", internshipDurationMonths: 0, internshipDurationDays: 0, internshipSelectionAt: null, internshipStatus: "available", paymentStatus: "unpaid", paymentAmount: 0, razorpayOrderId: "", paymentAttemptGroupId: "", razorpayCheckoutCreatedAt: null, razorpayCheckoutExpiresAt: null, paymentExpiredAt: null, checkoutLifecycleStatus: orderId ? "superseded" : "none", checkoutClosedAt: orderId ? now : null, checkoutCloseReason: orderId ? "Verified unpaid checkout released" : ""
-    }, $inc: { checkoutRevision: 1 } }, { new: true, runValidators: true, session }).exec();
+      internshipId: "", internshipPlan: "", internshipPlanCode: "", internshipDurationMonths: 0, internshipDurationDays: 0, internshipSelectionAt: null, internshipStatus: "available", paymentStatus: "unpaid", paymentAmount: 0, razorpayOrderId: "", paymentAttemptGroupId: "", razorpayCheckoutCreatedAt: null, razorpayCheckoutExpiresAt: null, paymentExpiredAt: null, checkoutLifecycleStatus: orderId ? "superseded" : "none", checkoutClosedAt: orderId ? now : null, checkoutCloseReason: orderId ? "Verified unpaid checkout released" : "", checkoutRetryAuthorizedAt: null, checkoutRetryAuthorizedRevision: null, internshipPlanChangedAt: now
+    }, $inc: { checkoutRevision: 1, internshipPlanRevision: 1 } }, { new: true, runValidators: true, session }).exec();
     if (!updated) throw new StudentServiceError("SELECTION_CONFLICT", "Selection changed. Refresh and retry.", 409);
     return { success: true, code: "INTERNSHIP_SELECTION_RELEASED", message: "Select another plan within the original deadline.", data: { expired: false, selectionDeadlineAt: deadline, paymentStatus: "unpaid" } };
     });
@@ -4821,8 +4822,32 @@ export async function updateProjectStatus(
 
 export async function completeInternship(input: CompleteInternshipInput): Promise<ServiceResult> {
   try {
-    assertNonEmpty(input.studentId, "Student ID");
-    return { success: false, code: "VERIFIED_COMPLETION_REQUIRED", message: "Internship completion requires verified progress and Main Admin completion approval through the authorized completion workflow." };
+    await ensureDatabase();
+    const { getVerifiedMainAdminFromToken } = await import("@/lib/auth");
+    const admin = await getVerifiedMainAdminFromToken(input.adminToken ?? "");
+    if (!admin || (input.actor && input.actor.id !== admin.id)) throw new StudentServiceError("MAIN_ADMIN_REQUIRED", "Authenticated Main Admin approval is required.", 403);
+    const student = await findStudentById(assertNonEmpty(input.studentId, "Student ID"));
+    if (!student || student.flowVersion !== 2) throw new StudentServiceError("ENROLLMENT_REQUIRED", "Verified enrollment is required.", 409);
+    const mainStudentId = String(student._id);
+    const model = await getStudentOperationsModel();
+    const rows = await model.find({ mainStudentId }).limit(2).maxTimeMS(8000).lean().exec();
+    const record = rows[0];
+    const { getVerifiedStudentProgress } = await import("@/services/student-progress.service");
+    const progress = await getVerifiedStudentProgress(mainStudentId);
+    if (rows.length !== 1 || !record || record.completionApprovalStatus !== "approved" || !progress.certificateEligible || !progress.progressVerified || !progress.durationCompleted || progress.overallProgressPercentage !== 100 || record.progressEvidenceDigest !== progress.progressEvidenceDigest || input.expectedEvidenceDigest !== progress.progressEvidenceDigest || String(record.enrollmentId) !== String(student.enrollmentId)) throw new StudentServiceError("VERIFIED_COMPLETION_REQUIRED", "Current approved completion evidence is required.", 409);
+    const completedAt = dateOrNull(record.internshipCompletedAt);
+    const endsAt = dateOrNull(student.internshipEndsAt);
+    if (!completedAt || !endsAt || completedAt < endsAt || completedAt > new Date()) throw new StudentServiceError("COMPLETION_DATE_INVALID", "Completion dates require reconciliation.", 409);
+    const currentAdmin = await getVerifiedMainAdminFromToken(input.adminToken ?? "");
+    if (!currentAdmin || currentAdmin.id !== admin.id) throw new StudentServiceError("MAIN_ADMIN_REQUIRED", "Main Admin authorization changed.", 403);
+    const unchanged = await model.exists({ _id: record._id, updatedAt: record.updatedAt, completionApprovalStatus: "approved", progressEvidenceDigest: progress.progressEvidenceDigest, syncStatus: "synced" }).maxTimeMS(8000).exec();
+    if (!unchanged) throw new StudentServiceError("COMPLETION_CONFLICT", "Completion evidence changed. Refresh and retry.", 409);
+    if (student.internshipStatus === "completed" && student.studentOpsStatus === "completed" && student.dashboardStatus === "completed" && ["eligible", "generated", "verified"].includes(student.certificateStatus)) return { success: true, code: "COMPLETION_ALREADY_SYNCED", message: "Completion already synchronized.", data: { mainStudentId, certificateEligible: true } };
+    const write = await StudentModel.updateOne({ _id: student._id, updatedAt: student.updatedAt, flowVersion: 2, paymentStatus: "paid", paymentReconciliationRequired: { $ne: true }, studentOpsApprovalStatus: "approved", internshipEndsAt: { $lte: new Date() }, internshipStatus: { $in: ["active", "expired", "completed"] }, certificateStatus: { $in: ["not-eligible", "eligible"] } }, { $set: { internshipStatus: "completed", internshipCompletedAt: completedAt, studentOpsStatus: "completed", dashboardStatus: "completed", dashboardLoginEnabled: false, learningStatus: "completed", learningProgressPercentage: 100, taskCompletionPercentage: 100, attendancePercentage: 100, certificateStatus: "eligible" } }, { runValidators: true }).maxTimeMS(8000).exec();
+    if (write.matchedCount !== 1) throw new StudentServiceError("COMPLETION_CONFLICT", "Main enrollment changed. Refresh and retry.", 409);
+    const verified = await getVerifiedStudentProgress(mainStudentId);
+    if (!verified.certificateEligible || verified.progressEvidenceDigest !== progress.progressEvidenceDigest) throw new StudentServiceError("COMPLETION_RECONCILIATION_REQUIRED", "Completion was saved but evidence requires reconciliation before certificate issuance.", 409);
+    return { success: true, code: "COMPLETION_SYNCED", message: "Approved completion synchronized to Main Student.", data: { mainStudentId, certificateEligible: true, certificateGenerated: false, operationsCertificateSynchronizationRequired: true } };
   } catch (error) {
     return handleServiceError("[StudentService] completeInternship", error);
   }

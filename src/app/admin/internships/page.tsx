@@ -1,10 +1,7 @@
 "use client";
-
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-
 type InternshipStatus = "active" | "inactive" | "draft" | "closed";
 type PlanCode = "ONE_MONTH" | "THREE_MONTHS" | "SIX_MONTHS";
-
 type Internship = {
   _id?: string;
   id?: string;
@@ -56,7 +53,6 @@ type Internship = {
   createdAt?: string;
   updatedAt?: string;
 };
-
 type ApiStats = {
   total?: number;
   active?: number;
@@ -71,7 +67,6 @@ type ApiStats = {
   rejectedApplications?: number;
   enrolled?: number;
 };
-
 type PlanPolicy = {
   plans: Array<{
     planCode: PlanCode;
@@ -82,8 +77,13 @@ type PlanPolicy = {
   passingMarks: number;
   totalMarks: number;
   selectionWindowHours: number;
+  applicantCredentialValidityHours: number;
+  checkoutValidityMinutes: number;
+  expiryResetsOnRetry: boolean;
+  mainAdminApprovalRequired: boolean;
+  verifiedPaymentRequired: boolean;
+  operationsApprovalRequired: boolean;
 };
-
 type ApiData = Internship[] | {
   internships?: Internship[];
   items?: Internship[];
@@ -99,7 +99,6 @@ type ApiData = Internship[] | {
     totalPages?: number;
   };
 } | null | undefined;
-
 type ApiResponse = {
   success?: boolean;
   message?: string;
@@ -120,7 +119,6 @@ type ApiResponse = {
   deleted?: boolean;
   closed?: boolean;
 };
-
 type CreateForm = {
   description: string;
   domain: string;
@@ -128,8 +126,8 @@ type CreateForm = {
   status: InternshipStatus;
   skills: string;
   technologies: string;
+  maxStudents: string;
 };
-
 type PlanInfo = {
   code: PlanCode;
   duration: string;
@@ -137,7 +135,6 @@ type PlanInfo = {
   price: number;
   label: string;
 };
-
 type InternshipStats = {
   total: number;
   active: number;
@@ -147,13 +144,11 @@ type InternshipStats = {
   applications: number;
   enrolled: number;
 };
-
 const PLAN_CONFIG: PlanInfo[] = [
   { code: "ONE_MONTH", duration: "1 Month", months: 1, price: 499, label: "Starter" },
   { code: "THREE_MONTHS", duration: "3 Months", months: 3, price: 999, label: "Popular" },
   { code: "SIX_MONTHS", duration: "6 Months", months: 6, price: 1699, label: "Advanced" },
 ];
-
 const INITIAL_FORM: CreateForm = {
   description: "",
   domain: "",
@@ -161,10 +156,9 @@ const INITIAL_FORM: CreateForm = {
   status: "draft",
   skills: "",
   technologies: "",
+  maxStudents: "0",
 };
-
 const PAGE_SIZE = 10;
-
 function normalizeInternships(payload: ApiResponse): Internship[] {
   if ( Array.isArray(payload?.data)) return payload.data;
   if (payload?.data && typeof payload.data === "object") {
@@ -180,7 +174,6 @@ function normalizeInternships(payload: ApiResponse): Internship[] {
   if (Array.isArray(payload?.plans)) return payload.plans;
   return [];
 }
-
 function normalizeApiStats(payload: ApiResponse): ApiStats | null {
   if (payload.stats && typeof payload.stats === "object") return payload.stats;
   if (payload.data && !Array.isArray(payload.data) && typeof payload.data === "object" && payload.data.stats) {
@@ -188,15 +181,12 @@ function normalizeApiStats(payload: ApiResponse): ApiStats | null {
   }
   return null;
 }
-
 function getApplicationCount(item: Internship): number {
   return getCount(item.activity?.applications ?? item.applications ?? item.applicants);
 }
-
 function getEnrolledCount(item: Internship): number {
   return getCount(item.activity?.enrolled ?? item.enrolledStudents);
 }
-
 function getStatusCount(item: Internship, status: "pending" | "underReview" | "approved" | "rejected"): number {
   const activity = item.activity;
   if (status === "pending") return getCount(activity?.pending ?? item.pendingApplications);
@@ -204,24 +194,19 @@ function getStatusCount(item: Internship, status: "pending" | "underReview" | "a
   if (status === "approved") return getCount(activity?.approved ?? item.approvedApplications);
   return getCount(activity?.rejected ?? item.rejectedApplications);
 }
-
 function getId(item: Internship): string {
   return String(item._id || item.id || "");
 }
-
 function getTitle(item: Internship): string {
   return item.title?.trim() || item.name?.trim() || "Untitled Internship";
 }
-
 function getDomain(item: Internship): string {
   return item.domain?.trim() || item.assessmentDomain?.trim() || "General";
 }
-
 function getStatus(item: Internship): InternshipStatus {
   const value = String(item.status || "draft").toLowerCase();
   return value === "active" || value === "inactive" || value === "closed" || value === "draft" ? value : "draft";
 }
-
 function getPlanCode(item: Internship): PlanCode | null {
   const value = String(item.planCode || "").toUpperCase();
   if (value === "ONE_MONTH" || value === "THREE_MONTHS" || value === "SIX_MONTHS") return value;
@@ -231,12 +216,10 @@ function getPlanCode(item: Internship): PlanCode | null {
   if (duration.includes("6 month") || duration === "6") return "SIX_MONTHS";
   return null;
 }
-
 function getPlanInfo(item: Internship): PlanInfo | null {
   const code = getPlanCode(item);
   return code ? PLAN_CONFIG.find((plan) => plan.code === code) || null : null;
 }
-
 function getPrice(item: Internship): number {
   const paise = item.priceInPaise ?? NaN;
   if (Number.isFinite(paise) && paise >= 0) return paise / 100;
@@ -245,37 +228,30 @@ function getPrice(item: Internship): number {
   const plan = getPlanInfo(item);
   return plan?.price ?? NaN;
 }
-
 function getCount(value: unknown): number {
   const parsed = Number(value ?? 0);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
-
 function formatMoney(value: number): string {
   if (!Number.isFinite(value)) return "Not configured";
   return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(value);
 }
-
 function formatDate(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "—" : new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric" }).format(date);
 }
-
 function parseTags(value: string): string[] {
   return Array.from(new Set(value.split(",").map((item) => item.trim()).filter(Boolean))).slice(0, 30);
 }
-
 function generateProgramTitle(domain: string): string {
   const value = domain.trim();
   if (!value) return "Internship Program";
   return value.toLowerCase().endsWith("internship") ? value : `${value} Internship`;
 }
-
 function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
-
 async function readApiResponse(response: Response): Promise<ApiResponse> {
   const contentType = response.headers.get("content-type") || "";
   if (!contentType.toLowerCase().includes("application/json")) {
@@ -285,17 +261,14 @@ async function readApiResponse(response: Response): Promise<ApiResponse> {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid API response.");
   return payload as ApiResponse;
 }
-
 function validatePolicy(value: PlanPolicy | null | undefined): PlanPolicy | null {
-  if (!value || !Array.isArray(value.plans) || value.plans.length !== 3 || value.totalMarks !== 90 || !Number.isSafeInteger(value.passingMarks) || value.passingMarks < 1 || value.passingMarks > value.totalMarks || value.selectionWindowHours !== 72) return null;
+  if (!value || !Array.isArray(value.plans) || value.plans.length !== 3 || value.totalMarks !== 90 || !Number.isSafeInteger(value.passingMarks) || value.passingMarks < 1 || value.passingMarks > value.totalMarks || value.selectionWindowHours !== 72 || value.applicantCredentialValidityHours !== 72 || value.checkoutValidityMinutes !== 10 || value.expiryResetsOnRetry !== false || value.mainAdminApprovalRequired !== true || value.verifiedPaymentRequired !== true || value.operationsApprovalRequired !== true) return null;
   if (!PLAN_CONFIG.every(expected => value.plans.filter(plan => plan && plan.planCode === expected.code && plan.durationMonths === expected.months && plan.duration === expected.duration && plan.price === expected.price).length === 1)) return null;
   return value;
 }
-
 function Icon({ children, className = "h-5 w-5" }: { children: React.ReactNode; className?: string }) {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">{children}</svg>;
 }
-
 function StatusBadge({ status }: { status: InternshipStatus }) {
   const styles: Record<InternshipStatus, string> = {
     active: "border-emerald-200 bg-emerald-50 text-emerald-700",
@@ -305,30 +278,24 @@ function StatusBadge({ status }: { status: InternshipStatus }) {
   };
   return <span className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-bold ${styles[status]}`}><span className={`h-1.5 w-1.5 rounded-full ${status === "active" ? "bg-emerald-500" : status === "draft" ? "bg-amber-500" : status === "closed" ? "bg-rose-500" : "bg-slate-400"}`} />{status.charAt(0).toUpperCase() + status.slice(1)}</span>;
 }
-
 function StatCard({ label, value, helper, tone, icon, loading }: { label: string; value: number; helper: string; tone: string; icon: React.ReactNode; loading: boolean }) {
   return <article className="group relative overflow-hidden rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition duration-200 hover:-translate-y-0.5 hover:shadow-lg"><div className="absolute -right-8 -top-8 h-24 w-24 rounded-full bg-blue-500/[0.04] blur-2xl transition group-hover:bg-blue-500/[0.09]" /><div className="relative flex items-start justify-between gap-3"><div><p className="text-sm font-semibold text-slate-500">{label}</p><p className="mt-3 text-3xl font-black tracking-tight text-slate-950">{loading ? "—" : value.toLocaleString("en-IN")}</p><p className="mt-1 text-xs text-slate-400">{helper}</p></div><div className={`flex h-11 w-11 items-center justify-center rounded-xl ${tone}`}><Icon>{icon}</Icon></div></div></article>;
 }
-
 function Field({ label, required, children }: { label: string; required?: boolean; children: React.ReactNode }) {
   return <label className="block"><span className="mb-2 block text-sm font-bold text-slate-700">{label}{required && <span className="ml-1 text-rose-500">*</span>}</span>{children}</label>;
 }
-
 function DetailItem({ label, value }: { label: string; value: string }) {
   return <div className="rounded-xl border border-slate-200 bg-slate-50 p-3"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">{label}</p><p className="mt-1 break-words text-sm font-bold text-slate-800">{value}</p></div>;
 }
-
 function initials(value: string): string {
   const parts = value.trim().split(/\s+/).filter(Boolean);
   return parts.length > 1 ? `${parts[0][0]}${parts[1][0]}`.toUpperCase() : (parts[0] || "IN").slice(0, 2).toUpperCase();
 }
-
 function csvCell(value: unknown): string {
   let text = String(value ?? "");
   if (/^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(text)) text = `'${text}`;
   return `"${text.replace(/"/g, '""')}"`;
 }
-
 export default function AdminInternshipsPage() {
   const [internships, setInternships] = useState<Internship[]>([]);
   const [serverStats, setServerStats] = useState<ApiStats | null>(null);
@@ -352,13 +319,12 @@ export default function AdminInternshipsPage() {
   const requestRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
   const mutationRef = useRef(false);
-  const busy = creating || Boolean(deletingId || updatingStatusId);
+  const busy = creating || Boolean(deletingId || updatingStatusId) || search.normalize("NFKC").trim() !== query;
   useEffect(() => {
-    const timer = window.setTimeout(() => { setQuery(search.trim()); setPage(1); }, 300);
+    const timer = window.setTimeout(() => { setQuery(search.normalize("NFKC").trim()); setPage(1); }, 300);
     return () => window.clearTimeout(timer);
   }, [search]);
   const [form, setForm] = useState<CreateForm>(INITIAL_FORM);
-
   const loadInternships = useCallback(async (isRefresh = false, signal?: AbortSignal) => {
     const requestId = ++requestRef.current;
     controllerRef.current?.abort();
@@ -409,7 +375,6 @@ export default function AdminInternshipsPage() {
       }
     }
   }, [page, query, statusFilter, planFilter]);
-
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -421,16 +386,14 @@ export default function AdminInternshipsPage() {
       controllerRef.current?.abort();
     };
   }, [loadInternships]);
-
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible" && !mutationRef.current) {
+      if (document.visibilityState === "visible" && !mutationRef.current && !showCreateModal && !deleteTarget && !selectedInternship) {
         void loadInternships(true);
       }
     }, 30000);
     return () => window.clearInterval(timer);
-  }, [loadInternships]);
-
+  }, [loadInternships, showCreateModal, deleteTarget, selectedInternship]);
   const stats = useMemo(() => {
     const calculated = internships.reduce<InternshipStats>((acc, item) => {
       acc.total += 1;
@@ -439,9 +402,7 @@ export default function AdminInternshipsPage() {
       acc.enrolled += getEnrolledCount(item);
       return acc;
     }, { total: 0, active: 0, inactive: 0, draft: 0, closed: 0, applications: 0, enrolled: 0 });
-
     if (!serverStats) return { ...calculated, applications: 0, enrolled: 0 };
-
     return {
       total: getCount(serverStats.total ?? calculated.total),
       active: getCount(serverStats.active ?? calculated.active),
@@ -452,7 +413,6 @@ export default function AdminInternshipsPage() {
       enrolled: getCount(serverStats.enrolled ?? 0),
     };
   }, [internships, serverStats]);
-
   const filteredInternships = internships;
   const totalPages = Math.max(1, serverPage.totalPages);
   const currentPage = serverPage.page;
@@ -468,29 +428,27 @@ export default function AdminInternshipsPage() {
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [deleteTarget, showCreateModal]);
-
   function updateForm<K extends keyof CreateForm>(field: K, value: CreateForm[K]) {
     setForm((previous) => ({ ...previous, [field]: value }));
   }
-
   function openCreateModal() {
     setError("");
     setSuccess("");
     setForm(INITIAL_FORM);
     setShowCreateModal(true);
   }
-
   function closeCreateModal() {
     if (creating) return;
     setShowCreateModal(false);
     setForm(INITIAL_FORM);
   }
-
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (mutationRef.current || loading || refreshing || !policy || plans.length !== 3) return;
+    if (mutationRef.current || busy || loading || refreshing || !policy || plans.length !== 3) return;
     const domain = form.domain.normalize("NFKC").trim();
     const description = form.description.trim();
+    const maxStudents = Number(form.maxStudents);
+    if (!/^\d+$/.test(form.maxStudents) || !Number.isSafeInteger(maxStudents) || maxStudents < 0 || maxStudents > 1000000) { setError("Enter a capacity from 0 to 1,000,000."); return; }
     if (!domain || domain.length > 100 || !/[\p{L}\p{N}]/u.test(domain) || /[<>\x00-\x1f\x7f]/.test(domain)) {
       setError("Enter a valid internship domain (maximum 100 characters).");
       return;
@@ -517,6 +475,7 @@ export default function AdminInternshipsPage() {
           description,
           domain,
           mode: form.mode,
+          maxStudents,
           status: form.status,
           skills: parseTags(form.skills),
           technologies: parseTags(form.technologies),
@@ -542,20 +501,19 @@ export default function AdminInternshipsPage() {
       setSuccess(result.message || "Internship program created. The server has processed the three duration plans.");
       await loadInternships(true);
     } catch (err) {
-      setError(getErrorMessage(err, "Unable to create internship."));
+      setError(getErrorMessage(err, "Unable to create internship.") + " Refresh the directory before retrying to confirm whether the request was saved.");
     } finally {
       mutationRef.current = false;
       setCreating(false);
     }
   }
-
   async function handleStatusChange(item: Internship, nextStatus: "active" | "inactive") {
     const id = getId(item);
     if (!/^[a-f0-9]{24}$/i.test(id)) {
       setError("This internship record has no valid ID.");
       return;
     }
-    if (mutationRef.current || loading || refreshing || getStatus(item) === "closed" || getStatus(item) === nextStatus) return;
+    if (mutationRef.current || busy || loading || refreshing || getStatus(item) === "closed" || getStatus(item) === nextStatus) return;
     if (nextStatus === "active" && (!policy || !getPlanInfo(item) || getPrice(item) !== getPlanInfo(item)?.price || item.applicationRequired !== true || item.assessmentRequired !== true)) { setError("Plan policy or eligibility configuration is invalid. Review the record before activation."); return; }
     setError("");
     setSuccess("");
@@ -567,7 +525,7 @@ export default function AdminInternshipsPage() {
         cache: "no-store",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ id, internshipId: id, status: nextStatus, action: nextStatus === "active" ? "activate" : "deactivate" }),
+        body: JSON.stringify({ id, internshipId: id, status: nextStatus, isPublic: nextStatus === "active", isSelectable: nextStatus === "active", action: nextStatus === "active" ? "activate" : "deactivate" }),
       });
       if (response.status === 401) { window.location.replace("/admin/login"); return; }
       const result = await readApiResponse(response);
@@ -584,9 +542,8 @@ export default function AdminInternshipsPage() {
       setUpdatingStatusId("");
     }
   }
-
   async function handleDelete() {
-    if (!deleteTarget || mutationRef.current || loading || refreshing || getStatus(deleteTarget) === "closed") return;
+    if (!deleteTarget || mutationRef.current || busy || loading || refreshing || getStatus(deleteTarget) === "closed") return;
     const id = getId(deleteTarget);
     if (!/^[a-f0-9]{24}$/i.test(id)) {
       setError("This internship record has no valid ID.");
@@ -615,15 +572,14 @@ export default function AdminInternshipsPage() {
       setSuccess(result.message || "Internship plan closed.");
       await loadInternships(true);
     } catch (err) {
-      setError(getErrorMessage(err, "Unable to delete internship."));
+      setError(getErrorMessage(err, "Unable to close internship.") + " Refresh before retrying.");
     } finally {
       mutationRef.current = false;
       setDeletingId("");
     }
   }
-
   function exportCurrentResults() {
-    if (!filteredInternships.length) return;
+    if (!filteredInternships.length || busy || loading || refreshing) return;
     const headers = ["Title", "Domain", "Plan", "Price (INR)", "Domain applications (repeated across plans)", "Plan enrollments", "Status", "Mode", "Created At", "Record ID"];
     const rows = filteredInternships.map((item) => [
       getTitle(item), getDomain(item), getPlanInfo(item)?.duration || item.duration || "", getPrice(item),
@@ -640,9 +596,7 @@ export default function AdminInternshipsPage() {
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-
   const inputClass = "internship-form-input";
-
   return (
     <main className="min-h-screen bg-[#f1f5f9] px-4 py-6 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-[1560px] space-y-6">
@@ -665,42 +619,33 @@ export default function AdminInternshipsPage() {
             {[{ label: "Active plans", value: stats.active }, { label: "Draft plans", value: stats.draft }, { label: "Applications", value: stats.applications }, { label: "Enrolled students", value: stats.enrolled }].map((item) => <div key={item.label} className="border-b border-r border-slate-100 px-6 py-4 last:border-r-0 sm:border-b-0"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">{item.label}</p><p className="mt-1 text-xl font-black text-slate-950">{loading ? "—" : item.value.toLocaleString("en-IN")}</p></div>)}
           </div>
         </header>
-
         {success && <div role="status" className="flex items-start justify-between gap-4 rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-4 text-sm text-emerald-800"><div className="flex gap-3"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-100"><Icon><path d="m5 12 4 4L19 6" /></Icon></span><div><p className="font-black">Action completed</p><p className="mt-1 leading-6">{success}</p></div></div><button type="button" onClick={() => setSuccess("")} className="text-xs font-bold">Dismiss</button></div>}
         {error && <div role="alert" className="flex items-start justify-between gap-4 rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-800"><div className="flex gap-3"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-100"><Icon><path d="M12 9v4m0 4h.01" /><path d="M10.3 3.8 2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.8a2 2 0 0 0-3.4 0Z" /></Icon></span><div><p className="font-black">Unable to complete request</p><p className="mt-1 leading-6">{error}</p></div></div><button type="button" onClick={() => setError("")} className="text-xs font-bold">Dismiss</button></div>}
-
         <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <StatCard label="Total internship plans" value={stats.total} helper="Matching plan records" loading={loading} tone="bg-blue-50 text-blue-600" icon={<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M8 2v4m8-4v4M3 9h18" /></>} />
           <StatCard label="Active plans" value={stats.active} helper="Available according to plan status" loading={loading} tone="bg-emerald-50 text-emerald-600" icon={<path d="m5 12 4 4L19 6" />} />
           <StatCard label="Reported enrollments" value={stats.enrolled} helper="Enrollment count reported by API" loading={loading} tone="bg-cyan-50 text-cyan-700" icon={<><circle cx="9" cy="8" r="3" /><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6m1-14a3 3 0 0 1 0 6m1 2c2 .7 3 2.2 3 4" /></>} />
           <StatCard label="Applications" value={stats.applications} helper="Domain applications reported by Main Admin API" loading={loading} tone="bg-violet-50 text-violet-600" icon={<><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" /><path d="M14 2v6h6M8 13h8m-8 4h5" /></>} />
         </section>
-
         <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
           <div className="flex flex-col gap-4 border-b border-slate-200 p-5 sm:p-6 xl:flex-row xl:items-center xl:justify-between">
             <div><div className="flex flex-wrap items-center gap-3"><h2 className="text-lg font-black text-slate-950">Internship directory</h2><span className="rounded-full border border-blue-100 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-700">{serverPage.total} matching</span></div><p className="mt-1 text-sm text-slate-500">Application counts are domain-level and repeat across duration plans. Paid and enrolled counts are plan-specific.</p></div>
             <div className="flex flex-col gap-3 sm:flex-row">
-              <div className="relative sm:w-80"><span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"><Icon className="h-4 w-4"><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></Icon></span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} maxLength={100} placeholder="Search domain, title, skill..." className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-10 pr-4 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10" /></div>
+              <div className="relative sm:w-80"><span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"><Icon className="h-4 w-4"><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></Icon></span><input type="search" aria-label="Search internships" value={search} onChange={(event) => setSearch(event.target.value)} maxLength={100} placeholder="Search domain, title, skill..." className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-10 pr-4 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10" /></div>
               <select value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }} aria-label="Filter by status" className="h-11 rounded-xl border border-slate-200 bg-white px-4 text-sm font-bold text-slate-700 outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10"><option value="all">All statuses</option><option value="active">Active</option><option value="inactive">Inactive</option><option value="draft">Draft</option><option value="closed">Closed</option></select><select aria-label="Filter by duration" value={planFilter} onChange={event => { setPlanFilter(event.target.value); setPage(1); }} className="h-11 rounded-xl border border-slate-200 px-3 text-sm"><option value="all">All durations</option>{plans.map(plan => <option key={plan.code} value={plan.code}>{plan.duration}</option>)}</select>
             </div>
           </div>
-
           {loading ? <div className="space-y-3 p-5">{[1, 2, 3, 4].map((item) => <div key={item} className="animate-pulse rounded-2xl border border-slate-100 p-5"><div className="h-5 w-52 rounded bg-slate-200" /><div className="mt-3 h-4 w-72 rounded bg-slate-100" /><div className="mt-5 h-10 rounded bg-slate-100" /></div>)}</div> : visibleInternships.length === 0 ? <div className="px-6 py-20 text-center"><div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-slate-100 text-slate-400"><Icon className="h-7 w-7"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M8 2v4m8-4v4M3 9h18" /></Icon></div><h3 className="mt-5 text-lg font-black text-slate-900">{internships.length ? "No matching internships" : "No internship plans yet"}</h3><p className="mx-auto mt-2 max-w-md text-sm leading-6 text-slate-500">{internships.length ? "Try changing your search or status filter." : "Create an internship program to add its duration plans to the directory."}</p>{!internships.length && <button type="button" onClick={openCreateModal} disabled={busy || loading || refreshing || !policy || plans.length !== 3} className="mt-6 h-11 rounded-xl bg-blue-600 px-5 text-sm font-black text-white hover:bg-blue-700">Create Internship</button>}</div> : <>
-            <div className="hidden overflow-x-auto lg:block"><table className="w-full min-w-[1120px]"><thead><tr className="border-b border-slate-200 bg-slate-50/80 text-left"><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Internship</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Plan & pricing</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Activity</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Status</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Created</th><th className="px-6 py-4 text-right text-[10px] font-black uppercase tracking-wider text-slate-500">Actions</th></tr></thead><tbody className="divide-y divide-slate-100">{visibleInternships.map((item, index) => { const id = getId(item); const status = getStatus(item); const plan = getPlanInfo(item); return <tr key={id || `${getTitle(item)}-${index}`} className="transition hover:bg-blue-50/30"><td className="px-6 py-5"><div className="flex items-center gap-3"><div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-sm font-black text-white">{initials(getTitle(item))}</div><div className="min-w-0"><p className="max-w-[300px] truncate text-sm font-black text-slate-950">{getTitle(item)}</p><p className="mt-1 max-w-[320px] truncate text-xs text-slate-500">{getDomain(item)} · {item.mode || "Mode not set"}</p></div></div></td><td className="px-6 py-5"><p className="text-sm font-black text-slate-900">{plan?.duration || item.duration || "Plan not set"}</p><p className="mt-1 text-xs font-bold text-blue-700">{formatMoney(getPrice(item))}</p></td><td className="px-6 py-5"><p className="text-sm font-bold text-slate-800">{getApplicationCount(item)} domain applications</p><p className="mt-1 text-xs text-slate-500">{getEnrolledCount(item)} enrolled · {getCount(item.planActivity?.paid ?? item.paidApplications)} paid</p><div className="mt-2 flex flex-wrap gap-1.5 text-[10px] font-semibold"><span className="rounded-md bg-amber-50 px-2 py-1 text-amber-700">Pending {getStatusCount(item, "pending")}</span><span className="rounded-md bg-blue-50 px-2 py-1 text-blue-700">Review {getStatusCount(item, "underReview")}</span><span className="rounded-md bg-emerald-50 px-2 py-1 text-emerald-700">Approved {getStatusCount(item, "approved")}</span><span className="rounded-md bg-rose-50 px-2 py-1 text-rose-700">Rejected {getStatusCount(item, "rejected")}</span></div></td><td className="px-6 py-5"><StatusBadge status={status} /><p className="mt-1 text-xs text-slate-500">{item.isSelectable === true ? "Selectable" : "Selection disabled"}</p></td><td className="px-6 py-5 text-sm font-medium text-slate-500">{formatDate(item.createdAt)}</td><td className="px-6 py-5"><div className="flex justify-end gap-2"><button type="button" onClick={() => setSelectedInternship(item)} className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-black text-slate-700 hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700">View</button>{(status !== "closed") && <button type="button" onClick={() => void handleStatusChange(item, status === "active" ? "inactive" : "active")} disabled={busy || refreshing} className={`h-9 rounded-lg border px-3 text-xs font-black disabled:opacity-50 ${status === "active" ? "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100" : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"}`}>{updatingStatusId === id ? "Saving..." : status === "active" ? "Deactivate" : "Activate"}</button>}<button type="button" onClick={() => setDeleteTarget(item)} disabled={busy || refreshing || status === "closed"} className="h-9 rounded-lg border border-rose-200 px-3 text-xs font-black text-rose-600 hover:bg-rose-50 disabled:opacity-50">Close plan</button></div></td></tr>; })}</tbody></table></div>
+            <div className="hidden overflow-x-auto lg:block"><table aria-label="Internship plan directory" className="w-full min-w-[1120px]"><thead><tr className="border-b border-slate-200 bg-slate-50/80 text-left"><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Internship</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Plan & pricing</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Activity</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Status</th><th className="px-6 py-4 text-[10px] font-black uppercase tracking-wider text-slate-500">Created</th><th className="px-6 py-4 text-right text-[10px] font-black uppercase tracking-wider text-slate-500">Actions</th></tr></thead><tbody className="divide-y divide-slate-100">{visibleInternships.map((item, index) => { const id = getId(item); const status = getStatus(item); const plan = getPlanInfo(item); return <tr key={id || `${getTitle(item)}-${index}`} className="transition hover:bg-blue-50/30"><td className="px-6 py-5"><div className="flex items-center gap-3"><div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-sm font-black text-white">{initials(getTitle(item))}</div><div className="min-w-0"><p className="max-w-[300px] truncate text-sm font-black text-slate-950">{getTitle(item)}</p><p className="mt-1 max-w-[320px] truncate text-xs text-slate-500">{getDomain(item)} · {item.mode || "Mode not set"}</p></div></div></td><td className="px-6 py-5"><p className="text-sm font-black text-slate-900">{plan?.duration || item.duration || "Plan not set"}</p><p className="mt-1 text-xs font-bold text-blue-700">{formatMoney(getPrice(item))}</p></td><td className="px-6 py-5"><p className="text-sm font-bold text-slate-800">{getApplicationCount(item)} domain applications</p><p className="mt-1 text-xs text-slate-500">{getEnrolledCount(item)} enrolled · {getCount(item.planActivity?.paid ?? item.paidApplications)} paid</p><div className="mt-2 flex flex-wrap gap-1.5 text-[10px] font-semibold"><span className="rounded-md bg-amber-50 px-2 py-1 text-amber-700">Pending {getStatusCount(item, "pending")}</span><span className="rounded-md bg-blue-50 px-2 py-1 text-blue-700">Review {getStatusCount(item, "underReview")}</span><span className="rounded-md bg-emerald-50 px-2 py-1 text-emerald-700">Approved {getStatusCount(item, "approved")}</span><span className="rounded-md bg-rose-50 px-2 py-1 text-rose-700">Rejected {getStatusCount(item, "rejected")}</span></div></td><td className="px-6 py-5"><StatusBadge status={status} /><p className="mt-1 text-xs text-slate-500">{item.isSelectable === true ? "Selectable" : "Selection disabled"}</p></td><td className="px-6 py-5 text-sm font-medium text-slate-500">{formatDate(item.createdAt)}</td><td className="px-6 py-5"><div className="flex justify-end gap-2"><button type="button" onClick={() => setSelectedInternship(item)} className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-black text-slate-700 hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700">View</button>{(status !== "closed") && <button type="button" onClick={() => void handleStatusChange(item, status === "active" ? "inactive" : "active")} disabled={busy || refreshing} className={`h-9 rounded-lg border px-3 text-xs font-black disabled:opacity-50 ${status === "active" ? "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100" : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"}`}>{updatingStatusId === id ? "Saving..." : status === "active" ? "Deactivate" : "Activate"}</button>}<button type="button" onClick={() => setDeleteTarget(item)} disabled={busy || refreshing || status === "closed"} className="h-9 rounded-lg border border-rose-200 px-3 text-xs font-black text-rose-600 hover:bg-rose-50 disabled:opacity-50">Close plan</button></div></td></tr>; })}</tbody></table></div>
             <div className="grid gap-4 p-4 lg:hidden">{visibleInternships.map((item, index) => { const id = getId(item); const status = getStatus(item); const plan = getPlanInfo(item); return <article key={id || `${getTitle(item)}-${index}`} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"><div className="flex items-start justify-between gap-3"><div className="flex min-w-0 items-center gap-3"><div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-sm font-black text-white">{initials(getTitle(item))}</div><div className="min-w-0"><h3 className="truncate text-sm font-black text-slate-950">{getTitle(item)}</h3><p className="mt-1 truncate text-xs font-semibold text-blue-600">{getDomain(item)}</p></div></div><StatusBadge status={status} /><p className="mt-1 text-xs text-slate-500">{item.isSelectable === true ? "Selectable" : "Selection disabled"}</p></div><div className="mt-4 rounded-xl border border-blue-100 bg-blue-50/60 p-4"><div className="flex items-center justify-between gap-3"><div><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Duration</p><p className="mt-1 text-sm font-black text-slate-900">{plan?.duration || item.duration || "—"}</p></div><p className="text-xl font-black text-blue-700">{formatMoney(getPrice(item))}</p></div></div><div className="mt-3 grid grid-cols-2 gap-3"><DetailItem label="Domain applications" value={String(getApplicationCount(item))} /><DetailItem label="Enrolled" value={String(getEnrolledCount(item))} /><DetailItem label="Pending" value={String(getStatusCount(item, "pending"))} /><DetailItem label="Under review" value={String(getStatusCount(item, "underReview"))} /><DetailItem label="Approved" value={String(getStatusCount(item, "approved"))} /><DetailItem label="Rejected" value={String(getStatusCount(item, "rejected"))} /><DetailItem label="Mode" value={item.mode || "—"} /><DetailItem label="Created" value={formatDate(item.createdAt)} /></div><div className="mt-4 grid grid-cols-2 gap-2"><button type="button" onClick={() => setSelectedInternship(item)} className="h-10 rounded-xl border border-slate-200 text-sm font-black text-slate-700 hover:bg-slate-50">View details</button>{(status !== "closed") ? <button type="button" onClick={() => void handleStatusChange(item, status === "active" ? "inactive" : "active")} disabled={busy || refreshing} className="h-10 rounded-xl border border-blue-200 bg-blue-50 text-sm font-black text-blue-700 disabled:opacity-50">{updatingStatusId === id ? "Saving..." : status === "active" ? "Deactivate" : "Activate"}</button> : <span className="self-center text-center text-xs text-slate-500">Closed</span>}</div></article>; })}</div>
             <div className="flex flex-col gap-3 border-t border-slate-200 bg-slate-50/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs font-medium text-slate-500">Showing <span className="font-black text-slate-800">{(currentPage - 1) * PAGE_SIZE + 1}–{Math.min(currentPage * PAGE_SIZE, serverPage.total)}</span> of <span className="font-black text-slate-800">{serverPage.total}</span> matching plans</p><div className="flex items-center gap-2"><button type="button" onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={busy || refreshing || currentPage <= 1} className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 disabled:opacity-40">Previous</button><span className="px-2 text-xs font-bold text-slate-500">Page {currentPage} of {totalPages}</span><button type="button" onClick={() => setPage((value) => Math.min(totalPages, value + 1))} disabled={busy || refreshing || currentPage >= totalPages} className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 disabled:opacity-40">Next</button></div></div>
           </>}
         </section>
-
-        <section className="rounded-2xl border border-blue-100 bg-gradient-to-r from-blue-50 to-cyan-50 p-5 sm:p-6"><div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-xs font-black uppercase tracking-[0.16em] text-blue-700">Configured duration pricing</p><p className="mt-1 text-sm text-slate-600">{policy ? `${policy.passingMarks}/${policy.totalMarks} assessment pass · ${policy.selectionWindowHours}h selection window · Verified payment and Operations approval required` : "Server policy unavailable"}</p></div><div className="grid grid-cols-3 gap-2 sm:gap-3">{plans.map((plan) => <div key={plan.code} className="rounded-xl border border-white bg-white/90 px-3 py-3 text-center shadow-sm"><p className="text-[10px] font-bold text-slate-500">{plan.duration}</p><p className="mt-1 text-base font-black text-slate-950">{formatMoney(plan.price)}</p></div>)}</div></div></section>
+        <section className="rounded-2xl border border-blue-100 bg-gradient-to-r from-blue-50 to-cyan-50 p-5 sm:p-6"><div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-xs font-black uppercase tracking-[0.16em] text-blue-700">Configured duration pricing</p><p className="mt-1 text-sm text-slate-600">{policy ? `${policy.passingMarks}/${policy.totalMarks} assessment pass · ${policy.applicantCredentialValidityHours}h applicant validity · ${policy.checkoutValidityMinutes}min checkout · No expiry reset · Verified payment and Operations approval required` : "Server policy unavailable"}</p></div><div className="grid grid-cols-3 gap-2 sm:gap-3">{plans.map((plan) => <div key={plan.code} className="rounded-xl border border-white bg-white/90 px-3 py-3 text-center shadow-sm"><p className="text-[10px] font-bold text-slate-500">{plan.duration}</p><p className="mt-1 text-base font-black text-slate-950">{formatMoney(plan.price)}</p></div>)}</div></div></section>
       </div>
-
-      {showCreateModal && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) closeCreateModal(); }}><section role="dialog" aria-modal="true" aria-labelledby="create-internship-title" className="flex max-h-[94vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-white/20 bg-white shadow-2xl"><div className="flex items-start justify-between border-b border-slate-200 p-5 sm:p-6"><div><p className="text-xs font-black uppercase tracking-[0.18em] text-blue-600">New program</p><h2 id="create-internship-title" className="mt-2 text-2xl font-black text-slate-950">Create Internship</h2><p className="mt-1 text-sm text-slate-500">One program submission requests all three duration plans.</p></div><button type="button" onClick={closeCreateModal} disabled={creating} aria-label="Close create dialog" className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 disabled:opacity-50"><Icon><path d="m7 7 10 10M17 7 7 17" /></Icon></button></div><form onSubmit={handleCreate} className="min-h-0 flex-1 overflow-y-auto"><div className="space-y-5 p-5 sm:p-6">{error && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}<div className="rounded-2xl border border-blue-100 bg-blue-50/70 p-4"><p className="text-sm font-black text-blue-950">Automatic plan structure</p><p className="mt-1 text-xs leading-5 text-blue-800">The existing API receives the three configured durations. Final plan creation and prices are validated by the backend.</p><div className="mt-4 grid grid-cols-3 gap-2">{plans.map((plan) => <div key={plan.code} className="rounded-xl border border-white bg-white p-3 text-center"><p className="text-[10px] font-bold text-slate-500">{plan.label}</p><p className="mt-1 text-xs font-black text-slate-800">{plan.duration}</p><p className="mt-1 text-sm font-black text-blue-700">{formatMoney(plan.price)}</p></div>)}</div></div><div className="grid gap-5 sm:grid-cols-2"><Field label="Internship domain" required><input value={form.domain} onChange={(event) => updateForm("domain", event.target.value)} placeholder="e.g. Java Full Stack" maxLength={100} required className={inputClass} /></Field><Field label="Mode"><select value={form.mode} onChange={(event) => updateForm("mode", event.target.value)} className={inputClass}><option value="Remote">Remote</option><option value="Hybrid">Hybrid</option><option value="On-site">On-site</option></select></Field></div><div className="rounded-xl border border-violet-100 bg-violet-50/70 p-4"><p className="text-xs font-black uppercase tracking-wider text-violet-700">Generated title preview</p><p className="mt-1 text-sm font-bold text-violet-950">{generateProgramTitle(form.domain)}</p></div><Field label="Initial status"><select value={form.status} onChange={(event) => updateForm("status", event.target.value as InternshipStatus)} className={inputClass}><option value="draft">Draft</option><option value="active">Active</option><option value="inactive">Inactive</option></select></Field><div className="grid gap-5 sm:grid-cols-2"><Field label="Skills · comma separated"><input value={form.skills} onChange={(event) => updateForm("skills", event.target.value)} placeholder="Java, Spring Boot, REST API" maxLength={500} className={inputClass} /></Field><Field label="Technologies · comma separated"><input value={form.technologies} onChange={(event) => updateForm("technologies", event.target.value)} placeholder="Java, MySQL, Git, React" maxLength={500} className={inputClass} /></Field></div><Field label="Internship description" required><textarea value={form.description} onChange={(event) => updateForm("description", event.target.value)} placeholder="Describe the internship, learning outcomes, projects and responsibilities..." rows={6} maxLength={3000} required className={`${inputClass} resize-y`} /><span className="mt-1 block text-right text-[10px] text-slate-400">{form.description.length}/3000</span></Field></div><div className="flex flex-col-reverse gap-3 border-t border-slate-200 bg-white p-4 sm:flex-row sm:justify-end sm:p-5"><button type="button" onClick={closeCreateModal} disabled={creating} className="h-11 rounded-xl border border-slate-200 px-5 text-sm font-black text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancel</button><button type="submit" disabled={creating || loading || refreshing || !policy || plans.length !== 3 || !form.domain.trim() || !form.description.trim()} className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-700 px-6 text-sm font-black text-white shadow-lg shadow-blue-500/20 disabled:cursor-not-allowed disabled:opacity-50">{creating && <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />}{creating ? "Creating plans..." : "Create internship plans"}</button></div></form></section></div>}
-
+      {showCreateModal && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) closeCreateModal(); }}><section role="dialog" aria-modal="true" aria-labelledby="create-internship-title" className="flex max-h-[94vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-white/20 bg-white shadow-2xl"><div className="flex items-start justify-between border-b border-slate-200 p-5 sm:p-6"><div><p className="text-xs font-black uppercase tracking-[0.18em] text-blue-600">New program</p><h2 id="create-internship-title" className="mt-2 text-2xl font-black text-slate-950">Create Internship</h2><p className="mt-1 text-sm text-slate-500">One program submission requests all three duration plans.</p></div><button type="button" onClick={closeCreateModal} disabled={creating} aria-label="Close create dialog" className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 disabled:opacity-50"><Icon><path d="m7 7 10 10M17 7 7 17" /></Icon></button></div><form onSubmit={handleCreate} className="min-h-0 flex-1 overflow-y-auto"><div className="space-y-5 p-5 sm:p-6">{error && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}<div className="rounded-2xl border border-blue-100 bg-blue-50/70 p-4"><p className="text-sm font-black text-blue-950">Automatic plan structure</p><p className="mt-1 text-xs leading-5 text-blue-800">The existing API receives the three configured durations. Final plan creation and prices are validated by the backend.</p><div className="mt-4 grid grid-cols-3 gap-2">{plans.map((plan) => <div key={plan.code} className="rounded-xl border border-white bg-white p-3 text-center"><p className="text-[10px] font-bold text-slate-500">{plan.label}</p><p className="mt-1 text-xs font-black text-slate-800">{plan.duration}</p><p className="mt-1 text-sm font-black text-blue-700">{formatMoney(plan.price)}</p></div>)}</div></div><div className="grid gap-5 sm:grid-cols-2"><Field label="Internship domain" required><input value={form.domain} onChange={(event) => updateForm("domain", event.target.value)} placeholder="e.g. Java Full Stack" maxLength={100} required className={inputClass} /></Field><Field label="Mode"><select value={form.mode} onChange={(event) => updateForm("mode", event.target.value)} className={inputClass}><option value="Remote">Remote</option><option value="Hybrid">Hybrid</option><option value="On-site">On-site</option></select></Field></div><div className="rounded-xl border border-violet-100 bg-violet-50/70 p-4"><p className="text-xs font-black uppercase tracking-wider text-violet-700">Generated title preview</p><p className="mt-1 text-sm font-bold text-violet-950">{generateProgramTitle(form.domain)}</p></div><Field label="Capacity per plan (0 = unlimited)"><input type="number" min={0} max={1000000} step={1} required value={form.maxStudents} onChange={event => updateForm("maxStudents", event.target.value)} className={inputClass} /></Field><Field label="Initial status"><select value={form.status} onChange={(event) => updateForm("status", event.target.value as InternshipStatus)} className={inputClass}><option value="draft">Draft</option><option value="active">Active</option><option value="inactive">Inactive</option></select></Field><div className="grid gap-5 sm:grid-cols-2"><Field label="Skills · comma separated"><input value={form.skills} onChange={(event) => updateForm("skills", event.target.value)} placeholder="Java, Spring Boot, REST API" maxLength={500} className={inputClass} /></Field><Field label="Technologies · comma separated"><input value={form.technologies} onChange={(event) => updateForm("technologies", event.target.value)} placeholder="Java, MySQL, Git, React" maxLength={500} className={inputClass} /></Field></div><Field label="Internship description" required><textarea value={form.description} onChange={(event) => updateForm("description", event.target.value)} placeholder="Describe the internship, learning outcomes, projects and responsibilities..." rows={6} maxLength={3000} required className={`${inputClass} resize-y`} /><span className="mt-1 block text-right text-[10px] text-slate-400">{form.description.length}/3000</span></Field></div><div className="flex flex-col-reverse gap-3 border-t border-slate-200 bg-white p-4 sm:flex-row sm:justify-end sm:p-5"><button type="button" onClick={closeCreateModal} disabled={creating} className="h-11 rounded-xl border border-slate-200 px-5 text-sm font-black text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancel</button><button type="submit" disabled={creating || loading || refreshing || !policy || plans.length !== 3 || !form.domain.trim() || !form.description.trim()} className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-700 px-6 text-sm font-black text-white shadow-lg shadow-blue-500/20 disabled:cursor-not-allowed disabled:opacity-50">{creating && <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />}{creating ? "Creating plans..." : "Create internship plans"}</button></div></form></section></div>}
       {selectedInternship && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedInternship(null); }}><section role="dialog" aria-modal="true" aria-labelledby="internship-details-title" className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl"><div className="flex items-start justify-between border-b border-slate-200 p-5 sm:p-6"><div className="flex min-w-0 items-center gap-4"><div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-sm font-black text-white">{initials(getTitle(selectedInternship))}</div><div className="min-w-0"><p className="text-xs font-black uppercase tracking-wider text-blue-600">Internship details</p><h2 id="internship-details-title" className="mt-1 truncate text-xl font-black text-slate-950">{getTitle(selectedInternship)}</h2><p className="mt-1 text-sm font-semibold text-slate-500">{getDomain(selectedInternship)}</p></div></div><button type="button" onClick={() => setSelectedInternship(null)} aria-label="Close details" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200"><Icon><path d="m7 7 10 10M17 7 7 17" /></Icon></button></div><div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 sm:p-6"><div className="flex flex-wrap items-center gap-2"><StatusBadge status={getStatus(selectedInternship)} /><span className="rounded-full border border-blue-100 bg-blue-50 px-3 py-1 text-xs font-bold text-blue-700">{getPlanInfo(selectedInternship)?.duration || selectedInternship.duration || "Plan not set"}</span></div><div><p className="text-xs font-black uppercase tracking-wider text-slate-400">Description</p><p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-slate-600">{selectedInternship.description || "No description available."}</p></div><div className="grid gap-3 sm:grid-cols-2"><DetailItem label="Plan price" value={formatMoney(getPrice(selectedInternship))} /><DetailItem label="Plan code" value={selectedInternship.planCode || "—"} /><DetailItem label="Mode" value={selectedInternship.mode || "—"} /><DetailItem label="Location" value={selectedInternship.location || "—"} /><DetailItem label="Domain applications" value={String(getApplicationCount(selectedInternship))} /><DetailItem label="Pending applications" value={String(getStatusCount(selectedInternship, "pending"))} /><DetailItem label="Under-review applications" value={String(getStatusCount(selectedInternship, "underReview"))} /><DetailItem label="Approved applications" value={String(getStatusCount(selectedInternship, "approved"))} /><DetailItem label="Rejected applications" value={String(getStatusCount(selectedInternship, "rejected"))} /><DetailItem label="Enrolled students" value={String(getEnrolledCount(selectedInternship))} /><DetailItem label="Plan selections" value={String(getCount(selectedInternship.planActivity?.applications ?? selectedInternship.selectedApplications))} /><DetailItem label="Paid plan applications" value={String(getCount(selectedInternship.planActivity?.paid ?? selectedInternship.paidApplications))} /><DetailItem label="Maximum students" value={selectedInternship.maxStudents ? String(selectedInternship.maxStudents) : "Unlimited / not set"} /><DetailItem label="Stipend" value={selectedInternship.stipend ? String(selectedInternship.stipend) : "—"} /><DetailItem label="Public listing" value={selectedInternship.isPublic === true ? "Yes" : "No"} /><DetailItem label="Student selectable" value={selectedInternship.isSelectable === true ? "Yes" : "No"} /><DetailItem label="Created" value={formatDate(selectedInternship.createdAt)} /><DetailItem label="Last updated" value={formatDate(selectedInternship.updatedAt)} /></div>{(selectedInternship.skills?.length || selectedInternship.technologies?.length) ? <div className="space-y-4">{selectedInternship.skills && selectedInternship.skills.length > 0 && <div><p className="text-xs font-black uppercase tracking-wider text-slate-400">Skills</p><div className="mt-2 flex flex-wrap gap-2">{selectedInternship.skills.map((value, index) => <span key={`${value}-${index}`} className="rounded-lg border border-blue-100 bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-700">{value}</span>)}</div></div>}{selectedInternship.technologies && selectedInternship.technologies.length > 0 && <div><p className="text-xs font-black uppercase tracking-wider text-slate-400">Technologies</p><div className="mt-2 flex flex-wrap gap-2">{selectedInternship.technologies.map((value, index) => <span key={`${value}-${index}`} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700">{value}</span>)}</div></div>}</div> : null}<div className="rounded-xl border border-slate-200 bg-slate-50 p-4"><p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Record ID</p><p className="mt-1 break-all font-mono text-xs text-slate-600">{getId(selectedInternship) || "Not available"}</p></div></div><div className="flex flex-col-reverse gap-2 border-t border-slate-200 bg-slate-50 p-4 sm:flex-row sm:justify-between"><button type="button" onClick={() => setDeleteTarget(selectedInternship)} disabled={busy || refreshing || getStatus(selectedInternship) === "closed"} className="h-10 rounded-xl border border-rose-200 bg-white px-5 text-sm font-black text-rose-600 hover:bg-rose-50">Close plan</button><button type="button" onClick={() => setSelectedInternship(null)} className="h-10 rounded-xl bg-slate-950 px-5 text-sm font-black text-white hover:bg-slate-800">Close</button></div></section></div>}
-
       {deleteTarget && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget && !deletingId) setDeleteTarget(null); }}><section role="dialog" aria-modal="true" aria-labelledby="delete-internship-title" className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl"><div className="p-6"><div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-50 text-rose-600"><Icon className="h-6 w-6"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 5v5m4-5v5" /></Icon></div>{error && <p role="alert" className="mt-3 text-sm text-rose-700">{error}</p>}<h2 id="delete-internship-title" className="mt-5 text-xl font-black text-slate-950">Close internship plan?</h2><p className="mt-2 text-sm leading-6 text-slate-500">You are requesting closure of <strong className="text-slate-800">{getPlanInfo(deleteTarget)?.duration || deleteTarget.duration || "this"}</strong> from <strong className="text-slate-800">{getTitle(deleteTarget)}</strong>.</p><div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4"><p className="text-xs leading-5 text-amber-800">Closing disables future selection and preserves historical records.</p></div><div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end"><button type="button" onClick={() => setDeleteTarget(null)} disabled={Boolean(deletingId)} className="h-11 rounded-xl border border-slate-200 px-5 text-sm font-black text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancel</button><button type="button" onClick={() => void handleDelete()} disabled={Boolean(deletingId)} className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-rose-600 px-5 text-sm font-black text-white hover:bg-rose-700 disabled:opacity-60">{deletingId && <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />}{deletingId ? "Processing..." : "Confirm closure"}</button></div></div></section></div>}
-
       <style jsx global>{`
         .internship-form-input{display:block;width:100%;min-height:44px;border-radius:.75rem;border:1px solid rgb(226 232 240);background:#fff;padding:.7rem .9rem;font-size:.875rem;line-height:1.25rem;color:rgb(15 23 42);outline:none;transition:border-color 150ms ease,box-shadow 150ms ease}
         .internship-form-input::placeholder{color:rgb(148 163 184)}

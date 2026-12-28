@@ -8,6 +8,8 @@ import Student, { hasStudentMainAdminApproval } from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { requireStudentOperationsTrainingAccess, StudentOperationsServiceError } from "@/services/student-operations.service";
 import type { Connection } from "mongoose";
+import Internship from "@/models/Internship";
+import { getPlacementInterviewModel, ensurePlacementInterviewIndexes, createPlacementInterview as createInterviewRecord, updatePlacementInterview as updateInterviewRecord, transitionPlacementInterview as transitionInterviewRecord, PLACEMENT_INTERVIEW_CATEGORIES, PLACEMENT_INTERVIEW_DIFFICULTIES, PLACEMENT_INTERVIEW_STATUSES, type PlacementInterviewInput, type PlacementInterviewCategory, type PlacementInterviewDifficulty } from "@/models/Placement";
 import { getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, type StudentTaskEnrollment } from "@/models/StudentTask";
 
 import { PlacementError, getPlacementModel, ensurePlacementIndexes, createPlacement as createRecord, updatePlacement as updateRecord, transitionPlacement as transitionRecord, listAvailablePlacements, serializePlacement, PLACEMENT_STATUSES, type PlacementActor, type PlacementAction, type PlacementStatus, type CreatePlacementInput, type UpdatePlacementInput } from "@/models/Placement";
@@ -170,7 +172,6 @@ async function loadEnrollment(
     student.emailVerified !== true || student.dashboardMustChangePassword !== false || student.operationsSyncStatus !== "synced" || student.studentOpsStatus !== "active" || student.paymentStatus !== "paid" || student.paymentRefundedAt != null ||
     student.isActive !== true ||
     student.accountLocked === true ||
-    student.journeyExpired === true ||
     student.applicationStatus !== "approved" ||
     student.adminApprovalStatus !== "approved" ||
     (
@@ -187,7 +188,7 @@ async function loadEnrollment(
     );
   }
   if (student.lockedUntil != null && dateValue(student.lockedUntil, "lockedUntil").getTime() > Date.now()) fail("ACCOUNT_LOCKED", "Student account is locked.", 403);
-  for (const value of [student.journeyExpiresAt, student.credentialsExpiresAt]) {
+  for (const value of [student.dashboardCredentialsExpiresAt]) {
     if (value != null && dateValue(value, "accessExpiry").getTime() <= Date.now()) fail("ACCESS_EXPIRED", "Student access has expired.", 403);
   }
   const orderId = stringValue(
@@ -438,5 +439,143 @@ export async function reviewApplication(request: NextRequest, input: ReviewPlace
   if (input.status === "selected") fail("VACANCY_TRANSACTION_REQUIRED", "Final selection requires atomic vacancy and application updates. Contact Main Admin.", 503);
   return reviewPlacementApplication(connection, await actorFor(request), enrollment, input);
 }
-const placementService = { createPlacement, updatePlacement, transitionPlacement, listAdminPlacements, listStudentPlacements, getStudentPlacement, applyPlacement, withdrawApplication, listMyPlacementApplications, listPlacementApplications, reviewApplication };
+
+type InterviewStatus = typeof PLACEMENT_INTERVIEW_STATUSES[number];
+type InterviewFilters = { page?: number; limit?: number; category?: PlacementInterviewCategory; difficulty?: PlacementInterviewDifficulty; topic?: string; search?: string };
+type AdminInterviewFilters = InterviewFilters & { domain?: string; status?: InterviewStatus };
+
+async function officialInterviewDomains(): Promise<string[]> {
+  await connectDB();
+  const records = await Internship.find({ status: "active" }).select("domain assessmentDomain internshipDomain track").limit(2001).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  if (records.length > 2000) fail("CATALOG_LIMIT", "Internship catalog exceeds supported limits.", 503);
+  const domains = new Map<string, string>();
+  for (const record of records) {
+    const raw = record as unknown as JsonRecord;
+    for (const value of [raw.domain, raw.assessmentDomain, raw.internshipDomain, raw.track]) {
+      if (typeof value !== "string" || value.trim().length < 2 || value.trim().length > 160) continue;
+      const name = value.trim();
+      const key = normalizeStudentTaskDomain(name);
+      if (key && !domains.has(key)) domains.set(key, name);
+    }
+  }
+  return [...domains.values()].sort((a, b) => a.localeCompare(b));
+}
+
+function interviewId(id: string) {
+  if (typeof id !== "string" || !/^CN-INT-[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}$/.test(id)) fail("INVALID_ID", "Invalid interview question ID.");
+}
+
+function literalPattern(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function interviewFilter(options: InterviewFilters) {
+  const filter: Record<string, unknown> = {};
+  if (options.category !== undefined) {
+    if (!PLACEMENT_INTERVIEW_CATEGORIES.includes(options.category)) fail("INVALID_CATEGORY", "Invalid interview category.");
+    filter.category = options.category;
+  }
+  if (options.difficulty !== undefined) {
+    if (!PLACEMENT_INTERVIEW_DIFFICULTIES.includes(options.difficulty)) fail("INVALID_DIFFICULTY", "Invalid difficulty.");
+    filter.difficulty = options.difficulty;
+  }
+  if (options.topic !== undefined) filter.topic = { $regex: `^${literalPattern(stringValue(options.topic, "topic", 160))}$`, $options: "i" };
+  if (options.search !== undefined && options.search !== "") {
+    const pattern = literalPattern(stringValue(options.search, "search", 120));
+    filter.$or = [{ question: { $regex: pattern, $options: "i" } }, { topic: { $regex: pattern, $options: "i" } }];
+  }
+  return filter;
+}
+
+const interviewIndexPromises = new WeakMap<Connection, Promise<void>>();
+async function ensureInterviewIndexes(connection: Connection) {
+  let pending = interviewIndexPromises.get(connection);
+  if (!pending) {
+    pending = ensurePlacementInterviewIndexes(connection).catch(error => { interviewIndexPromises.delete(connection); throw error; });
+    interviewIndexPromises.set(connection, pending);
+  }
+  await pending;
+}
+
+export async function getPlacementInterviewCatalog(request: NextRequest) {
+  await adminContext(request);
+  const domains = await officialInterviewDomains();
+  await actorFor(request);
+  return { domains, categories: PLACEMENT_INTERVIEW_CATEGORIES, difficulties: PLACEMENT_INTERVIEW_DIFFICULTIES, statuses: PLACEMENT_INTERVIEW_STATUSES };
+}
+
+export async function createPlacementInterview(request: NextRequest, input: PlacementInterviewInput) {
+  const { connection } = await adminContext(request);
+  const domains = await officialInterviewDomains();
+  await ensureInterviewIndexes(connection);
+  return (await createInterviewRecord(connection, await actorFor(request), input, domains)).toObject();
+}
+
+export async function updatePlacementInterview(request: NextRequest, id: string, version: number, input: PlacementInterviewInput) {
+  interviewId(id); versionCheck(version);
+  const { connection } = await adminContext(request);
+  const domains = await officialInterviewDomains();
+  return (await updateInterviewRecord(connection, await actorFor(request), id, version, input, domains)).toObject();
+}
+
+export async function transitionPlacementInterview(request: NextRequest, id: string, version: number, action: "publish" | "archive") {
+  interviewId(id); versionCheck(version);
+  if (action !== "publish" && action !== "archive") fail("INVALID_ACTION", "Invalid interview action.");
+  const { connection } = await adminContext(request);
+  const domains = action === "publish" ? await officialInterviewDomains() : [];
+  return (await transitionInterviewRecord(connection, await actorFor(request), id, version, action, domains)).toObject();
+}
+
+export async function listAdminPlacementInterviews(request: NextRequest, options: AdminInterviewFilters = {}) {
+  const { connection } = await adminContext(request);
+  const { page, limit } = pagination(options.page, options.limit);
+  const filter = interviewFilter(options);
+  if (options.domain !== undefined) {
+    const key = normalizeStudentTaskDomain(stringValue(options.domain, "domain", 160));
+    if (!key) fail("INVALID_DOMAIN", "Invalid domain.");
+    filter.domainKey = key;
+  }
+  if (options.status !== undefined) {
+    if (!PLACEMENT_INTERVIEW_STATUSES.includes(options.status)) fail("INVALID_STATUS", "Invalid interview status.");
+    filter.status = options.status;
+  }
+  const model = await getPlacementInterviewModel(connection);
+  const [questions, total] = await Promise.all([
+    model.find(filter).sort({ updatedAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+    model.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec()
+  ]);
+  await actorFor(request);
+  return { questions, total, page, limit, totalPages: Math.ceil(total / limit) };
+}
+
+const studentInterviewFields = "questionId domain category topic question answer explanation solutionCode interviewTips difficulty -_id";
+
+export async function listStudentPlacementInterviews(request: NextRequest, options: InterviewFilters = {}) {
+  const { connection, enrollment } = await studentContext(request);
+  const { page, limit } = pagination(options.page, options.limit);
+  const scope = { domainKey: normalizeStudentTaskDomain(enrollment.domain), status: "published" as const, publishedAt: { $lte: new Date() }, publishedBy: { $type: "string" as const, $ne: "" } };
+  const filter = { ...interviewFilter(options), ...scope };
+  const model = await getPlacementInterviewModel(connection);
+  const [questions, total, counts] = await Promise.all([
+    model.find(filter).select(studentInterviewFields).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+    model.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec(),
+    model.aggregate<{ _id: PlacementInterviewCategory; count: number }>([{ $match: scope }, { $group: { _id: "$category", count: { $sum: 1 } } }]).option({ maxTimeMS: QUERY_TIMEOUT }).exec()
+  ]);
+  const current = await studentContext(request);
+  if (current.enrollment.studentId !== enrollment.studentId || normalizeStudentTaskDomain(current.enrollment.domain) !== scope.domainKey) fail("ENROLLMENT_CHANGED", "Enrollment changed. Reload and retry.", 409);
+  return { domain: enrollment.domain, questions, total, page, limit, totalPages: Math.ceil(total / limit), categories: PLACEMENT_INTERVIEW_CATEGORIES.map(category => ({ category, count: counts.find(row => row._id === category)?.count ?? 0 })) };
+}
+
+export async function getStudentPlacementInterview(request: NextRequest, id: string) {
+  interviewId(id);
+  const { connection, enrollment } = await studentContext(request);
+  const domainKey = normalizeStudentTaskDomain(enrollment.domain);
+  const question = await (await getPlacementInterviewModel(connection)).findOne({ questionId: id, domainKey, status: "published", publishedAt: { $lte: new Date() }, publishedBy: { $type: "string", $ne: "" } }).select(studentInterviewFields).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  if (!question) fail("NOT_FOUND", "Interview question unavailable.", 404);
+  const current = await studentContext(request);
+  if (current.enrollment.studentId !== enrollment.studentId || normalizeStudentTaskDomain(current.enrollment.domain) !== domainKey) fail("ENROLLMENT_CHANGED", "Enrollment changed. Reload and retry.", 409);
+  return question;
+}
+
+const placementService = { createPlacement, updatePlacement, transitionPlacement, listAdminPlacements, listStudentPlacements, getStudentPlacement, applyPlacement, withdrawApplication, listMyPlacementApplications, listPlacementApplications, reviewApplication, getPlacementInterviewCatalog, createPlacementInterview, updatePlacementInterview, transitionPlacementInterview, listAdminPlacementInterviews, listStudentPlacementInterviews, getStudentPlacementInterview };
 export default placementService;

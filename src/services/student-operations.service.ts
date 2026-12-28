@@ -35,7 +35,8 @@ import {
   STUDENT_OPERATIONS_FLOW_LIMITS as MODEL_FLOW_LIMITS,
   type StudentOperationsTrainingModule,
 } from "@/models/StudentOperations";
-import { hashPassword } from "@/lib/auth";
+import { hashPassword, getVerifiedMainAdminFromToken } from "@/lib/auth";
+import { getWeeklyAssessmentEnrollmentWindow } from "@/models/WeeklyAssessment";
 import {
   sendNotificationEmail,
   sendStudentAdminOtpEmail,
@@ -108,7 +109,9 @@ export const STUDENT_OPERATIONS_FLOW_LIMITS = Object.freeze({
   WEEKLY_ASSESSMENT_QUESTION_COUNT: 30,
   WEEKLY_ASSESSMENT_DURATION_MINUTES: 15,
   WEEKLY_ASSESSMENT_TIMEZONE: "Asia/Kolkata",
-  WEEKLY_ASSESSMENT_DAY: "Saturday",
+  WEEKLY_ASSESSMENT_DAY: "enrollment-relative",
+  APPLICANT_CREDENTIAL_VALIDITY_HOURS: 72,
+  EXPIRY_RESETS_ON_RETRY: false,
   WEEKLY_ASSESSMENT_PASSING_REQUIRED: false,
 });
 export const STUDENT_OPERATIONS_PLAN_CONFIG = Object.freeze({
@@ -944,6 +947,7 @@ export function getStudentOperationsPlans():
 }
 export function getInternshipSelectionDeadline(
   assessmentPassedAt: Date,
+  credentialsGeneratedAt?: Date,
 ): Date {
   if (
     !isValidDate(assessmentPassedAt) ||
@@ -953,6 +957,10 @@ export function getInternshipSelectionDeadline(
       "INVALID_ASSESSMENT_DATE",
       "A valid assessment completion date is required.",
     );
+  }
+  if (credentialsGeneratedAt !== undefined) {
+    if (!isValidDate(credentialsGeneratedAt) || credentialsGeneratedAt > assessmentPassedAt || assessmentPassedAt.getTime() >= credentialsGeneratedAt.getTime() + 72 * 60 * 60 * 1000) throw new StudentOperationsServiceError("INVALID_APPLICANT_WINDOW", "The original applicant window is invalid.", 409);
+    return new Date(credentialsGeneratedAt.getTime() + 72 * 60 * 60 * 1000);
   }
   return new Date(
     assessmentPassedAt.getTime() +
@@ -1050,7 +1058,9 @@ export async function requireStudentOperationsPermission(
 export interface StudentOperationsEligibilityRecord {
   flowVersion?: number;
   dateOfBirth?: Date | null;
+  credentialsGeneratedAt?: Date | null;
   credentialsExpiresAt?: Date | null;
+  lockedUntil?: Date | null;
   journeyExpiresAt?: Date | null;
   operationsSyncStatus?: string;
   studentOpsStatus?: string;
@@ -1113,7 +1123,7 @@ export interface StudentOperationsEligibilityRecord {
 export function assertStudentOperationsMainApproval(
   student: StudentOperationsEligibilityRecord,
 ): void {
-  if ((student.flowVersion !== 2 && (student.isActive !== true || student.accountLocked === true)) || student.adminApprovalStatus !== "approved" || student.applicationStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) || !isValidDate(student.adminApprovedAt) || student.adminApprovedAt.getTime() > Date.now()) {
+  if ((student.accountLocked === true || (student.lockedUntil != null && (!isValidDate(student.lockedUntil) || student.lockedUntil.getTime() > Date.now())) || (student.flowVersion !== 2 && student.isActive !== true)) || student.adminApprovalStatus !== "approved" || student.applicationStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(String(student.adminApprovedBy ?? "")) || !isValidDate(student.adminApprovedAt) || student.adminApprovedAt.getTime() > Date.now()) {
     throw new StudentOperationsServiceError(
       "MAIN_ADMIN_APPROVAL_REQUIRED",
       "Main Admin approval is required.",
@@ -1127,7 +1137,7 @@ export function assertStudentOperationsAssessmentPassed(
   assertStudentOperationsMainApproval(student);
   const v2 = student.flowVersion === 2;
   const threshold = v2 ? student.assessmentPassingScore : ASSESSMENT_CONSTANTS.PASSING_MARKS;
-  if (typeof threshold !== "number" || !Number.isSafeInteger(threshold) || threshold < 1 || threshold > ASSESSMENT_CONSTANTS.TOTAL_MARKS || (!v2 && student.assessmentPassingScore != null && student.assessmentPassingScore !== threshold) || student.resultStatus !== "passed" || !["passed", "evaluated"].includes(student.assessmentStatus ?? "") || typeof student.assessmentScore !== "number" || !Number.isSafeInteger(student.assessmentScore) || student.assessmentScore < threshold || student.assessmentScore > ASSESSMENT_CONSTANTS.TOTAL_MARKS) {
+  if (typeof threshold !== "number" || !Number.isSafeInteger(threshold) || threshold !== ASSESSMENT_CONSTANTS.PASSING_MARKS || (!v2 && student.assessmentPassingScore != null && student.assessmentPassingScore !== threshold) || student.resultStatus !== "passed" || !["passed", "evaluated"].includes(student.assessmentStatus ?? "") || typeof student.assessmentScore !== "number" || !Number.isSafeInteger(student.assessmentScore) || student.assessmentScore < threshold || student.assessmentScore > ASSESSMENT_CONSTANTS.TOTAL_MARKS) {
     throw new StudentOperationsServiceError("ASSESSMENT_NOT_PASSED", "A verified passing selection assessment is required.", 409);
   }
   if (v2) {
@@ -1177,6 +1187,7 @@ export function assertStudentOperationsPlanSelection(
     throw new StudentOperationsServiceError("INVALID_INTERNSHIP_PLAN", "Stored internship plan references conflict.", 409);
   }
   const plan = getStudentOperationsPlan(canonical || legacy);
+  if (student.flowVersion === 2 && (!isValidDate(student.credentialsGeneratedAt) || !isValidDate(student.credentialsExpiresAt) || student.credentialsGeneratedAt > selectedAt || student.credentialsExpiresAt.getTime() !== student.credentialsGeneratedAt.getTime() + 72 * 60 * 60 * 1000 || deadline.getTime() > student.credentialsExpiresAt.getTime())) throw new StudentOperationsServiceError("INVALID_APPLICANT_WINDOW", "The original applicant credential window must be preserved.", 409);
   const startedAt = student.internshipSelectionWindowStartedAt;
   if (!isValidDate(startedAt) || startedAt.getTime() > selectedAt.getTime() || deadline.getTime() <= startedAt.getTime() || (student.flowVersion === 2 && isValidDate(student.credentialsExpiresAt) ? deadline.getTime() > Math.min(startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000, student.credentialsExpiresAt.getTime()) : deadline.getTime() !== startedAt.getTime() + STUDENT_OPERATIONS_FLOW_LIMITS.PLAN_SELECTION_HOURS * 60 * 60 * 1000) || (student.flowVersion === 2 && !isValidDate(student.credentialsExpiresAt)) || student.internshipDurationDays !== plan.durationDays || student.internshipDurationMonths !== plan.durationMonths) {
     throw new StudentOperationsServiceError("INVALID_PLAN_SELECTION", "The selected plan or selection window is invalid.", 409);
@@ -1373,7 +1384,7 @@ export function assertStudentOperationsVerifiedPayment(
   if (captures.length !== 1 || !capture || capture.paymentId !== payment.paymentId || capture.amountInPaise !== plan.amountInPaise || capture.currency !== plan.currency || !isValidDate(capture.capturedAt) || capture.capturedAt.getTime() > now.getTime() || capture.capturedAt.getTime() < student.internshipSelectionAt!.getTime() || capture.capturedAt.getTime() > payment.verifiedAt.getTime() || capture.capturedAt.getTime() > student.paymentVerifiedAt.getTime()) {
     throw new StudentOperationsServiceError("PAYMENT_CAPTURE_INVALID", "A unique verified capture is required.", 409);
   }
-  if (student.flowVersion === 2 && payment.verificationSource !== "admin_reconciliation" && (!isValidDate(payment.checkoutExpiresAt) || capture.capturedAt.getTime() > payment.checkoutExpiresAt.getTime() || !isValidDate(student.internshipSelectionDeadlineAt) || capture.capturedAt.getTime() >= student.internshipSelectionDeadlineAt.getTime())) {
+  if (student.flowVersion === 2 && payment.verificationSource !== "admin_reconciliation" && (!isValidDate(payment.checkoutExpiresAt) || capture.capturedAt.getTime() >= payment.checkoutExpiresAt.getTime() || !isValidDate(student.internshipSelectionDeadlineAt) || capture.capturedAt.getTime() >= student.internshipSelectionDeadlineAt.getTime())) {
     throw new StudentOperationsServiceError("PAYMENT_WINDOW_MISMATCH", "Payment capture requires Main Admin reconciliation.", 409);
   }
   if (student.flowVersion === 2 && payment.verificationSource !== "admin_reconciliation" && (!isValidDate(student.credentialsExpiresAt) || capture.capturedAt.getTime() >= student.credentialsExpiresAt.getTime() || (student.journeyExpiresAt != null && (!isValidDate(student.journeyExpiresAt) || capture.capturedAt.getTime() >= student.journeyExpiresAt.getTime())))) {
@@ -1638,13 +1649,19 @@ export async function requireStudentOperationsTrainingAccess(
   const weeklyAssessment = {
     scheduleMode: "enrollment" as const,
     timezone: "Asia/Kolkata" as const,
-    day: "Saturday" as const,
+    day: "enrollment-relative" as const,
+    enrollmentWindows: Array.from({ length: plan.maximumWeekNumber }, (_, index) => {
+      const weekNumber = index + 1;
+      const window = getWeeklyAssessmentEnrollmentWindow(enrollment.snapshot.internshipStartedAt ?? null, enrollment.snapshot.internshipEndsAt ?? null, weekNumber);
+      if (!window) throw new StudentOperationsServiceError("ASSESSMENT_SCHEDULE_INVALID", "The enrollment assessment window is invalid.", 409);
+      return { weekNumber, ...window };
+    }),
     questionCount: 30,
     durationMinutes: 15,
     maximumAttempts: 1,
     passingRequired: false as const,
     resultMode: "score-only" as const,
-    expectedAssessments: schedule.length,
+    expectedAssessments: plan.maximumWeekNumber,
     schedule,
   };
   return { mainStudentId: record.mainStudentId, studentId: record.studentId, applicationId: record.applicationId, plan, internshipStartedAt: enrollment.snapshot.internshipStartedAt, internshipEndsAt: enrollment.snapshot.internshipEndsAt, weeklyAssessment };
@@ -1841,7 +1858,68 @@ export async function suspendStudentDashboard(actor: StudentOperationsActor, stu
   await requireStudentOperationsPermission(actor, "suspendStudentDashboard");
   return updateDashboardStatus({ studentId: record.mainStudentId, actor: administrator, status: "suspended", reason: validatedReason });
 }
+export async function getStudentOperationsCompletionReview(actor: StudentOperationsActor, studentId: string) {
+  await requireStudentOperationsPermission(actor, "approveInternships");
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  const record = await loadOperationsRecord(studentId);
+  const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (enrollment.snapshot.flowVersion !== 2 || enrollment.snapshot.studentOpsApprovalStatus !== "approved" || !hasStudentOperationsApproval(record)) throw new StudentOperationsServiceError("OPERATIONS_APPROVAL_REQUIRED", "An approved enrollment is required.", 403);
+  await assertEnrollmentUnchanged(record, enrollment);
+  const { getVerifiedStudentProgress } = await import("@/services/student-progress.service");
+  const progress = await getVerifiedStudentProgress(record.mainStudentId);
+  await assertEnrollmentUnchanged(record, enrollment);
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  await requireStudentOperationsPermission(actor, "approveInternships");
+  return { studentId: record.mainStudentId, internId: progress.internId, progress, readyForCompletionReview: progress.completionEligible === true && progress.progressVerified === true && progress.durationCompleted === true, certificateEligible: progress.certificateEligible === true, mainAdminCompletionApprovalRequired: progress.certificateEligible !== true, readOnly: true };
+}
+
+export async function synchronizeStudentOperationsProgress(actor: StudentOperationsActor, studentId: string) {
+  await requireStudentOperationsPermission(actor, "approveInternships");
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  const record = await loadOperationsRecord(studentId);
+  const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  await assertEnrollmentUnchanged(record, enrollment);
+  const { getVerifiedStudentProgress } = await import("@/services/student-progress.service");
+  const progress = await getVerifiedStudentProgress(record.mainStudentId);
+  if (!progress.progressVerified || !hasStudentOperationsApproval(record) || record.flowVersion !== 2) throw new StudentOperationsServiceError("PROGRESS_UNVERIFIED", "Verified enrollment progress is required.", 409);
+  await assertEnrollmentUnchanged(record, enrollment);
+  await requireStudentOperationsPermission(actor, "approveInternships");
+  await requireStudentOperationsPermission(actor, "reviewVerifiedPayments");
+  const model = await getStudentOperationsModel();
+  const result = await model.updateOne({ _id: record._id, updatedAt: record.updatedAt, completionApprovalStatus: { $ne: "approved" }, syncStatus: "synced" }, { $set: { learningProgressPercentage: progress.overallProgressPercentage, taskCompletionPercentage: progress.taskCompletionPercentage, attendancePercentage: progress.attendance.percentage, trainingAssessmentsAssigned: progress.weeklyAssessments.expectedAssessments, trainingAssessmentsCompleted: progress.weeklyAssessments.completedAssessments, trainingAssessmentsMissed: progress.weeklyAssessments.missedAssessments, codingProblemsAssigned: progress.coding.required, codingProblemsSolved: progress.coding.solved } }, { runValidators: true }).exec();
+  if (result.matchedCount !== 1) throw new StudentOperationsServiceError("PROGRESS_SYNC_CONFLICT", "Progress changed or completion is already approved.", 409);
+  return { studentId: record.mainStudentId, synchronized: true, progress: await getVerifiedStudentProgress(record.mainStudentId) };
+}
+
+export async function approveStudentOperationsCompletion(token: string, studentId: string, reason: string, expectedEvidenceDigest: string) {
+  const admin = await getVerifiedMainAdminFromToken(token);
+  if (!admin || !/^[a-f0-9]{24}$/i.test(admin.id)) throw new StudentOperationsServiceError("MAIN_ADMIN_REQUIRED", "Main Admin authorization is required.", 403);
+  const reviewReason = clean(reason, 500);
+  if (reviewReason.length < 10 || !/^[a-f0-9]{64}$/.test(expectedEvidenceDigest)) throw new StudentOperationsServiceError("INVALID_COMPLETION_REVIEW", "A review reason and current evidence digest are required.");
+  const record = await loadOperationsRecord(studentId);
+  const enrollment = await requireAuthoritativeEnrollment(record.mainStudentId);
+  if (record.flowVersion !== 2 || !hasStudentOperationsApproval(record) || enrollment.snapshot.studentOpsApprovalStatus !== "approved") throw new StudentOperationsServiceError("OPERATIONS_APPROVAL_REQUIRED", "Approved enrollment required.", 409);
+  await assertEnrollmentUnchanged(record, enrollment);
+  const { getVerifiedStudentProgress } = await import("@/services/student-progress.service");
+  const progress = await getVerifiedStudentProgress(record.mainStudentId);
+  if (!progress.progressVerified || !progress.completionEligible || !progress.durationCompleted || progress.overallProgressPercentage !== 100 || progress.progressEvidenceDigest !== expectedEvidenceDigest) throw new StudentOperationsServiceError("COMPLETION_EVIDENCE_INVALID", "Current verified completion evidence is required.", 409);
+  if (progress.certificateEligible) return { studentId: record.mainStudentId, alreadyApproved: true, certificateEligible: true, progress };
+  if (record.completionApprovalStatus === "approved") throw new StudentOperationsServiceError("COMPLETION_RECONCILIATION_REQUIRED", "Existing approval requires reconciliation.", 409);
+  await assertEnrollmentUnchanged(record, enrollment);
+  const currentAdmin = await getVerifiedMainAdminFromToken(token);
+  if (!currentAdmin || currentAdmin.id !== admin.id) throw new StudentOperationsServiceError("MAIN_ADMIN_REQUIRED", "Main Admin authorization is required.", 403);
+  const now = new Date();
+  const model = await getStudentOperationsModel();
+  const result = await model.updateOne({ _id: record._id, updatedAt: record.updatedAt, completionApprovalStatus: { $ne: "approved" }, syncStatus: "synced", internshipEndsAt: { $lte: now }, certificateStatus: "not-eligible" }, { $set: { progressVerifiedAt: now, progressEvidenceDigest: expectedEvidenceDigest, completionApprovalStatus: "approved", completionApprovedBy: admin.id, completionApprovedAt: now, completionReviewReason: reviewReason, internshipCompletedAt: now, operationsStatus: "completed", studentOpsStatus: "completed", learningStatus: "completed", learningProgressPercentage: 100, taskCompletionPercentage: 100, attendancePercentage: 100 } }, { runValidators: true }).exec();
+  if (result.modifiedCount !== 1) throw new StudentOperationsServiceError("COMPLETION_CONFLICT", "Completion state changed. Refresh and retry.", 409);
+  const verified = await getVerifiedStudentProgress(record.mainStudentId);
+  return { studentId: record.mainStudentId, approvalSaved: true, certificateEligible: verified.certificateEligible, mainStudentSynchronizationRequired: true, progress: verified };
+}
+
 export const studentOperationsService = {
+  getStudentOperationsCompletionReview,
+  synchronizeStudentOperationsProgress,
+  approveStudentOperationsCompletion,
   requireStudentOperationsTrainingAccess,
   getEligibleStudents,
   approveStudentInternship,

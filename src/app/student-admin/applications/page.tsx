@@ -173,7 +173,7 @@ interface ApiResponse {
   message?: string;
   code?: string;
   requestId?: string;
-  data?: Queue & { provisioning?: Provisioning; credentialsSent?: boolean; credentialRecovery?: CredentialRecovery; enrollmentSync?: EnrollmentSync; student?: Student };
+  data?: Partial<Queue> & { reviewSynchronized?: boolean; provisioning?: Provisioning; credentialsSent?: boolean; credentialRecovery?: CredentialRecovery; enrollmentSync?: EnrollmentSync; student?: Student };
   warning?: string;
   students?: Student[];
   total?: number;
@@ -543,6 +543,11 @@ export default function StudentAdminApplicationsPage() {
         if (sequence !== sequenceRef.current) return;
 
         const data = result.data ?? result;
+        const authorizedReviewer = data.reviewer ?? data.administrator;
+        const granted = authorizedReviewer?.effectivePermissions ?? authorizedReviewer?.permissions;
+        if (authorizedReviewer?.mainAdminApproved !== true || granted?.applications !== true || granted?.reviewVerifiedPayments !== true) {
+          throw new Error("Main Admin authorization could not be confirmed.");
+        }
 
         if (
           !Array.isArray(data.students) ||
@@ -579,7 +584,7 @@ export default function StudentAdminApplicationsPage() {
         setConfirmed(false);
         setTotal(data.total);
         setTotalPages(pages);
-        setReviewer(data.reviewer ?? data.administrator ?? null);
+        setReviewer(authorizedReviewer);
         setLastUpdated(new Date().toISOString());
 
         if (page > pages) setPage(pages);
@@ -613,7 +618,7 @@ export default function StudentAdminApplicationsPage() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setQuery(search.trim().slice(0, 120));
+      setQuery(search.normalize("NFKC").trim().slice(0, 120));
       setPage(1);
     }, 350);
 
@@ -678,7 +683,7 @@ export default function StudentAdminApplicationsPage() {
   }
 
   function chooseAction(next: Action) {
-    if (submissionRef.current || loading || refreshing || error || !selected) return;
+    if (submissionRef.current || busy || error || !selected) return;
     setAction(next);
     setReason("");
     setConfirmed(false);
@@ -688,7 +693,7 @@ export default function StudentAdminApplicationsPage() {
   async function submitReview(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    if (!selected || !action || submissionRef.current || loading || refreshing || error) return;
+    if (!selected || !action || submissionRef.current || busy || error) return;
 
     setActionError("");
 
@@ -777,7 +782,7 @@ export default function StudentAdminApplicationsPage() {
         return;
       }
       const provisioning = result.data?.provisioning;
-      const attention = (action === "regenerate-credentials" && (result.code !== "CREDENTIALS_REGENERATED" || result.data?.credentialsSent !== true || result.data?.student?.dashboardStudentId !== selected.dashboardStudentId || !sameDate(result.data?.student?.internshipEndsAt, selected.internshipEndsAt) || !sameDate(result.data?.student?.internshipStartedAt, selected.internshipStartedAt) || !sameDate(result.data?.student?.dashboardCredentialsExpiresAt, selected.internshipEndsAt) || result.data?.student?.dashboardMustChangePassword !== true || result.data?.student?.id !== selected.id || typeof selected.dashboardSessionVersion !== "number" || result.data?.student?.dashboardSessionVersion !== selected.dashboardSessionVersion + 1)) || Boolean(result.warning) || provisioning?.requiresAttention === true || (action === "approve" && (!provisioning || provisioning.credentialEmailConfirmed !== true || provisioning.permanentIdAvailable !== true || provisioning.credentialsGenerated !== true || provisioning.dashboardActivated !== true || !selected.applicantId || !normalize(provisioning.dashboardStudentId || provisioning.internId) || normalize(provisioning.dashboardStudentId || provisioning.internId) === normalize(selected.applicantId) || normalize(provisioning.dashboardStudentId || provisioning.internId) === normalize(selected.studentId) || !/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/i.test(provisioning.dashboardStudentId || provisioning.internId || "") || Boolean(provisioning.dashboardStudentId && provisioning.internId && normalize(provisioning.dashboardStudentId) !== normalize(provisioning.internId))));
+      const attention = result.data?.reviewSynchronized === false || (action === "regenerate-credentials" && (result.code !== "CREDENTIALS_REGENERATED" || result.data?.credentialsSent !== true || result.data?.student?.dashboardStudentId !== selected.dashboardStudentId || !sameDate(result.data?.student?.internshipEndsAt, selected.internshipEndsAt) || !sameDate(result.data?.student?.internshipStartedAt, selected.internshipStartedAt) || !sameDate(result.data?.student?.dashboardCredentialsExpiresAt, selected.internshipEndsAt) || result.data?.student?.dashboardMustChangePassword !== true || result.data?.student?.id !== selected.id || typeof selected.dashboardSessionVersion !== "number" || result.data?.student?.dashboardSessionVersion !== selected.dashboardSessionVersion + 1)) || Boolean(result.warning) || provisioning?.requiresAttention === true || (action === "approve" && (!provisioning || provisioning.credentialEmailConfirmed !== true || provisioning.permanentIdAvailable !== true || provisioning.credentialsGenerated !== true || provisioning.dashboardActivated !== true || !selected.applicantId || !normalize(provisioning.dashboardStudentId || provisioning.internId) || normalize(provisioning.dashboardStudentId || provisioning.internId) === normalize(selected.applicantId) || normalize(provisioning.dashboardStudentId || provisioning.internId) === normalize(selected.studentId) || !/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/i.test(provisioning.dashboardStudentId || provisioning.internId || "") || Boolean(provisioning.dashboardStudentId && provisioning.internId && normalize(provisioning.dashboardStudentId) !== normalize(provisioning.internId))));
       setNoticeWarning(attention);
       const assignedId = provisioning?.dashboardStudentId || provisioning?.internId;
       setNotice(
@@ -797,7 +802,7 @@ export default function StudentAdminApplicationsPage() {
       setActionError(`${errorMessage(caught)} Refresh the saved application before retrying; the decision may already have been recorded.`);
       setSelected(null);
       setNoticeWarning(true);
-      setNotice(`${errorMessage(caught)} Refresh the saved application before retrying.`);
+      setNotice(`${errorMessage(caught)} The decision may already have been recorded. Refresh and verify the saved state before retrying.`);
       await load(true);
     } finally {
       window.clearTimeout(timeout);
@@ -807,7 +812,7 @@ export default function StudentAdminApplicationsPage() {
   }
 
   function exportCsv() {
-    if (!students.length || loading || refreshing || submitting || error || reviewer?.mainAdminApproved !== true || permissions?.applications !== true) return;
+    if (!students.length || busy || error || reviewer?.mainAdminApproved !== true || permissions?.applications !== true || permissions?.reviewVerifiedPayments !== true) return;
 
     const rows = [
       [
@@ -872,21 +877,21 @@ export default function StudentAdminApplicationsPage() {
 
   const checks = selected ? getChecks(selected) : [];
   const eligible = selected !== null && canReview(selected, "approve") && checks.every((check) => check.passed);
-  const busy = loading || refreshing || submitting;
+  const busy = loading || refreshing || submitting || search.normalize("NFKC").trim().slice(0, 120) !== query;
 
   return (
-    <main className="min-h-screen bg-gradient-to-b from-slate-100 to-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
+    <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
       <div className="mx-auto max-w-[1600px] space-y-5">
-        <header className="flex flex-col gap-4 rounded-2xl border border-blue-100 bg-gradient-to-r from-white to-blue-50 p-6 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+        <header className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:flex-row lg:items-center lg:justify-between">
           <div>
             <p className="text-xs font-bold uppercase tracking-widest text-blue-600">
-              CyberNet Technology Systems
+              CyberNet Technology
             </p>
             <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
               Internship Applications
             </h1>
             <p className="mt-2 text-sm text-slate-500">
-              Student Operations · Enrollment assurance and secure onboarding
+              Student Operations · Verified-payment admission and enrollment control
             </p>
           </div>
 
@@ -917,7 +922,7 @@ export default function StudentAdminApplicationsPage() {
           {Object.entries(PLANS).map(([code, plan]) => (
             <div
               key={code}
-              className="rounded-2xl border border-slate-200 border-t-4 border-t-blue-600 bg-white p-5 shadow-sm"
+              className="rounded-2xl border border-slate-200 border-l-4 border-l-blue-600 bg-white p-5 shadow-sm"
             >
               <p className="text-sm font-medium text-slate-500">
                 {plan.name} Internship
@@ -1021,13 +1026,30 @@ export default function StudentAdminApplicationsPage() {
           </section>
         )}
 
+        <section aria-label="Current page overview" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {[
+            ["Matching paid records", total],
+            ["Ready on this page", students.filter((student) => canReview(student, "approve") && getChecks(student).every((check) => check.passed)).length],
+            ["Restricted on this page", students.filter((student) => reviewStatus(student) === "pending" && !(canReview(student, "approve") && getChecks(student).every((check) => check.passed))).length],
+            ["Approved on this page", students.filter((student) => reviewStatus(student) === "approved").length],
+          ].map(([label, count]) => (
+            <div key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+              <p className="text-xs font-semibold text-slate-500">{label}</p>
+              <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">{busy || error ? "—" : count}</p>
+            </div>
+          ))}
+        </section>
+        <section className="rounded-xl border border-blue-100 bg-blue-50 p-4 text-sm text-blue-900">
+          <p className="font-semibold">Payment received but application missing?</p>
+          <p className="mt-1">This queue contains records marked paid by the server. Reconcile the existing Razorpay transaction through the payment verification workflow before admission. Do not ask the applicant to pay again while reconciliation is pending.</p>
+        </section>
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <div className="space-y-4 border-b border-slate-200 p-4 sm:p-5">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div>
-                <h2 className="font-bold">Application review queue</h2>
+                <h2 className="font-bold">Paid application review queue</h2>
                 <p className="mt-1 text-xs text-slate-500">
-                  {total} matching applications
+                  {total} matching paid applications
                 </p>
               </div>
 
@@ -1052,7 +1074,7 @@ export default function StudentAdminApplicationsPage() {
                     aria-pressed={filter === item}
                     disabled={submitting}
                     onClick={() => {
-                      if (item !== filter) { setLoading(true); setSelected(null); setReviewer(null); }
+                      if (item !== filter || page !== 1) { setLoading(true); setSelected(null); setReviewer(null); }
                       setFilter(item);
                       setPage(1);
                     }}
@@ -1089,13 +1111,13 @@ export default function StudentAdminApplicationsPage() {
               <p className="mt-2 text-sm text-slate-500">
                 {error
                   ? "Resolve the server or authorization issue and refresh."
-                  : "No internship applications match the selected filters."}
+                  : "No paid internship applications match these filters. Unverified payments may not appear until the payment API reconciles them."}
               </p>
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[1100px] text-left text-sm">
-                <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+              <table className="w-full min-w-[1100px] text-left text-sm" aria-label="Paid internship applications">
+                <thead className="bg-blue-50/70 text-xs uppercase tracking-wide text-slate-600">
                   <tr>
                     {[
                       "Student",
@@ -1148,7 +1170,7 @@ export default function StudentAdminApplicationsPage() {
                         </td>
 
                         <td className="px-4 py-4">
-                          <Status value={student.reviewEligibility?.paymentEvidencePresent === true ? "verified" : "unverified"} />
+                          <Status value={verifiedPayment(student) ? "verified" : student.paymentReconciliationRequired === true ? "reconciliation_required" : "unverified"} />
                           <p className="mt-1 text-xs font-medium">
                             {typeof student.paymentAmount === "number" &&
                             Number.isFinite(student.paymentAmount)
@@ -1200,7 +1222,7 @@ export default function StudentAdminApplicationsPage() {
                 type="button"
                 className={buttonClass}
                 disabled={page <= 1 || busy}
-                onClick={() => setPage((current) => Math.max(1, current - 1))}
+                onClick={() => { setLoading(true); setPage((current) => Math.max(1, current - 1)); }}
               >
                 Previous
               </button>
@@ -1209,9 +1231,7 @@ export default function StudentAdminApplicationsPage() {
                 type="button"
                 className={buttonClass}
                 disabled={page >= totalPages || busy}
-                onClick={() =>
-                  setPage((current) => Math.min(totalPages, current + 1))
-                }
+                onClick={() => { setLoading(true); setPage((current) => Math.min(totalPages, current + 1)); }}
               >
                 Next
               </button>

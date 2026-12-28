@@ -173,9 +173,9 @@ export default function AdminAssessmentsPage() {
   const [totalPages, setTotalPages] = useState(0);
   const [authorized, setAuthorized] = useState(false);
   const [role, setRole] = useState("");
-  const canManage = authorized && ["superadmin", "admin", "assessmentmanager"].includes(role) && !loading && !refreshing;
-  const canUnpublish = canManage && role === "superadmin";
   const [query, setQuery] = useState("");
+  const canManage = authorized && ["superadmin", "admin", "assessmentmanager"].includes(role) && !loading && !refreshing && search.normalize("NFKC").trim() === query;
+  const canUnpublish = canManage && role === "superadmin";
   const [editId, setEditId] = useState("");
   const [policy, setPolicy] = useState<{ hours: number; plans: { durationMonths: number; amount: number }[] } | null>(null);
   const [modalMode, setModalMode] = useState<"create" | "edit" | null>(null);
@@ -206,7 +206,7 @@ export default function AdminAssessmentsPage() {
       if (query) params.set("search", query);
       const response = await fetch(`${API}?${params.toString()}`, {
         method: "GET",
-        credentials: "include",
+        credentials: "same-origin",
         cache: "no-store",
         headers: { Accept: "application/json" },
         signal: controller.signal,
@@ -216,19 +216,21 @@ export default function AdminAssessmentsPage() {
       if (response.status === 401) { window.location.replace("/admin/login"); throw new Error("Admin session expired."); }
       if (!response.ok || payload?.success !== true || payload.meta?.authenticated !== true || !Array.isArray(payload.data)) throw new Error(getApiMessage(payload, `Unable to load assessments (HTTP ${response.status}).`));
       const flow = payload.configuration?.planFlow;
-      if (flow?.selectionWindowHours !== 72 || !Array.isArray(flow.plans) || flow.plans.length !== 3 || ![1,3,6].every(month => flow.plans!.some(plan => plan.durationMonths === month && plan.currency === "INR" && Number.isSafeInteger(plan.amount) && plan.amount > 0))) throw new Error("Invalid internship policy response.");
+      if (flow?.selectionWindowHours !== 72 || !Array.isArray(flow.plans) || flow.plans.length !== 3 || ![1,3,6].every(month => flow.plans!.some(plan => plan.durationMonths === month && plan.currency === "INR" && Number.isSafeInteger(plan.amount) && plan.amount === ({ 1: 499, 3: 999, 6: 1699 } as Record<number, number>)[month]))) throw new Error("Invalid internship policy response.");
       if (flow.requiresPassedAssessment !== true || flow.requiresDeclaredResult !== true || flow.requiresVerifiedPayment !== true || flow.requiresStudentOperationsApproval !== true || !["ONE_MONTH", "THREE_MONTHS", "SIX_MONTHS"].every((code, index) => flow.plans!.some(plan => plan.code === code && plan.durationMonths === [1, 3, 6][index]))) throw new Error("Internship policy is incomplete.");
       const session = await fetch("/api/admin/dashboard", { credentials: "same-origin", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" } });
       const identity = await session.json().catch(() => null) as { success?: boolean; admin?: { id?: string; role?: string }; meta?: { authenticated?: boolean } } | null;
       if (requestId !== requestCounter.current) return;
       if (session.status === 401) { window.location.replace("/admin/login"); throw new Error("Admin session expired."); }
-      const verifiedRole = session.ok && identity?.success === true && identity.meta?.authenticated === true && identity.admin?.id === payload.meta?.adminId ? asText(identity.admin?.role).toLowerCase().replace(/[^a-z]/g, "") : "";
+      const verifiedRole = session.ok && identity?.success === true && identity.meta?.authenticated === true && Boolean(payload.meta?.adminId) && identity.admin?.id === payload.meta?.adminId ? asText(identity.admin?.role).toLowerCase().replace(/[^a-z]/g, "") : "";
+      if (!verifiedRole) throw new Error("Unable to verify Main Admin identity. Refresh or sign in again.");
       setRole(verifiedRole);
       setPolicy({ hours: flow.selectionWindowHours, plans: flow.plans });
       setTotalPages(Math.min(10000, Math.max(0, Number.isSafeInteger(payload.pagination?.totalPages) ? payload.pagination!.totalPages! : 0)));
       setAuthorized(true);
       const rows = extractAssessments(payload);
       if (requestId !== requestCounter.current) return;
+      if (rows.length !== payload.data.length || new Set(rows.map(row => row._id)).size !== rows.length) throw new Error("Invalid or duplicate assessment records returned by server.");
       setAssessments(rows);
       setSelectedId((current) => {
         const wanted = preferredId || current;
@@ -261,7 +263,7 @@ export default function AdminAssessmentsPage() {
       abortRef.current?.abort();
     };
   }, [loadAssessments]);
-  useEffect(() => { const timer = window.setTimeout(() => { setPage(1); setQuery(search.trim()); }, 350); return () => window.clearTimeout(timer); }, [search]);
+  useEffect(() => { const timer = window.setTimeout(() => { setPage(1); setQuery(search.normalize("NFKC").trim()); }, 350); return () => window.clearTimeout(timer); }, [search]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), 5000);
@@ -286,11 +288,11 @@ export default function AdminAssessmentsPage() {
     const title = form.title.normalize("NFKC").trim();
     const domain = form.domain.normalize("NFKC").trim();
     const description = form.description.normalize("NFKC").trim();
-    if (title.length < 3 || title.length > 160) {
+    if (title.length < 3 || title.length > 160 || /[<>\x00-\x1f\x7f]/.test(title)) {
       setFormError("Title must contain between 3 and 160 characters.");
       return;
     }
-    if (domain.length < 2 || domain.length > 120) {
+    if (domain.length < 2 || domain.length > 120 || /[<>\x00-\x1f\x7f]/.test(domain)) {
       setFormError("Domain must contain between 2 and 120 characters.");
       return;
     }
@@ -312,7 +314,7 @@ export default function AdminAssessmentsPage() {
         : { title, domain, description };
       const response = await fetch(API, {
         method: isEdit ? "PUT" : "POST",
-        credentials: "include",
+        credentials: "same-origin",
         cache: "no-store",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify(body),
@@ -325,15 +327,19 @@ export default function AdminAssessmentsPage() {
       setNotice({ kind: "success", message: getApiMessage(payload, isEdit ? "Assessment updated." : "Draft assessment created. Add questions from the Questions section.") });
       await loadAssessments(true, record?._id ?? (isEdit ? selected?._id : undefined));
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : "Unable to save assessment.");
+      setFormError((error instanceof Error ? error.message : "Unable to save assessment.") + " Refresh the directory before retrying if the request outcome is uncertain.");
     } finally {
       mutationRef.current = false;
       setSaving(false);
     }
   }
+  function readyToPublish(item: Assessment): boolean {
+    const stats = item.questionStats;
+    return stats?.activeComplete === true && [stats.activeEasy, stats.activeMedium, stats.activeHard].every(count => Number.isSafeInteger(count) && Number(count) >= FORMAT.questionsPerSection) && Number(stats.activeTotal) >= FORMAT.mcqCount;
+  }
   async function changeLifecycle(action: "publish" | "archive" | "return_to_draft") {
     if (!canManage || !selected || mutationRef.current) return;
-    if (action === "publish" && !selected.questionStats?.activeComplete) return;
+    if (action === "publish" && !readyToPublish(selected)) return;
     if (action === "return_to_draft" && (!canUnpublish || selected.status !== "published")) return;
     if (action === "archive" && selected.status !== "published") return;
     if (action === "publish" && selected.status !== "draft") return;
@@ -349,7 +355,7 @@ export default function AdminAssessmentsPage() {
     try {
       const response = await fetch(API, {
         method: "PUT",
-        credentials: "include",
+        credentials: "same-origin",
         cache: "no-store",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
@@ -364,6 +370,7 @@ export default function AdminAssessmentsPage() {
       setNotice({ kind: "success", message: getApiMessage(payload, `Assessment ${label} successful.`) });
       await loadAssessments(true, selected._id);
     } catch (error) {
+      await loadAssessments(true, selected._id);
       setNotice({ kind: "error", message: error instanceof Error ? error.message : `Unable to ${label}.` });
     } finally {
       mutationRef.current = false;
@@ -377,13 +384,13 @@ export default function AdminAssessmentsPage() {
   return (
     <main className="min-h-screen bg-slate-50 px-3 py-5 text-slate-900 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-[1480px] space-y-5">
-        <header className="flex flex-col justify-between gap-4 rounded-3xl border border-slate-200 bg-slate-950 text-white p-5 shadow-xl sm:p-7 lg:flex-row lg:items-center">
+        <header className="flex flex-col justify-between gap-4 rounded-3xl border border-slate-200 bg-white text-slate-950 p-5 shadow-sm sm:p-7 lg:flex-row lg:items-center">
           <div>
             <div className="inline-flex items-center gap-2 rounded-full border border-blue-100 bg-blue-50 px-3 py-1.5 text-[10px] font-extrabold uppercase tracking-[0.16em] text-blue-700">
               <ShieldCheck size={14} /> CyberNet Careers · Admin
             </div>
             <h1 className="mt-3 text-2xl font-black tracking-tight sm:text-3xl">Assessment Management</h1>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-300">Manage assessment eligibility, question readiness and the internship admission lifecycle.</p>
+            <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">Manage assessment eligibility, question readiness and the internship admission lifecycle.</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <button type="button" onClick={() => void loadAssessments(true)} disabled={refreshing || loading || saving || lifecycleBusy || Boolean(modalMode)} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60">
@@ -397,7 +404,7 @@ export default function AdminAssessmentsPage() {
         {authorized && !canManage && !loading && !refreshing && <NoticeBanner kind="info" message="Read-only access. Assessment changes require a verified management role." onClose={() => {}} />}
         {pageError && <NoticeBanner kind="error" message={pageError} onClose={() => setPageError("")} />}
         {notice && <NoticeBanner kind={notice.kind} message={notice.message} onClose={() => setNotice(null)} />}
-        {policy && authorized && <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm"><h2 className="text-lg font-black">Internship admission policy</h2><p className="mt-2 text-sm text-slate-600">90 MCQs · 90 minutes · 36/90 to pass · Coding disabled</p><p className="mt-2 text-sm text-slate-600">Declared pass → {policy.hours}-hour plan selection → verified payment → Student Operations approval → dashboard activation.</p><div className="mt-4 grid gap-3 sm:grid-cols-3">{[...policy.plans].sort((a,b) => a.durationMonths-b.durationMonths).map(plan => <InfoTile key={plan.durationMonths} label={`${plan.durationMonths} month plan`} value={new Intl.NumberFormat("en-IN", {style:"currency",currency:"INR",maximumFractionDigits:0}).format(plan.amount)} detail="Server-provided price" />)}</div></section>}
+        {policy && authorized && <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm"><h2 className="text-lg font-black">Internship admission policy</h2><p className="mt-2 text-sm text-slate-600">90 MCQs · 90 minutes · 36/90 to pass · Coding disabled</p><p className="mt-2 text-sm text-slate-600">Main Admin approval → declared assessment pass → plan selection and payment within the original {policy.hours}-hour applicant validity window → verified payment → Student Admin review → dashboard activation. Checkout retries do not extend the original deadline.</p><div className="mt-4 grid gap-3 sm:grid-cols-3">{[...policy.plans].sort((a,b) => a.durationMonths-b.durationMonths).map(plan => <InfoTile key={plan.durationMonths} label={`${plan.durationMonths} month plan`} value={new Intl.NumberFormat("en-IN", {style:"currency",currency:"INR",maximumFractionDigits:0}).format(plan.amount)} detail="Server-provided price" />)}</div></section>}
         <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <Metric label="Total records loaded" value={assessments.length} detail="Live API results" icon={<BookOpen size={18} />} />
           <Metric label="Draft" value={totalDraft} detail="Drafts on this page" icon={<Pencil size={18} />} />
@@ -458,7 +465,7 @@ export default function AdminAssessmentsPage() {
                   })}
                 </div>
                 <p className="px-1 pt-3 text-[11px] text-slate-400">Page {page} of {Math.max(1, totalPages)} · Up to 50 records per page.</p>
-                <div className="mt-3 flex gap-2"><button type="button" disabled={page <= 1 || loading || saving || lifecycleBusy} onClick={() => setPage(p => p - 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Previous</button><button type="button" disabled={page >= totalPages || loading || saving || lifecycleBusy} onClick={() => setPage(p => p + 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Next</button></div>
+                <div className="mt-3 flex gap-2"><button type="button" disabled={page <= 1 || loading || refreshing || saving || lifecycleBusy || Boolean(modalMode)} onClick={() => setPage(p => p - 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Previous</button><button type="button" disabled={page >= totalPages || loading || refreshing || saving || lifecycleBusy || Boolean(modalMode)} onClick={() => setPage(p => p + 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Next</button></div>
               </div>
               <div className="min-w-0 p-4 sm:p-6">
                 {!selected ? (
@@ -478,7 +485,7 @@ export default function AdminAssessmentsPage() {
                     <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-600">{selected.description || "No description provided."}</p>
                     <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
                       <InfoTile label="MCQ questions" value={`${stats?.activeTotal ?? "—"} / ${FORMAT.mcqCount}`} detail="1 mark per question" />
-                      <InfoTile label="Total duration" value={`${selected.totalDurationMinutes ?? FORMAT.durationMinutes} min`} detail="90 minutes overall" />
+                      <InfoTile label="Total duration" value={`${selected.totalDurationMinutes ?? FORMAT.durationMinutes} min`} detail="Required: 90 minutes" />
                       <InfoTile label="Passing score" value={`${selected.passingScore ?? FORMAT.passingScore}%`} detail={`${FORMAT.passingMarks} of 90 marks`} />
                       <InfoTile label="Difficulty levels" value={`${FORMAT.sectionCount} levels`} detail="Easy · Medium · Hard" />
                     </div>
@@ -503,10 +510,15 @@ export default function AdminAssessmentsPage() {
                         <p className="text-[11px] font-medium text-slate-500">30 minutes · 30 marks</p>
                       </div>
                     </div>
+                    <div className="mt-4 rounded-xl border border-blue-100 bg-blue-50 p-4 text-sm text-blue-900">
+                      <p className="font-bold">{readyToPublish(selected) ? "Question bank ready" : "Question bank requires review"}</p>
+                      <p className="mt-1 text-xs">Active questions: Easy {stats?.activeEasy ?? "—"} · Medium {stats?.activeMedium ?? "—"} · Hard {stats?.activeHard ?? "—"}. At least 30 per level and server readiness confirmation are required.</p>
+                      <p className="mt-2 text-xs">Student availability: {selected.status === "published" && selected.isActive && selected.isSelectable ? "Enabled by API" : "Not confirmed as available"}.</p>
+                    </div>
                     <div className="mt-5 flex flex-wrap gap-2">
                       <Link href={`/admin/questions?assessmentId=${encodeURIComponent(selected._id)}`} className="inline-flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-sm font-bold text-blue-700 hover:bg-blue-100"><FileQuestion size={15} /> Manage questions</Link>
                       {selected.status === "draft" && <button type="button" onClick={() => openEdit(selected)} disabled={!canManage || saving || lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50"><Pencil size={15} /> Edit draft</button>}
-                      {selected.status === "draft" && <button type="button" onClick={() => void changeLifecycle("publish")} disabled={!canManage || saving || lifecycleBusy || !stats?.activeComplete} className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-3.5 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60">{lifecycleBusy ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />} Publish</button>}
+                      {selected.status === "draft" && <button type="button" onClick={() => void changeLifecycle("publish")} disabled={!canManage || saving || lifecycleBusy || !readyToPublish(selected)} className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-3.5 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60">{lifecycleBusy ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />} Publish</button>}
                       {selected.status === "published" && <button type="button" onClick={() => void changeLifecycle("archive")} disabled={!canManage || saving || lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-60">{lifecycleBusy ? <Loader2 size={15} className="animate-spin" /> : <Archive size={15} />} Archive</button>}
                       {selected.status === "published" && canUnpublish && <button type="button" onClick={() => void changeLifecycle("return_to_draft")} disabled={!canManage || saving || lifecycleBusy} className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-60">Unpublish to draft</button>}
                     </div>

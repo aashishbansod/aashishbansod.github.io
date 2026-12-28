@@ -22,6 +22,7 @@ import {
   verifyAccessToken,
   getVerifiedStudentCertificateFromToken,
   getVerifiedApplicantFromToken,
+  getVerifiedApplicantStatusFromToken,
   getVerifiedStudentDashboardFromToken,
   getVerifiedStudentOperationsAdminFromToken,
   getVerifiedAdminFromToken,
@@ -355,6 +356,7 @@ function serializePublicUser(user: AuthUser): JsonRecord {
     "dashboardCredentialsGenerated",
     "credentialsGenerated",
     "credentialsExpiresAt",
+    "credentialsGeneratedAt",
     "operationsSyncStatus",
     "registrationStatus",
     "permissions",
@@ -437,7 +439,7 @@ function getApplicantJourney(record: JsonRecord): { stage: string; path: string;
       return path === "/assessment" ? { stage, path, nextStep: "assessment" } : null;
     case "internship-selection":
       return path === "/student/internships"
-        ? { stage: "assessment-result", path: "/assessment", nextStep: "assessment" }
+        ? { stage, path, nextStep: "assessment" }
         : null;
     case "payment":
       return path === "/student/payment" ? { stage, path, nextStep: "payment" } : null;
@@ -951,6 +953,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       (!applicantStatusOnly && (normalize(accountRecord.paymentStatus) === "paid" || accountRecord.paymentReconciliationRequired === true)))) {
       return invalidRequest("Applicant journey requires verification. Please contact Main Admin.", "SESSION_CHANGED", 409, requestId);
     }
+    if (applicantJourney?.stage === "payment" && !getSavedSelection(accountRecord)) {
+      return invalidRequest("Your saved internship plan requires verification. Contact Student Operations before paying.", "SESSION_CHANGED", 409, requestId);
+    }
+    if (portal === "student" && applicantJourney && ["payment", "internship-selection"].includes(applicantJourney.stage) && normalize(accountRecord.resultStatus) !== "passed") {
+      return invalidRequest("Your official assessment result must be passed.", "ASSESSMENT_RESULT_INVALID", 403, requestId);
+    }
     const applicantDomain = portal === "student" ? getApplicantDomain(accountRecord) : null;
     if (portal === "student" && !applicantDomain) {
       return invalidRequest("Your approved application domain requires verification by Main Admin.", "ACCOUNT_ROLE_NOT_CONFIGURED", 403, requestId);
@@ -958,7 +966,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (portal === "student" && !applicantStatusOnly && accountRecord.flowVersion === 2 && normalize(accountRecord.resultStatus) === "passed") {
       const score = accountRecord.assessmentScore;
       const threshold = accountRecord.assessmentPassingScore;
-      if (typeof score !== "number" || !Number.isInteger(score) || score < 0 || typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 1 || score < threshold || normalize(accountRecord.selectionAssessmentDomain) !== normalize(applicantDomain)) {
+      if (typeof score !== "number" || !Number.isInteger(score) || score < 0 || score > 90 || typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 1 || score < threshold || normalize(accountRecord.selectionAssessmentDomain) !== normalize(applicantDomain)) {
         return invalidRequest("Your domain assessment result requires verification by Main Admin.", "ASSESSMENT_RESULT_INVALID", 403, requestId);
       }
     }
@@ -974,7 +982,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       : portal === "student-admin"
         ? await getVerifiedStudentOperationsAdminFromToken(result.token)
         : portal === "student"
-          ? await getVerifiedApplicantFromToken(result.token)
+          ? applicantStatusOnly
+            ? await getVerifiedApplicantStatusFromToken(result.token)
+            : await getVerifiedApplicantFromToken(result.token)
           : certificateOnly
             ? true
             : await getVerifiedStudentDashboardFromToken(result.token);
@@ -1001,10 +1011,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         return invalidRequest("Applicant credential timestamps require verification by Main Admin.", "SESSION_CHANGED", 409, requestId);
       }
       const remaining = Math.floor((expiry - Date.now()) / 1000);
-      if (!Number.isSafeInteger(remaining) || remaining <= 0) {
+      if (!applicantStatusOnly && (!Number.isSafeInteger(remaining) || remaining <= 0)) {
         return invalidRequest("Your original 72-hour applicant credentials have expired.", "CREDENTIALS_EXPIRED", 403, requestId);
       }
-      expiresIn = Math.min(expiresIn, remaining, 72 * 60 * 60);
+      expiresIn = applicantStatusOnly ? Math.min(expiresIn, 900) : Math.min(expiresIn, remaining, 72 * 60 * 60);
     }
     if (portal === "student" && !applicantStatusOnly && normalize(result.user.resultStatus) === "passed" && normalize(result.user.paymentStatus) !== "paid") {
       const deadline = Date.parse(result.user.internshipSelectionDeadlineAt ?? "");
@@ -1043,7 +1053,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         redirectTo: getRedirectPath(nextStep, accountRecord),
         ...(applicantJourney ? { applicantJourneyStage: applicantJourney.stage, applicantNextPath: applicantJourney.path } : {}),
         ...(applicantJourney?.stage === "payment" ? { selectedPlan: getSavedSelection(accountRecord) } : {}),
-        ...(portal === "student" ? { applicantStatusOnly, checkoutAllowed: applicantJourney?.stage === "payment" } : {}),
+        ...(portal === "student" ? { applicantStatusOnly, checkoutAllowed: applicantJourney?.stage === "payment" && !!getSavedSelection(accountRecord), credentialCountdownRequired: !applicantStatusOnly, credentialValidity: applicantStatusOnly ? "status-session" : "original-applicant-window" } : {}),
         ...(applicantDomain ? { applicantDomain } : {}),
         expiresIn,
         ...(portal === "student-dashboard" ? { credentialValidity: certificateOnly ? "certificate-session" : "internship-end", credentialCountdownRequired: false, sessionExpiresIn: expiresIn, certificateOnly } : {}),

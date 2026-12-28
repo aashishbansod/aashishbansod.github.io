@@ -3,6 +3,7 @@ import { isKnownStudentAdminPermission, STUDENT_ADMIN_OPERATION_PERMISSIONS } fr
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import {
+  ADMIN_AUTH_COOKIE_NAME,
   STUDENT_ADMIN_AUTH_COOKIE_NAME,
   verifyAccessToken,
   type AuthPayload,
@@ -329,6 +330,9 @@ function validateTokenFormat(
 export function getStudentAdminAuthToken(
   request: NextRequest,
 ): string {
+  if (request.cookies.getAll(ADMIN_AUTH_COOKIE_NAME).length > 0) {
+    throw new StudentAdminAuthError("PERMISSION_DENIED", "Use the appropriate administrator portal.", 403);
+  }
   const cookies = request.cookies.getAll(STUDENT_ADMIN_AUTH_COOKIE_NAME);
   if (cookies.length > 1) throw invalidSession();
   const token = cookies[0]?.value ?? "";
@@ -529,6 +533,7 @@ function requiresMainAdminApproval(
 ): boolean {
   return (
     options.requireMainAdminApproval === true ||
+    permissions.length === 0 ||
     permissions.some(
       (permission) =>
         permission !== "dashboard",
@@ -566,7 +571,8 @@ async function findAdministrator(
       .maxTimeMS(
         STUDENT_ADMIN_AUTH_LIMITS.DATABASE_QUERY_TIMEOUT_MS,
       )
-      .lean()
+      .read("primary")
+    .lean()
       .exec();
   } catch (error: unknown) {
     console.error(
@@ -912,12 +918,15 @@ export async function authenticateStudentAdmin(
   assertStudentAdminRequestOrigin(
     request,
   );
+  if (request.signal.aborted) throw authenticationUnavailable();
   const token =
     getStudentAdminAuthToken(request);
-  return authenticateStudentAdminToken(
+  const administrator = await authenticateStudentAdminToken(
     token,
     SAFE_HTTP_METHODS.has(request.method.toUpperCase()) ? options : { ...options, requireMainAdminApproval: true },
   );
+  if (request.signal.aborted) throw authenticationUnavailable();
+  return administrator;
 }
 export async function requireStudentAdminAuth(
   request: NextRequest,
@@ -1067,8 +1076,10 @@ export async function requireStudentAdminCertificateAction(
   if (action === "issue") {
     throw new StudentAdminAuthError("PERMISSION_DENIED", "Certificate issuance requires Main Admin authorization.", 403);
   }
-  if (action !== "view" && action !== "preview" && SAFE_HTTP_METHODS.has(request.method.toUpperCase())) {
-    throw new StudentAdminAuthError("PERMISSION_DENIED", "A mutation request is required.", 405);
+  const method = request.method.toUpperCase();
+  const readAction = action === "view" || action === "preview";
+  if (readAction ? !["GET", "HEAD"].includes(method) : !["POST", "PUT", "PATCH"].includes(method)) {
+    throw new StudentAdminAuthError("PERMISSION_DENIED", "Request method is not allowed for this certificate operation.", 405);
   }
   return authenticateStudentAdmin(request, {
     permissions: STUDENT_ADMIN_CERTIFICATE_PERMISSIONS[action],
@@ -1325,6 +1336,10 @@ export function assertStudentAdminRequestOrigin(
       403,
     );
   }
+  const trustedOrigins = getTrustedRequestOrigins(request);
+  if (!trustedOrigins.has(request.nextUrl.origin)) {
+    throw new StudentAdminAuthError("INVALID_REQUEST_ORIGIN", "Request host is not authorized.", 403);
+  }
   if (SAFE_HTTP_METHODS.has(method) && !request.headers.has("origin")) return;
   const rawOrigin = normalizeString(
     request.headers.get("origin"),
@@ -1342,8 +1357,6 @@ export function assertStudentAdminRequestOrigin(
       403,
     );
   }
-  const trustedOrigins =
-    getTrustedRequestOrigins(request);
   if (
     trustedOrigins.size === 0 ||
     !trustedOrigins.has(origin) || origin !== request.nextUrl.origin

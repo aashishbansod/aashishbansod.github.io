@@ -524,7 +524,7 @@ function normalizeProfile(
     source.permanentInternId,
   );
 
-  if (!fullName || !studentId || !internId) {
+  if (!fullName || !studentId || !/^CNT-[A-Z0-9-]+$/i.test(internId)) {
     throw new Error(
       "Your student profile is incomplete.",
     );
@@ -602,8 +602,7 @@ function normalizeProfile(
         source.loginEnabled === true
       ),
     accountLocked:
-      source.accountLocked === true ||
-      source.journeyExpired === true,
+      source.dashboardAccountLocked !== false,
     learningProgress: percentage(
       source.learningProgressPercentage ??
         progress.learningProgressPercentage,
@@ -684,7 +683,7 @@ function normalizeProfile(
     permissions,
     capabilities,
     todayTasks: capabilities.taskFeedAvailable === true && taskFeed.feedAvailable === true && permissions.tasks === true ? normalizeTasks(rawTasks) : [],
-    taskFeedAvailable: capabilities.taskFeedAvailable === true && taskFeed.feedAvailable === true && Array.isArray(rawTasks),
+    taskFeedAvailable: permissions.tasks === true && capabilities.taskFeedAvailable === true && taskFeed.feedAvailable === true && Array.isArray(rawTasks),
     taskFeedTruncated: taskFeed.feedTruncated === true,
     taskFeedTotal: integer(taskFeed.todayTotal),
   };
@@ -1336,7 +1335,7 @@ function WeeklyAssessmentPanel({ enabled, active, planWeeks }: { enabled: boolea
         if (!response.ok || root.success !== true || !Array.isArray(data.assessments) || server === null || planWeeks === null || data.assessments.length !== planWeeks) throw new Error("Assessment calendar unavailable");
         const rows = data.assessments.map(asObject);
         const weeks = new Set(rows.map(row => integer(row.weekNumber)));
-        if (weeks.size !== planWeeks || rows.some(row => { const week = integer(row.weekNumber); return week === null || week < 1 || week > planWeeks || timestamp(text(row.startAt)) === null || timestamp(text(row.dueAt)) === null; })) throw new Error("Invalid assessment calendar");
+        if (weeks.size !== planWeeks || rows.some(row => { const week = integer(row.weekNumber); return week === null || week < 1 || week > planWeeks || timestamp(text(row.startAt)) === null || timestamp(text(row.dueAt)) === null || (timestamp(text(row.dueAt)) ?? 0) <= (timestamp(text(row.startAt)) ?? Infinity); })) throw new Error("Invalid assessment calendar");
         if (!disposed) {
           setSnapshot({ rows, received: Date.now(), server });
           setFailed(false);
@@ -1363,10 +1362,10 @@ function WeeklyAssessmentPanel({ enabled, active, planWeeks }: { enabled: boolea
       window.removeEventListener("online", refresh);
     };
   }, [enabled, planWeeks]);
-  const fresh = enabled && snapshot !== null && clock - snapshot.received < 90_000 && !failed;
+  const fresh = enabled && snapshot !== null && clock >= snapshot.received && clock - snapshot.received < 90_000 && !failed;
   const rows = fresh && snapshot ? snapshot.rows : [];
   const serverNow = snapshot ? snapshot.server + Math.max(0, clock - snapshot.received) : clock;
-  const submitted = rows.filter(row => Boolean(text(row.attemptId)) && ["completed", "submitted", "evaluated", "auto-submitted", "expired"].includes(normalizeStatus(row.attemptStatus)) || row.calendarStatus === "completed");
+  const submitted = rows.filter(row => Boolean(text(row.attemptId)) && ["completed", "submitted", "evaluated", "auto-submitted"].includes(normalizeStatus(row.attemptStatus)) );
   const released = submitted.filter(row => row.answerKeyAvailable === true).length;
   const available = active ? rows.filter(row => row.canStart === true && row.calendarStatus === "available" && serverNow >= (timestamp(text(row.startAt)) ?? Infinity) && serverNow < (timestamp(text(row.dueAt)) ?? 0)).length : 0;
   const running = rows.filter(row => row.attemptStatus === "in-progress").length;
@@ -1628,7 +1627,7 @@ export default function StudentDashboardPage() {
 
     const updateClock = window.setInterval(
       () => setNow(Date.now()),
-      15_000,
+      1000,
     );
 
     const refresh = () => {
@@ -1745,6 +1744,7 @@ export default function StudentDashboardPage() {
             onClick={() =>
               void loadProfile(true)
             }
+            disabled={state.loading || state.refreshing || !online}
             className={`${PRIMARY_BUTTON} mt-6 w-full`}
           >
             <RefreshCw className="h-4 w-4" />
@@ -1805,10 +1805,10 @@ export default function StudentDashboardPage() {
     );
   }
 
-  const certificateReady = profile.certificateLookupAvailable && profile.certificateUnlocked && profile.certificateEligibilityApproved && profile.progressVerified && profile.certificateEligible && profile.completionEligible && profile.overallProgress === 100 && profile.progressBlockers.length === 0 && profile.permissions.certificates === true && profile.capabilities.certificateWorkspace === true;
+  const certificateReady = workspace.completed && profile.certificateLookupAvailable && profile.certificateUnlocked && profile.certificateEligibilityApproved && profile.progressVerified && profile.certificateEligible && profile.completionEligible && profile.overallProgress === 100 && profile.progressBlockers.length === 0 && profile.permissions.certificates === true && profile.capabilities.certificateWorkspace === true;
   const certificateIssued = certificateReady && profile.certificateStatus === "issued" && profile.certificateWorkflow === "issued";
   const certificateAction = certificateIssued && profile.certificateCanDownload ? "Open certificate download" : certificateReady && profile.certificateCanSubmit && !certificateIssued ? "Complete certificate form" : "Open certificate center";
-  const remainingDays = Math.max(0, Math.ceil(((timestamp(profile.endsAt) ?? now) - now) / DAY_MS));
+  const remainingDays = workspace.completed ? 0 : Math.max(0, Math.ceil(((timestamp(profile.endsAt) ?? now) - now) / DAY_MS));
   const firstName =
     profile.fullName.split(/\s+/)[0];
 
@@ -1972,7 +1972,7 @@ export default function StudentDashboardPage() {
           </h1>
 
           <p className="mt-1.5 text-sm text-slate-500">
-            Verified enrollment, learning records and career readiness.
+            Your approved enrollment, published training and verified learning records.
           </p>
         </div>
 
@@ -2086,7 +2086,7 @@ export default function StudentDashboardPage() {
             </h2>
 
             <p className="mt-3 max-w-xl text-sm leading-7 text-blue-100/80">
-              Keep building your skills, take on new challenges and make meaningful progress in your internship.
+              {workspace.completed ? "Your internship is complete. Review your learning history and certificate status." : "Your enrollment is verified. Continue your published assignments, assessments and practical projects."}
             </p>
 
             <div className="mt-5 flex flex-wrap gap-2">
@@ -2132,7 +2132,7 @@ export default function StudentDashboardPage() {
                 <span className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-white/15 bg-white/10 px-4 py-3 text-xs font-semibold text-blue-100">
                   <LockKeyhole className="h-4 w-4" />
 
-                  Training access unavailable
+                  {workspace.completed ? "Training period completed" : "Training access unavailable"}
                 </span>
               )}
 
@@ -2359,7 +2359,7 @@ export default function StudentDashboardPage() {
           </div>
 
           <div className="mt-5 space-y-3">
-            {profile.todayTasks.length > 0 ? (
+            {workspace.active && profile.todayTasks.length > 0 ? (
               profile.todayTasks
                 .slice(0, 4)
                 .map((task) => (
@@ -2607,7 +2607,7 @@ export default function StudentDashboardPage() {
       </section>
 
       <section className="grid gap-5 xl:grid-cols-2">
-        <WeeklyAssessmentPanel key={profile.internId} enabled={actionsEnabled && profile.permissions.assessments === true && Boolean(assessmentHref)} active={workspace.active} planWeeks={profile.planCode ? PLANS[profile.planCode].maxWeeks : null} />
+        <WeeklyAssessmentPanel key={`${profile.internId}:${profile.planCode}:${actionsEnabled}`} enabled={actionsEnabled && profile.permissions.assessments === true && Boolean(assessmentHref)} active={workspace.active} planWeeks={profile.planCode ? PLANS[profile.planCode].maxWeeks : null} />
 
         <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
           <SectionHeading

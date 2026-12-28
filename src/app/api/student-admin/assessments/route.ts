@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import connectDB from "@/lib/db";
+import { releaseWeeklyAssessmentResult, finalizeExpiredWeeklyAssessments, WeeklyAssessmentServiceError } from "@/services/weekly-assessment.service";
 import InternshipModel from "@/models/Internship";
 import {
   requireStudentAdminPermissions,
@@ -25,7 +26,6 @@ import {
   getWeeklyAssessmentAttemptModel,
   listWeeklyAssessmentAttemptsForAdmin,
   serializeWeeklyAssessmentAttemptForAdmin,
-  releaseWeeklyAssessmentAnswerKey,
   WeeklyAssessmentAttemptError,
   WEEKLY_ASSESSMENT_ATTEMPT_STATUSES,
   type WeeklyAssessmentAttemptStatus,
@@ -79,11 +79,11 @@ function text(
   if (typeof value !== "string") {
     throw new RouteError(`${label} must be text.`);
   }
-  const normalized = value.trim();
+  const normalized = value.normalize("NFKC").trim();
   if (
     normalized.length < minimum ||
     normalized.length > maximum ||
-    normalized.includes("\u0000")
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(normalized)
   ) {
     throw new RouteError(
       `${label} must contain between ${minimum} and ${maximum} characters.`,
@@ -154,6 +154,7 @@ function secure(
     "Cache-Control",
     "private, no-store, no-cache, must-revalidate",
   );
+  response.headers.set("CDN-Cache-Control", "no-store");
   response.headers.set("Pragma", "no-cache");
   response.headers.set("Expires", "0");
   response.headers.set("Vary", "Cookie");
@@ -213,7 +214,7 @@ function handleError(
       requestId,
     );
   }
-  if (error instanceof WeeklyAssessmentAttemptError) {
+  if (error instanceof WeeklyAssessmentAttemptError || error instanceof WeeklyAssessmentServiceError) {
     return failure(requestId, error.statusCode, error.code, error.message);
   }
   if (error instanceof RouteError) {
@@ -456,13 +457,15 @@ async function readBody(
 async function authenticate(
   request: NextRequest,
 ): Promise<AuthenticatedAdmin> {
-  return requireStudentAdminPermissions(
+  const administrator = await requireStudentAdminPermissions(
     request,
     [
       "internships",
       "manageInternshipAssessments",
     ],
   );
+  if (administrator.mainAdminApproved !== true) throw new RouteError("Main Admin approval is required.", 403, "MAIN_ADMIN_APPROVAL_REQUIRED");
+  return administrator;
 }
 type ActiveDomain = {
   name: string;
@@ -478,7 +481,7 @@ async function getActiveMainAdminDomains(): Promise<
     status: "active",
   })
     .select(
-      "domain assessmentDomain internshipDomain track planCode status",
+      "domain assessmentDomain internshipDomain track planCode status price priceInPaise durationDays durationMonths currency",
     )
     .limit(2001)
     .maxTimeMS(QUERY_TIMEOUT_MS)
@@ -498,12 +501,10 @@ async function getActiveMainAdminDomains(): Promise<
     if (!planCode) {
       continue;
     }
-    const candidates = [
-      raw.domain,
-      raw.assessmentDomain,
-      raw.internshipDomain,
-      raw.track,
-    ];
+    const plan = WEEKLY_ASSESSMENT_PLAN_CONFIG[planCode];
+    if (raw.price !== plan.amount || raw.priceInPaise !== plan.amountInPaise || raw.durationDays !== plan.durationDays || raw.durationMonths !== plan.durationMonths || raw.currency !== "INR") continue;
+    if (typeof raw.domain !== "string" || typeof raw.assessmentDomain !== "string" || normalizeWeeklyAssessmentDomain(raw.domain) !== normalizeWeeklyAssessmentDomain(raw.assessmentDomain)) continue;
+    const candidates = [raw.domain];
     for (const candidate of candidates) {
       if (
         typeof candidate !== "string" ||
@@ -1727,7 +1728,9 @@ async function getSubmissionView(request: NextRequest, administrator: Authentica
       const selectedOptionIndex = answers.get(question.questionId) ?? null;
       return { questionId: question.questionId, question: question.question, options: [...question.options], selectedOptionIndex, correctOptionIndex, evaluation: selectedOptionIndex === null ? "unanswered" : selectedOptionIndex === correctOptionIndex ? "correct" : "incorrect" };
     });
-    return json(requestId, { success: true, data: { attempt: serializeWeeklyAssessmentAttemptForAdmin(attempt), questions, viewer: getViewer(administrator) }, requestId });
+    const fresh = await authenticate(request);
+    if (fresh.id !== administrator.id) throw new RouteError("Administrator session changed.", 403, "SESSION_CHANGED");
+    return json(requestId, { success: true, data: { attempt: serializeWeeklyAssessmentAttemptForAdmin(attempt), questions, viewer: getViewer(fresh) }, requestId });
   }
   const status = params.get("status");
   if (status && !WEEKLY_ASSESSMENT_ATTEMPT_STATUSES.includes(status as WeeklyAssessmentAttemptStatus)) throw new RouteError("Invalid attempt status.");
@@ -1744,7 +1747,9 @@ async function getSubmissionView(request: NextRequest, administrator: Authentica
     weekNumber: params.has("weekNumber") ? integer(params.get("weekNumber"), 1, WEEKLY_ASSESSMENT_LIMITS.MAX_WEEK_NUMBER, "Week") : undefined,
     status: status ? status as WeeklyAssessmentAttemptStatus : undefined,
   });
-  return json(requestId, { success: true, data: { ...data, viewer: getViewer(administrator) }, requestId });
+  const fresh = await authenticate(request);
+  if (fresh.id !== administrator.id) throw new RouteError("Administrator session changed.", 403, "SESSION_CHANGED");
+  return json(requestId, { success: true, data: { ...data, viewer: getViewer(fresh) }, requestId });
 }
 export async function GET(
   request: NextRequest,
@@ -2264,10 +2269,18 @@ export async function POST(
       const attemptId = text(body.attemptId, 80, "Attempt ID", 1);
       const current = await authenticate(request);
       if (current.id !== administrator.id || !/^[a-fA-F0-9]{24}$/.test(current.id)) throw new RouteError("Administrator identity could not be verified.", 403, "INVALID_ADMIN_IDENTITY");
-      const attempt = await releaseWeeklyAssessmentAnswerKey(attemptId, current.id);
+      const attempt = await releaseWeeklyAssessmentResult(request, attemptId);
       return json(requestId, { success: true, message: "Answer key released successfully.", data: { attempt }, requestId });
     }
+    if (body.action === "finalizeExpired") {
+      if (Object.keys(body).some(key => !["action", "limit"].includes(key))) throw new RouteError("Invalid finalization fields.");
+      const result = await finalizeExpiredWeeklyAssessments(request, integer(body.limit ?? 50, 1, 100, "Batch size"));
+      return json(requestId, { success: true, data: { result }, requestId });
+    }
     if (body.action !== undefined && body.action !== "create") throw new RouteError("Unsupported assessment action.");
+    const allowedFields = new Set(["action", "assessmentType", "type", "title", "description", "domain", "domainKey", "module", "moduleName", "weekNumber", "week", "topics", "questions", "mcqs", "totalMarks", "passingMarks", "durationMinutes", "duration", "maxAttempts", "questionCount", "negativeMarking", "lateSubmissionAllowed", "lateSubmissionGraceMinutes", "status", "publishImmediately", "instructions", "eligiblePlanCodes", "planCodes", "scheduleMode"]);
+    if (Object.keys(body).some(key => !allowedFields.has(key))) throw new RouteError("Unsupported assessment field.");
+    if (body.scheduleMode !== undefined && body.scheduleMode !== "enrollment") throw new RouteError("Only enrollment scheduling is supported.");
     const domains =
       await getActiveMainAdminDomains();
     if (domains.length === 0) {

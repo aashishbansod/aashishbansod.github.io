@@ -129,6 +129,7 @@ function secure(
     "Cache-Control",
     "private, no-store, no-cache, must-revalidate",
   );
+  response.headers.set("CDN-Cache-Control", "no-store");
   response.headers.set("Pragma", "no-cache");
   response.headers.set("Expires", "0");
   response.headers.set("Vary", "Cookie");
@@ -420,13 +421,15 @@ async function readBody(
 async function authenticate(
   request: NextRequest,
 ): Promise<AuthenticatedAdmin> {
-  return requireStudentAdminPermissions(
+  const administrator = await requireStudentAdminPermissions(
     request,
     [
       "internships",
       "manageInternshipAssessments",
     ],
   );
+  if (administrator.mainAdminApproved !== true) throw new RouteError("Main Admin approval is required.", 403, "MAIN_ADMIN_APPROVAL_REQUIRED");
+  return administrator;
 }
 type ActiveDomain = {
   name: string;
@@ -465,12 +468,8 @@ async function getActiveMainAdminDomains(): Promise<
     }
     const plan = WEEKLY_ASSESSMENT_PLAN_CONFIG[planCode];
     if (raw.planCode !== planCode || raw.durationDays !== plan.durationDays || raw.durationMonths !== plan.durationMonths || raw.currency !== "INR" || (raw.price ?? raw.amount) !== plan.amount || ![raw.price, raw.amount].every(v => v == null || v === plan.amount) || ![raw.priceInPaise, raw.amountInPaise].every(v => v == null || v === plan.amountInPaise)) continue;
-    const candidates = [
-      raw.domain,
-      raw.assessmentDomain,
-      raw.internshipDomain,
-      raw.track,
-    ];
+    if (typeof raw.domain !== "string" || typeof raw.assessmentDomain !== "string" || normalizeWeeklyAssessmentDomain(raw.domain) !== normalizeWeeklyAssessmentDomain(raw.assessmentDomain)) continue;
+    const candidates = [raw.domain];
     for (const candidate of candidates) {
       if (
         typeof candidate !== "string" ||
@@ -1347,18 +1346,18 @@ function getViewer(
       administrator.effectivePermissions,
   };
 }
-type Context = { params: Promise<{ assessmentId?: string; id?: string }> };
+type Context = { params: Promise<{ id: string }> };
 
 async function resolveId(context: Context): Promise<string> {
   const params = await context.params;
-  const assessmentId = params.assessmentId ?? params.id ?? "";
+  const assessmentId = params.id ?? "";
   if (!/^[a-fA-F0-9]{24}$/.test(assessmentId)) throw new RouteError("Invalid assessment identifier.");
   return assessmentId;
 }
 
 async function reauthorize(request: NextRequest, admin: AuthenticatedAdmin, lifecycle = false) {
   const current = lifecycle ? await requireStudentAdminPermissions(request, ["internships", "manageInternshipAssessments", "settings"]) : await authenticate(request);
-  if (current.id !== admin.id || current.adminId !== admin.adminId) throw new RouteError("Administrator session changed.", 403, "SESSION_CHANGED");
+  if (current.mainAdminApproved !== true || current.id !== admin.id || current.adminId !== admin.adminId) throw new RouteError("Administrator session changed.", 403, "SESSION_CHANGED");
   return current;
 }
 
@@ -1367,7 +1366,7 @@ export async function GET(request: NextRequest, context: Context): Promise<NextR
   try {
     const admin = await authenticate(request);
     const id = await resolveId(context);
-    if (request.headers.get("sec-fetch-site") === "cross-site" || request.headers.get("origin")) assertSameOrigin(request);
+    if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "") || request.headers.get("origin")) assertSameOrigin(request);
     const params = request.nextUrl.searchParams;
     if (Array.from(params.keys()).some(key => key !== "includeAnswerKey") || params.getAll("includeAnswerKey").length > 1 || (params.has("includeAnswerKey") && !["true", "false"].includes(params.get("includeAnswerKey")!))) throw new RouteError("Invalid query parameters.");
     const includeAnswerKey = params.get("includeAnswerKey") === "true";
@@ -1375,6 +1374,7 @@ export async function GET(request: NextRequest, context: Context): Promise<NextR
     const row = await model.findOne(includeAnswerKey ? { _id: id, status: "draft", assessmentType: "mcq", scheduleMode: "enrollment" } : { _id: id }).select(includeAnswerKey ? "+questions.correctOptionIndex +questions.explanation" : "-metadata").maxTimeMS(QUERY_TIMEOUT_MS).lean().exec();
     if (!row) throw new RouteError("Assessment not found.", 404, "ASSESSMENT_NOT_FOUND");
     const current = await reauthorize(request, admin);
+    if (includeAnswerKey && !await model.exists({ _id: id, status: "draft", version: row.version }).maxTimeMS(QUERY_TIMEOUT_MS).exec()) throw new RouteError("Assessment changed. Refresh and retry.", 409, "ASSESSMENT_CONFLICT");
     return json(requestId, { success: true, data: { assessment: serializeAssessment(row, new Date(), true, includeAnswerKey), viewer: getViewer(current), permissions: current.effectivePermissions, configuration: getPolicyConfiguration() }, requestId });
   } catch (error) { return handleError(error, requestId); }
 }
@@ -1409,7 +1409,6 @@ async function mutate(request: NextRequest, context: Context): Promise<NextRespo
     if (((action === "edit" || action === "publish") && currentStatus !== "draft") || (action === "lock" && currentStatus !== "published") || (action === "archive" && currentStatus !== "draft" && currentStatus !== "locked")) throw new RouteError("Invalid assessment lifecycle transition.", 409, "INVALID_TRANSITION");
     const attempts = await getWeeklyAssessmentAttemptModel();
     if (currentStatus === "draft" && await attempts.exists({ assessmentId: row._id }).maxTimeMS(QUERY_TIMEOUT_MS).exec()) throw new RouteError("Assessment already has student attempts.", 409, "ATTEMPTS_EXIST");
-    if (action === "lock" && row.get("scheduleMode") !== "enrollment" && (!(row.dueAt instanceof Date) || row.dueAt.getTime() > Date.now())) throw new RouteError("Locking is allowed only after the fixed examination window closes.", 409, "EXAM_WINDOW_OPEN");
     if (action === "lock" && new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Kolkata", weekday: "long" }).format(new Date()) === "Saturday") throw new RouteError("Reusable assessments cannot be locked during Saturday examinations.", 409, "EXAM_WINDOW_OPEN");
     if ((action === "lock" || action === "archive") && await attempts.exists({ assessmentId: row._id, status: "in-progress" }).maxTimeMS(QUERY_TIMEOUT_MS).exec()) throw new RouteError("Finalize outstanding attempts before closing this assessment.", 409, "ACTIVE_ATTEMPTS");
     const actor = admin.adminId || admin.id;
@@ -1429,6 +1428,8 @@ async function mutate(request: NextRequest, context: Context): Promise<NextRespo
       if (!domain || !parsed.eligiblePlanCodes.some(code => domain.eligiblePlanCodes.includes(code))) throw new RouteError("Internship domain or plan is no longer available.", 409, "PLAN_NOT_AVAILABLE");
     }
     const current = await reauthorize(request, admin, action !== "edit");
+    if ((action === "lock" || action === "archive") && await attempts.exists({ assessmentId: row._id, status: "in-progress" }).maxTimeMS(QUERY_TIMEOUT_MS).exec()) throw new RouteError("Finalize outstanding attempts before closing this assessment.", 409, "ACTIVE_ATTEMPTS");
+    if (action === "lock" && new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Kolkata", weekday: "long" }).format(new Date()) === "Saturday") throw new RouteError("Reusable assessments cannot be locked during Saturday examinations.", 409, "EXAM_WINDOW_OPEN");
     row.set("status", target);
     row.set("updatedByAdminId", actor);
     if (action === "publish") row.set("publishedByAdminId", actor);
@@ -1436,6 +1437,7 @@ async function mutate(request: NextRequest, context: Context): Promise<NextRespo
     if (action === "archive") row.set("archivedByAdminId", actor);
     row.$where = { version: expectedVersion, status: currentStatus };
     await row.save();
+    if (row.version !== expectedVersion + 1 && row.version !== expectedVersion) throw new RouteError("Assessment version changed. Refresh before continuing.", 409, "ASSESSMENT_CONFLICT");
     return json(requestId, { success: true, message: "Assessment lifecycle updated successfully.", data: { assessment: serializeAssessment(row.toObject(), new Date(), true, false), permissions: current.effectivePermissions }, requestId });
   } catch (error) { return handleError(error, requestId); }
 }

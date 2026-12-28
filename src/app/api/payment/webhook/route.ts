@@ -1612,6 +1612,7 @@ function getEligibilityConflict(
   }
 
   if (numeric(student.flowVersion) === 2) {
+    if (!/^[a-f0-9]{24}$/i.test(String(student.selectionAttemptId ?? "")) || String(student.selectionAttemptId) !== String(ledger.selectionAttemptId ?? "") || String(student.selectionAssessmentId ?? "") !== String(ledger.selectionAssessmentId ?? "") || text(student.applicantId) !== text(ledger.applicantId)) return "SELECTION_IDENTITY_MISMATCH";
     const issuedAt = validDate(student.credentialsGeneratedAt);
     const expiresAt = validDate(student.credentialsExpiresAt);
     if (!issuedAt || !expiresAt || expiresAt.getTime() - issuedAt.getTime() !== APPLICANT_VALIDITY_MS) {
@@ -2105,6 +2106,7 @@ async function flagReconciliation(
     {
       $set: {
         paymentReconciliationRequired: true,
+        paymentReconciliationReason: reason,
         dashboardLoginEnabled:
           false,
         dashboardStatus:
@@ -2124,7 +2126,7 @@ async function flagReconciliation(
     await StudentModel.updateOne({
       _id: context.studentObjectId,
       paymentStatus: { $nin: ["paid", "refunded"] },
-    }, { $set: { paymentReconciliationRequired: true } }, { runValidators: true }).exec();
+    }, { $set: { paymentReconciliationRequired: true, paymentReconciliationReason: reason } }, { runValidators: true }).exec();
   }
 
   await suspendOperationsAccess(
@@ -2199,8 +2201,11 @@ async function commitVerifiedLedger(
     return false;
   }
 
+  const otherSuccess = await Payment.findOne({ applicationId, orderId: { $ne: orderId }, status: "success" }).select("_id").lean().exec();
+  if (otherSuccess) return false;
   const now = new Date();
 
+  try {
   await Payment.updateOne(
       {
         orderId,
@@ -2279,10 +2284,10 @@ async function commitVerifiedLedger(
       },
     ).exec();
 
-  await refreshContext(
-    context,
-  );
-
+  } catch (error) {
+    if (asObject(error)?.code !== 11000) throw error;
+  }
+  await refreshContext(context);
   return hasVerifiedLedger(context);
 }
 
@@ -2361,20 +2366,6 @@ async function syncApplicationPayment(
 async function handleCapturedPayment(
   context: PaymentContext,
 ): Promise<NextResponse> {
-  const configurationConflict =
-    getConfigurationConflict(
-      context,
-    );
-
-  if (
-    configurationConflict
-  ) {
-    return reconciliationResponse(
-      context,
-      configurationConflict,
-    );
-  }
-
   const storedAttempts = Array.isArray(context.ledger.paymentAttempts) ? context.ledger.paymentAttempts : [];
   const previousCapture = storedAttempts.map(asObject).find(item => item?.paymentId === context.paymentId && item.status === "captured");
   if (previousCapture) {
@@ -2388,6 +2379,8 @@ async function handleCapturedPayment(
     }
   }
   await persistAttempt(context);
+  const configurationConflict = getConfigurationConflict(context);
+  if (configurationConflict) return reconciliationResponse(context, configurationConflict);
   if (!context.attempt.capturedAt) return reconciliationResponse(context, "CAPTURE_TIMESTAMP_UNAVAILABLE");
   await refreshContext(context);
   const refreshedConflict = getConfigurationConflict(context);
@@ -2485,7 +2478,7 @@ async function handleCapturedPayment(
   const alreadyVerified = isSameStudentPayment(context) && hasVerifiedLedger(context);
   if (!alreadyVerified) {
     const officialModel = await getAssessmentAttemptModel();
-    const officialAttempt = await officialModel.findOne({ studentId: context.studentObjectId }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+    const officialAttempt = await officialModel.findOne({ studentId: context.studentObjectId, ...(numeric(context.student.flowVersion) === 2 ? { _id: String(context.student.selectionAttemptId ?? "") } : {}) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
     const officialEligibility = officialAttempt ? getVerifiedAssessmentPlanEligibility(officialAttempt, context.attempt.createdAt) : null;
     const storedDeadline = validDate(context.ledger.selectionWindowExpiresAt);
     const normalizeDomain = (value: unknown) => text(value, 200).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
@@ -2628,6 +2621,7 @@ async function handleCapturedPayment(
   }
 
   await syncApplicationPayment(context, "paid");
+  await StudentModel.updateOne({ _id: context.studentObjectId, razorpayOrderId: context.orderId, razorpayPaymentId: context.paymentId, paymentStatus: "paid", studentOpsApprovalStatus: "pending", paymentReviewQueuedAt: null }, { $set: { paymentReviewQueuedAt: new Date() } }, { runValidators: true }).exec();
 
   if (statusOf(context.student.operationsSyncStatus) !== "synced") {
     const syncResult = await recordVerifiedPayment({
@@ -3164,6 +3158,9 @@ async function applyRefund(
 
   const studentUpdates: JsonObject =
     {
+      paymentReconciliationRequired: true,
+      paymentReconciliationReason: reason,
+      paymentRefundAmount: totalRefundedPaise / 100,
       dashboardLoginEnabled:
         false,
       dashboardStatus:

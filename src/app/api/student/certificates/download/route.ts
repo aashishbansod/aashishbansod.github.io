@@ -12,7 +12,7 @@ import {
   StudentAdminAuthError,
   assertStudentAdminRequestOrigin,
 } from "@/lib/student-admin-auth";
-import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken } from "@/lib/auth";
+import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken, getVerifiedStudentCertificateFromToken } from "@/lib/auth";
 import { CERTIFICATE_LIMITS } from "@/models/Certificate";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -221,6 +221,13 @@ function validateRequest(request: NextRequest): void {
       400,
     );
   }
+  if (request.headers.has("range") || request.headers.has("if-range")) {
+    fail("UNSUPPORTED_RANGE", "Partial downloads are not supported.", 400);
+  }
+  const encoding = request.headers.get("content-encoding");
+  if (encoding && encoding.toLowerCase() !== "identity") {
+    fail("INVALID_ENCODING", "Unsupported request encoding.", 400);
+  }
   const contentLength = request.headers.get("content-length");
   if (
     request.body !== null ||
@@ -234,7 +241,7 @@ function validateRequest(request: NextRequest): void {
     );
   }
 }
-function assertCertificateSession(request: NextRequest): void {
+async function assertCertificateSession(request: NextRequest): Promise<string> {
   const cookies = request.cookies.getAll(STUDENT_DASHBOARD_AUTH_COOKIE_NAME);
   const token = cookies.length === 1 ? cookies[0].value : "";
   const payload = token && token.length <= 8192 ? verifyAccessToken(token) : null;
@@ -242,6 +249,11 @@ function assertCertificateSession(request: NextRequest): void {
   if (!payload || payload.role !== "student" || payload.sessionType !== "student-dashboard" || !Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp) || payload.iat > now || payload.exp <= now || payload.exp <= payload.iat || payload.exp - payload.iat > 900) {
     fail("INVALID_SESSION", "A valid certificate session is required.", 401);
   }
+  const user = await getVerifiedStudentCertificateFromToken(token);
+  if (!user || user.id !== payload.sub || user.role !== "student" || user.sessionType !== "student-dashboard" || payload.exp * 1000 <= Date.now()) {
+    fail("INVALID_SESSION", "Your certificate session is no longer valid.", 401);
+  }
+  return user.id;
 }
 type DownloadedCertificate = Awaited<
   ReturnType<typeof downloadStudentCertificate>
@@ -308,7 +320,7 @@ function validatePdf(pdf: DownloadedCertificate): Buffer {
       409,
     );
   }
-  return bytes;
+  return Buffer.from(bytes);
 }
 async function serve(
   request: NextRequest,
@@ -324,10 +336,12 @@ async function serve(
         400,
       );
     }
-    assertCertificateSession(request);
+    const owner = await assertCertificateSession(request);
     const pdf = await downloadStudentCertificate(request);
     const bytes = validatePdf(pdf);
-    assertCertificateSession(request);
+    if (pdf.mainStudentId !== owner || await assertCertificateSession(request) !== owner) {
+      fail("DOWNLOAD_LOCKED", "Certificate ownership could not be verified.", 403);
+    }
     if (request.signal.aborted) {
       fail(
         "REQUEST_ABORTED",

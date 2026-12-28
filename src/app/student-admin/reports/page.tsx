@@ -199,14 +199,14 @@ const SOURCES: Record<SourceKey, SourceConfiguration> = {
     description: "Coding question bank and student submissions",
     endpoint: "/api/student-admin/coding?page=1&limit=1",
     href: "/student-admin/coding",
-    permissions: ["internships", "manageInternshipTasks"],
+    permissions: ["internships", "manageInternshipCoding"],
   },
   assessments: {
     label: "Assessments",
     description: "Assessment configuration and reported results",
     endpoint: "/api/student-admin/assessments?page=1&limit=1",
     href: "/student-admin/assessments",
-    permissions: ["internships", "manageInternshipTasks"],
+    permissions: ["internships", "manageInternshipAssessments"],
   },
   projects: {
     label: "Projects",
@@ -221,7 +221,7 @@ const SOURCES: Record<SourceKey, SourceConfiguration> = {
     description: "Personal and technical interview question bank",
     endpoint: "/api/student-admin/placement?page=1&limit=1",
     href: "/student-admin/placement",
-    permissions: ["internships", "manageInternshipTasks"],
+    permissions: ["students", "internships", "manageInternshipPlacement"],
   },
   certificates: {
     label: "Certificates",
@@ -297,7 +297,7 @@ const METRICS: readonly MetricDefinition[] = [
   },
   {
     id: "applications",
-    label: "Applications Received",
+    label: "Applications in Student Admin",
     source: "applications",
     paths: [
       "statistics.totalApplications",
@@ -583,13 +583,11 @@ const METRICS: readonly MetricDefinition[] = [
   },
   {
     id: "weeklyPassed",
-    label: "Weekly Assessments Passed",
+    label: "Published Weekly Assessments",
     source: "assessments",
     paths: [
-      "statistics.passedSubmissions",
-      "stats.passedSubmissions",
-      "statistics.passedAttempts",
-      "stats.passedAttempts",
+      "statistics.publishedAssessments",
+      "stats.publishedAssessments",
     ],
   },
   {
@@ -621,11 +619,12 @@ const METRICS: readonly MetricDefinition[] = [
       "projectStatistics.total",
       "statistics.totalProjects",
       "stats.totalProjects",
+      "total",
     ],
   },
   {
     id: "projectAssignments",
-    label: "Project Assignments",
+    label: "Project Submission Records",
     source: "projects",
     paths: [
       "assignmentStatistics.total",
@@ -1270,7 +1269,7 @@ async function fetchSource(
       };
     }
 
-    const data = asRecord(payload.data);
+    const data = key === "placement" ? payload : asRecord(payload.data);
 
     if (Object.keys(data).length === 0) {
       return {
@@ -1282,10 +1281,41 @@ async function fetchSource(
       };
     }
 
+    const retained = retainReportData(data);
+    const count = async (endpoint: string): Promise<number | null> => {
+      try {
+        const result = await fetch(endpoint, {
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        if (!result.ok) return null;
+        const body = await readResponse(result);
+        if (body.success !== true) return null;
+        const record = key === "placement" ? body : asRecord(body.data);
+        return readNumber(record, ["total", "pagination.total"]);
+      } catch {
+        return null;
+      }
+    };
+    if (key === "placement") {
+      const published = await count("/api/student-admin/placement?page=1&limit=1&status=published");
+      retained.statistics = { ...asRecord(retained.statistics), published };
+    }
+    if (key === "projects" && readPath(data, "permissions.evaluate") === true) {
+      const base = "/api/student-admin/projects?view=submissions&page=1&limit=1";
+      const total = await count(base);
+      const submitted = await count(`${base}&status=submitted`);
+      const approved = await count(`${base}&status=approved`);
+      retained.assignmentStatistics = { total, submitted, approved };
+    }
+
     return {
       source: {
         status: "ready",
-        data: retainReportData(data),
+        data: retained,
         message: "",
         receivedAt: new Date().toISOString(),
         retryAt: 0,
@@ -2088,7 +2118,7 @@ export default function StudentAdminReportsPage() {
           dashboard.source.data,
         );
 
-        if (permissions.reports === false) {
+        if (permissions.reports !== true) {
           clearAccess(
             "Reports access has been disabled by the Main Admin.",
           );
@@ -2167,7 +2197,7 @@ export default function StudentAdminReportsPage() {
         const effectivePermissions =
           mergePermissions(next);
 
-        if (effectivePermissions.reports === false) {
+        if (effectivePermissions.reports !== true) {
           clearAccess(
             "Reports access has been disabled by the Main Admin.",
           );
@@ -3177,7 +3207,7 @@ export default function StudentAdminReportsPage() {
 
             {renderPanel(
               "coding",
-              "Coding Performance",
+              "Coding Practice & Review",
               "Technical learning",
               "Coding question bank and submission statistics.",
               Code2,
@@ -3191,7 +3221,7 @@ export default function StudentAdminReportsPage() {
             {renderPanel(
               "assessments",
               "Weekly Assessment Reports",
-              "Saturday assessments",
+              "Weekly learning",
               "Available assessment and attempt statistics.",
               FileCheck2,
               [
@@ -3203,9 +3233,9 @@ export default function StudentAdminReportsPage() {
 
             {renderPanel(
               "projects",
-              "Project Performance",
+              "Project Submission Review",
               "Practical learning",
-              "Project templates, assignments and review results.",
+              "Project library and manual ZIP submission reviews.",
               FolderKanban,
               [
                 "projects",
@@ -3219,7 +3249,7 @@ export default function StudentAdminReportsPage() {
               "placement",
               "Interview Preparation",
               "Career readiness",
-              "Personal and technical interview question statistics.",
+              "Six-category interview preparation library. Self-practice is not a certificate requirement.",
               GraduationCap,
               [
                 "interviewQuestions",

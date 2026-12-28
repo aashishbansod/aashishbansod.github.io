@@ -54,6 +54,7 @@ const PLANS: Record<PlanCode, Plan> = {
   SIX_MONTHS: { duration: "6 Months", amountPaise: 169900 },
 };
 const CREATE_ORDER_API = "/api/payment/create-order";
+const STATUS_API = "/api/payment/status";
 const CANCEL_API = "/api/payment/cancel";
 const VERIFY_API = "/api/payment/verify";
 const RAZORPAY_SCRIPT = "https://checkout.razorpay.com/v1/checkout.js";
@@ -147,6 +148,7 @@ function PaymentPageContent() {
   const [opsStatus, setOpsStatus] = useState("");
   const [reviewStatus, setReviewStatus] = useState("");
   const [reviewReady, setReviewReady] = useState(false);
+  const [canChangePlan, setCanChangePlan] = useState(false);
   const [canRelease, setCanRelease] = useState(false);
   const [domain, setDomain] = useState("");
   const [assessmentSummary, setAssessmentSummary] = useState("");
@@ -271,6 +273,7 @@ function PaymentPageContent() {
   useEffect(() => {
     if (retryDeadline === null) return;
     const tick = () => setRetrySeconds(Math.max(0, Math.floor((retryDeadline - Date.now()) / 1000)));
+    tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, [retryDeadline]);
@@ -280,19 +283,25 @@ function PaymentPageContent() {
     profileRequest.current = controller;
     setProfileReady(false);
     setCanRelease(false);
+    setCanChangePlan(false);
     setNotice("");
     const timer = window.setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
     try {
       const enrollmentRequestedAt = Date.now();
       const requestedAt = enrollmentRequestedAt;
       const resultRequest = fetch("/api/assessment/result", { credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal, headers: { Accept: "application/json" } }).then(async response => ({ response, payload: await response.json().catch(() => null) })).catch(() => null);
-      const [response, enrollment] = await Promise.all([
+      const [response, enrollment, statusResponse] = await Promise.all([
         fetch("/api/student/profile", { credentials: "same-origin", redirect: "error", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" } }),
         loadEnrollment(controller.signal).catch(() => null),
+        fetch(STATUS_API, { credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal, headers: { Accept: "application/json" } }),
       ]);
       const payload: unknown = await response.json().catch(() => null);
       if (response.status === 401) { router.replace("/login"); return; }
       if (!response.ok || obj(payload).success !== true) throw new Error("Unable to verify your student account.");
+      const statusPayload: unknown = await statusResponse.json().catch(() => null);
+      if (statusResponse.status === 401) { router.replace("/login"); return; }
+      if (!statusResponse.ok || !isSuccess(statusPayload)) throw new Error("Payment status could not be confirmed. Do not pay again until status is checked.");
+      const serverStatus = dataOf(statusPayload);
       const data = dataOf(payload);
       const profile = obj(data.student ?? data.profile ?? data);
       if (!mounted.current || profileRequest.current !== controller) return;
@@ -300,7 +309,7 @@ function PaymentPageContent() {
       const status = str(profile.paymentStatus).toLowerCase();
       const authorization = obj(profile.authorization ?? data.authorization);
       const restricted = flow.statusOnly === true || authorization.statusOnly === true || data.statusOnly === true || profile.statusOnly === true;
-      const existingPayment = ["paid", "refunded", "reconciliation-required"].includes(status) || profile.paymentReconciliationRequired === true || flow.reconciliationRequired === true || Boolean(firstString(profile, ["paymentId", "razorpayPaymentId"]));
+      const existingPayment = serverStatus.paymentVerified === true || serverStatus.reconciliationRequired === true || ["paid", "refunded", "reconciliation-required"].includes(status) || profile.paymentReconciliationRequired === true || flow.reconciliationRequired === true || Boolean(firstString(profile, ["paymentId", "razorpayPaymentId"]));
       if (!enrollment && (restricted || existingPayment)) {
         setPaymentUncertain(true);
         setCanRelease(false);
@@ -345,7 +354,7 @@ function PaymentPageContent() {
       setApplicationId(appId);
       setOpsStatus(firstString(profile, ["studentOpsApprovalStatus", "operationsApprovalStatus"]).toLowerCase());
 
-      if (status === "paid" && payment.verified === true && profile.paymentVerified === true && Number.isFinite(Date.parse(verified)) && storedPlan && Number.isSafeInteger(amount) && amount === PLANS[storedPlan].amountPaise && str(profile.paymentCurrency).toUpperCase() === INR) {
+      if (serverStatus.paymentVerified === true && status === "paid" && payment.verified === true && profile.paymentVerified === true && Number.isFinite(Date.parse(verified)) && storedPlan && Number.isSafeInteger(amount) && amount === PLANS[storedPlan].amountPaise && str(profile.paymentCurrency).toUpperCase() === INR) {
         setTitle(firstString(profile, ["internshipTitle", "internshipTrack", "selectedInternshipDomain", "internshipDomain"]) || "Selected internship");
         setDuration(PLANS[storedPlan].duration);
         setTotalAmountPaise(amount);
@@ -361,7 +370,7 @@ function PaymentPageContent() {
         setState("pending");
         return;
       }
-      if (status === "paid" || status === "refunded" || status === "reconciliation-required" || profile.paymentReconciliationRequired === true || payment.reconciliationRequired === true || firstString(profile, ["paymentId", "razorpayPaymentId"]) || confirmationReceived.current) {
+      if (serverStatus.paymentVerified === true || serverStatus.reconciliationRequired === true || status === "paid" || status === "refunded" || status === "reconciliation-required" || profile.paymentReconciliationRequired === true || payment.reconciliationRequired === true || firstString(profile, ["paymentId", "razorpayPaymentId"]) || confirmationReceived.current) {
         setPaymentUncertain(true);
         setState("failed");
         setError("An existing payment requires confirmation. Do not pay again until its status is reconciled.");
@@ -374,7 +383,7 @@ function PaymentPageContent() {
         setError("Your account is restricted to status review. No further payment is available.");
         return;
       }
-      if (payment.checkoutClosureRequired === true || (flow.checkoutExpired === true && payment.canResumeCheckout !== true)) {
+      if (serverStatus.checkoutReleaseRequired === true || payment.checkoutClosureRequired === true || (flow.checkoutExpired === true && payment.canResumeCheckout !== true)) {
         setProfileReady(false);
         setPaymentUncertain(true);
         setCanRelease(payment.canCancelCheckout === true && payment.reconciliationRequired !== true && !confirmationReceived.current);
@@ -394,7 +403,7 @@ function PaymentPageContent() {
       if (!resultResponse.ok || !isSuccess(resultPayload) || result.available !== true || result.studentSyncPending !== false || obj(result.assessment).passed !== true || str(resultStudent.studentId) !== studentId || domainKey(resultStudent.domain) !== domainKey(assignedDomain) || (resultFlow.checkoutAllowed !== true && resultFlow.resumeCheckoutAllowed !== true)) throw new Error("Official payment eligibility could not be confirmed.");
       const serverTime = Date.parse(str(result.serverTime));
       const credentialDeadline = Date.parse(str(resultFlow.paymentRetryDeadlineAt));
-      const remaining = Math.min(259200, (credentialDeadline - serverTime) / 1000, num(resultFlow.remainingSeconds)) - Math.ceil((Date.now() - requestedAt) / 1000);
+      const remaining = Math.min(num(serverStatus.paymentRetryRemainingSeconds), 259200, (credentialDeadline - serverTime) / 1000, num(resultFlow.remainingSeconds)) - Math.ceil((Date.now() - requestedAt) / 1000);
       if (!Number.isFinite(remaining) || remaining <= 0) throw new Error("Your payment eligibility window has expired.");
       if (!mounted.current || profileRequest.current !== controller || confirmationReceived.current || verifyStarted.current) return;
       setRetryDeadline(Date.now() + remaining * 1000);
@@ -407,6 +416,8 @@ function PaymentPageContent() {
       if ((payment.canCreateOrder !== true || resultFlow.retryPaymentAllowed !== true) && (payment.canResumeCheckout !== true || resultFlow.resumeCheckoutAllowed !== true)) throw new Error("Payment is not currently available for this selection.");
       setCheckoutExpiresAt(activeOrder.current && Number.isFinite(checkoutRemaining) ? Date.now() + checkoutRemaining * 1000 : null);
       setCheckoutSecondsLeft(activeOrder.current ? Math.max(0, Math.floor(checkoutRemaining)) : null);
+      if (serverStatus.checkoutAllowed !== true || str(serverStatus.razorpayOrderId) !== activeOrder.current || str(serverStatus.internshipId).toLowerCase() !== storedInternshipId || normalizePlan(str(serverStatus.internshipPlan)) !== storedPlan) throw new Error("Payment status changed. Refresh before continuing.");
+      setCanChangePlan(serverStatus.canSelectAnotherPlan === true);
       setCanRelease(payment.canCancelCheckout === true);
       setTitle(firstString(profile, ["internshipTitle", "internshipTrack", "selectedInternshipDomain", "internshipDomain"]) || "Selected internship");
       setDuration(PLANS[storedPlan].duration);
@@ -420,7 +431,7 @@ function PaymentPageContent() {
     } catch (cause) {
       if (!mounted.current || profileRequest.current !== controller || verifyStarted.current) return;
       setProfileReady(false);
-      if (confirmationReceived.current || activeOrder.current) setPaymentUncertain(true);
+      setPaymentUncertain(true);
       setError(controller.signal.aborted ? "Status check timed out. Check payment status again or return to internships." : cause instanceof Error ? cause.message : "Unable to verify payment status.");
 
       setState("failed");
@@ -455,13 +466,13 @@ function PaymentPageContent() {
       if (payment.hasExistingOrder === true && !currentOrder) throw new Error("Existing checkout requires administrative confirmation.");
       if (confirmationReceived.current || verifyStarted.current || profile.paymentVerified === true || profile.paymentReconciliationRequired === true || flow.reconciliationRequired === true || firstString(profile, ["paymentId", "razorpayPaymentId"]) || ["paid", "refunded", "reconciliation-required"].includes(str(profile.paymentStatus))) throw new Error("Payment requires confirmation. Do not pay again.");
       if (!currentOrder) {
-        if (activeOrder.current && flow.canChangePlan !== true) throw new Error("Checkout status is not confirmed.");
+        if (flow.canChangePlan !== true) throw new Error("Checkout status is not confirmed.");
         router.replace("/student/internships");
         return;
       }
       if (payment.canCancelCheckout !== true || (activeOrder.current && activeOrder.current !== currentOrder)) throw new Error("Checkout changed. Refresh payment status.");
       if (str(profile.internshipId).toLowerCase() !== internshipId || normalizePlan(str(profile.internshipPlanCode)) !== planCode || !/^order_[A-Za-z0-9]+$/.test(currentOrder) || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) throw new Error("Checkout identity could not be confirmed.");
-      const cancelled = await fetch(CANCEL_API, { method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(60000), headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ orderId: currentOrder, checkoutRevision: revision }) });
+      const cancelled = await fetch(CANCEL_API, { method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(60000), headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ orderId: currentOrder, checkoutRevision: revision, mode: "release" }) });
       const result: unknown = await cancelled.json().catch(() => null);
       const released = dataOf(result);
       if (!cancelled.ok || !isSuccess(result) || released.selectionReleased !== true || released.orderId !== currentOrder || released.paymentVerified !== false) throw new Error(apiMessage(result, "Checkout could not be safely released."));
@@ -483,6 +494,7 @@ function PaymentPageContent() {
     if (checkoutSecondsLeft !== 0 || !activeOrder.current || confirmationReceived.current) return;
     const expireCheckout = window.setTimeout(() => {
       setProfileReady(false);
+      if (paymentStarted.current && !verifyStarted.current) { try { checkout.current?.close?.(); } catch {} }
       if (state === "ready") {
         setPaymentUncertain(true);
         setState("failed");
@@ -539,6 +551,8 @@ function PaymentPageContent() {
       const student = obj(data.student);
       const pricing = obj(data.pricing);
       const checkoutSession = obj(data.checkoutSession);
+      const revision = data.checkoutRevision;
+      if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 || data.checkoutAllowed !== true) throw new Error("Checkout revision could not be confirmed.");
       const checkoutExpiryValue = firstString(data, ["checkoutSessionExpiresAt", "checkoutExpiresAt"]) || firstString(checkoutSession, ["expiresAt"]);
       const checkoutExpiryTimestamp = checkoutExpiryValue ? Date.parse(checkoutExpiryValue) : Number.NaN;
       if (!Number.isFinite(checkoutExpiryTimestamp) || checkoutExpiryTimestamp <= Date.now()) throw new Error("The checkout session has expired. Check payment status before continuing.");
@@ -594,6 +608,7 @@ function PaymentPageContent() {
       }
       return {
         orderId: orderIdValue,
+        revision,
         keyId,
         amountPaise,
         currency: currencyValue,
@@ -749,7 +764,27 @@ function PaymentPageContent() {
             setState("failed");
             setError("Checkout closed. Your plan remains saved. Checking payment status before retry.");
             checkout.current = null;
-            void refreshProfile();
+            if (cancellationStarted.current) return;
+            cancellationStarted.current = true;
+            void (async () => {
+              try {
+                const cancelled = await fetch(CANCEL_API, { method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS), headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ orderId: created.orderId, checkoutRevision: created.revision, mode: "retry" }) });
+                const payload: unknown = await cancelled.json().catch(() => null);
+                const data = dataOf(payload);
+                if (!cancelled.ok || !isSuccess(payload) || data.selectionPreserved !== true || data.checkoutClosed !== true || data.paymentVerified !== false || data.orderId !== created.orderId) throw new Error("Checkout status requires confirmation. Do not pay again until checked.");
+                if (mounted.current && !confirmationReceived.current && !verifyStarted.current) {
+                  activeOrder.current = "";
+                  setOrderId("");
+                  setCheckoutExpiresAt(null);
+                  setCheckoutSecondsLeft(null);
+                }
+              } catch {
+                if (mounted.current && !confirmationReceived.current) setError("Checkout closed. Payment status still requires confirmation. Do not pay again until checked.");
+              } finally {
+                cancellationStarted.current = false;
+                if (mounted.current && !verifyStarted.current) void refreshProfile();
+              }
+            })();
           },
         },
         handler: async (razorpayResponse) => {
@@ -821,7 +856,7 @@ function PaymentPageContent() {
           <div className="mx-auto flex min-h-[68px] w-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
             <div>
               <h1 className="text-xl font-black tracking-tight sm:text-2xl">Internship Fee Payment</h1>
-              <p className="mt-1 text-xs text-slate-500">Review your selected program before paying</p>
+              <p className="mt-1 text-xs text-slate-500">Your saved plan, secure payment and admission status</p>
             </div>
             <button
               type="button"
@@ -952,7 +987,7 @@ function PaymentPageContent() {
                         </div>
                       </div>
                     </div>
-                    {retryDeadline !== null && <div className="rounded-xl border border-blue-100 bg-blue-50 p-3 text-sm text-blue-900"><p className="font-bold">Payment eligibility remaining</p><p className="mt-1 font-mono tabular-nums">{Math.floor(retrySeconds / 3600)}h {Math.floor(retrySeconds % 3600 / 60)}m {retrySeconds % 60}s</p><p className="mt-1 text-xs">Closing checkout preserves your selection. Retry is subject to server eligibility and payment status.</p></div>}
+                    {retryDeadline !== null && <div className="rounded-xl border border-blue-100 bg-blue-50 p-3 text-sm text-blue-900"><p className="font-bold">Payment eligibility remaining</p><p className="mt-1 font-mono tabular-nums">{Math.floor(retrySeconds / 3600)}h {Math.floor(retrySeconds % 3600 / 60)}m {retrySeconds % 60}s</p><p className="mt-1 text-xs">Your original 72-hour login window does not restart when you close checkout, change plans or sign in again.</p></div>}
                     {checkoutExpiresAt !== null && checkoutSecondsLeft !== null ? (
                       <div className={`rounded-xl border p-3 ${checkoutSecondsLeft > 0 ? "border-blue-100 bg-blue-50" : "border-amber-200 bg-amber-50"}`}>
                         <div className="flex items-center justify-between gap-3">
@@ -988,8 +1023,8 @@ function PaymentPageContent() {
                         <button type="button" onClick={() => { setCheckoutScriptFailed(false); setCheckoutScriptAttempt(value => value + 1); }} className="w-full rounded-xl bg-blue-600 px-4 py-3 font-bold text-white hover:bg-blue-700">Retry secure checkout</button>
                       </div>
                     ) : null}
-                    {state === "ready" && <button type="button" onClick={() => { if (activeOrder.current) { if (canRelease) void releaseCheckout(); else void refreshProfile(); } else goBack(); }} disabled={Boolean(orderId) && !canRelease} className="w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Back / Change plan</button>}
-                    {busy ? <StatusPanel title={state === "processing" ? "Preparing payment" : "Confirming payment"} text={state === "processing" ? "Please wait while your payment is prepared." : "Please wait while your payment is confirmed."} /> : null}
+                    {state === "ready" && <button type="button" onClick={() => { if (activeOrder.current) { if (canRelease) void releaseCheckout(); else void refreshProfile(); } else if (canChangePlan) goBack(); }} disabled={orderId ? !canRelease : !canChangePlan} className="w-full rounded-xl border border-slate-200 px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Change plan</button>}
+                    {busy ? <StatusPanel title={state === "processing" ? "Secure checkout" : "Confirming payment"} text={state === "processing" ? "Please wait while your payment is prepared." : "Please wait while your payment is confirmed."} /> : null}
                     {error && state === "ready" ? <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
                     {notice ? <p role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm leading-6 text-blue-800">{notice}</p> : null}
                     {state === "failed" ? (

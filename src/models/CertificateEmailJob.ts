@@ -53,6 +53,8 @@ function validEmail(value: unknown): value is string {
   const local = value.slice(0, at);
   const domain = value.slice(at + 1);
   if (
+    !/^[A-Za-z0-9.!#$%&' *+/=?^_`{|}~-]+$/.test(local) ||
+    local.includes(" ") ||
     local.startsWith(".") ||
     local.endsWith(".") ||
     local.includes("..") ||
@@ -112,6 +114,7 @@ function assertJobInput(input: CertificateEmailJobInput): void {
     input.pdfVersion < 1 ||
     input.pdfVersion > 100 ||
     typeof input.recipient !== "string" ||
+    !validEmail(normalizeEmail(input.recipient)) ||
     !validDate(input.approvedAt) ||
     input.approvedAt.getTime() > Date.now()
   ) {
@@ -264,6 +267,7 @@ const schema = new Schema<CertificateEmailJobRecord>(
 schema.index({ status: 1, nextRetryAt: 1, createdAt: 1 });
 schema.index({ status: 1, leaseExpiresAt: 1 });
 schema.index({ certificateId: 1, pdfVersion: 1 });
+schema.index({ mainStudentId: 1, certificateId: 1, pdfVersion: -1 });
 schema.index({ mainStudentId: 1, createdAt: -1 });
 schema.pre("validate", function () {
   const now = Date.now();
@@ -333,6 +337,8 @@ schema.pre("validate", function () {
     (
       !validDate(this.sentAt) ||
       !validProviderMessageId(this.providerMessageId) ||
+      !validDate(this.lastAttemptAt) ||
+      this.sentAt.getTime() > now ||
       this.attempts < 1
     )
   ) {
@@ -361,6 +367,8 @@ schema.pre("validate", function () {
       this.attempts < 1 ||
       !validDate(this.lastAttemptAt) ||
       !validDate(this.nextRetryAt) ||
+      this.attempts >= MAX ||
+      this.nextRetryAt.getTime() <= this.lastAttemptAt.getTime() ||
       !ERROR_CODE.test(this.lastErrorCode)
     )
   ) {
@@ -393,7 +401,7 @@ schema.pre("validate", function () {
   }
   if (
     this.lastAttemptAt !== null &&
-    !validDate(this.lastAttemptAt)
+    (!validDate(this.lastAttemptAt) || this.lastAttemptAt.getTime() > now)
   ) {
     this.invalidate("lastAttemptAt", "Invalid delivery attempt date.");
   }
@@ -412,6 +420,10 @@ schema.pre("validate", function () {
     this.invalidate("sentAt", "Invalid delivery chronology.");
   }
 });
+schema.pre("save", function () {
+  if (!this.isNew) throw new Error("Delivery records must be transitioned through the queue service.");
+});
+
 const cache = new WeakMap<
   Connection,
   Model<CertificateEmailJobRecord>
@@ -521,13 +533,17 @@ export async function claimCertificateEmailJob(): Promise<
     .findOneAndUpdate(
       {
         status: { $in: ["queued", "failed"] },
-        nextRetryAt: { $lte: now, $ne: null },
+        nextRetryAt: { $type: "date", $lte: now },
         attempts: { $gte: 0, $lt: MAX },
         sentAt: null,
         providerMessageId: "",
         leaseId: null,
         leaseExpiresAt: null,
-        approvedAt: { $lte: now },
+        approvedAt: { $type: "date", $lte: now },
+        $or: [
+          { status: "queued", attempts: 0, lastAttemptAt: null, lastErrorCode: "" },
+          { status: "failed", attempts: { $gte: 1, $lt: MAX }, lastAttemptAt: { $type: "date", $lte: now }, lastErrorCode: { $regex: ERROR_CODE } },
+        ],
       },
       {
         $set: {
@@ -679,6 +695,10 @@ export async function settleCertificateEmailJob(input: {
         leaseId: input.leaseId,
         leaseExpiresAt: { $gt: new Date() },
         attempts: job.attempts,
+        pdfSha256: job.pdfSha256,
+        pdfVersion: job.pdfVersion,
+        sentAt: null,
+        providerMessageId: "",
       },
       {
         $set: {
@@ -711,6 +731,8 @@ export async function recoverExpiredCertificateEmailJobs(): Promise<number> {
     .updateMany(
       {
         status: "sending",
+        sentAt: null,
+        providerMessageId: "",
         $or: [
           {
             leaseExpiresAt: {

@@ -131,7 +131,7 @@ export const CERTIFICATE_PLAN_CONFIG = Object.freeze({
     name: "1 Month",
     durationMonths: 1,
     durationDays: 30,
-    maximumWeekNumber: 5,
+    maximumWeekNumber: 4,
     amount: 499,
     amountInPaise: 49900,
     currency: "INR",
@@ -141,7 +141,7 @@ export const CERTIFICATE_PLAN_CONFIG = Object.freeze({
     name: "3 Months",
     durationMonths: 3,
     durationDays: 90,
-    maximumWeekNumber: 13,
+    maximumWeekNumber: 12,
     amount: 999,
     amountInPaise: 99900,
     currency: "INR",
@@ -151,7 +151,7 @@ export const CERTIFICATE_PLAN_CONFIG = Object.freeze({
     name: "6 Months",
     durationMonths: 6,
     durationDays: 180,
-    maximumWeekNumber: 26,
+    maximumWeekNumber: 25,
     amount: 1699,
     amountInPaise: 169900,
     currency: "INR",
@@ -271,11 +271,10 @@ export function getCertificateExpectedWeeklyAssessments(planCode: unknown, start
   const plan = getCertificatePlan(planCode);
   if (!plan || !isValidDate(startedAt) || !isValidDate(endsAt)) return 0;
   if (endsAt.getTime() - startedAt.getTime() !== plan.durationDays * CERTIFICATE_LIMITS.DAY_MS) return 0;
-  let count = 0;
   for (let week = 1; week <= plan.maximumWeekNumber; week++) {
-    if (getWeeklyAssessmentEnrollmentWindow(startedAt, endsAt, week)) count++;
+    if (!getWeeklyAssessmentEnrollmentWindow(startedAt, endsAt, week)) return 0;
   }
-  return count;
+  return plan.maximumWeekNumber;
 }
 
 function isValidDate(value: unknown): value is Date {
@@ -748,7 +747,7 @@ const certificateEligibilitySchema = new Schema(
     totalRequiredWeeklyAssessments: integerField(),
 
     totalPassedWeeklyAssessments: integerField(),
-    totalCompletedWeeklyAssessments: integerField(26),
+    totalCompletedWeeklyAssessments: integerField(25),
     weeklyAssessmentCompletionPercentage: percentageField(),
     weeklyAssessmentResultMode: { type: String, enum: ["score-only"], default: undefined },
 
@@ -927,7 +926,7 @@ export function evaluateCertificateEligibility(
 
   if (
     evidence.attendanceEligible !== true ||
-    !isPercentage(evidence.attendancePercentage)
+    evidence.attendancePercentage !== 100
   ) {
     reasons.push("ATTENDANCE_REQUIREMENT_NOT_MET");
   }
@@ -1009,7 +1008,7 @@ export function evaluateCertificateEligibility(
       Number(
         evidence.totalRequiredWeeklyAssessments,
       ) <= 0 ||
-      Number(evidence.totalRequiredWeeklyAssessments) > 26 ||
+      Number(evidence.totalRequiredWeeklyAssessments) > 25 ||
       evidence.weeklyAssessmentResultMode !== "score-only" ||
       evidence.weeklyAssessmentCompletionPercentage !== 100 ||
       evidence.totalRequiredWeeklyAssessments !==
@@ -2394,6 +2393,10 @@ certificateSchema.pre("validate", function () {
       if (expected === 0 || evidence.totalRequiredWeeklyAssessments !== expected || evidence.totalCompletedWeeklyAssessments !== expected) {
         this.invalidate("eligibilityEvidence", "All enrollment-specific required weekly assessments must be completed.");
       }
+    }
+
+    if (!isPastDate(this.internshipEndsAt, now) || !isPastDate(this.internshipCompletedAt, now) || (isValidDate(this.internshipEndsAt) && isValidDate(this.internshipCompletedAt) && this.internshipCompletedAt.getTime() < this.internshipEndsAt.getTime())) {
+      this.invalidate("internshipCompletedAt", "Certificate eligibility requires completion of the entire enrollment duration.");
     }
 
     const result = evaluateCertificateEligibility(

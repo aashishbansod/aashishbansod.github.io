@@ -3,12 +3,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID, createHash } from "node:crypto";
 import mongoose from "mongoose";
 import connectDB, { connectStudentDB } from "@/lib/db";
-import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken, isStudentDashboardSession } from "@/lib/auth";
+import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken, isStudentDashboardSession, getVerifiedStudentDashboardFromToken } from "@/lib/auth";
 import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/models/StudentOperations";
+import Application from "@/models/Application";
+import { normalizeAssessmentDomain } from "@/models/Assessment";
+import { getAssessmentAttemptModel, hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
+import { StudentTaskServiceError, submitStudentTask as submitVerifiedTask } from "@/services/student-task.service";
 import Student from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { getStudentTaskModel, getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, listAvailableStudentTasks, serializeStudentTask, StudentTaskModelError, type StudentTaskEnrollment } from "@/models/StudentTask";
-import { normalizeStudentFrontendCode, submitStudentTask, serializeStudentSubmission, listStudentSubmissions, getStudentSubmissionById, calculateStudentTaskProgress, StudentSubmissionModelError, STUDENT_SUBMISSION_STATUSES, type CreateStudentSubmissionInput } from "@/models/StudentSubmission";
+import { normalizeStudentFrontendCode, listStudentSubmissions, getStudentSubmissionById, calculateStudentTaskProgress, StudentSubmissionModelError, STUDENT_SUBMISSION_STATUSES, type CreateStudentSubmissionInput } from "@/models/StudentSubmission";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -35,6 +39,8 @@ function fail(
 }
 function headers(requestId: string): HeadersInit {
   return {
+    "CDN-Cache-Control": "no-store",
+    "X-Robots-Tag": "noindex, nofollow",
     "Cache-Control":
       "private, no-store, no-cache, must-revalidate, max-age=0",
     Pragma: "no-cache",
@@ -45,6 +51,7 @@ function headers(requestId: string): HeadersInit {
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
+    "Allow": "GET, POST, OPTIONS",
   };
 }
 function success(
@@ -354,7 +361,7 @@ async function loadEnrollment(
   )
     .select(
       [
-        "studentId",
+        "studentId", "flowVersion", "applicantId", "selectionAssessmentDomain", "selectionAttemptId", "selectionAssessmentId", "assessmentScore", "resultDeclaredAt", "paymentCompletedAt", "updatedAt",
         "isActive",
         "accountLocked",
         "lockedUntil",
@@ -530,8 +537,7 @@ async function loadEnrollment(
     String(payment.email).toLowerCase() !==
       String(student.email).toLowerCase() ||
     (
-      paymentData.applicationId &&
-      String(paymentData.applicationId) !==
+      String(paymentData.applicationId ?? "") !==
         String(student.applicationId)
     ) ||
     normalizeStudentTaskDomain(payment.internship) !== normalizeStudentTaskDomain(stringValue(student.internshipTrack || student.selectedInternshipDomain || (student.internshipDomain ?? ""), "internshipDomain", 160)) ||
@@ -542,7 +548,7 @@ async function loadEnrollment(
     payment.status !== "success" ||
     paymentData.archivedAt ||
     paymentData.reconciliationRequired === true ||
-    student.paymentReconciliationRequired === true ||
+    student.paymentReconciliationRequired !== false ||
     Number(paymentData.totalRefundedAmount ?? 0) !== 0 ||
     Number(paymentData.totalRefundedAmountInPaise ?? 0) !== 0 ||
     Number(student.paymentRefundAmount ?? 0) !== 0 ||
@@ -561,8 +567,25 @@ async function loadEnrollment(
       409,
     );
   }
+  if (student.flowVersion !== 2) fail("OFFICIAL_ENROLLMENT_REQUIRED", "New plan enrollment is required.", 409);
+  if (student.flowVersion === 2) {
+    const domain = normalizeAssessmentDomain(String(student.selectionAssessmentDomain ?? ""));
+    const attemptId = String(student.selectionAttemptId ?? "");
+    const assessmentId = String(student.selectionAssessmentId ?? "");
+    if (!domain || domain !== normalizeAssessmentDomain(String(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain || "")) || !/^[a-f0-9]{24}$/i.test(attemptId) || !/^[a-f0-9]{24}$/i.test(assessmentId) || !student.applicantId || !student.applicationId) fail("OFFICIAL_ENROLLMENT_REQUIRED", "Official enrollment identity requires verification.", 409);
+    const Attempt = await getAssessmentAttemptModel();
+    const [attempt, applications] = await Promise.all([
+      Attempt.findOne({ _id: attemptId, studentId, flowVersion: 2 }).select("+answerKey").maxTimeMS(QUERY_TIMEOUT).exec(),
+      Application.find({ applicationId: String(student.applicationId), flowVersion: 2 }).limit(2).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+    ]);
+    const app = applications[0] as unknown as JsonRecord | undefined;
+    const declared = dateValue(student.resultDeclaredAt, "resultDeclaredAt").getTime();
+    if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.applicationId !== student.applicationId || attempt.applicantId !== student.applicantId || String(attempt.assessmentRef) !== assessmentId || attempt.domainKey !== domain || attempt.totalScore !== student.assessmentScore || attempt.passingMarks !== 36 || dateValue(attempt.resultDeclaredAt, "resultDeclaredAt").getTime() !== declared || dateValue(attempt.resultSynchronizedAt, "resultSynchronizedAt").getTime() !== declared || applications.length !== 1 || !app || app.status !== "approved" || app.emailVerified !== true || app.applicantId !== student.applicantId || app.studentId !== student.studentId || String(app.email).trim().toLowerCase() !== String(student.email).trim().toLowerCase() || String(app.approvedBy) !== String(student.adminApprovedBy) || dateValue(app.approvedAt, "approvedAt").getTime() !== dateValue(student.adminApprovedAt, "adminApprovedAt").getTime() || app.assessmentStatus !== "passed" || String(app.selectionAttemptId) !== attemptId || String(app.selectionAssessmentId) !== assessmentId || app.selectionAssessmentMarks !== student.assessmentScore || app.selectionPassingMarks !== 36 || dateValue(app.selectionCompletedAt, "selectionCompletedAt").getTime() !== declared || normalizeAssessmentDomain(String(app.internshipDomain || app.internshipTrack || "")) !== domain || app.planCode !== plan.code || String(app.internshipId) !== String(student.internshipId) || app.paymentStatus !== "paid" || app.paymentId !== paymentId || dateValue(app.paymentPaidAt, "paymentPaidAt").getTime() !== dateValue(student.paymentCompletedAt, "paymentCompletedAt").getTime() || paymentData.applicantId !== student.applicantId || String(paymentData.selectionAssessmentId) !== assessmentId || String(paymentData.selectionAttemptId) !== attemptId || paymentData.selectionScore !== student.assessmentScore || paymentData.selectionPassingMarks !== 36 || dateValue(paymentData.selectionResultDeclaredAt, "selectionResultDeclaredAt").getTime() !== declared) fail("OFFICIAL_ENROLLMENT_REQUIRED", "Official application, assessment or payment records require synchronization.", 409);
+  }
   const checkedAt = new Date();
   if (checkedAt >= endsAt || session.exp * 1000 <= checkedAt.getTime() || !isStudentOperationsSessionValid(mirrors[0], version, new Date(issued), checkedAt)) fail("SESSION_EXPIRED", "Please sign in again.", 401);
+  const current = await Student.findOne({ _id: studentId, updatedAt: dateValue(student.updatedAt, "updatedAt"), dashboardSessionVersion: version, paymentStatus: "paid", studentOpsApprovalStatus: "approved", dashboardLoginEnabled: true }).select("_id").maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  if (!current) fail("ENROLLMENT_CHANGED", "Refresh your enrollment before continuing.", 409);
   return {
     studentId,
     internId: permanentId,
@@ -595,7 +618,7 @@ async function loadEnrollment(
 }
 
 function handleError(error: unknown, requestId: string) {
-  if (error instanceof RouteError || error instanceof StudentTaskModelError || error instanceof StudentSubmissionModelError) {
+  if (error instanceof RouteError || error instanceof StudentTaskServiceError || error instanceof StudentTaskModelError || error instanceof StudentSubmissionModelError) {
     const status = error.statusCode;
     return failure(requestId, error.code, status >= 500 ? "Task service temporarily unavailable." : error.message, status);
   }
@@ -608,7 +631,11 @@ function handleError(error: unknown, requestId: string) {
 function assertOrigin(request: NextRequest, mutation = false) {
   const site = request.headers.get("sec-fetch-site");
   if (site && site !== "same-origin" && (!(!mutation && site === "none"))) fail("INVALID_ORIGIN", "Request origin rejected.", 403);
-  if (!mutation) return;
+  if (!mutation) {
+    const origin = request.headers.get("origin");
+    if (origin && origin !== request.nextUrl.origin) fail("INVALID_ORIGIN", "Request origin rejected.", 403);
+    return;
+  }
   const allowed = new Set<string>();
   for (const value of [process.env.APP_URL, process.env.NEXT_PUBLIC_APP_URL]) {
     if (!value) continue;
@@ -623,14 +650,16 @@ function assertOrigin(request: NextRequest, mutation = false) {
 }
 async function authenticate(request: NextRequest) {
   const cookies = request.cookies.getAll(STUDENT_DASHBOARD_AUTH_COOKIE_NAME);
-  if (cookies.length !== 1 || !cookies[0].value) fail("UNAUTHORIZED", "Student dashboard login required.", 401);
+  if (cookies.length !== 1 || !cookies[0].value || cookies[0].value.length > 8192) fail("UNAUTHORIZED", "Student dashboard login required.", 401);
   let user: ReturnType<typeof verifyAccessToken>;
   try { user = verifyAccessToken(cookies[0].value); } catch { fail("INVALID_SESSION", "Invalid student session.", 401); }
   if (!user || !/^[a-f0-9]{24}$/i.test(user.sub) || !isStudentDashboardSession({ id: user.sub, identifier: user.identifier, role: user.role, adminRole: user.adminRole, sessionType: user.sessionType, sessionId: user.jti })) fail("INVALID_SESSION", "Invalid student dashboard session.", 401);
+  const verified = await getVerifiedStudentDashboardFromToken(cookies[0].value);
+  if (!verified || verified.id !== user.sub || verified.sessionVersion !== user.sessionVersion) fail("INVALID_SESSION", "Please sign in again.", 401);
   return user;
 }
 function enrollmentMetadata(enrollment: StudentTaskEnrollment) {
-  return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { frontendCodeSubmission: true, persistentDrafts: true, pdfPreview: true, fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false } };
+  return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { frontendCodeSubmission: true, persistentDrafts: true, pdfPreview: true, fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false, liveTaskProgressCalculation: true } };
 }
 type TaskConnection = Awaited<ReturnType<typeof database>>;
 type DraftCode = ReturnType<typeof normalizeStudentFrontendCode>;
@@ -676,32 +705,38 @@ export async function GET(request: NextRequest) {
     const enrollment = await loadEnrollment(session);
     assertStudentTaskEnrollment(enrollment);
     const meta = enrollmentMetadata(enrollment);
-    if (submissionId) return success(requestId, { ...meta, submission: await getStudentSubmissionById(connection, enrollment, submissionId) });
+    const respond = async (data: unknown) => {
+      await authenticate(request);
+      const latest = await loadEnrollment(session);
+      if (JSON.stringify(latest) !== JSON.stringify(enrollment)) fail("ENROLLMENT_CHANGED", "Refresh your enrollment before continuing.", 409);
+      return success(requestId, data);
+    };
+    if (submissionId) return await respond({ ...meta, submission: await getStudentSubmissionById(connection, enrollment, submissionId) });
     if (view === "submissions") {
       const raw = queryString(params, "status", 40);
       const status = raw ? enumValue(raw, STUDENT_SUBMISSION_STATUSES, "status") : undefined;
       const result = await listStudentSubmissions(connection, enrollment, { page, limit: Math.min(limit, 20), taskId, status });
-      return success(requestId, { ...meta, ...result });
+      return await respond({ ...meta, ...result });
     }
     if (view === "pdf" && !taskId) fail("INVALID_QUERY", "Task identifier is required.");
-    if (view === "progress") return success(requestId, { ...meta, progress: await calculateStudentTaskProgress(connection, enrollment) });
+    if (view === "progress") return await respond({ ...meta, progress: await calculateStudentTaskProgress(connection, enrollment) });
     if (taskId) {
       const { task, safe } = await loadTask(connection, enrollment, taskId);
       if (view === "pdf") {
         if (!task.instructionPdf) fail("PDF_NOT_FOUND", "Task instructions are unavailable.", 404);
-        return success(requestId, { pdf: await readInstructionPdf(connection, task.instructionPdf) });
+        return await respond({ pdf: await readInstructionPdf(connection, task.instructionPdf) });
       }
       const submissions = await listStudentSubmissions(connection, enrollment, { taskId, page: 1, limit: 1 });
       const submission = submissions.submissions[0] ?? null;
       const draft = safe.submissionType === "frontend" ? await draftCollection(connection).findOne({ _id: draftId(enrollment, taskId), attemptCount: submission?.attemptCount ?? 0 }, { maxTimeMS: QUERY_TIMEOUT }) : null;
-      return success(requestId, { ...meta, task: safe, submission, draft: draft && (!submission || submission.canResubmit) ? { code: draft.code, revision: draft.revision, updatedAt: draft.updatedAt } : null, pdfAvailable: Boolean(task.instructionPdf) });
+      return await respond({ ...meta, task: safe, submission, draft: draft && (!submission || submission.canResubmit) ? { code: draft.code, revision: draft.revision, updatedAt: draft.updatedAt } : null, pdfAvailable: Boolean(task.instructionPdf) });
     }
     const dayNumber = params.has("dayNumber") ? queryInteger(params, "dayNumber", 1, enrollment.durationDays) : undefined;
     const [result, progress] = await Promise.all([
       listAvailableStudentTasks(connection, enrollment, { page, limit, dayNumber }),
       view === "overview" ? calculateStudentTaskProgress(connection, enrollment) : Promise.resolve(undefined),
     ]);
-    return success(requestId, { ...meta, ...result, progress, pagination: { page: result.page, limit: result.limit, total: result.total, totalPages: result.totalPages } });
+    return await respond({ ...meta, ...result, progress, pagination: { page: result.page, limit: result.limit, total: result.total, totalPages: result.totalPages } });
   } catch (error) { return handleError(error, requestId); }
 }
 export async function POST(request: NextRequest) {
@@ -716,7 +751,7 @@ export async function POST(request: NextRequest) {
       const taskId = stringValue(body.taskId, "taskId", 100);
       const revision = integer(body.revision, "revision", 0, Number.MAX_SAFE_INTEGER - 1);
       const code = normalizeStudentFrontendCode(body.code);
-      if (Object.values(code).some(value => value.includes("\\u0000"))) fail("INVALID_FRONTEND_CODE", "Invalid source code.");
+      if (Object.values(code).some(value => value.includes("\u0000"))) fail("INVALID_FRONTEND_CODE", "Invalid source code.");
       const connection = await database();
       const enrollment = await loadEnrollment(session);
       assertStudentTaskEnrollment(enrollment);
@@ -728,6 +763,14 @@ export async function POST(request: NextRequest) {
       const attemptCount = submission?.attemptCount ?? 0;
       const collection = draftCollection(connection);
       const _id = draftId(enrollment, taskId);
+      await authenticate(request);
+      const currentEnrollment = await loadEnrollment(session);
+      if (JSON.stringify(currentEnrollment) !== JSON.stringify(enrollment)) fail("ENROLLMENT_CHANGED", "Refresh before saving.", 409);
+      const currentTask = await loadTask(connection, currentEnrollment, taskId);
+      if (currentTask.safe.submissionType !== "frontend" || !currentTask.safe.access.canSubmit) fail("DRAFT_NOT_ALLOWED", "Task is not editable.", 409);
+      const latestSubmissions = await listStudentSubmissions(connection, currentEnrollment, { taskId, page: 1, limit: 1 });
+      const latestSubmission = latestSubmissions.submissions[0] ?? null;
+      if ((latestSubmission?.attemptCount ?? 0) !== attemptCount || (latestSubmission && !latestSubmission.canResubmit)) fail("DRAFT_CONFLICT", "Submission changed. Reload the task.", 409);
       const updatedAt = new Date();
       const existing = await collection.findOne({ _id }, { maxTimeMS: QUERY_TIMEOUT });
       if (!existing) {
@@ -755,10 +798,17 @@ export async function POST(request: NextRequest) {
     const connection = await database();
     const enrollment = await loadEnrollment(session);
     assertStudentTaskEnrollment(enrollment);
-    const submission = await submitStudentTask(connection, enrollment, input);
-    return success(requestId, { submission: serializeStudentSubmission(submission, enrollment), message: "Submission saved successfully.", ...enrollmentMetadata(enrollment) });
+    const submission = await submitVerifiedTask(request.cookies.get(STUDENT_DASHBOARD_AUTH_COOKIE_NAME)!.value, input);
+    let progress: Awaited<ReturnType<typeof calculateStudentTaskProgress>> | null = null;
+    try {
+      await authenticate(request);
+      const latest = await loadEnrollment(session);
+      if (JSON.stringify(latest) === JSON.stringify(enrollment)) progress = await calculateStudentTaskProgress(connection, latest);
+    } catch { progress = null; }
+    return success(requestId, { submission, message: "Submission saved successfully.", ...enrollmentMetadata(enrollment), progress, progressRefreshRequired: progress === null });
   } catch (error) { return handleError(error, requestId); }
 }
-export async function OPTIONS() {
+export async function OPTIONS(request: NextRequest) {
+  try { assertOrigin(request); } catch (error) { return handleError(error, randomUUID()); }
   return new NextResponse(null, { status: 204, headers: { ...headers(randomUUID()), Allow: "GET, POST, OPTIONS" } });
 }

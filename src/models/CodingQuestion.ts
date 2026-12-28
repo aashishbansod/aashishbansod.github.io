@@ -172,7 +172,7 @@ const codingQuestionSchema = new Schema(
     scheduleScope: {
       type: String,
       enum: ["plan", "shared"] as const,
-      default: "plan",
+      default: "shared",
       immutable: true,
     },
     domainKey: {
@@ -229,7 +229,7 @@ const codingQuestionSchema = new Schema(
       required: [true, "Question points are required."],
       min: [0, "Question points cannot be negative."],
       max: [1000, "Question points cannot exceed 1000."],
-      default: 10,
+      default: 0,
       validate: {
         validator: Number.isInteger,
         message: "Question points must be a whole number.",
@@ -434,9 +434,9 @@ const codingQuestionSchema = new Schema(
 codingQuestionSchema.index(
   { domainKey: 1, dayNumber: 1 },
   {
-    name: "uniq_shared_published_coding_domain_day",
+    name: "uniq_shared_coding_slot",
     unique: true,
-    partialFilterExpression: { scheduleScope: "shared", status: "published" },
+    partialFilterExpression: { scheduleScope: "shared", status: { $in: ["draft", "published"] } },
   },
 );
 codingQuestionSchema.index(
@@ -517,6 +517,7 @@ codingQuestionSchema.index(
 codingQuestionSchema.pre(
   "validate",
   function validateCodingQuestion() {
+    if (this.isNew && this.scheduleScope !== "shared") this.invalidate("scheduleScope", "New questions must use the shared curriculum.");
     if (this.scheduleScope === "shared") {
       this.durationDays = 180;
       this.planCode = "SIX_MONTHS";
@@ -524,7 +525,9 @@ codingQuestionSchema.pre(
       if (!this.domainKey) this.invalidate("track", "An official internship domain is required.");
       this.allowResubmission = true;
       this.maxAttempts = 0;
-      if (this.isNew) this.points = 0;
+      if (this.points !== 0) this.invalidate("points", "Shared challenges require zero points.");
+      if ((this.isNew || this.isSelected("testCases")) && (!Array.isArray(this.testCases) || this.testCases.length !== 0)) this.invalidate("testCases", "Shared challenges use manual review without test cases.");
+      if (this.status === "published" && !this.isNew && !this.isSelected("testCases")) this.invalidate("testCases", "Load test cases before publication.");
     }
     const plan = getCodingPlanCode(this.durationDays);
     if (!plan || (this.planCode && this.planCode !== plan)) {
@@ -624,11 +627,13 @@ codingQuestionSchema.pre("save", async function () {
   }
   if (!this.isModified()) return;
   const previous = await this.$model().findById(this._id)
-    .select("status version __v").lean().maxTimeMS(8000).exec();
+    .select("status version __v track domainKey dayNumber durationDays planCode scheduleScope createdBy").lean().maxTimeMS(8000).exec();
   if (!previous || previous.status !== "draft" || this.version !== previous.version + 1 || this.get("__v") !== previous.__v) {
     throw new Error("Only the current draft can be changed. Refresh before retrying.");
   }
-  if (!this.updatedBy?.trim()) throw new Error("An authorized updater is required.");
+  if (previous.track !== this.track || previous.dayNumber !== this.dayNumber || previous.durationDays !== this.durationDays || previous.planCode !== this.planCode || previous.scheduleScope !== this.scheduleScope || previous.createdBy !== this.createdBy || (this.scheduleScope === "shared" && previous.domainKey !== this.domainKey)) throw new Error("Question identity and schedule are immutable.");
+    if (this.status === "published" && this.scheduleScope !== "shared") throw new Error("Legacy questions cannot be published.");
+    if (!this.updatedBy?.trim()) throw new Error("An authorized updater is required.");
   if (this.status === "published" && this.publishedBy !== this.updatedBy) {
     throw new Error("Publication actor must match the authorized updater.");
   }
@@ -685,3 +690,4 @@ export async function getCodingQuestionModel(): Promise<
 }
 export const getCodingQuestion = getCodingQuestionModel;
 export default getCodingQuestionModel;
+

@@ -10,6 +10,7 @@ import { listStudentProjects, getStudentProject, submitProject, listMyProjectSub
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const maxDuration = 60;
 const MAX_BODY_BYTES = 131072;
 type JsonRecord = Record<string, unknown>;
 class RouteError extends Error {
@@ -29,10 +30,14 @@ function fail(
 ): never {
   throw new RouteError(code, message, statusCode);
 }
-function headers(requestId: string): HeadersInit {
+function headers(requestId: string): Record<string, string> {
   return {
     "Cache-Control":
       "private, no-store, no-cache, must-revalidate, max-age=0",
+    "CDN-Cache-Control": "no-store",
+    "Vercel-CDN-Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    Allow: "GET, POST, OPTIONS",
     Pragma: "no-cache",
     Expires: "0",
     Vary: "Cookie, Origin, Sec-Fetch-Site",
@@ -124,8 +129,9 @@ function stringValue(
       `${field} must be a string.`,
     );
   }
-  const result = value.normalize("NFKC").trim();
+  const result = value.trim();
   if (
+    value.length > max ||
     result.length < min ||
     result.length > max ||
     /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(
@@ -202,7 +208,7 @@ async function readBody(
   const declaredLength =
     request.headers.get("content-length");
   if (
-    declaredLength &&
+    declaredLength !== null &&
     (
       !/^\d+$/.test(declaredLength) ||
       Number(declaredLength) > MAX_BODY_BYTES
@@ -308,12 +314,14 @@ function optionalUrl(value: unknown, field: string) {
     const url = new URL(text);
     if (url.protocol !== "https:" || url.username || url.password || url.port || (field === "repositoryUrl" && (!["github.com", "gitlab.com", "bitbucket.org"].includes(url.hostname) || url.pathname.split("/").filter(Boolean).length < 2 || url.search || url.hash))) fail("INVALID_URL", "Valid HTTPS links are required.");
   } catch { fail("INVALID_URL", "Valid HTTPS links are required."); }
-  return text;
+  return new URL(text).href;
 }
-const capabilities = Object.freeze({ fileSubmission: true, directFileUpload: false, requiresVerifiedUpload: true, automaticCertificateApproval: false, automaticProgressSynchronization: false });
+const capabilities = Object.freeze({ fileSubmission: true, directFileUpload: false, requiresVerifiedUpload: true, sharedCurriculum: true, manualReview: true, automaticCompletion: false, automaticCertificateApproval: false, automaticProgressSynchronization: false, maximumArchiveBytes: 50 * 1024 * 1024, maximumAttempts: 10 });
+const planRules = { ONE_MONTH: [30, 499, 1], THREE_MONTHS: [90, 999, 3], SIX_MONTHS: [180, 1699, 6] } as const;
 function verifiedPlan(code: unknown, duration: unknown) {
   const plan = getStudentTaskPlan(code);
-  if (!plan || plan.code !== code || plan.durationDays !== duration) fail("ENROLLMENT_CHANGED", "Project plan requires verification.", 409);
+  const rule = typeof code === "string" && Object.prototype.hasOwnProperty.call(planRules, code) ? planRules[code as keyof typeof planRules] : undefined;
+  if (!plan || !rule || plan.code !== code || plan.durationDays !== duration || plan.durationDays !== rule[0] || plan.amount !== rule[1] || plan.durationMonths !== rule[2] || plan.currency !== "INR" || plan.amountInPaise !== rule[1] * 100) fail("ENROLLMENT_CHANGED", "Project plan requires verification.", 409);
   return plan;
 }
 export async function GET(request: NextRequest) {
@@ -335,6 +343,7 @@ export async function GET(request: NextRequest) {
       const data = await getStudentProject(request, projectId(id));
       if (!data.project) fail("NOT_FOUND", "Project unavailable.", 404);
       const projectPlan = verifiedPlan(data.project.planCode, data.project.durationDays);
+      if (data.project.zipRequired !== true || !data.project.document || !data.project.access.allowed || (data.project.scheduleScope === "shared" ? projectPlan.durationDays !== 30 : data.project.scheduleScope !== "plan")) fail("PROJECT_UNAVAILABLE", "Project evidence requires verification.", 409);
       return success(requestId, { ...data, projectPlan, capabilities });
     }
     if (id !== null || !["library", "submissions"].includes(view)) fail("INVALID_QUERY", "Invalid project view.");
@@ -346,6 +355,7 @@ export async function GET(request: NextRequest) {
     }
     const data = await listStudentProjects(request, { page, limit });
     const plan = verifiedPlan(data.planCode, data.durationDays);
+    if (!Number.isSafeInteger(data.currentDay) || data.currentDay < 1 || data.currentDay > plan.durationDays || data.projects.some(project => !project || project.zipRequired !== true || !project.document || !project.access.allowed || (project.scheduleScope === "shared" ? project.durationDays !== 30 || project.planCode !== "ONE_MONTH" : project.scheduleScope !== "plan" || project.planCode !== plan.code || project.durationDays !== plan.durationDays))) fail("PROJECT_UNAVAILABLE", "Project evidence requires verification.", 409);
     return success(requestId, { ...data, plan, capabilities });
   } catch (error) { return handleError(error, requestId); }
 }
@@ -370,9 +380,14 @@ export async function POST(request: NextRequest) {
       demoUrl: optionalUrl(body.demoUrl, "demoUrl"),
     };
     const submission = await submitProject(request, input);
+    if (!submission || submission.projectId !== input.projectId || !["submitted", "approved", "rejected"].includes(submission.status)) fail("SUBMISSION_RECONCILIATION_REQUIRED", "Submission outcome requires verification. Refresh before retrying.", 503);
     return success(requestId, { submission, capabilities });
   } catch (error) { return handleError(error, requestId); }
 }
 export async function OPTIONS() {
   return new NextResponse(null, { status: 204, headers: { ...headers(randomUUID()), Allow: "GET, POST, OPTIONS" } });
 }
+
+export async function PUT() { return failure(randomUUID(), "METHOD_NOT_ALLOWED", "Use POST to submit a project.", 405); }
+export async function PATCH() { return failure(randomUUID(), "METHOD_NOT_ALLOWED", "Use POST to submit a project.", 405); }
+export async function DELETE() { return failure(randomUUID(), "METHOD_NOT_ALLOWED", "Submission deletion is not allowed.", 405); }

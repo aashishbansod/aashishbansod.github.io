@@ -1,5 +1,5 @@
 import "server-only";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getInvitationEmailJobModel, getInvitationEmailNextAttemptAt, INVITATION_EMAIL_JOB_LIMITS } from "@/models/InvitationEmailJob";
 import { canStudentAdminManageEmailCenter, canStudentAdminSendInternshipInvitations, getStudentAdminModel, hasStudentAdminMainApproval, type StudentAdminAccessRecord } from "@/models/StudentAdmin";
@@ -8,6 +8,7 @@ import { getInvitationEmailConfig, sendInternshipInvitationEmail, type Invitatio
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const fetchCache = "force-no-store";
 export const maxDuration = 60;
 
 const WORKER_ID = `invitation-email-${randomUUID()}`;
@@ -20,23 +21,27 @@ function positiveInteger(value: string | undefined, fallback: number, min: numbe
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 }
-function safeSecretEqual(left: string, right: string): boolean {
-  const a = Buffer.from(left, "utf8");
-  const b = Buffer.from(right, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
-}
 function authorizeCron(request: NextRequest): boolean {
-  const configured = normalizeText(process.env.CRON_SECRET);
-  if (Buffer.byteLength(configured, "utf8") < 32) return false;
-  const authorization = normalizeText(request.headers.get("authorization"));
-  if (!authorization.startsWith("Bearer ")) return false;
-  return safeSecretEqual(authorization.slice(7).trim(), configured);
+  const secret = process.env.CRON_SECRET;
+  const authorization = request.headers.get("authorization") ?? "";
+  if (!secret || !/^[\x21-\x7e]{32,2048}$/.test(secret) || secret.includes(",") || authorization.length > 2055) return false;
+  return timingSafeEqual(createHash("sha256").update(authorization).digest(), createHash("sha256").update(`Bearer ${secret}`).digest());
 }
+
+function validRequest(request: NextRequest): boolean {
+  return request.method === "GET" && !request.nextUrl.search && !request.signal.aborted && request.body === null && !["origin", "cookie", "range", "transfer-encoding", "access-control-request-method"].some(key => request.headers.has(key)) && [null, "0"].includes(request.headers.get("content-length")) && [null, "none"].includes(request.headers.get("sec-fetch-site"));
+}
+
 function json(body: Record<string, unknown>, status = 200) {
   return NextResponse.json(body, {
     status,
     headers: {
-      "Cache-Control": "no-store, max-age=0",
+      "Cache-Control": "private, no-store, max-age=0",
+      "CDN-Cache-Control": "no-store",
+      "X-Robots-Tag": "noindex, nofollow",
+      "Referrer-Policy": "no-referrer",
+      "X-Frame-Options": "DENY",
+      "Allow": "GET",
       Pragma: "no-cache",
       "X-Content-Type-Options": "nosniff",
     },
@@ -94,11 +99,13 @@ async function recoverExpiredLeases(now: Date): Promise<number> {
     {
       status: "processing",
       active: true,
-      leaseExpiresAt: { $lte: now },
+       $or: [{ leaseExpiresAt: { $lte: now } }, { leaseExpiresAt: null }, { leaseId: "" }],
     },
     {
       $set: {
-        status: "queued",
+        ...terminalUpdate(now),
+        status: "uncertain",
+        "provider.status": "uncertain",
         leaseId: "",
         leaseAcquiredAt: null,
         leaseExpiresAt: null,
@@ -106,9 +113,9 @@ async function recoverExpiredLeases(now: Date): Promise<number> {
         nextAttemptAt: now,
         updatedBy: WORKER_ID,
         "failure.code": "WORKER_LEASE_EXPIRED",
-        "failure.message": "The previous worker lease expired before completion.",
+        "failure.message": "Previous delivery outcome requires reconciliation.",
         "failure.failedAt": now,
-        "failure.retryable": true,
+        "failure.retryable": false,
       },
     },
   ).exec();
@@ -124,6 +131,7 @@ async function claimNextJob(now: Date, leaseMs: number) {
       active: true,
       nextAttemptAt: { $lte: now },
       attempts: { $lt: INVITATION_EMAIL_JOB_LIMITS.MAX_ATTEMPTS },
+      $expr: { $lt: ["$attempts", "$maxAttempts"] },
       $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
     },
     {
@@ -181,7 +189,7 @@ async function failJob(jobId: unknown, leaseId: string, code: string, message: s
 }
 async function applyProviderResult(job: NonNullable<Awaited<ReturnType<typeof claimNextJob>>>, result: InvitationEmailResult, now: Date): Promise<"sent" | "retried" | "failed" | "uncertain"> {
   const Job = await getInvitationEmailJobModel();
-  const filter = { _id: job._id, status: "processing", leaseId: job.leaseId } as const;
+  const filter = { _id: job._id, status: "processing", leaseId: job.leaseId, leaseExpiresAt: { $gt: now } } as const;
   const providerBase = {
     "provider.name": "resend",
     "provider.messageId": result.providerMessageId ?? "",
@@ -189,7 +197,7 @@ async function applyProviderResult(job: NonNullable<Awaited<ReturnType<typeof cl
     "provider.lastResponseAt": now,
   };
   if (result.status === "sent" && result.providerMessageId) {
-    await Job.updateOne(filter, {
+    const settled = await Job.updateOne(filter, {
       $set: {
         ...terminalUpdate(now),
         status: "sent",
@@ -203,7 +211,7 @@ async function applyProviderResult(job: NonNullable<Awaited<ReturnType<typeof cl
         "failure.retryable": false,
       },
     }).exec();
-    return "sent";
+    return settled.modifiedCount === 1 ? "sent" : "uncertain";
   }
   if (result.status === "uncertain" || result.uncertain) {
     await Job.updateOne(filter, {
@@ -225,7 +233,7 @@ async function applyProviderResult(job: NonNullable<Awaited<ReturnType<typeof cl
   const maxAttempts = Number(job.maxAttempts);
   if (result.status === "retryable" && result.retryable && Number.isSafeInteger(attempts) && Number.isSafeInteger(maxAttempts) && attempts < maxAttempts) {
     const nextAttemptAt = getInvitationEmailNextAttemptAt(attempts, now);
-    await Job.updateOne(filter, {
+    const settled = await Job.updateOne(filter, {
       $set: {
         status: "queued",
         active: true,
@@ -244,7 +252,7 @@ async function applyProviderResult(job: NonNullable<Awaited<ReturnType<typeof cl
         "failure.retryable": true,
       },
     }).exec();
-    return "retried";
+    return settled.modifiedCount === 1 ? "retried" : "uncertain";
   }
   await Job.updateOne(filter, {
     $set: {
@@ -273,6 +281,13 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextJo
     await suppressJob(job._id, job.leaseId, "Recipient unsubscribed or is suppressed for this campaign.", now);
     return "suppressed";
   }
+  const latestAdmin = await currentAuthorization(adminId);
+  if (!latestAdmin || !hasStudentAdminMainApproval(latestAdmin) || !canStudentAdminManageEmailCenter(latestAdmin) || !canStudentAdminSendInternshipInvitations(latestAdmin) || await isSuppressed(job.recipientEmail, job.campaignId)) {
+    await failJob(job._id, job.leaseId, "AUTHORIZATION_CHANGED", "Delivery authorization changed.", new Date());
+    return "failed";
+  }
+  const Job = await getInvitationEmailJobModel();
+  if (!await Job.exists({ _id: job._id, status: "processing", leaseId: job.leaseId, leaseExpiresAt: { $gt: new Date(Date.now() + 20000) } }).maxTimeMS(5000).exec()) return "uncertain";
   let result: InvitationEmailResult;
   try {
     result = await sendInternshipInvitationEmail({
@@ -286,20 +301,19 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextJo
         canSendInternshipInvitations: true,
       },
     });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Invitation email service failed.";
-    await failJob(job._id, job.leaseId, "INVITATION_SERVICE_ERROR", message, new Date());
-    return "failed";
+  } catch {
+    await Job.updateOne({ _id: job._id, status: "processing", leaseId: job.leaseId }, { $set: { ...terminalUpdate(new Date()), status: "uncertain", "provider.status": "uncertain", "failure.code": "DELIVERY_OUTCOME_UNKNOWN", "failure.message": "Provider acceptance could not be confirmed.", "failure.failedAt": new Date(), "failure.retryable": false } }).exec();
+    return "uncertain";
   }
   return applyProviderResult(job, result, new Date());
 }
 async function runWorker(request: NextRequest) {
   if (!authorizeCron(request)) return json({ ok: false, error: "Unauthorized." }, 401);
+  if (!validRequest(request)) return json({ ok: false, error: "Invalid request." }, 400);
   try {
     getInvitationEmailConfig();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Invitation email configuration is unavailable.";
-    return json({ ok: false, error: message }, 503);
+  } catch {
+    return json({ ok: false, error: "Invitation email configuration is unavailable." }, 503);
   }
   const startedAt = Date.now();
   const batchSize = positiveInteger(process.env.INVITATION_WORKER_BATCH_SIZE, 20, 1, 100);
@@ -308,19 +322,16 @@ async function runWorker(request: NextRequest) {
   const recovered = await recoverExpiredLeases(new Date());
   const counts = { claimed: 0, sent: 0, retried: 0, failed: 0, uncertain: 0, suppressed: 0 };
   for (let index = 0; index < batchSize; index += 1) {
-    if (Date.now() - startedAt >= timeBudgetMs) break;
+    if (request.signal.aborted || Date.now() - startedAt + 20000 >= timeBudgetMs) break;
     const job = await claimNextJob(new Date(), leaseSeconds * 1000);
     if (!job) break;
     counts.claimed += 1;
     try {
       const outcome = await processJob(job);
       counts[outcome] += 1;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Worker processing failed.";
-      try {
-        await failJob(job._id, job.leaseId, "WORKER_PROCESSING_ERROR", message, new Date());
-      } catch {}
-      counts.failed += 1;
+    } catch {
+      counts.uncertain += 1;
+      break;
     }
   }
   return json({

@@ -249,7 +249,11 @@ export function getWeeklyAssessmentEnrollmentWindow(
   const start = startedAt.getTime();
   const end = endsAt.getTime();
   const opens = start + weekNumber * 7 * DAY_MS;
-  if (end <= start || end - opens < WEEKLY_ASSESSMENT_LIMITS.DURATION_MS) return null;
+  const plan = Object.values(WEEKLY_ASSESSMENT_PLAN_CONFIG).find(
+    candidate => end - start === candidate.durationDays * DAY_MS,
+  );
+  if (!plan || weekNumber > plan.maximumWeekNumber ||
+      end - opens < WEEKLY_ASSESSMENT_LIMITS.DURATION_MS) return null;
   return { startAt: new Date(opens), dueAt: new Date(end) };
 }
 
@@ -1007,6 +1011,7 @@ WeeklyAssessmentSchema.pre(
     }
 
     if (this.isNew && this.assessmentType === "mcq") {
+      if (this.status !== "draft") this.invalidate("status", "Create a draft before publishing.");
       this.scheduleMode = "enrollment";
     }
 
@@ -1544,6 +1549,7 @@ WeeklyAssessmentSchema.pre(
   "save",
   async function protectPublishedAssessment() {
     if (this.isNew) {
+      if (this.version !== 1) throw new Error("New assessments must start at version one.");
       return;
     }
 
@@ -1570,9 +1576,7 @@ WeeklyAssessmentSchema.pre(
       throw new Error("Assessment type and schedule mode cannot be changed after creation.");
     }
 
-    if (previous.assessmentType !== "mcq") {
-      return;
-    }
+    
 
     if (previous.publishedAt && dateTimeValue(this.publishedAt) !== dateTimeValue(previous.publishedAt)) {
       throw new Error("Publication timestamp cannot be changed.");
@@ -1648,7 +1652,7 @@ WeeklyAssessmentSchema.pre(
     }
 
     if (this.isModified()) {
-      const expectedVersion = Number(previous.version ?? 1);
+      const expectedVersion = Number(previous.version);
       if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1 || expectedVersion >= Number.MAX_SAFE_INTEGER) {
         throw new Error("Assessment version is invalid.");
       }
@@ -1659,6 +1663,9 @@ WeeklyAssessmentSchema.pre(
         );
       }
 
+      if (this.isModified("status") && !validIdentifier(this.updatedByAdminId)) {
+        throw new Error("Verified administrator identity is required.");
+      }
       this.$where = {
         ...(this.$where ?? {}),
         version: expectedVersion,
@@ -1675,6 +1682,10 @@ WeeklyAssessmentSchema.pre("findOneAndUpdate", function () {
 });
 
 WeeklyAssessmentSchema.pre("updateOne", { query: true, document: false }, function () {
+  throw new Error("Assessment updates require validated document saves.");
+});
+
+WeeklyAssessmentSchema.pre("updateOne", { document: true, query: false }, function () {
   throw new Error("Assessment updates require validated document saves.");
 });
 
@@ -1987,6 +1998,10 @@ export function getWeeklyAssessmentEligibility(
       "DOMAIN_NOT_ELIGIBLE",
       "This assessment belongs to another internship domain.",
     );
+  }
+
+  if (student.flowVersion !== 2) {
+    return eligibilityFailure("FINAL_ENROLLMENT_REQUIRED", "A verified new-plan enrollment is required.");
   }
 
   if (student.flowVersion === 2) {
@@ -2416,6 +2431,7 @@ export function serializeWeeklyAssessmentForStudent(
     return null;
   }
 
+  if (value.assessmentType === "mcq" && value.scheduleMode !== "enrollment") return null;
   if (value.scheduleMode === "enrollment") {
     if (!enrollment) return null;
     const window = getWeeklyAssessmentEnrollmentWindow(enrollment.internshipStartedAt, enrollment.internshipEndsAt, Number(value.weekNumber));
@@ -2609,6 +2625,7 @@ export async function ensureWeeklyAssessmentIndexes(): Promise<void> {
 export function serializeWeeklyAssessmentQuestionsForStudent(value: unknown) {
   if (!Array.isArray(value) || value.length !== WEEKLY_ASSESSMENT_LIMITS.QUESTION_COUNT) return null;
   const ids = new Set<string>();
+  const texts = new Set<string>();
   const result: { questionId: string; question: string; options: string[]; marks: number }[] = [];
   for (const item of value) {
     if (!isRecord(item) || typeof item.questionId !== "string" || !validIdentifier(item.questionId) ||
@@ -2618,6 +2635,9 @@ export function serializeWeeklyAssessmentQuestionsForStudent(value: unknown) {
         !item.options.every((option: unknown): option is string => typeof option === "string" &&
           option.trim().length > 0 && option.length <= WEEKLY_ASSESSMENT_LIMITS.MAX_OPTION_LENGTH) ||
         !uniqueStrings(item.options) || typeof item.marks !== "number" || !validInteger(item.marks, 1, 100)) return null;
+    const normalized = normalizeText(item.question);
+    if (texts.has(normalized)) return null;
+    texts.add(normalized);
     ids.add(item.questionId);
     result.push({ questionId: item.questionId, question: item.question, options: [...item.options], marks: item.marks });
   }

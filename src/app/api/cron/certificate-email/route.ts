@@ -62,6 +62,10 @@ const DELIVERY_POLICY = Object.freeze({
   currentPdfRevisionRequired: true,
   automaticCertificateIssuance: false,
   automaticPdfGeneration: false,
+  automaticPdfGenerationAfterFormVerification: true,
+  cronGeneratesPdf: false,
+  certificateTemplateVersions: [3, 4],
+  mainAdminCompletionApprovalRequired: true,
   automaticEmailDelivery: true,
   automaticUncertainDeliveryRetry: false,
   maximumJobsPerInvocation: 1,
@@ -71,6 +75,7 @@ const DELIVERY_POLICY = Object.freeze({
       code: "ONE_MONTH",
       durationMonths: 1,
       durationDays: 30,
+      requiredWeeklyAssessments: 4,
       amountRupees: 499,
       amountPaise: 49900,
     },
@@ -78,6 +83,7 @@ const DELIVERY_POLICY = Object.freeze({
       code: "THREE_MONTHS",
       durationMonths: 3,
       durationDays: 90,
+      requiredWeeklyAssessments: 12,
       amountRupees: 999,
       amountPaise: 99900,
     },
@@ -85,6 +91,7 @@ const DELIVERY_POLICY = Object.freeze({
       code: "SIX_MONTHS",
       durationMonths: 6,
       durationDays: 180,
+      requiredWeeklyAssessments: 25,
       amountRupees: 1699,
       amountPaise: 169900,
     },
@@ -219,7 +226,8 @@ function isServerRequest(request: NextRequest): boolean {
   if (
     request.headers.has("origin") ||
     request.headers.has("access-control-request-method") ||
-    request.headers.has("access-control-request-headers")
+    request.headers.has("access-control-request-headers") ||
+    request.headers.has("sec-fetch-user")
   ) {
     return false;
   }
@@ -468,6 +476,10 @@ export async function GET(
   }
 
   try {
+    if (request.signal.aborted) {
+      return failure(requestId, "REQUEST_ABORTED", "Cron request was aborted before processing.", 400);
+    }
+
     const rawResult = await processCertificateEmailQueue(
       request,
     );
@@ -499,13 +511,15 @@ export async function GET(
       retryRequested,
       retryScheduled: null,
       retryScheduleVerified: false,
+      retryRequiresQueueEligibility: true,
+      recoveredDeliveriesRequireReconciliation: result.recovered > 0,
       deliveryCancelled,
       deliveryUncertain,
       manualReviewRequired,
       queueIdle,
-      processingOutcomeKnown: !deliveryUncertain,
+      processingOutcomeKnown: !deliveryUncertain && result.recovered === 0,
       providerAcceptanceConfirmed: deliveryAccepted,
-      deliveryVerificationRequired: deliveryAccepted || deliveryUncertain,
+      deliveryVerificationRequired: deliveryAccepted || deliveryUncertain || result.recovered > 0,
       processingTimeMs: processingTime(startedAt),
       policy: DELIVERY_POLICY,
     });
@@ -524,6 +538,7 @@ export function OPTIONS(
   const requestId = randomUUID();
 
   if (
+    request.method.toUpperCase() !== "OPTIONS" ||
     !isServerRequest(request) ||
     request.nextUrl.search ||
     request.body !== null ||
@@ -531,6 +546,7 @@ export function OPTIONS(
     request.headers.has("range") ||
     request.headers.has("transfer-encoding") ||
     ![null, "0"].includes(request.headers.get("content-length")) ||
+    ![null, "identity"].includes(request.headers.get("content-encoding")?.toLowerCase() ?? null) ||
     request.signal.aborted
   ) {
     return failure(

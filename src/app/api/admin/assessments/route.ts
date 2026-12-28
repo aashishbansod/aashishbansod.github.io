@@ -195,6 +195,7 @@ async function getAdmin(
     const legacy =
       request.cookies.get(AUTH_COOKIE_NAME)?.value;
     const token = dedicated || legacy;
+    if (request.cookies.getAll(ADMIN_AUTH_COOKIE_NAME).length > 1 || request.cookies.getAll(AUTH_COOKIE_NAME).length > 1 || (token && token.length > 8192)) return null;
     if (!token) return null;
     const user = await verifyAuthToken(token);
     if (
@@ -238,7 +239,7 @@ async function getAdmin(
     if (security.accountLocked === true) return null;
     if (security.lockedUntil) {
       const lockedUntil = new Date(String(security.lockedUntil));
-      if (!Number.isNaN(lockedUntil.getTime()) && lockedUntil.getTime() > Date.now()) {
+      if (!Number.isFinite(lockedUntil.getTime()) || lockedUntil.getTime() > Date.now()) {
         return null;
       }
     }
@@ -328,6 +329,11 @@ function productionConfiguration(): AnyRecord {
     mcqMarksPerQuestion: CONFIG.marksPerQuestion,
     planFlow: {
       selectionWindowHours: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
+      requiresMainAdminApproval: true,
+      applicantCredentialValidityHours: 72,
+      checkoutValidityMinutes: 10,
+      deadlineStartsAt: "applicant-credentials-issued",
+      retryResetsDeadline: false,
       requiresPassedAssessment: true,
       requiresDeclaredResult: true,
       requiresVerifiedPayment: true,
@@ -451,7 +457,7 @@ async function questionStats(
         },
       },
     },
-  ]).exec();
+  ]).option({ maxTimeMS: 10000 }).exec();
   const stats = emptyStats();
   for (const row of rows) {
     const section = str(row._id?.section);
@@ -511,7 +517,7 @@ async function statsForMany(
         },
       },
     },
-  ]).exec();
+  ]).option({ maxTimeMS: 10000 }).exec();
   for (const row of rows) {
     const target = map.get(
       String(row._id?.assessmentId ?? ""),
@@ -544,7 +550,7 @@ function serializeAssessment(
   source: AnyRecord,
   stats: QuestionStats = emptyStats(),
 ): AnyRecord {
-  const assessment = { ...source };
+  const assessment = Object.fromEntries(["_id", "assessmentId", "title", "domain", "domainKey", "description", "status", "isActive", "isSelectable", "createdAt", "updatedAt", "publishedAt", "version"].map(key => [key, source[key]]));
   delete assessment.adminNotes;
   const id =
     assessment._id == null
@@ -879,6 +885,9 @@ export async function GET(
   try {
     await connectDB();
     const params = request.nextUrl.searchParams;
+    for (const key of params.keys()) {
+      if (!["page", "limit", "search", "status"].includes(key) || params.getAll(key).length !== 1) return failure("Invalid query parameters.", "INVALID_QUERY", 400);
+    }
     const search = str(params.get("search"))
       .replace(/\s+/g, " ")
       .slice(0, MAX_SEARCH_LENGTH);
@@ -1012,6 +1021,7 @@ export async function POST(
     await connectDB();
     const parsed = await readBody(request);
     if (!parsed.valid) return parsed.response;
+    if (Object.keys(parsed.data).some(key => !["title", "domain", "description"].includes(key))) return failure("Unsupported assessment fields.", "INVALID_BODY", 400);
     if (typeof parsed.data.title !== "string" || typeof parsed.data.domain !== "string" || (parsed.data.description !== undefined && typeof parsed.data.description !== "string")) {
       return failure("Title, domain and description must be strings.", "INVALID_BODY", 400);
     }
@@ -1078,7 +1088,7 @@ export async function POST(
       );
     }
     const currentAdmin = await getAdmin(request);
-    if (!currentAdmin || !canManageAssessments(currentAdmin)) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
+    if (!currentAdmin || currentAdmin.id !== auth.id || !canManageAssessments(currentAdmin)) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
     const adminId = objectId(auth.id);
     const created = await Assessment.create({
       assessmentId: generateAssessmentId(),
@@ -1130,6 +1140,8 @@ export async function PUT(
     const parsed = await readBody(request);
     if (!parsed.valid) return parsed.response;
     const body = parsed.data;
+    if (Object.keys(body).some(key => !["id", "_id", "title", "domain", "description", "action", "status", "version", "confirmUnpublish"].includes(key))) return failure("Unsupported assessment fields.", "INVALID_BODY", 400);
+    if (body.id !== undefined && body._id !== undefined && body.id !== body._id) return failure("Conflicting assessment IDs.", "INVALID_BODY", 400);
     for (const key of ["title", "domain", "description", "action", "status"]) {
       if (body[key] !== undefined && typeof body[key] !== "string") return failure("Invalid assessment field type.", "INVALID_BODY", 400);
     }
@@ -1168,7 +1180,7 @@ export async function PUT(
       );
     }
     const actionStatus = action === "publish" ? "published" : action === "archive" ? "archived" : action === "draft" || action === "return_to_draft" ? "draft" : "";
-    if ((actionStatus === "published" || actionStatus === "archived" || requestedStatus === "published" || requestedStatus === "archived") && ["title", "domain", "description"].some(key => body[key] !== undefined)) return failure("Submit metadata changes separately from lifecycle actions.", "INVALID_ASSESSMENT_ACTION", 400);
+    if ((actionStatus || requestedStatus) && ["title", "domain", "description"].some(key => body[key] !== undefined)) return failure("Submit metadata changes separately from lifecycle actions.", "INVALID_ASSESSMENT_ACTION", 400);
     if (actionStatus && requestedStatus && actionStatus !== requestedStatus) return failure("Action and status conflict.", "INVALID_ASSESSMENT_ACTION", 400);
     if (requestedStatus && !validStatus(requestedStatus)) {
       return failure(
@@ -1260,7 +1272,7 @@ export async function PUT(
       assessment.questionSelection = productionSelection();
       try {
         const currentAdmin = await getAdmin(request);
-        if (!currentAdmin || !canManageAssessments(currentAdmin)) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
+        if (!currentAdmin || currentAdmin.id !== auth.id || !canManageAssessments(currentAdmin)) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
         await assessment.save();
       } catch (error) {
         assessment.status = previousStatus;
@@ -1289,6 +1301,8 @@ export async function PUT(
       assessment.status = "archived";
       assessment.isActive = false;
       assessment.isSelectable = false;
+      const currentAdmin = await getAdmin(request);
+      if (!currentAdmin || currentAdmin.id !== auth.id || !canManageAssessments(currentAdmin)) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
       await assessment.save();
       return success({
         message: "Assessment archived successfully.",
@@ -1438,6 +1452,8 @@ export async function PUT(
     assessment.passingScore = CONFIG.passingPercentage;
     assessment.sections = productionSections();
     assessment.questionSelection = productionSelection();
+    const currentAdmin = await getAdmin(request);
+    if (!currentAdmin || currentAdmin.id !== auth.id || !canManageAssessments(currentAdmin) || ((actionStatus === "draft" || requestedStatus === "draft") && !isSuperAdmin(currentAdmin))) return failure("Administrator authorization changed.", "FORBIDDEN", 403);
     await assessment.save();
     return success({
       message: "Assessment updated successfully.",

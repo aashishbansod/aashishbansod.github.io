@@ -55,7 +55,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 const TIME_ZONE = "Asia/Kolkata";
-const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_BODY_BYTES = 4 * 1024 * 1024 + 128 * 1024;
 const MAX_PDF_BYTES = 3 * 1024 * 1024;
 const MAX_PAGE = 10000;
 const MAX_LIMIT = 50;
@@ -138,6 +138,8 @@ function headers(requestId: string): HeadersInit {
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
     "X-Request-Id": requestId,
+    "CDN-Cache-Control": "no-store",
+    "X-Robots-Tag": "noindex, nofollow",
   };
 }
 function success(
@@ -668,8 +670,8 @@ async function loadActiveDomains() {
     if (
       !plan ||
       typeof row.domain !== "string" ||
+      row.price !== plan.amount ||
       (
-        row.durationDays !== undefined &&
         row.durationDays !== plan.durationDays
       )
     ) {
@@ -1082,6 +1084,7 @@ async function loadEnrollment(
     student.accountLocked === true ||
     (student.lockedUntil != null && dateValue(student.lockedUntil, "lockedUntil").getTime() > Date.now()) ||
     student.paymentStatus !== "paid" ||
+      startedAt.getTime() > Date.now() ||
     student.applicationStatus !== "approved" ||
     student.adminApprovalStatus !== "approved" ||
     (
@@ -1267,6 +1270,7 @@ async function curriculumStatistics(
       _id: {
         domain: string;
         planCode: StudentTaskPlanCode;
+        workspaceMode?: string;
       };
       days: number[];
       totalTasks: number;
@@ -1293,6 +1297,7 @@ async function curriculumStatistics(
           _id: {
             domain: "$domain",
             planCode: "$planCode",
+            workspaceMode: "$workspaceMode",
           },
           days: {
             $addToSet: "$dayNumber",
@@ -1321,43 +1326,14 @@ async function curriculumStatistics(
       503,
     );
   }
-  return rows.flatMap((row) => {
-    const plan = getStudentTaskPlan(
-      row._id.planCode,
-    );
-    if (!plan) {
-      return [];
-    }
-    const days = new Set(
-      row.days.filter(
-        (day) =>
-          Number.isInteger(day) &&
-          day >= 1 &&
-          day <= plan.durationDays,
-      ),
-    );
-    const missingDays = Array.from(
-      { length: plan.durationDays },
-      (_, index) => index + 1,
-    ).filter((day) => !days.has(day));
-    return [
-      {
-        domain: row._id.domain,
-        planCode: plan.code,
-        durationDays: plan.durationDays,
-        totalRequiredTasks: row.totalTasks,
-        publishedCurriculumDays: days.size,
-        missingCurriculumDays: missingDays,
-        curriculumComplete:
-          missingDays.length === 0,
-        coveragePercentage:
-          Math.floor(
-            (days.size / plan.durationDays) *
-              10000,
-          ) / 100,
-      },
-    ];
-  });
+  const catalog = await loadActiveDomains();
+  return catalog.filter(entry => !domain || normalizeStudentTaskDomain(entry.domain) === normalizeStudentTaskDomain(domain)).flatMap(entry => entry.planCodes.map(code => {
+    const plan = STUDENT_TASK_PLAN_CONFIG[code];
+    const matching = rows.filter(row => normalizeStudentTaskDomain(row._id.domain) === normalizeStudentTaskDomain(entry.domain) && (row._id.workspaceMode === "frontend" || row._id.planCode === code));
+    const days = new Set(matching.flatMap(row => row.days).filter(day => Number.isInteger(day) && day >= 1 && day <= plan.durationDays));
+    const missingDays = Array.from({ length: plan.durationDays }, (_, index) => index + 1).filter(day => !days.has(day));
+    return { domain: entry.domain, planCode: code, durationDays: plan.durationDays, totalRequiredTasks: matching.reduce((sum, row) => sum + (row._id.workspaceMode === "frontend" ? row.days.filter(day => day >= 1 && day <= plan.durationDays).length : row.totalTasks), 0), publishedCurriculumDays: days.size, missingCurriculumDays: missingDays, curriculumComplete: missingDays.length === 0, coveragePercentage: Math.floor(days.size / plan.durationDays * 10000) / 100 };
+  }));
 }
 function pagination(
   page: number,
@@ -1803,7 +1779,6 @@ export async function GET(
     );
   }
 }
-
 function pdfCollection(connection: StudentConnection) {
   if (!connection.db) fail("DATABASE_UNAVAILABLE", "Student database unavailable.", 503);
   return connection.db.collection<{ _id: string; fileName: string; sizeBytes: number; sha256: string; contentBase64: string; createdAt: Date }>("student_task_instruction_pdfs");
@@ -1812,7 +1787,7 @@ async function storeInstructionPdf(connection: StudentConnection, value: unknown
   const input = record(value);
   allowedFields(input, ["fileName", "contentBase64"]);
   const fileName = stringValue(input.fileName, "fileName", 200);
-  if (!/^[^/\\\\\u0000-\u001f]+\.pdf$/i.test(fileName)) fail("INVALID_PDF_NAME", "A valid PDF filename is required.");
+  if (!/^[^/\\\u0000-\u001f\u007f]+\.pdf$/i.test(fileName)) fail("INVALID_PDF_NAME", "A valid PDF filename is required.");
   const encoded = input.contentBase64;
   if (typeof encoded !== "string" || encoded.length > Math.ceil(MAX_PDF_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) fail("INVALID_PDF", "A valid PDF of at most 3 MiB is required.");
   const bytes = Buffer.from(encoded, "base64");
@@ -1822,7 +1797,6 @@ async function storeInstructionPdf(connection: StudentConnection, value: unknown
   await pdfCollection(connection).insertOne({ _id: storageKey, fileName, sizeBytes: bytes.length, sha256, contentBase64: encoded, createdAt: new Date() });
   return { storageKey, fileName, sizeBytes: bytes.length, sha256 };
 }
-
 async function createTask(
   connection: StudentConnection,
   value: unknown,
@@ -1832,11 +1806,13 @@ async function createTask(
   const raw = record(value);
   const mode = enumValue(raw.workspaceMode ?? "legacy", ["legacy", "frontend"] as const, "workspaceMode");
   if (mode === "frontend") {
+    if (raw.sequence !== undefined && raw.sequence !== 1) fail("INVALID_SEQUENCE", "Shared frontend tasks require sequence 1.");
     raw.planCode = "SIX_MONTHS";
     raw.instructions ??= "Follow the attached task instructions PDF.";
     raw.topic ??= raw.title;
   }
   const input = validateTaskFields(raw, true);
+  if (typeof input.passingPoints === "number" && typeof input.maximumPoints === "number" && input.passingPoints > input.maximumPoints) fail("INVALID_POINTS", "Passing points cannot exceed maximum points.");
   if (pdfUpload !== undefined && mode !== "frontend") fail("INVALID_PDF_MODE", "PDF instructions require frontend mode.");
   const planCode = enumValue(
     input.planCode,
@@ -1873,7 +1849,7 @@ async function createTask(
   const instructionPdf = pdfUpload === undefined ? undefined : await storeInstructionPdf(connection, pdfUpload);
   const task = await createStudentTask(
     connection,
-    refreshedActor,
+    buildActor(await authorize(request)),
     {
       ...input,
       ...(instructionPdf ? { instructionPdf } : {}),
@@ -2105,10 +2081,29 @@ async function mutate(
         enrollment,
         input,
       );
-    const safeSubmission = serializeAdminStudentSubmission(
+    const serializedSubmission = serializeAdminStudentSubmission(
       submission,
       refreshedActor,
     );
+    const safeSubmission =
+      refreshedAdministrator.effectivePermissions
+        .viewAuditHistory === true
+        ? {
+            ...serializedSubmission,
+            auditHistory: submission.auditHistory.map(
+              (entry) => ({
+                action: entry.action,
+                actorId: entry.actorId,
+                actorRole: entry.actorRole,
+                attemptNumber: entry.attemptNumber,
+                previousStatus: entry.previousStatus,
+                nextStatus: entry.nextStatus,
+                reason: entry.reason,
+                occurredAt: entry.occurredAt,
+              }),
+            ),
+          }
+        : serializedSubmission;
     return success(requestId, {
       submission: safeSubmission,
       message:
@@ -2195,6 +2190,7 @@ async function mutate(
       "planCode",
     );
     await assertActiveDomain(existing.domain, planCode, existing.workspaceMode === "frontend");
+    if (Number(existing.get("__v")) !== expectedVersion || existing.status !== "draft") fail("TASK_VERSION_CONFLICT", "Refresh the draft before publishing.", 409);
     if (existing.workspaceMode === "frontend") {
       if (!existing.instructionPdf) fail("PDF_REQUIRED", "Upload task instructions before publishing.", 409);
       const pdf = await pdfCollection(connection).findOne({ _id: existing.instructionPdf.storageKey, sha256: existing.instructionPdf.sha256, sizeBytes: existing.instructionPdf.sizeBytes }, { projection: { _id: 1 } });

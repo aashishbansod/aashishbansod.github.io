@@ -2178,7 +2178,7 @@ function buildOrderResult(
   } = input;
 
   const selectionDeadline =
-    getSelectionDeadline(student);
+    getPaymentRetryDeadline(student);
 
   if (
     !selectionDeadline ||
@@ -2232,6 +2232,10 @@ async function reuseExistingOrder(
     return null;
   }
 
+  if (["cancelled", "failed", "expired", "superseded", "reconciliation-required"].includes(statusString(student.checkoutLifecycleStatus))) {
+    fail("CHECKOUT_CLOSED", "This checkout is closed. Confirm its status before starting a new checkout.", 409);
+  }
+
   if (!ORDER_ID_PATTERN.test(existingOrderId)) {
     fail(
       "EXISTING_ORDER_ID_INVALID",
@@ -2253,7 +2257,7 @@ async function reuseExistingOrder(
   const existingLedger = await getPaymentLedger(existingOrderId);
   if (existingLedger) {
     assertLedgerOwnership(existingLedger, student, plan);
-    if (existingLedger.checkoutClosure || existingLedger.checkoutClosedAt || existingLedger.reconciliationRequired || statusString(existingLedger.status) !== "pending") {
+    if (existingLedger.checkoutClosure || existingLedger.checkoutClosedAt || existingLedger.reconciliationRequired || existingLedger.paymentId || existingLedger.verifiedAt || ["pending", "processing", "failed"].includes(statusString(existingLedger.reconciliationStatus)) || statusString(existingLedger.status) !== "pending") {
       fail("PAYMENT_RECONCILIATION_REQUIRED", "This checkout is closed or requires reconciliation. Do not pay again.", 409);
     }
   }
@@ -2261,7 +2265,7 @@ async function reuseExistingOrder(
 
   if (
     gatewayStatus === "paid" ||
-    toNumber(order.amount_paid) > 0
+    toNumber(order.amount_paid) !== 0 || toNumber(order.amount_due) !== plan.amountInPaise
   ) {
     fail(
       "EXISTING_ORDER_REQUIRES_RECONCILIATION",
@@ -2371,7 +2375,8 @@ export async function reconcileUnpaidCheckout(input: {
 }
 
 async function assertNoBlockingPriorPayment(student: StudentRecord): Promise<void> {
-  const records = await Payment.find({ studentId: { $in: [getStudentPublicId(student), objectIdString(student._id)] } }).maxTimeMS(8000).lean().exec();
+  const records = await Payment.find({ $or: [{ studentId: { $in: [getStudentPublicId(student), objectIdString(student._id)] } }, { applicationId: cleanString(student.applicationId) }] }).limit(101).maxTimeMS(8000).lean().exec();
+  if (records.length > 100) fail("PAYMENT_HISTORY_UNCONFIRMED", "Payment history requires Main Admin review before retrying.", 409);
   if (records.some(record => {
     const ledger = record as unknown as IPayment;
     return !hasClosedUnpaidCheckoutEvidence(ledger) || ledger.studentId !== getStudentPublicId(student) || ledger.applicationId !== cleanString(student.applicationId) || cleanString(ledger.email).toLowerCase() !== getStudentEmail(student);
@@ -2525,6 +2530,9 @@ export async function createPaymentOrder(
       student,
     );
 
+    if (cleanString(order.receipt, 100) !== receipt || statusString(order.status) !== "created" || toNumber(order.amount_paid) !== 0 || toNumber(order.amount_due) !== plan.amountInPaise) {
+      fail("GATEWAY_ORDER_STATE_INVALID", "New order requires reconciliation. Do not pay again.", 409);
+    }
     const newOrderId = orderId(order);
     const recordedReservation = await locks.updateOne({ _id: studentId, token }, { $set: { orderId: newOrderId } });
     if (recordedReservation.matchedCount !== 1) fail("PAYMENT_RESERVATION_LOST", "Order requires Main Admin reconciliation. Do not pay again.", 409);
@@ -3187,6 +3195,7 @@ export async function getPaymentStatus(
 
     const checkoutDeadline =
       getCheckoutDeadline(student);
+    const locallyClosed = ["cancelled", "failed", "expired", "superseded"].includes(statusString(student.checkoutLifecycleStatus));
 
     const paymentStatus = statusString(
       student.paymentStatus,
@@ -3241,7 +3250,7 @@ export async function getPaymentStatus(
       data: {
         studentId,
         internshipId: /^[a-f0-9]{24}$/.test(objectIdString(student.internshipId)) ? objectIdString(student.internshipId) : "",
-        paymentStatus: student.paymentReconciliationRequired === true || ledger?.reconciliationRequired === true || (paymentStatus === "paid" && !paymentVerified) ? "reconciliation-required" : paymentStatus,
+        paymentStatus: student.paymentReconciliationRequired === true || ledger?.reconciliationRequired === true || (ledger && ["pending", "processing", "failed"].includes(statusString(ledger.reconciliationStatus))) || (ledger && statusString(ledger.status) === "success" && !paymentVerified) || (paymentStatus === "paid" && !paymentVerified) ? "reconciliation-required" : paymentStatus,
         paymentAmount:
           Number.isFinite(amount) && amount >= 0
             ? amount
@@ -3272,11 +3281,11 @@ export async function getPaymentStatus(
         checkoutExpired:
           paymentStatus !== "paid" && Boolean(cleanString(student.razorpayOrderId)) &&
           (
-            !checkoutDeadline ||
+            locallyClosed || !checkoutDeadline ||
             checkoutDeadline.getTime() <= Date.now()
           ),
         checkoutExpiresInSeconds:
-          paymentStatus === "paid"
+          paymentStatus === "paid" || locallyClosed
             ? 0
             : secondsRemaining(checkoutDeadline),
         selectionDeadlineAt:
@@ -3296,7 +3305,7 @@ export async function getPaymentStatus(
           student.dashboardStatus,
         ),
         dashboardLoginEnabled:
-          paymentVerified && student.isActive !== false && student.accountLocked !== true && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "active" && student.dashboardAccountLocked !== true && student.operationsSyncStatus === "synced" && student.dashboardLoginEnabled === true,
+          paymentVerified && student.isActive !== false && student.accountLocked !== true && !( (toDate(student.lockedUntil)?.getTime() ?? 0) > Date.now()) && student.applicationStatus === "approved" && student.adminApprovalStatus === "approved" && student.studentOpsApprovalStatus === "approved" && student.dashboardStatus === "active" && student.dashboardAccountLocked !== true && student.operationsSyncStatus === "synced" && student.dashboardLoginEnabled === true,
       },
     };
   } catch (error) {

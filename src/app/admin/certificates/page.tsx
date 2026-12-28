@@ -12,12 +12,15 @@ import {
 
 const MAX_AGE = 120000;
 const CERT_ID = /^CN-CERT-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/;
-const PLANS = { ONE_MONTH: { days: 30, price: 499 }, THREE_MONTHS: { days: 90, price: 999 }, SIX_MONTHS: { days: 180, price: 1699 } } as const;
+const PLANS = { ONE_MONTH: { days: 30, price: 499, weeks: 4 }, THREE_MONTHS: { days: 90, price: 999, weeks: 12 }, SIX_MONTHS: { days: 180, price: 1699, weeks: 25 } } as const;
 
 type CertificateStatus = "issued" | "pending" | "revoked" | "expired" | "unknown";
 
 type Certificate = {
   planValid: boolean;
+  pdfScan: string;
+  progress: string;
+  pdfVersion: string;
   id: string;
   mainStudentId: string;
   workflowStatus: string;
@@ -68,7 +71,7 @@ type Certificate = {
 };
 
 type ApiResponse = {
-  meta?: { canApproveEligibility?: boolean; pendingEligibilityReviews?: number; generatedAt?: string; authenticated?: boolean; readOnly?: boolean; evidenceVersion?: number; weeklyAssessmentPassingRequired?: boolean; weeklyAssessmentResultMode?: string; automaticPdfGenerationAfterVerification?: boolean; automaticCertificateIssuance?: boolean };
+  meta?: { canApproveEligibility?: boolean; pendingEligibilityReviews?: number; generatedAt?: string; authenticated?: boolean; readOnly?: boolean; evidenceVersion?: number; weeklyAssessmentPassingRequired?: boolean; weeklyAssessmentResultMode?: string; automaticPdfGenerationAfterVerification?: boolean; automaticCertificateIssuance?: boolean; pdfTemplateVersion?: number; eligibilityPolicyVersion?: number; uncertainEmailDeliveryAutomaticRetry?: boolean };
   success?: boolean;
   message?: string;
   data?: unknown;
@@ -290,9 +293,12 @@ function normalizeCertificate(item: Record<string, unknown>, index: number): Cer
   const form = item.studentForm && typeof item.studentForm === "object" && !Array.isArray(item.studentForm) ? item.studentForm as Record<string, unknown> : {};
   const plan = PLANS[item.planCode as keyof typeof PLANS];
   const planValid = !!plan && plan.days === item.internshipDurationDays && item.planConsistent === true;
-  const evidenceValid = planValid && item.evidenceConsistent === true && item.evidenceVersion === 4 && item.weeklyAssessmentPassingRequired === false;
+  const evidenceValid = planValid && item.evidenceConsistent === true && item.evidenceVersion === 4 && item.weeklyAssessmentPassingRequired === false && item.totalRequiredWeeklyAssessments === plan?.weeks && item.totalCompletedWeeklyAssessments === plan?.weeks && item.weeklyAssessmentCompletionPercentage === 100;
   return {
     planValid,
+    pdfScan: firstString(item, ["pdfMalwareScanStatus"]),
+    progress: firstString(item, ["overallProgressPercentage"]),
+    pdfVersion: firstString(item, ["pdfTemplateVersion"]),
     formRevision: typeof item.formRevision === "number" && Number.isSafeInteger(item.formRevision) && item.formRevision > 0 && item.formRevision <= 20 ? item.formRevision : 0,
     certificateName: firstString(form, ["certificateName"]),
     institutionName: firstString(form, ["institutionName"]),
@@ -304,8 +310,8 @@ function normalizeCertificate(item: Record<string, unknown>, index: number): Cer
     canReviewForm: evidenceValid && item.canReviewForm === true,
     canGenerateDraft: evidenceValid && item.canGenerateDraft === true,
     canPreview: evidenceValid && item.canPreview === true,
-    canVerifyPdf: evidenceValid && item.canVerifyPdf === true,
-    canApproveAndSend: evidenceValid && item.canApproveAndSend === true,
+    canVerifyPdf: evidenceValid && item.pdfTemplateVersion === 4 && item.pdfFormRevision === item.formRevision && item.canVerifyPdf === true,
+    canApproveAndSend: evidenceValid && item.canApproveAndSend === true && (item.status === "issued" ? ["not-sent", "failed"].includes(String(item.emailStatus)) : item.pdfTemplateVersion === 4 && item.pdfFormRevision === item.formRevision && item.pdfMalwareScanStatus === "clean"),
     studentDownloadEnabled: item.studentDownloadEnabled === true,
     id: firstString(item, ["_id", "id", "certificateId"], `certificate-${index}`),
     certificateId,
@@ -515,7 +521,7 @@ export default function AdminCertificatesPage() {
 
       const meta = payload.meta;
       const stamp = Date.parse(meta?.generatedAt ?? "");
-      if (!meta || meta.authenticated !== true || typeof meta.readOnly !== "boolean" || typeof meta.canApproveEligibility !== "boolean" || meta.readOnly === meta.canApproveEligibility || meta.evidenceVersion !== 4 || meta.weeklyAssessmentPassingRequired !== false || meta.weeklyAssessmentResultMode !== "score-only" || meta.automaticPdfGenerationAfterVerification !== false || meta.automaticCertificateIssuance !== false || !Number.isFinite(stamp) || stamp > Date.now() + 10000 || Date.now() - stamp > MAX_AGE) throw new Error("Invalid or outdated certificate policy.");
+      if (!meta || meta.authenticated !== true || typeof meta.readOnly !== "boolean" || typeof meta.canApproveEligibility !== "boolean" || meta.readOnly === meta.canApproveEligibility || meta.evidenceVersion !== 4 || meta.weeklyAssessmentPassingRequired !== false || meta.weeklyAssessmentResultMode !== "score-only" || meta.automaticPdfGenerationAfterVerification !== true || meta.pdfTemplateVersion !== 4 || meta.eligibilityPolicyVersion !== 3 || meta.uncertainEmailDeliveryAutomaticRetry !== false || meta.automaticCertificateIssuance !== false || !Number.isFinite(stamp) || stamp > Date.now() + 10000 || Date.now() - stamp > MAX_AGE) throw new Error("Invalid or outdated certificate policy.");
       if (payload.page !== page || payload.limit !== limit || typeof payload.total !== "number" || !Number.isSafeInteger(payload.total) || payload.total < 0 || payload.pages !== Math.ceil(payload.total / limit) || payload.data.length > limit || payload.data.length > payload.total) throw new Error("Invalid pagination.");
       const raw = extractRows(payload);
       if (raw.length !== payload.data.length || raw.some(r => typeof r.id !== "string" || !/^[a-f0-9]{24}$/i.test(r.id)) || new Set(raw.map(r => r.id)).size !== raw.length) throw new Error("Invalid certificate identities.");
@@ -524,7 +530,7 @@ export default function AdminCertificatesPage() {
       setClock(Date.now());
       setCertificates(normalized);
       setCanApprove(payload.meta?.canApproveEligibility === true);
-      const count = typeof payload.pages === "number" && Number.isSafeInteger(payload.pages) ? Math.max(0, Math.min(100000, payload.pages)) : 0;
+      const count = typeof payload.pages === "number" && Number.isSafeInteger(payload.pages) ? Math.max(0, Math.min(10000, payload.pages)) : 0;
       setPages(count);
       if (page > Math.max(1, count)) setPage(Math.max(1, count));
       setServerTotal(typeof payload?.total === "number" && Number.isFinite(payload.total) ? payload.total : null);
@@ -558,7 +564,7 @@ export default function AdminCertificatesPage() {
   }, [page, limit, query, statusFilter, planFilter]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => { setQuery(search.trim()); setPage(1); }, 350);
+    const timer = window.setTimeout(() => { setQuery(search.normalize("NFKC").trim()); setPage(1); }, 350);
     return () => window.clearTimeout(timer);
   }, [search]);
 
@@ -608,7 +614,7 @@ export default function AdminCertificatesPage() {
     window.addEventListener("offline", update);
     return () => { window.clearInterval(timer); window.removeEventListener("online", update); window.removeEventListener("offline", update); mutationRef.current?.abort(); };
   }, []);
-  const fresh = online && !!lastUpdated && clock - lastUpdated.getTime() <= MAX_AGE && loadedKey === JSON.stringify([page,limit,query,statusFilter,planFilter]) && !loading && !refreshing && !error;
+  const fresh = online && !!lastUpdated && clock - lastUpdated.getTime() <= MAX_AGE && loadedKey === JSON.stringify([page,limit,query,statusFilter,planFilter]) && search.normalize("NFKC").trim() === query && !loading && !refreshing && !error;
   const stats = serverStats;
   const filteredCertificates = useMemo(
     () => (fresh ? certificates : []),
@@ -626,7 +632,7 @@ export default function AdminCertificatesPage() {
   }, []);
 
   const exportCsv = useCallback(() => {
-    if (!fresh || !filteredCertificates.length || exporting) return;
+    if (!fresh || !canApprove || approvalRef.current || !filteredCertificates.length || exporting) return;
     setExporting(true);
     try {
       const columns: Array<[string, keyof Certificate]> = [
@@ -666,7 +672,7 @@ export default function AdminCertificatesPage() {
     } finally {
       setExporting(false);
     }
-  }, [exporting, filteredCertificates, fresh]);
+  }, [exporting, filteredCertificates, fresh, canApprove]);
 
   const runAction = async (action: "approveEligibility" | "reviewForm" | "generateDraft" | "verifyPdf" | "approveAndSend" | "emailStatus" | "revoke", decision?: "verify" | "request-correction") => {
     const record = selectedCertificate;
@@ -688,15 +694,20 @@ export default function AdminCertificatesPage() {
     const timer = window.setTimeout(() => controller.abort(), 90000);
     try {
       const body = { action, studentId: record.mainStudentId, ...(action === "revoke" ? { certificateId: record.certificateId, reason: revocation.trim() } : action === "emailStatus" ? { certificateId: record.certificateId } : action === "approveEligibility" ? {} : { revision: record.formRevision }), ...(action === "reviewForm" ? { decision, ...(decision === "request-correction" ? { reason: correction.trim() } : {}) } : {}) };
-      const response = await fetch("/api/admin/certificates", { method: "POST", redirect: "error", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(body), signal: controller.signal });
+      const emailRead = action === "emailStatus";
+      const endpoint = emailRead ? `/api/admin/certificates?${new URLSearchParams({ view: "emailStatus", certificateId: record.certificateId, studentId: record.mainStudentId })}` : "/api/admin/certificates";
+      const response = await fetch(endpoint, { method: emailRead ? "GET" : "POST", redirect: "error", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", Accept: "application/json" }, ...(emailRead ? {} : { body: JSON.stringify(body) }), signal: controller.signal });
       if (!response.headers.get("content-type")?.includes("application/json")) throw new Error("Invalid server response.");
       const result = await response.json() as ApiResponse;
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (!mountedRef.current) return;
+      if (controller.signal.aborted) throw new Error("Request outcome unknown. Refresh before retrying.");
       if (!response.ok || result.success !== true) throw new Error(result.message || "Request could not be confirmed.");
       if (action === "emailStatus") {
-        const jobs = Array.isArray(result.data) ? result.data : [];
+        if (!Array.isArray(result.data)) throw new Error("Invalid email queue response.");
+        const jobs = result.data;
         const job = jobs[0] as Record<string, unknown> | undefined;
-        setDelivery(job ? `Queue: ${firstString(job, ["status"], "unknown")} · Attempts: ${firstString(job, ["attempts"], "0")} · Sent: ${formatDateTime(firstString(job, ["sentAt"]))}` : "No email job found.");
+        setDelivery(job ? `Queue: ${firstString(job, ["status"], "unknown")} · Attempts: ${firstString(job, ["attempts"], "0")} · Provider accepted at: ${formatDateTime(firstString(job, ["sentAt"]))}` : "No email job found.");
+        if (job && firstString(job, ["status"]) === "uncertain") setDelivery("Delivery uncertain. Main Admin must reconcile with the provider before retrying.");
       } else {
         setApprovalMessage(result.message || "Server confirmed the requested workflow transition.");
       }
@@ -717,8 +728,16 @@ export default function AdminCertificatesPage() {
     const record = selectedCertificate;
     if (!fresh || !record || !canApprove || !record.canPreview || !record.formRevision || approving || loading || refreshing || error || !/^[a-f0-9]{24}$/i.test(record.mainStudentId)) return;
     const url = `/api/admin/certificates/preview?${new URLSearchParams({ mainStudentId: record.mainStudentId, revision: String(record.formRevision) })}`;
+    setPreviewed("");
     window.open(url, "_blank", "noopener,noreferrer");
   };
+
+  useEffect(() => {
+    if (!approving && !correction.trim() && !revocation.trim()) return;
+    const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [approving, correction, revocation]);
 
   const clearFilters = () => {
     if (approvalRef.current) return;
@@ -764,7 +783,7 @@ export default function AdminCertificatesPage() {
             <button
               type="button"
               onClick={exportCsv}
-              disabled={!filteredCertificates.length || exporting || loading || refreshing || !!error}
+              disabled={!canApprove || approving || !filteredCertificates.length || exporting || loading || refreshing || !!error}
               className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Icon name="download" className="h-4 w-4" />
@@ -854,6 +873,8 @@ export default function AdminCertificatesPage() {
             </div>
           ) : error ? (
             <div className="p-10 text-center text-sm text-slate-600">Certificate data unavailable. Retry the request.</div>
+          ) : !fresh ? (
+            <div className="p-10 text-center text-sm text-slate-600">Waiting for current verified records. Refresh if needed.</div>
           ) : filteredCertificates.length === 0 ? (
             <div className="flex min-h-[340px] flex-col items-center justify-center px-6 text-center">
               <div className="rounded-2xl bg-slate-100 p-4 text-slate-400"><Icon name="certificate" className="h-7 w-7" /></div>
@@ -880,7 +901,7 @@ export default function AdminCertificatesPage() {
                     {filteredCertificates.map((certificate) => (
                       <tr key={certificate.id} className="transition hover:bg-blue-50/30">
                         <td className="px-5 py-4">
-                          <button type="button" onClick={() => { setCorrection(""); setRevocation(""); setDelivery(""); setPreviewed(""); setSelectedCertificate(certificate); }} className="text-left">
+                          <button type="button" disabled={approving} onClick={() => { if (approvalRef.current) return; setCorrection(""); setRevocation(""); setDelivery(""); setPreviewed(""); setSelectedCertificate(certificate); }} className="text-left">
                             <p className="font-mono text-sm font-bold text-blue-600 hover:text-blue-700">{certificate.certificateId}</p>
                             <p className="mt-1 text-xs text-slate-400">Student ID: {certificate.studentId}</p>
                           </button>
@@ -898,7 +919,7 @@ export default function AdminCertificatesPage() {
                         <td className="px-5 py-4"><p className="flex items-center gap-1.5 text-sm font-medium text-slate-700"><Icon name="calendar" className="h-4 w-4 text-slate-400" />{formatDate(certificate.issueDate)}</p></td>
                         <td className="px-5 py-4 text-sm text-slate-600">{certificate.issuedBy}</td>
                         <td className="px-5 py-4"><div className="space-y-1"><StatusBadge status={certificate.status} />{certificate.requiresReview && <p className="text-xs font-semibold text-amber-700">Review required</p>}</div></td>
-                        <td className="px-5 py-4"><button type="button" onClick={() => { setCorrection(""); setRevocation(""); setDelivery(""); setPreviewed(""); setSelectedCertificate(certificate); }} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"><Icon name="eye" className="h-4 w-4" />View</button></td>
+                        <td className="px-5 py-4"><button type="button" disabled={approving} onClick={() => { if (approvalRef.current) return; setCorrection(""); setRevocation(""); setDelivery(""); setPreviewed(""); setSelectedCertificate(certificate); }} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"><Icon name="eye" className="h-4 w-4" />View</button></td>
                       </tr>
                     ))}
                   </tbody>
@@ -921,7 +942,7 @@ export default function AdminCertificatesPage() {
                       <Info label="Internship" value={certificate.internship} />
                       <Info label="Issue Date" value={formatDate(certificate.issueDate)} />
                     </div>
-                    <button type="button" onClick={() => { setCorrection(""); setRevocation(""); setDelivery(""); setPreviewed(""); setSelectedCertificate(certificate); }} className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"><Icon name="eye" className="h-4 w-4" />View Certificate</button>
+                    <button type="button" disabled={approving} onClick={() => { if (approvalRef.current) return; setCorrection(""); setRevocation(""); setDelivery(""); setPreviewed(""); setSelectedCertificate(certificate); }} className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"><Icon name="eye" className="h-4 w-4" />View Certificate</button>
                   </article>
                 ))}
               </div>
@@ -943,7 +964,7 @@ export default function AdminCertificatesPage() {
             <div>
               <h3 className="text-sm font-bold text-slate-900">Central certificate oversight</h3>
               <p className="mt-1 max-w-4xl text-xs leading-5 text-slate-600">
-                Eligibility requires verified payment, completed enrollment, mandatory approved project and 100% verified progress. Saturday assessments require completion, not a passing score. Main Admin approval is revalidated by the server. Form verification, PDF generation, preview and final issuance are controlled by the server. Email delivery is asynchronous; check the queue for confirmation.
+                Eligibility requires verified payment, completed enrollment, mandatory approved project and 100% verified progress. Enrollment-based weekly assessments require completion, not a passing score (4, 12 or 25 by plan). Main Admin approval is revalidated by the server. Form verification, PDF generation, preview and final issuance are controlled by the server. PDF generation is attempted automatically after form verification. Final issuance requires Main Admin approval. Email queue acceptance does not confirm inbox delivery.
               </p>
             </div>
           </div>
@@ -987,6 +1008,9 @@ export default function AdminCertificatesPage() {
                 <Info label="Workflow" value={selectedCertificate.workflowStatus} />
                 <Info label="Student form" value={selectedCertificate.formStatus} />
                 <Info label="PDF status" value={selectedCertificate.pdfStatus} />
+                 <Info label="PDF template" value={selectedCertificate.pdfVersion} />
+                 <Info label="PDF security scan" value={selectedCertificate.pdfScan} />
+                 <Info label="Verified progress reported" value={selectedCertificate.progress ? `${selectedCertificate.progress}%` : "Not reported"} />
                  <Info label="Certificate name" value={selectedCertificate.certificateName} />
                  <Info label="Institution" value={selectedCertificate.institutionName} />
                  <Info label="Qualification" value={selectedCertificate.qualification} />

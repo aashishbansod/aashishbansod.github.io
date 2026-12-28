@@ -7,6 +7,7 @@ import getAssessmentAttemptModel, {
   getAssessmentPlanEligibility,
   hasOfficialAssessmentEvidence,
   getVerifiedAssessmentPlanEligibility,
+  persistSelectionFinalResult,
   type AssessmentPhase,
   type IAssessmentAttempt,
 } from "@/models/AssessmentAttempt";
@@ -254,8 +255,8 @@ function serializeAttempt(value: unknown): SafeAssessmentAttempt {
     codingRemainingSeconds: isActiveStatus(raw.status) ? getRemainingSeconds(codingDeadline) : 0,
     totalMarks: C.TOTAL_MARKS,
     passingMarks: numberValue(raw.passingMarks, C.PASSING_MARKS),
-    score: clampScore(raw.totalScore),
-    percentage: clampPercentage(raw.percentage),
+    score: ["passed", "failed"].includes(normalizeStatus(raw.status)) ? clampScore(raw.totalScore) : undefined,
+    percentage: ["passed", "failed"].includes(normalizeStatus(raw.status)) ? clampPercentage(raw.percentage) : undefined,
     passed: raw.passed === true,
     tabSwitches: Math.max(0, numberValue(raw.tabSwitches)),
     fullscreenExitCount: Math.max(0, numberValue(raw.fullscreenExitCount)),
@@ -277,7 +278,17 @@ async function expireAttemptIfRequired(attempt: {
   if (Date.now() < deadline.getTime()) return false;
   const Attempt = await getAttemptModel();
   const now = new Date();
-  const result = await Attempt.updateOne(
+  const session = await Attempt.db.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const current = await Attempt.findById(attempt._id).select("+answerKey +codingStartedAt +codingDeadline").session(session).exec();
+      if (!current || !isActiveStatus(current.status)) return;
+      if (!current.finalDeadline || current.finalDeadline > now) throw new AssessmentServiceError("ASSESSMENT_STATE_CONFLICT", "Assessment deadline changed.", 409);
+      if (current.flowVersion === 2) {
+        await persistSelectionFinalResult(current, session, now);
+        return;
+      }
+      const result = await Attempt.updateOne(
     {
       _id: attempt._id as mongoose.Types.ObjectId,
       status: { $in: ACTIVE_STATUSES },
@@ -290,11 +301,13 @@ async function expireAttemptIfRequired(attempt: {
         lastActivityAt: now,
       },
     },
-  ).exec();
-  if (Number(result.modifiedCount ?? 0) > 0) return true;
-  const latest = await Attempt.findById(attempt._id).select("status finalDeadline").lean().exec();
-  if (!latest || !isActiveStatus(latest.status)) return true;
-  throw new AssessmentServiceError("ASSESSMENT_STATE_CONFLICT", "Assessment deadline state changed. Retry safely.", 409);
+  ).session(session).exec();
+      if (result.modifiedCount !== 1) throw new AssessmentServiceError("ASSESSMENT_STATE_CONFLICT", "Assessment deadline state changed. Retry safely.", 409);
+    });
+    return true;
+  } finally {
+    await session.endSession();
+  }
 }
 function errorResult<T = unknown>(context: string, error: unknown): ServiceResult<T> {
   if (error instanceof AssessmentServiceError) {
@@ -316,6 +329,15 @@ function errorResult<T = unknown>(context: string, error: unknown): ServiceResul
 }
 function normalizeDomain(value: unknown): string {
   return cleanString(value, 180).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
+}
+
+function applicantAccessAllowed(record: AnyRecord): boolean {
+  const lockedUntil = safeDate(record.lockedUntil);
+  return normalizeStatus(record.applicationStatus) === "approved" &&
+    normalizeStatus(record.adminApprovalStatus) === "approved" && record.isActive !== false &&
+    record.loginEnabled === true && record.accountLocked !== true && !record.initialCredentialsRevokedAt &&
+    (!record.lockedUntil || (!!lockedUntil && lockedUntil.getTime() <= Date.now())) &&
+    (record.flowVersion !== 2 || record.emailVerified === true);
 }
 
 function originalApplicantExpiry(record: AnyRecord): Date | undefined {
@@ -356,8 +378,8 @@ async function synchronizeOfficialResult(studentId: string, attemptId: string): 
   const effective = record.flowVersion === 2
     ? (originalExpiry ? getVerifiedAssessmentPlanEligibility(attempt, new Date(), originalExpiry) : { eligible: false, expired: false, selectionDeadline: null })
     : official;
-  const deadline = official.selectionDeadline;
-  if (passed && (!deadline || deadline.getTime() !== declared.getTime() + SELECTION_WINDOW_MS)) {
+  const deadline = record.flowVersion === 2 ? effective.selectionDeadline : official.selectionDeadline;
+  if (passed && (!deadline || deadline.getTime() > declared.getTime() + SELECTION_WINDOW_MS)) {
     throw new AssessmentServiceError("ASSESSMENT_WINDOW_INVALID", "Official plan selection deadline requires Main Admin reconciliation.", 409);
   }
   const currentDeadline = safeDate(record.internshipSelectionDeadlineAt);
@@ -396,13 +418,13 @@ function planEligibility(student: AnyRecord, attempt?: AnyRecord) {
     : storedDeadline;
   const remaining = getRemainingSeconds(deadline);
   const declared = safeDate(attempt?.resultDeclaredAt);
-  const exactWindow = !!declared && !!storedDeadline && declared.getTime() <= Date.now() && storedDeadline.getTime() === declared.getTime() + SELECTION_WINDOW_MS && safeDate(student.internshipSelectionDeadlineAt)?.getTime() === storedDeadline.getTime() && safeDate(student.resultDeclaredAt)?.getTime() === declared.getTime();
+  const exactWindow = !!declared && !!storedDeadline && declared.getTime() <= Date.now() && storedDeadline.getTime() === declared.getTime() + SELECTION_WINDOW_MS && safeDate(student.internshipSelectionDeadlineAt)?.getTime() === deadline?.getTime() && safeDate(student.resultDeclaredAt)?.getTime() === declared.getTime();
   const expired = student.internshipSelectionWindowExpired === true || (!!deadline && remaining === 0);
   return {
     internshipSelectionUnlocked:
       normalizeStatus(student.applicationStatus) === "approved" &&
       normalizeStatus(student.adminApprovalStatus) === "approved" &&
-      student.isActive !== false && student.journeyExpired !== true &&
+      applicantAccessAllowed(student) && student.journeyExpired !== true &&
       student.loginEnabled === true && student.accountLocked !== true &&
       normalizeStatus(student.resultStatus) === "passed" &&
       student.internshipApplicationAllowed === true &&
@@ -425,7 +447,7 @@ function eligibility(student: AnyRecord): { valid: boolean; code?: string; messa
   if (normalizeStatus(student.applicationStatus) !== "approved" || normalizeStatus(student.adminApprovalStatus) !== "approved") {
     return { valid: false, code: "APPLICATION_NOT_APPROVED", message: "Student application must be approved before assessment." };
   }
-  if (student.isActive === false || student.loginEnabled !== true || student.accountLocked === true || student.journeyExpired === true) {
+  if (!applicantAccessAllowed(student) || student.journeyExpired === true) {
     return { valid: false, code: "LOGIN_NOT_ENABLED", message: "Student login is currently disabled." };
   }
   if (student.paymentReconciliationRequired === true || student.paymentVerifiedAt || student.paymentCompletedAt || student.paymentRefundedAt || student.internshipSelectionAt || student.initialCredentialsRevokedAt || student.internshipSelectionWindowExpired === true || normalizeStatus(student.paymentStatus) !== "unpaid") {
@@ -468,7 +490,7 @@ export async function startAssessment(input: AssessmentStartInput): Promise<Serv
     if ((student.toObject() as unknown as AnyRecord).flowVersion === 2) {
       const Attempt = await getAttemptModel();
       const latest = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1, _id: -1 }).select("status").lean().exec();
-      if (latest && ["passed", "failed"].includes(normalizeStatus(latest.status))) {
+      if (latest && !isActiveStatus(latest.status) && !(EVALUATION_STATUSES as readonly string[]).includes(normalizeStatus(latest.status))) {
         return { success: false, message: "Assessment has already been completed.", code: "ASSESSMENT_ALREADY_COMPLETED" };
       }
     }
@@ -488,6 +510,10 @@ export async function startAssessment(input: AssessmentStartInput): Promise<Serv
               assessment: serializeAttempt(existing.toObject ? existing.toObject() : existing),
             },
           };
+        }
+        if (student.flowVersion === 2) {
+          await synchronizeOfficialResult(studentId, existing.attemptId);
+          return { success: false, message: "Assessment time ended and saved answers were evaluated.", code: "ASSESSMENT_ALREADY_COMPLETED" };
         }
       } else {
         return {
@@ -697,7 +723,7 @@ export async function recordIntegrityEvents(input: AssessmentIntegrityInput): Pr
     if (!found) return { success: false, message: "Assessment attempt was not found.", code: "ATTEMPT_NOT_FOUND" };
     const { attempt } = found;
     const access = found.student.toObject() as unknown as AnyRecord;
-    if (normalizeStatus(access.applicationStatus) !== "approved" || normalizeStatus(access.adminApprovalStatus) !== "approved" || access.isActive === false || access.loginEnabled !== true || access.accountLocked === true || access.journeyExpired === true) return { success: false, message: "Assessment access is disabled.", code: "ASSESSMENT_ACCESS_DENIED" };
+    if (!applicantAccessAllowed(access) || access.journeyExpired === true || (access.flowVersion === 2 && !eligibility(access).valid)) return { success: false, message: "Assessment access is disabled.", code: "ASSESSMENT_ACCESS_DENIED" };
     if (await expireAttemptIfRequired(attempt)) return { success: false, message: "Assessment attempt has expired.", code: "ASSESSMENT_EXPIRED" };
     if (!isActiveStatus(attempt.status)) return { success: false, message: "Assessment attempt is no longer active.", code: "ATTEMPT_NOT_ACTIVE" };
     const increments: Record<string, number> = {};
@@ -708,10 +734,10 @@ export async function recordIntegrityEvents(input: AssessmentIntegrityInput): Pr
     if (!Object.keys(increments).length) return { success: true, message: "No new integrity events were recorded.", code: "NO_INTEGRITY_CHANGES", data: { attemptId, recorded: false } };
     const Attempt = await getAttemptModel();
     const now = new Date();
-    const result = await Attempt.updateOne(
-      { _id: attempt._id, status: { $in: ACTIVE_STATUSES }, finalDeadline: { $gt: now }, ...Object.fromEntries(Object.entries(increments).map(([key, value]) => [key, { $lte: 1000 - value }])) },
-      { $inc: increments, $set: { lastActivityAt: now } },
-    ).exec();
+    const result = await Attempt.collection.updateOne(
+      { _id: attempt._id, studentId: found.student._id, status: { $in: ACTIVE_STATUSES }, finalDeadline: { $gt: now }, ...Object.fromEntries(Object.entries(increments).map(([key, value]) => [key, { $lte: 1000 - value }])) },
+      { $inc: increments, $set: { lastActivityAt: now, updatedAt: now } },
+    );
     if (!result.modifiedCount) return { success: false, message: "Assessment attempt is no longer active.", code: "ATTEMPT_UPDATE_REJECTED" };
     return { success: true, message: "Assessment integrity events recorded successfully.", code: "INTEGRITY_EVENTS_RECORDED", data: { attemptId, recorded: true, events: increments } };
   } catch (error) {
@@ -914,7 +940,7 @@ export async function expireActiveAttempt(input: AssessmentAttemptInput): Promis
     if (!found) return { success: false, message: "Assessment attempt was not found.", code: "ATTEMPT_NOT_FOUND" };
     const expired = await expireAttemptIfRequired(found.attempt);
     if (!expired) return { success: false, message: "Assessment attempt has not reached its final deadline.", code: "ATTEMPT_NOT_EXPIRED" };
-    return { success: true, message: "Assessment attempt expired successfully.", code: "ASSESSMENT_EXPIRED", data: { attemptId, status: "expired" } };
+    return { success: true, message: "Assessment attempt expired successfully.", code: "ASSESSMENT_EXPIRED", data: { attemptId, status: found.attempt.flowVersion === 2 ? "completed" : "expired" } };
   } catch (error) {
     return errorResult("[AssessmentService] expireActiveAttempt", error);
   }

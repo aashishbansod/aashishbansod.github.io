@@ -6,7 +6,7 @@ import Assessment, { normalizeAssessmentDomain, isSelectionAssessmentAvailable }
 import { getSelectionQuestionBank } from "@/models/Question";
 import Application from "@/models/Application";
 import { ASSESSMENT_CONSTANTS as C, getAssessmentAttemptModel, hasOfficialAssessmentEvidence, persistSelectionFinalResult, persistSelectionAnswerChanges, type IMCQAnswer } from "@/models/AssessmentAttempt";
-import { canStudentAccessInitialPortal, canStudentAccessSelectionAssessment } from "@/models/Student";
+import { canStudentAccessInitialPortal, canStudentAccessSelectionAssessment, getStudentApplicantDeadline } from "@/models/Student";
 import mongoose, { Types } from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
@@ -23,10 +23,11 @@ import {
   saveWeeklyAssessmentAnswers,
   submitWeeklyAssessment,
   WeeklyAssessmentServiceError,
+  getWeeklyAssessmentReleasedAnswers,
+  getWeeklyAssessmentCompletionProgress,
 } from "@/services/weekly-assessment.service";
 import {
   serializeWeeklyAssessmentAttempt,
-  getReleasedWeeklyAssessmentAnswerKey,
   WeeklyAssessmentAttemptError,
 } from "@/models/WeeklyAssessmentAttempt";
 import { getPaymentStatus } from "@/services/payment.service";
@@ -40,6 +41,9 @@ const MAX_LIMIT = 100;
 const DAY_MS = 86_400_000;
 const RESPONSE_HEADERS = {
   "Cache-Control": "private, no-store, no-cache, max-age=0, must-revalidate",
+  "CDN-Cache-Control": "no-store",
+  "Vercel-CDN-Cache-Control": "no-store",
+  "Cross-Origin-Resource-Policy": "same-origin",
   Pragma: "no-cache",
   Expires: "0",
   Vary: "Cookie, Origin, Sec-Fetch-Site",
@@ -96,21 +100,10 @@ function validAttemptId(value: unknown): value is string {
 }
 function allowedOrigin(request: NextRequest): boolean {
   const site = request.headers.get("sec-fetch-site");
-  if (site === "cross-site") return false;
-  const origin = request.headers.get("origin");
-  if (!origin) return true;
-  const allowed = new Set([
-    "https://cncareers.me",
-    "https://www.cncareers.me",
-    request.nextUrl.origin,
-  ]);
-  if (
-    process.env.NODE_ENV !== "production" &&
-    ["localhost", "127.0.0.1", "[::1]"].includes(request.nextUrl.hostname)
-  ) {
-    allowed.add(request.nextUrl.origin);
-  }
-  return allowed.has(origin);
+  if (site === "cross-site" || site === "same-site") return false;
+  const source = request.headers.get("origin") ?? request.headers.get("referer");
+  if (!source) return request.method === "GET" || request.method === "HEAD";
+  try { return new URL(source).origin === request.nextUrl.origin; } catch { return false; }
 }
 async function getStudentContext(
   request: NextRequest,
@@ -145,8 +138,9 @@ async function getStudentContext(
   await connectDB();
   const student = (await StudentModel.findById(user.id)
     .select(
-      "_id applicationId adminApprovedBy adminApprovedAt studentOpsStatus paymentReconciliationRequired paymentRefundedAt emailVerified dashboardSessionVersion dashboardStudentId dashboardMustChangePassword dashboardAccountLocked dashboardCredentialsExpiresAt internshipStartedAt internshipEndsAt internshipDurationDays studentOpsApprovalStatus operationsSyncStatus resultStatus dashboardLoginEnabled dashboardStatus isActive internshipPlanCode paymentStatus internshipStatus studentId adminApprovalStatus applicationStatus",
+      "_id flowVersion enrollmentId initialCredentialsRevokedAt loginEnabled applicationId adminApprovedBy adminApprovedAt studentOpsStatus paymentReconciliationRequired paymentRefundedAt emailVerified dashboardSessionVersion dashboardStudentId dashboardMustChangePassword dashboardAccountLocked dashboardCredentialsExpiresAt internshipStartedAt internshipEndsAt internshipDurationDays studentOpsApprovalStatus operationsSyncStatus resultStatus dashboardLoginEnabled dashboardStatus isActive internshipPlanCode paymentStatus internshipStatus studentId adminApprovalStatus applicationStatus",
     )
+    .maxTimeMS(8000)
     .lean()
     .exec()) as unknown as AnyRecord | null;
   if (!student) {
@@ -157,6 +151,11 @@ async function getStudentContext(
   }
   const now = new Date();
   if (
+    student.flowVersion !== 2 ||
+    !(student.enrollmentId instanceof Types.ObjectId) ||
+    student.loginEnabled !== false ||
+    !safeDate(student.initialCredentialsRevokedAt) ||
+    safeDate(student.initialCredentialsRevokedAt)!.getTime() > now.getTime() ||
     student.emailVerified !== true ||
     student.isActive !== true ||
     student.dashboardLoginEnabled !== true ||
@@ -409,7 +408,7 @@ function weeklyDataResponse(
     {
       scope: "weekly",
       attempt: redactWeeklyStudentData(data),
-      result: null,
+      result: data.status === "in-progress" ? null : { status: "completed", answerKeyAvailable: data.answerKeyAvailable },
       serverTime: data.serverTime,
     },
     "Weekly assessment loaded.",
@@ -419,7 +418,7 @@ function weeklyDataResponse(
 const WEEKLY_PRIVATE_FIELDS = new Set([
   "score", "obtainedMarks", "percentage", "correctAnswers", "incorrectAnswers",
   "wrongAnswers", "unansweredQuestions", "accuracy", "averagePercentage",
-  "resultStatus", "passed", "passingMarks", "passingScore", "result",
+  "resultStatus", "passed", "passingMarks", "passingScore",
   "answerKey", "correctOptionIndex", "correctOption", "correctAnswer",
   "isCorrect", "explanation", "answerExplanation", "answerKeyReleasedBy",
 ]);
@@ -433,7 +432,6 @@ function redactWeeklyStudentData(value: unknown): unknown {
       .map(([key, entry]) => [key, redactWeeklyStudentData(entry)]),
   );
 }
-
 async function handleWeeklyMutation(
   student: StudentContext,
   body: AnyRecord,
@@ -517,6 +515,7 @@ async function handleWeeklyMutation(
       );
     }
   }
+  if (action === "save" && (!Array.isArray(body.answers) || body.answers.length === 0)) return failure("At least one answer change is required.", "INVALID_ANSWERS", 400);
   const answers = body.answers === undefined ? [] : body.answers;
   if (!Array.isArray(answers) || answers.length > MAX_WEEKLY_ANSWERS) {
     return failure("Invalid answers.", "INVALID_ANSWERS", 400);
@@ -641,6 +640,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const studentId = text(auth.student.record.studentId, 150);
     const attemptId = params.get("attemptId");
     const view = params.get("view");
+    if (view === "progress") {
+      if (attemptId !== null || params.has("page") || params.has("limit")) return failure("Invalid progress query.", "INVALID_QUERY", 400);
+      const progress = await getWeeklyAssessmentCompletionProgress(studentId);
+      return success({ scope: "weekly", progress: redactWeeklyStudentData(progress), serverTime: new Date().toISOString() }, "Verified progress loaded.");
+    }
     if (view !== null && (view !== "answer-key" || !attemptId)) {
       return failure("Invalid assessment view.", "INVALID_QUERY", 400);
     }
@@ -653,7 +657,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         return failure("Invalid attempt query.", "INVALID_QUERY", 400);
       }
       if (view === "answer-key") {
-        const answerKey = await getReleasedWeeklyAssessmentAnswerKey(auth.student.id, attemptId);
+        const answerKey = await getWeeklyAssessmentReleasedAnswers(studentId, attemptId);
         return success({ scope: "weekly", answerKey, serverTime: new Date().toISOString() }, "Approved answer key loaded.");
       }
       return weeklyDataResponse(
@@ -736,13 +740,15 @@ async function handleSelection(request: NextRequest, body: AnyRecord): Promise<N
     const committed = await session.withTransaction(async () => {
       notification = undefined;
       const student = await StudentModel.findById(user.id).session(session).exec();
-      if (!student || !hasStudentMainAdminApproval(student) || !canStudentAccessInitialPortal(student) || student.emailVerified !== true || (student.applicantSessionVersion ?? 0) !== (user.sessionVersion ?? 0)) return failure("Applicant access denied.", "AUTH_REQUIRED", 403);
+      if (!student || !hasStudentMainAdminApproval(student) || !canStudentAccessInitialPortal(student) || student.emailVerified !== true || student.accountLocked === true || (safeDate(student.lockedUntil)?.getTime() ?? 0) > Date.now() || (student.applicantSessionVersion ?? 0) !== (user.sessionVersion ?? 0)) return failure("Applicant access denied.", "AUTH_REQUIRED", 403);
+      const applicantDeadline = getStudentApplicantDeadline(student);
+      if (!applicantDeadline || applicantDeadline.getTime() <= Date.now()) return failure("Applicant credentials have expired.", "APPLICANT_EXPIRED", 403);
       const domain = student.applicationDomain || student.internshipTrack;
       const key = normalizeAssessmentDomain(domain);
       if (!key || key !== normalizeAssessmentDomain(student.internshipTrack)) return failure("Invalid applicant domain.", "DOMAIN_MISMATCH", 409);
       const application = await Application.findOne({ applicationId: student.applicationId, status: "approved", emailVerified: true }).session(session).exec();
       if (!application || application.studentId !== student.studentId || text(application.email).toLowerCase() !== text(student.email).toLowerCase() || normalizeAssessmentDomain(application.internshipTrack) !== key || (student.flowVersion === 2 && (application.flowVersion !== 2 || application.applicantId !== student.applicantId || application.applicantAccessStatus !== "active" || !application.approvedAt || application.approvedAt > new Date() || String(application.approvedBy) !== String(student.adminApprovedBy) || normalizeAssessmentDomain(application.internshipDomain || application.internshipTrack) !== key)) || (student.flowVersion !== 2 && application.flowVersion === 2)) return failure("Approved application identity required.", "APPLICATION_MISMATCH", 409);
-      const existing = await Attempt.findOne({ studentId: student._id, ...(student.flowVersion === 2 && student.selectionAttemptId ? { _id: student.selectionAttemptId } : {}) }).sort({ createdAt: -1 }).select("+answerKey +codingStartedAt +codingDeadline").session(session).exec();
+      const existing = await Attempt.findOne({ studentId: student._id }).sort({ createdAt: -1 }).select("+answerKey +codingStartedAt +codingDeadline").session(session).exec();
       if (existing) {
         if (!(existing.updatedAt instanceof Date) || !Number.isFinite(existing.updatedAt.getTime())) return failure("Assessment revision is unavailable.", "ATTEMPT_REVISION_INVALID", 409);
         existing.$locals.originalUpdatedAt = existing.updatedAt;
@@ -755,7 +761,7 @@ async function handleSelection(request: NextRequest, body: AnyRecord): Promise<N
         const configs = await Assessment.find({ domainKey: key, status: "published", isActive: true, isSelectable: true }).limit(2).session(session).exec();
         const config = configs[0];
         if (configs.length !== 1 || !config || !isSelectionAssessmentAvailable(config, domain) || config.totalDurationMinutes !== 90) return failure("No unique published assessment is available for your assigned domain.", "ASSESSMENT_UNAVAILABLE", 409);
-        if (student.flowVersion !== 2 && config.passingMarks !== C.PASSING_MARKS) return failure("Your existing applicant account requires migration before using this assessment configuration.", "APPLICANT_MIGRATION_REQUIRED", 409);
+        if (config.passingMarks !== C.PASSING_MARKS) return failure("Your existing applicant account requires migration before using this assessment configuration.", "APPLICANT_MIGRATION_REQUIRED", 409);
         const bank = await getSelectionQuestionBank(config._id, domain, true, session).catch((error: unknown) => {
           if (error instanceof Error && /^(Invalid (selection|published|official)|Selection (assessment|question bank))/.test(error.message)) return null;
           throw error;
@@ -771,6 +777,8 @@ async function handleSelection(request: NextRequest, body: AnyRecord): Promise<N
         });
         const now = new Date();
         const deadline = new Date(now.getTime() + C.TOTAL_DURATION_SECONDS * 1000);
+        if (deadline > applicantDeadline) return failure("Insufficient time remains in your original applicant validity window to start a 90-minute assessment.", "INSUFFICIENT_APPLICANT_TIME", 409);
+        if (questions.length !== C.MCQ_COUNT || answerKey.size !== C.MCQ_COUNT || ["easy", "medium", "hard"].some(d => questions.filter(q => q.difficulty === d).length !== 30)) return failure("Invalid published question bank.", "INVALID_QUESTION_BANK", 409);
         const attempt = new Attempt({ attemptId: randomUUID(), studentId: student._id, assessmentId: config.assessmentId, domain, internshipTrack: student.internshipTrack, status: "in-progress", currentPhase: "mcq", questions, answerKey, startedAt: now, mcqStartedAt: now, mcqDeadline: deadline, finalDeadline: deadline, passingMarks: config.passingMarks, ...(student.flowVersion === 2 ? { flowVersion: 2, assessmentKind: "selection", applicationId: student.applicationId, applicantId: student.applicantId, assessmentRef: config._id, assessmentVersion: config.version } : {}) });
         await persistSelection("attempt.start", () => attempt.save({ session }));
         student.set({ assessmentStatus: "in-progress", assessmentAttemptCount: 1, assessmentStartedAt: now, assessmentPassingScore: config.passingMarks, selectionAssessmentId: config._id, selectionAttemptId: attempt._id, selectionAssessmentDomain: domain });
@@ -787,10 +795,9 @@ async function handleSelection(request: NextRequest, body: AnyRecord): Promise<N
       }
       if (existing.status !== "in-progress" || student.assessmentStatus !== "in-progress" || application.assessmentStatus !== "active") return failure("Attempt not open.", "ATTEMPT_STATE_CHANGED", 409);
       const now = new Date();
-      if (!(existing.finalDeadline instanceof Date) || !Number.isFinite(existing.finalDeadline.getTime()) || !Number.isInteger(existing.passingMarks) || existing.passingMarks < 1 || existing.passingMarks > 90 || student.assessmentPassingScore !== existing.passingMarks || (student.flowVersion === 2 && application.selectionPassingMarks !== existing.passingMarks)) return failure("Assessment configuration requires review.", "INVALID_ASSESSMENT_CONFIGURATION", 409);
+      if (!(existing.finalDeadline instanceof Date) || !Number.isFinite(existing.finalDeadline.getTime()) || !Number.isInteger(existing.passingMarks) || existing.passingMarks !== C.PASSING_MARKS || student.assessmentPassingScore !== existing.passingMarks || (student.flowVersion === 2 && application.selectionPassingMarks !== existing.passingMarks)) return failure("Assessment configuration requires review.", "INVALID_ASSESSMENT_CONFIGURATION", 409);
       const expired = now >= existing.finalDeadline;
       if ((body.autoSubmitted === true || body.action === "expire") && !expired) return failure("Assessment timer has not expired.", "AUTO_SUBMIT_TOO_EARLY", 409);
-      if (body.action === "save" && expired) return failure("Assessment timer expired. Submit the saved answers.", "ASSESSMENT_EXPIRED", 409);
       const incoming = body.action === "expire" ? [] : body.answers;
       if (!Array.isArray(incoming) || incoming.length > 90 || (body.autoSubmitted !== undefined && typeof body.autoSubmitted !== "boolean")) return failure("Invalid answers.", "INVALID_ANSWERS", 400);
       const ids = new Set(existing.questions.map(q => q.questionId));
@@ -803,7 +810,7 @@ async function handleSelection(request: NextRequest, body: AnyRecord): Promise<N
         seen.add(item.questionId);
         changes.push({ questionId: item.questionId, answer: item.answer as string | null });
       }
-      if (body.action === "save") {
+      if (body.action === "save" && !expired) {
         if (!changes.length) return failure("At least one answer change is required.", "INVALID_ANSWERS", 400);
         const saved: IMCQAnswer[] = await persistSelection("attempt.autosave", () =>
           persistSelectionAnswerChanges(existing, changes, session, now),
@@ -823,7 +830,8 @@ async function handleSelection(request: NextRequest, body: AnyRecord): Promise<N
         if (finalAttempt.mcqAnswers.length !== C.MCQ_COUNT) return failure("Answer all questions before submitting.", "INCOMPLETE_ANSWERS", 400);
       }
       const { score, passed, status, submittedAt } = await persistSelection("attempt.finalize", () => persistSelectionFinalResult(finalAttempt, session, new Date()));
-      student.set({ assessmentStatus: status, resultStatus: status, assessmentScore: score, assessmentPassingScore: existing.passingMarks, assessmentSubmittedAt: submittedAt, assessmentEvaluatedAt: submittedAt, resultDeclaredAt: submittedAt, resultVisibleAt: submittedAt, internshipApplicationAllowed: passed, internshipStatus: passed ? "available" : "locked", ...(passed ? { internshipSelectionWindowStartedAt: submittedAt, internshipSelectionDeadlineAt: new Date(submittedAt.getTime() + C.PLAN_SELECTION_WINDOW_HOURS * 3600_000), internshipSelectionWindowExpired: false } : {}) });
+      if (submittedAt >= applicantDeadline) throw new Error("SELECTION_ATTEMPT_NOT_OPEN");
+      student.set({ assessmentStatus: status, resultStatus: status, assessmentScore: score, assessmentPassingScore: existing.passingMarks, assessmentSubmittedAt: submittedAt, assessmentEvaluatedAt: submittedAt, resultDeclaredAt: submittedAt, resultVisibleAt: submittedAt, internshipApplicationAllowed: passed, internshipStatus: passed ? "available" : "locked", ...(passed ? { internshipSelectionWindowStartedAt: submittedAt, internshipSelectionDeadlineAt: new Date(Math.min(applicantDeadline.getTime(), submittedAt.getTime() + C.PLAN_SELECTION_WINDOW_HOURS * 3600_000)), internshipSelectionWindowExpired: false } : {}) });
       application.set({ assessmentStatus: status, assessmentScore: score, selectionAssessmentMarks: score, selectionPassingMarks: existing.passingMarks, selectionCompletedAt: submittedAt, internshipEligible: passed });
       await persistSelection("student.sync", () => student.save({ session }));
       await persistSelection("application.sync", () => application.save({ session }));
@@ -839,7 +847,7 @@ async function handleSelection(request: NextRequest, body: AnyRecord): Promise<N
           ? "You have qualified for internship selection. Sign in to check your available plans and selection deadline."
           : "You have not qualified for internship selection. Sign in to view your official result.",
       };
-      return success({ attemptId: existing.attemptId, result: { status, score, passed } }, "Assessment evaluated.");
+      return success({ attemptId: existing.attemptId, result: { status, score, passed }, selectionDeadline: passed ? applicantDeadline.toISOString() : null, nextStep: passed ? "/student/internships" : "/assessment", dashboardLoginEnabled: false }, "Assessment evaluated.");
     }, { readPreference: "primary", readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
     if (committed.ok && notification) {
       try {

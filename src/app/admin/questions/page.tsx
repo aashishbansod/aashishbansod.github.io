@@ -259,7 +259,7 @@ async function requestJson(url: string, init?: RequestInit): Promise<unknown> {
     },
   });
   const payload: unknown = await response.json().catch(() => null);
-  if (response.status === 401) window.location.assign("/admin/login");
+  if (response.status === 401) window.location.replace("/admin/login");
   if (!response.ok || !isRecord(payload) || payload.success !== true) {
     throw new Error(readError(payload, `Request failed with status ${response.status}.`));
   }

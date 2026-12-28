@@ -105,9 +105,15 @@ test("Certificate catalog contains exactly three supported plans", () => {
 
 for (const expected of PLANS) {
   test(`${expected.code}: validates duration, price and currency`, () => {
-    const plan = getCertificatePlan(expected.code);
-
-    assert.ok(plan);
+    const plan = getCertificatePlan(expected.code) as {
+      code: string;
+      durationDays: number;
+      durationMonths: number;
+      maximumWeekNumber: number;
+      amountInPaise: number;
+      currency: string;
+    } | null;
+    if (!plan) throw new Error(`Missing certificate plan: ${expected.code}`);
 
     assert.equal(plan.code, expected.code);
     assert.equal(plan.durationDays, expected.durationDays);

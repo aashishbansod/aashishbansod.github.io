@@ -13,7 +13,6 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   AlertCircle,
-  ArrowUpRight,
   Award,
   BarChart3,
   BriefcaseBusiness,
@@ -269,9 +268,9 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Assessments",
         href: "/student-admin/assessments",
         icon: ClipboardCheck,
-        description: "Saturday assessments, completion and score-only results",
+        description: "Weekly assessments, manual review and answer key release",
         keywords:
-          "saturday 30 mcq 15 minutes score only completion results",
+          "weekly 30 mcq 15 minutes answer key review release",
         permissions: ["internships", "manageInternshipAssessments"],
       },
       {
@@ -290,7 +289,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Coding",
         href: "/student-admin/coding",
         icon: Code2,
-        description: "Domain-wise coding challenges",
+        description: "Daily domain-wise coding practice and manual submission reviews",
         keywords:
           "programming questions coding challenges practice",
         permissions: ["internships", "manageInternshipCoding"],
@@ -299,7 +298,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Projects",
         href: "/student-admin/projects",
         icon: FolderKanban,
-        description: "Project assignments and submission reviews",
+        description: "Domain-wise project PDFs, ZIP submissions and approval reviews",
         keywords:
           "project portfolio archive submission review",
         permissions: [
@@ -311,10 +310,10 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Placement",
         href: "/student-admin/placement",
         icon: GraduationCap,
-        description: "Plan-wise opportunities, applications and interview preparation",
+        description: "Domain-wise interview questions, model answers and self-practice",
         keywords:
           "placement personal technical interview hr questions answers",
-        permissions: ["students", "internships", "manageInternshipTasks", "manageInternshipPlacement"],
+        permissions: ["students", "internships", "manageInternshipPlacement"],
       },
       {
         label: "Certificates",
@@ -347,6 +346,14 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         keywords:
           "profile account settings security main admin permissions",
         permissions: ["settings"],
+      },
+      {
+        label: "Help & Support",
+        href: "/student-admin/support",
+        icon: LifeBuoy,
+        description: "Operations knowledge base and Main Admin escalation guidance",
+        keywords: "help support troubleshooting escalation payment login certificate",
+        permissions: ["dashboard"],
       },
     ],
   },
@@ -2659,37 +2666,6 @@ export default function StudentAdminLayout({
         </div>
 
         <div className="shrink-0 border-t border-slate-100 p-3">
-          <a
-            href="mailto:support@cncareers.me"
-            title="Help and support"
-            className={`mb-2 flex items-center gap-3 rounded-xl px-3 py-3 text-xs font-semibold text-slate-500 hover:bg-slate-100 ${
-              sidebarCollapsed
-                ? "lg:justify-center"
-                : ""
-            }`}
-          >
-            <LifeBuoy size={17} />
-
-            <span
-              className={`flex-1 ${
-                sidebarCollapsed
-                  ? "lg:sr-only"
-                  : ""
-              }`}
-            >
-              Help & Support
-            </span>
-
-            <ArrowUpRight
-              size={13}
-              className={
-                sidebarCollapsed
-                  ? "lg:hidden"
-                  : ""
-              }
-            />
-          </a>
-
           <div
             className={`flex items-center gap-3 rounded-xl border border-slate-100 bg-slate-50 p-2.5 ${
               sidebarCollapsed

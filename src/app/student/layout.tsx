@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 type NavigationIcon =
   | "dashboard"
   | "internship"
@@ -1202,7 +1202,7 @@ function WorkspaceAccess({ children, pathname }: { children: ReactNode; pathname
       window.removeEventListener("pageshow", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [revision]);
+  }, [revision, pathname]);
   const deadline = state.profile?.validUntil;
   useEffect(() => {
     if (deadline === undefined) return;
@@ -1212,34 +1212,86 @@ function WorkspaceAccess({ children, pathname }: { children: ReactNode; pathname
   if (state.status === "allowed" && state.profile) return <StudentWorkspace pathname={pathname} access={state.profile}>{children}</StudentWorkspace>;
   return <main className="cn-student-access" aria-live="polite"><div><Icon name="shield" size={36} /><h1>{state.status === "loading" ? "Checking workspace access" : state.status === "error" ? "Unable to verify access" : "Workspace locked"}</h1><p>{state.status === "loading" ? "Verifying your enrollment and permissions." : state.status === "error" ? "Reconnect and try again." : state.reason === "SESSION_EXPIRED" ? "Your internship session is no longer valid. Sign in using your Intern credentials." : state.reason === "PASSWORD_CHANGE_REQUIRED" ? "Your initial dashboard password must be changed before accessing training. Open your profile or contact support if password change is unavailable." : state.reason === "ENROLLMENT_SYNC_REQUIRED" ? "Your enrollment requires synchronization by Student Operations. Contact support without repeating payment." : "Workspace access requires separate Intern credentials, an active internship, Main Admin approval, a passed assessment, verified payment and Student Admin admission approval. Applicant credentials cannot unlock training. If your password was regenerated or your session ended, sign in again."}</p>{state.status !== "loading" && <><button type="button" onClick={() => { setState({ status: "loading", profile: null }); setRevision(value => value + 1); }}>Check again</button><Link href="/student/internships" prefetch={false}>Internship status</Link><Link href="/student/profile" prefetch={false}>My profile</Link><Link href="/login" prefetch={false}>Sign in again</Link><Link href="/student/certificates" prefetch={false}>Certificate portal</Link></>}</div><style>{STUDENT_LAYOUT_STYLES}</style></main>;
 }
-export default function StudentLayout({
-  children,
-}: {
-  children: ReactNode;
-}) {
+type ApplicantAccess = { stage: string; nextPath: string; deadline: number; statusOnly: boolean; canChangePlan: boolean; verified: boolean; recovery: boolean; review: string };
+function ApplicantLayout({ children, pathname }: { children: ReactNode; pathname: string }) {
+  const router = useRouter();
+  const [access, setAccess] = useState<ApplicantAccess | null>(null);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [now, setNow] = useState(0);
+  useEffect(() => {
+    let disposed = false;
+    let controller: AbortController | null = null;
+    async function refresh() {
+      if (disposed || controller) return;
+      const current = new AbortController();
+      controller = current;
+      const started = performance.now();
+      const timeout = window.setTimeout(() => current.abort(), 20000);
+      try {
+        const response = await fetch("/api/student/profile", { credentials: "same-origin", cache: "no-store", redirect: "error", signal: current.signal, headers: { Accept: "application/json" } });
+        const payload = record(await response.json());
+        if (!response.ok || payload.success !== true) throw new Error(response.status === 401 ? "Sign in again using your existing credentials." : "Unable to verify your applicant status.");
+        const profile = record(payload.profile ?? payload.data);
+        const flow = record(profile.flow);
+        const auth = record(profile.authorization);
+        if (disposed) return;
+        if (profile.sessionType === "student-dashboard") {
+          if (pathname === "/student/profile" || pathname === "/student/internships" || isWithin(pathname, "/student/certificates")) {
+            setAccess({ stage: "intern", nextPath: "/student/dashboard", deadline: 0, statusOnly: false, canChangePlan: false, verified: true, recovery: false, review: "approved" });
+            setError("");
+            return;
+          }
+          router.replace("/student/dashboard");
+          return;
+        }
+        if (profile.sessionType !== "student" || auth.mainAdminApproved !== true || profile.emailVerified !== true || flow.dashboardAccessAllowed !== false) throw new Error("Applicant authorization could not be confirmed.");
+        const server = Date.parse(String(profile.serverTime ?? ""));
+        const expiry = Date.parse(String(flow.applicantCredentialDeadlineAt ?? ""));
+        if (!Number.isFinite(server) || !Number.isFinite(expiry)) throw new Error("Credential validity could not be confirmed.");
+        const statusOnly = profile.applicantStatusOnly === true;
+        const nextPath = String(profile.applicantNextPath ?? "");
+        if (!["/assessment", "/student/internships", "/student/payment"].includes(nextPath)) throw new Error("Applicant journey requires synchronization.");
+        const deadline = Date.now() + expiry - server - Math.max(0, performance.now() - started);
+        setNow(Date.now());
+        setAccess({ stage: String(profile.applicantJourneyStage ?? ""), nextPath, deadline, statusOnly, canChangePlan: flow.canChangePlan === true, verified: auth.paymentVerified === true, recovery: flow.paymentRecoveryRequired === true || flow.reconciliationRequired === true, review: String(profile.enrollmentReviewStatus ?? "") });
+        setError("");
+      } catch (cause) {
+        if (!disposed) { setAccess(null); setError(cause instanceof Error ? cause.message : "Unable to verify access."); }
+      } finally { window.clearTimeout(timeout); controller = null; }
+    }
+    void refresh();
+    const interval = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 30000);
+    const clock = window.setInterval(() => setNow(Date.now()), 1000);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    return () => { disposed = true; controller?.abort(); window.clearInterval(interval); window.clearInterval(clock); window.removeEventListener("focus", refresh); window.removeEventListener("online", refresh); };
+  }, [pathname, revision, router]);
+  const expired = !!access && access.stage !== "intern" && !access.statusOnly && now >= access.deadline;
+  const permitted = !!access && !expired && (access.stage === "intern" || pathname === "/student/profile" || pathname === access.nextPath || (pathname === "/student/internships" && access.canChangePlan && !access.statusOnly));
+  useEffect(() => {
+    if (access && !expired && !permitted && access.stage !== "intern") router.replace(access.nextPath);
+  }, [access, expired, permitted, router]);
+  if (access?.stage === "intern") return <>{children}</>;
+  if (!access || expired || !permitted) return <main className="cn-student-access"><div role="status"><Icon name="shield" size={36}/><h1>{expired ? "Applicant credentials expired" : error ? "Access verification required" : "Checking applicant access"}</h1><p>{expired ? "Your original 72-hour window has ended. Contact Main Admin. If payment was already made, do not pay again." : error || "Synchronizing your current application stage."}</p><button type="button" onClick={() => { setAccess(null); setError(""); setRevision(value => value + 1); }}>Check again</button><Link href="/login" prefetch={false}>Sign in</Link><Link href="/contact" prefetch={false}>Support</Link></div><style>{STUDENT_LAYOUT_STYLES}</style></main>;
+  const seconds = Math.max(0, Math.ceil((access.deadline - now) / 1000));
+  const countdown = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(value => String(value).padStart(2, "0")).join(":");
+  return <div className="cn-student-applicant"><header className="cn-student-applicant-header"><strong>CyberNet Technology · Applicant Portal</strong><nav aria-label="Applicant navigation"><Link href={access.nextPath} prefetch={false}>Continue application</Link><Link href="/student/profile" prefetch={false}>Profile</Link>{access.canChangePlan && !access.statusOnly && <Link href="/student/internships" prefetch={false}>Internship plans</Link>}<Link href="/contact" prefetch={false}>Support</Link></nav></header><section className="cn-student-applicant-status"><Icon name="shield" size={22}/><div><strong>{access.recovery ? "Payment reconciliation required" : access.verified ? "Payment verified · Student Admin review" : "Main Admin approved · Applicant access"}</strong><p>{access.statusOnly ? "Do not repeat payment. Dashboard access requires separate Intern credentials after approval." : "Original credential validity: " + countdown + " remaining. Login, checkout cancellation and plan changes do not reset this deadline."}</p></div></section>{children}<style>{STUDENT_LAYOUT_STYLES}</style></div>;
+}
+export default function StudentLayout({ children }: { children: ReactNode }) {
   const currentPathname = usePathname();
-  const pathname = useMemo(
-    () =>
-      normalizePathname(
-        currentPathname || "/student",
-      ),
-    [currentPathname],
-  );
-  const workspace = useMemo(
-    () => isWorkspaceRoute(pathname),
-    [pathname],
-  );
-  const onboarding = ONBOARDING_ROOTS.some((root) => isWithin(pathname, root));
-  if (onboarding || isWithin(pathname, "/student/certificates") || !workspace) {
-    return <>{children}</>;
-  }
-  return (
-    <WorkspaceAccess key={pathname} pathname={pathname}>
-      {children}
-    </WorkspaceAccess>
-  );
+  const pathname = useMemo(() => normalizePathname(currentPathname || "/student"), [currentPathname]);
+  if (isWithin(pathname, "/student/certificates")) return <>{children}</>;
+  if (isWorkspaceRoute(pathname)) return <WorkspaceAccess key={pathname} pathname={pathname}>{children}</WorkspaceAccess>;
+  return <ApplicantLayout key={pathname} pathname={pathname}>{children}</ApplicantLayout>;
 }
 const STUDENT_LAYOUT_STYLES = `
+.cn-student-applicant { min-height: 100dvh; background: #f5f7fb; }
+.cn-student-applicant-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:16px; padding:18px 24px; background:white; color:#101828; border-bottom:1px solid #e4e9f1; }
+.cn-student-applicant-header nav { display:flex; flex-wrap:wrap; gap:16px; }
+.cn-student-applicant-header a { color:#155eef; font-size:13px; font-weight:600; }
+.cn-student-applicant-status { display:flex; gap:12px; align-items:center; margin:16px auto; max-width:1100px; padding:16px; background:white; border:1px solid #dce8ff; border-radius:12px; color:#155eef; }
+.cn-student-applicant-status p { margin:5px 0 0; color:#475467; font-size:13px; }
 .cn-student-access { min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: #f5f7fb; color: #101828; }
 .cn-student-access > div { max-width: 520px; width: 100%; background: white; border: 1px solid #e4e9f1; border-radius: 20px; padding: 32px; box-shadow: 0 12px 40px #1018280a; }
 .cn-student-access p { color: #667085; line-height: 1.6; }

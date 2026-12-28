@@ -1,3 +1,5 @@
+import "server-only";
+import { normalizeAssessmentDomain } from "./Assessment";
 import mongoose, {
   Schema,
   type InferSchemaType,
@@ -403,6 +405,7 @@ const InternshipSchema = new Schema(
     collection: "internships",
     strict: true,
     versionKey: false,
+    autoIndex: process.env.NODE_ENV !== "production",
   },
 );
 
@@ -416,10 +419,10 @@ InternshipSchema.pre("validate", async function () {
     this.assessmentDomain = this.domain;
   }
 
-  if (this.isNew && this.domain && this.assessmentDomain && this.domain.trim().toLowerCase() !== this.assessmentDomain.trim().toLowerCase()) {
+  if ((this.isNew || this.isModified("domain") || this.isModified("assessmentDomain") || this.isSelectable) && (!normalizeAssessmentDomain(this.domain || "") || normalizeAssessmentDomain(this.domain || "") !== normalizeAssessmentDomain(this.assessmentDomain || ""))) {
     throw new Error("Internship and assessment domains must match.");
   }
-  if (this.isNew && (this.assessmentRequired !== true || this.applicationRequired !== true)) {
+  if ((this.isNew || this.isSelectable) && (this.assessmentRequired !== true || this.applicationRequired !== true)) {
     throw new Error("New internship plans require application and assessment approval.");
   }
 
@@ -478,11 +481,11 @@ InternshipSchema.pre("validate", async function () {
   if (
     this.startDate &&
     this.endDate &&
-    this.endDate.getTime() <
+    this.endDate.getTime() <=
       this.startDate.getTime()
   ) {
     throw new Error(
-      "Internship endDate cannot be earlier than startDate.",
+      "Internship endDate must be later than startDate.",
     );
   }
 
@@ -545,13 +548,13 @@ function normalizePlanUpdate(update: Record<string, unknown>, upsert: boolean) {
       }
     }
   }
-  const protectedFields = new Set([...trustedPlanFields, "domain", "assessmentDomain", "status", "isPublic", "isSelectable", "assessmentRequired", "applicationRequired", "startDate", "endDate"]);
+  const protectedFields = new Set([...trustedPlanFields, "maxStudents", "enrolledStudents", "domain", "assessmentDomain", "status", "isPublic", "isSelectable", "assessmentRequired", "applicationRequired", "startDate", "endDate"]);
   for (const [operator, payload] of Object.entries(update)) {
     if (!operator.startsWith("$")) continue;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid internship update.");
     for (const [key, value] of Object.entries(payload)) {
       const root = key.split(".")[0];
-      if (protectedFields.has(root) && (key !== root || (operator !== "$set" && operator !== "$setOnInsert"))) throw new Error("Invalid catalog field update.");
+      if (protectedFields.has(root) && (key !== root || (operator !== "$set" && operator !== "$setOnInsert" && !(operator === "$inc" && root === "enrolledStudents" && typeof value === "number" && Number.isSafeInteger(value))))) throw new Error("Invalid catalog field update.");
       if (operator === "$rename" && typeof value === "string" && protectedFields.has(value.split(".")[0])) throw new Error("Invalid catalog field rename.");
     }
   }
@@ -578,6 +581,17 @@ function normalizePlanUpdate(update: Record<string, unknown>, upsert: boolean) {
   if (set.isSelectable === true && (set.status !== "active" || set.isPublic !== true || set.assessmentRequired !== true || set.applicationRequired !== true)) {
     throw new Error("Selection activation requires explicit active, public and admission policy fields.");
   }
+  if (set.domain !== undefined || set.assessmentDomain !== undefined) {
+    if (typeof set.domain !== "string" || typeof set.assessmentDomain !== "string" || !normalizeAssessmentDomain(set.domain) || normalizeAssessmentDomain(set.domain) !== normalizeAssessmentDomain(set.assessmentDomain)) {
+      throw new Error("Update internship and assessment domains together using matching values.");
+    }
+  }
+  if (set.startDate !== undefined || set.endDate !== undefined) {
+    if (set.startDate === undefined || set.endDate === undefined) throw new Error("Update both availability dates together.");
+    const start = set.startDate === null ? null : new Date(String(set.startDate));
+    const end = set.endDate === null ? null : new Date(String(set.endDate));
+    if ((start && !Number.isFinite(start.getTime())) || (end && !Number.isFinite(end.getTime())) || (start && end && end <= start)) throw new Error("Invalid internship availability dates.");
+  }
   if (Object.keys(set).length) update.$set = set;
   if (Object.keys(insert).length) update.$setOnInsert = insert;
   else delete update.$setOnInsert;
@@ -587,7 +601,19 @@ function normalizePlanUpdate(update: Record<string, unknown>, upsert: boolean) {
 InternshipSchema.pre(["updateOne", "updateMany", "findOneAndUpdate"], function () {
   const update = this.getUpdate();
   if (!update || Array.isArray(update)) throw new Error("Pipeline internship updates are not supported.");
-  this.setUpdate(normalizePlanUpdate(update as Record<string, unknown>, this.getOptions().upsert === true));
+  const normalized = normalizePlanUpdate(update as Record<string, unknown>, this.getOptions().upsert === true);
+  const set = (normalized.$set ?? {}) as Record<string, unknown>;
+  const inc = (normalized.$inc ?? {}) as Record<string, unknown>;
+  if (set.maxStudents !== undefined || set.enrolledStudents !== undefined || inc.enrolledStudents !== undefined) {
+    if (set.enrolledStudents !== undefined && inc.enrolledStudents !== undefined) throw new Error("Conflicting enrollment updates.");
+    const capacity = set.maxStudents ?? { $ifNull: ["$maxStudents", 0] };
+    const enrolled = set.enrolledStudents ?? { $add: [{ $ifNull: ["$enrolledStudents", 0] }, inc.enrolledStudents ?? 0] };
+    for (const value of [set.maxStudents, set.enrolledStudents]) {
+      if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) throw new Error("Invalid internship capacity.");
+    }
+    this.setQuery({ $and: [this.getFilter(), { $expr: { $and: [{ $gte: [enrolled, 0] }, { $or: [{ $eq: [capacity, 0] }, { $lte: [enrolled, capacity] }] }] } }] });
+  }
+  this.setUpdate(normalized);
   this.setOptions({ runValidators: true });
 });
 
@@ -680,5 +706,22 @@ const InternshipModel: Model<InternshipDocument> =
     "Internship",
     InternshipSchema,
   );
+
+export function isInternshipAvailableForSelection(record: Partial<InternshipDocument>, now = new Date()): boolean {
+  const code = record.planCode as InternshipPlanCode;
+  if (!Object.prototype.hasOwnProperty.call(INTERNSHIP_PLAN_CONFIG, code)) return false;
+  const plan = INTERNSHIP_PLAN_CONFIG[code];
+  const domain = normalizeAssessmentDomain(record.domain || "");
+  return Boolean(domain && domain === normalizeAssessmentDomain(record.assessmentDomain || "") &&
+    record.status === "active" && record.isPublic === true && record.isSelectable === true &&
+    record.applicationRequired === true && record.assessmentRequired === true &&
+    record.price === plan.price && record.priceInPaise === plan.priceInPaise && record.currency === "INR" &&
+    record.durationMonths === plan.durationMonths && record.durationDays === plan.durationDays &&
+    (!record.startDate || (record.startDate instanceof Date && record.startDate <= now)) &&
+    (!record.endDate || (record.endDate instanceof Date && record.endDate > now)) &&
+    typeof record.maxStudents === "number" && Number.isSafeInteger(record.maxStudents) && record.maxStudents >= 0 &&
+    typeof record.enrolledStudents === "number" && Number.isSafeInteger(record.enrolledStudents) && record.enrolledStudents >= 0 &&
+    (record.maxStudents === 0 || record.enrolledStudents < record.maxStudents));
+}
 
 export default InternshipModel;

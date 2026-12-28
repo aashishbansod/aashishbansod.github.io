@@ -503,6 +503,11 @@ weeklyAssessmentAttemptSchema.index(
 );
 
 weeklyAssessmentAttemptSchema.index(
+  { studentId: 1, enrollmentId: 1, weekNumber: 1 },
+  { unique: true, partialFilterExpression: { flowVersion: 2, enrollmentId: { $type: "objectId" } }, name: "weekly_attempt_enrollment_week_unique" },
+);
+
+weeklyAssessmentAttemptSchema.index(
   {
     attemptId: 1,
   },
@@ -723,7 +728,7 @@ weeklyAssessmentAttemptSchema.pre(
       );
     }
 
-    if (document.get("flowVersion") === 2 && !isValidObjectId(document.get("enrollmentId"))) {
+    if ((document.isNew && document.get("flowVersion") !== 2) || (document.get("flowVersion") === 2 && !isValidObjectId(document.get("enrollmentId")))) {
       throw new WeeklyAssessmentAttemptError("INVALID_ENROLLMENT", "Final enrollment identifier is required.", 403);
     }
     const getValue = (path: string): unknown =>
@@ -812,7 +817,7 @@ weeklyAssessmentAttemptSchema.pre(
         question.question.trim().length < 5 ||
         question.question.length > L.MAX_QUESTION_LENGTH ||
         !validateOptions(question.options) ||
-        !isInteger(question.marks, 1, 100)
+        !isInteger(question.marks, 1, 100) || (document.isNew && question.marks !== 1)
       ) {
         throw new WeeklyAssessmentAttemptError(
           "INVALID_QUESTION_SNAPSHOT",
@@ -970,7 +975,7 @@ weeklyAssessmentAttemptSchema.pre(
 
     const releasedAt = document.get("answerKeyReleasedAt");
     const releasedBy = document.get("answerKeyReleasedBy");
-    if ((releasedAt != null || releasedBy != null) && (document.status === "in-progress" || !isValidDate(releasedAt) || !isValidObjectId(releasedBy) || !isValidDate(document.evaluatedAt) || releasedAt.getTime() < document.evaluatedAt.getTime() || releasedAt.getTime() > now)) {
+    if ((releasedAt != null || releasedBy != null) && (document.status === "in-progress" || !isValidDate(releasedAt) || !isValidObjectId(releasedBy) || !isValidDate(document.evaluatedAt) || releasedAt.getTime() < document.evaluatedAt.getTime() || releasedAt.getTime() < assessmentDue || releasedAt.getTime() > now)) {
       throw new WeeklyAssessmentAttemptError("INVALID_ANSWER_KEY_RELEASE", "Invalid answer key release evidence.", 409);
     }
 
@@ -979,7 +984,7 @@ weeklyAssessmentAttemptSchema.pre(
         document.submittedAt != null ||
         document.evaluatedAt != null ||
         document.obtainedMarks != null ||
-        document.percentage != null ||
+        document.percentage != null || document.get("passingMarks") != null || document.get("passed") != null ||
         document.correctAnswers != null || document.incorrectAnswers != null || document.unansweredQuestions != null || document.accuracy != null || document.timeTakenSeconds != null
       ) {
         throw new WeeklyAssessmentAttemptError(
@@ -1357,7 +1362,7 @@ export async function createWeeklyAssessmentAttempt(
   }
 
   const owner = await StudentModel.findById(studentId).lean().exec();
-  if (!owner || !canStudentAccessWeeklyAssessments(owner)) {
+  if (!owner || owner.flowVersion !== 2 || !canStudentAccessWeeklyAssessments(owner)) {
     throw new WeeklyAssessmentAttemptError("ENROLLMENT_NOT_VERIFIED", "Active final student enrollment is required.", 403);
   }
   const ownerPlan = getStudentWeeklyAssessmentPlan(owner);
@@ -1466,7 +1471,8 @@ export async function createWeeklyAssessmentAttempt(
   }
   const indexes = await model.collection.indexes();
   const hasUnique = (fields: string[]) => indexes.some(index => index.unique === true && !index.sparse && !index.partialFilterExpression && Object.keys(index.key).length === fields.length && fields.every((field, i) => Object.keys(index.key)[i] === field && index.key[field] === 1));
-  if (!hasUnique(["studentId", "assessmentId"]) || !hasUnique(["attemptId"])) {
+  const weeklyUnique = indexes.some(index => index.name === "weekly_attempt_enrollment_week_unique" && index.unique === true && index.key.studentId === 1 && index.key.enrollmentId === 1 && index.key.weekNumber === 1 && Object.keys(index.key).length === 3 && index.partialFilterExpression?.flowVersion === 2 && index.partialFilterExpression?.enrollmentId?.$type === "objectId");
+  if (!hasUnique(["studentId", "assessmentId"]) || !hasUnique(["attemptId"]) || !weeklyUnique) {
     throw new WeeklyAssessmentAttemptError("INDEXES_REQUIRED", "Assessment storage is not ready.", 503);
   }
 
@@ -1573,6 +1579,13 @@ export async function createWeeklyAssessmentAttempt(
     };
   });
 
+  const [latestOwner, latestSource] = await Promise.all([
+    StudentModel.findById(studentId).lean().exec(),
+    sourceModel.exists({ _id: assessment._id, version: assessment.version, status: "published", isLocked: false }),
+  ]);
+  if (!latestOwner || !latestSource || !canStudentAccessWeeklyAssessments(latestOwner) || latestOwner.flowVersion !== 2 || String(latestOwner.enrollmentId) !== String(enrollmentId) || getStudentWeeklyAssessmentPlan(latestOwner)?.planCode !== plan.code || normalizeWeeklyAssessmentDomain(latestOwner.internshipTrack) !== assessment.domainKey || latestOwner.internshipStartedAt?.getTime() !== student.internshipStartedAt.getTime() || latestOwner.internshipEndsAt?.getTime() !== student.internshipEndsAt.getTime() || Date.now() >= expiresAt.getTime()) {
+    throw new WeeklyAssessmentAttemptError("ENROLLMENT_OR_ASSESSMENT_CHANGED", "Enrollment or assessment changed. Refresh before starting.", 409);
+  }
   try {
     const created = await model.create({
       studentId,
@@ -1702,7 +1715,7 @@ type MutableAttempt = Awaited<
 
 async function assertActiveAttemptEnrollment(attempt: MutableAttempt): Promise<void> {
   const owner = await StudentModel.findById(attempt.studentId).lean().exec();
-  if (!owner || !canStudentAccessWeeklyAssessments(owner) ||
+  if (!owner || owner.flowVersion !== 2 || !canStudentAccessWeeklyAssessments(owner) ||
       normalizeWeeklyAssessmentDomain(owner.internshipTrack) !== attempt.domainKey ||
       getStudentWeeklyAssessmentPlan(owner)?.planCode !== attempt.planCode ||
       owner.internshipStartedAt?.getTime() !== attempt.internshipStartedAt.getTime() ||
@@ -2189,11 +2202,11 @@ export function serializeWeeklyAssessmentAttempt(
         }))
       : [],
 
-    answers: attempt.answers.map((answer) => ({
+    answers: canContinue ? attempt.answers.map((answer) => ({
       questionId: answer.questionId,
       selectedOptionIndex:
         answer.selectedOptionIndex ?? null,
-    })),
+    })) : [],
 
     questionCount: attempt.questions.length,
 
@@ -2635,8 +2648,8 @@ export async function releaseWeeklyAssessmentAnswerKey(
   for (let retry = 0; retry < 3; retry++) {
     const attempt = await model.findOne({ attemptId }).select("+answerKey").exec();
     if (!attempt) throw new WeeklyAssessmentAttemptError("ATTEMPT_NOT_FOUND", "Assessment attempt was not found.", 404);
-    if (attempt.status === "in-progress" || !isValidDate(attempt.evaluatedAt)) {
-      throw new WeeklyAssessmentAttemptError("REVIEW_NOT_READY", "Assessment must be finalized before release.", 409);
+    if (attempt.status === "in-progress" || !isValidDate(attempt.evaluatedAt) || Date.now() < attempt.assessmentDueAt.getTime()) {
+      throw new WeeklyAssessmentAttemptError("REVIEW_NOT_READY", "Assessment must be finalized and its examination window closed before release.", 409);
     }
     if (isValidDate(attempt.answerKeyReleasedAt) && isValidObjectId(attempt.answerKeyReleasedBy)) {
       return serializeWeeklyAssessmentAttemptForAdmin(attempt);

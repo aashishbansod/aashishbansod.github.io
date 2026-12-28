@@ -2,8 +2,7 @@ import { canAccessStudentDashboard } from "@/services/auth.service";
 import { getStudentAdminModel, isStudentAdminSessionValid } from "@/models/StudentAdmin";
 import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/models/StudentOperations";
 import connectDB from "@/lib/db";
-import StudentModel, { canStudentAccessInitialPortal, hasStudentVerifiedPayment, hasStudentPassedAssessment } from "@/models/Student";
-import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import StudentModel, { hasStudentPassedAssessment } from "@/models/Student";
 import { NextRequest, NextResponse } from "next/server";
 import {
   ADMIN_AUTH_COOKIE_NAME,
@@ -12,7 +11,7 @@ import {
   STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
   verifyAccessToken,
   getVerifiedAdminFromToken,
-  getVerifiedApplicantFromToken,
+  getVerifiedApplicantStatusFromToken,
   getVerifiedStudentCertificateFromToken,
   getVerifiedStudentOperationsAdminFromToken,
   type AuthPayload,
@@ -77,6 +76,7 @@ const PAYMENT_PATHS = new Set([
   "/api/payment/create-order",
   "/api/payment/verify",
   "/api/payment/cancel",
+  "/api/payment/status",
 ]);
 const MAX_TOKEN_LENGTH = 8192;
 const MAX_REDIRECT_LENGTH = 2048;
@@ -999,39 +999,33 @@ export async function proxy(
   }
   if (session.portal === "student") {
     try {
-      const payload = session.payload;
-      if (!/^[a-f0-9]{24}$/i.test(payload.sub)) {
-        return authenticationRequired(request, requestId, "student");
-      }
-      await connectDB();
-      const student = await StudentModel.findById(payload.sub).maxTimeMS(8000).lean().exec();
-      if (!student || student.isActive !== true || student.emailVerified !== true ||
-          !canStudentAccessInitialPortal(student) ||
-          !([student.studentId, student.applicantId, student.email].some(value => typeof value === "string" && value.trim().toLowerCase() === payload.identifier.trim().toLowerCase()))) {
-        return authenticationRequired(request, requestId, "student");
-      }
-      if (!isValidVersion(session.payload.sessionVersion ?? 0) || (session.payload.sessionVersion ?? 0) !== (student.applicantSessionVersion ?? 0)) return authenticationRequired(request, requestId, "student");
-      {
-        const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value;
-        if (!token || !await getVerifiedApplicantFromToken(token)) return authenticationRequired(request, requestId, "student");
-        const enrollmentPath = within(pathname, "/student/internships") || within(pathname, "/student/payment") || within(pathname, "/api/student/internships") || within(pathname, "/api/student/payment") || PAYMENT_PATHS.has(pathname);
-        if (enrollmentPath && !hasStudentPassedAssessment(student)) {
-          if (isApiPath(pathname) || !isReadMethod(method)) return createErrorResponse(request, requestId, 403, "ASSESSMENT_REQUIRED", "Pass your domain selection assessment first.");
+      const token = request.cookies.get(STUDENT_AUTH_COOKIE_NAME)?.value;
+      const user = token ? await getVerifiedApplicantStatusFromToken(token) : null;
+      if (!user || user.id !== session.payload.sub) return authenticationRequired(request, requestId, "student");
+      const statusRead = isReadMethod(method) && [
+        "/student/payment", "/api/payment/status", "/api/student/profile", "/api/student/internships", "/api/assessment/result"
+      ].includes(pathname);
+      if (user.applicantStatusOnly) {
+        if (!statusRead) {
+          if (isApiPath(pathname) || !isReadMethod(method)) return createErrorResponse(request, requestId, 403, "PAYMENT_STATUS_ONLY", "This session permits payment and enrollment status access only.");
           const target = request.nextUrl.clone();
-          target.pathname = "/assessment";
+          target.pathname = "/student/payment";
           target.search = "";
           return secureResponse(NextResponse.redirect(target, 303), requestId);
         }
-      }
-      if (student.paymentStatus === "paid") {
-        const payments = await Payment.find({ orderId: student.razorpayOrderId, paymentId: student.razorpayPaymentId }).limit(2).maxTimeMS(8000).exec();
-        const payment = payments[0];
-        if (!hasStudentVerifiedPayment(student) || payments.length !== 1 || !payment ||
-            ![String(student._id), student.studentId].includes(String(payment.studentId)) ||
-            !student.applicationId || payment.applicationId !== student.applicationId ||
-            !student.internshipId || String(payment.internshipId) !== String(student.internshipId) ||
-            student.paymentReconciliationRequired || !hasVerifiedPaymentEvidence(payment)) {
-          return createErrorResponse(request, requestId, 403, "PAYMENT_RECONCILIATION_REQUIRED", "Payment verification requires review.");
+      } else {
+        const enrollmentPath = within(pathname, "/student/internships") || within(pathname, "/student/payment") || within(pathname, "/api/student/internships") || within(pathname, "/api/student/payment") || PAYMENT_PATHS.has(pathname);
+        if (enrollmentPath) {
+          await connectDB();
+          const student = await StudentModel.findById(user.id).maxTimeMS(8000).lean().exec();
+          if (!student) return authenticationRequired(request, requestId, "student");
+          if (!hasStudentPassedAssessment(student)) {
+            if (isApiPath(pathname) || !isReadMethod(method)) return createErrorResponse(request, requestId, 403, "ASSESSMENT_REQUIRED", "Pass your domain selection assessment first.");
+            const target = request.nextUrl.clone();
+            target.pathname = "/assessment";
+            target.search = "";
+            return secureResponse(NextResponse.redirect(target, 303), requestId);
+          }
         }
       }
     } catch {
@@ -1060,6 +1054,7 @@ export const config = {
     "/api/payment/create-order",
     "/api/payment/verify",
     "/api/payment/cancel",
+  "/api/payment/status",
     "/api/proctoring/:path*",
     "/api/assessment/:path*",
   ],

@@ -806,9 +806,7 @@ function publicStudent(
       record[field] = scalar;
     }
   }
-  const id = cleanString(
-    record.id || record.studentId
-  );
+  const id = cleanString(record.id || record.studentId) || (/^[a-f0-9]{24}$/i.test(String(value._id ?? "")) ? String(value._id) : "");
   if (!validIdentifier(id)) {
     return null;
   }
@@ -843,7 +841,7 @@ function getReviewEligibility(
   const dob = birth === null ? null : new Date(birth);
   const age = dob ? today.getUTCFullYear() - dob.getUTCFullYear() - (today.getUTCMonth() < dob.getUTCMonth() || (today.getUTCMonth() === dob.getUTCMonth() && today.getUTCDate() < dob.getUTCDate()) ? 1 : 0) : -1;
   if (student.flowVersion === 2 && student.studentOpsApprovalStatus === "pending" && (age < 13 || age > 100)) reasons.push("DATE_OF_BIRTH_REQUIRED");
-  if (student.flowVersion !== 2 && (student.isActive !== true || student.accountLocked === true || (timestamp(student.lockedUntil) ?? 0) > Date.now())) reasons.push("STUDENT_ACCOUNT_RESTRICTED");
+  if (student.accountLocked === true || (timestamp(student.lockedUntil) ?? 0) > Date.now() || (student.flowVersion !== 2 && student.isActive !== true)) reasons.push("STUDENT_ACCOUNT_RESTRICTED");
   const planCode = normalizePlanCode(
     student.internshipPlanCode ||
       student.internshipPlan
@@ -1640,9 +1638,13 @@ export async function POST(
     const administrator = await authenticate(
       request
     );
-    const body = await readActionBody(
-      request
-    );
+    const input = await readActionBody(request);
+    requireReviewPermission(administrator, input.action);
+    await connectDB();
+    const resolvedStudent = await loadReviewStudent(input.studentId);
+    const canonicalId = String(resolvedStudent._id ?? "");
+    if (!/^[a-f0-9]{24}$/i.test(canonicalId)) throw new RouteError("INVALID_STUDENT_ID", "Student identity requires verification.", 409);
+    const body: ReviewBody = { ...input, studentId: canonicalId };
     requireReviewPermission(
       administrator,
       body.action
@@ -1677,7 +1679,7 @@ export async function POST(
       }
       const after = await loadReviewStudent(targetId);
       const sync = await enrollmentSyncEligibility(after, currentAdministrator.reviewer);
-      const confirmed = sync.synchronized && after.studentOpsApprovalStatus === before.studentOpsApprovalStatus && after.dashboardStudentId === before.dashboardStudentId && after.dashboardSessionVersion === before.dashboardSessionVersion && timestamp(after.internshipStartedAt) === timestamp(before.internshipStartedAt) && timestamp(after.internshipEndsAt) === timestamp(before.internshipEndsAt);
+      const confirmed = sync.synchronized && sync.reasons.length === 0 && after.studentOpsApprovalStatus === before.studentOpsApprovalStatus && after.dashboardStudentId === before.dashboardStudentId && after.dashboardSessionVersion === before.dashboardSessionVersion && timestamp(after.internshipStartedAt) === timestamp(before.internshipStartedAt) && timestamp(after.internshipEndsAt) === timestamp(before.internshipEndsAt);
       console.info("[StudentAdminApplications] Enrollment synchronization", { requestId, administratorId: currentAdministrator.id, studentId: targetId, confirmed });
       return json({ success: true, code: confirmed ? "ENROLLMENT_SYNCED" : "ENROLLMENT_SYNC_PENDING", message: confirmed ? (after.studentOpsApprovalStatus === "pending" ? "Verified enrollment synchronized and ready for review." : "Verified enrollment synchronized. Existing credentials and internship dates are unchanged.") : "Synchronization requires further verification.", data: { student: publicStudent({ ...after, id: targetId }), enrollmentSync: sync, credentialRecovery: await credentialRecoveryEligibility(after, currentAdministrator.reviewer) }, requestId }, confirmed ? 200 : 202, requestId);
     }

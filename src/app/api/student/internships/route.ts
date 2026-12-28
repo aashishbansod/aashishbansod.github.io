@@ -79,6 +79,9 @@ const STUDENT_PROJECTION = [
   "journeyExpired",
   "initialCredentialsRevokedAt",
   "checkoutRevision",
+  "internshipPlanRevision",
+  "checkoutGatewayCheckedAt",
+  "applicantSessionVersion",
   "checkoutLifecycleStatus",
   "checkoutClosedAt",
   "paymentAttemptGroupId",
@@ -585,11 +588,12 @@ async function resolveStudent(
 function assertStudentAccountAvailable(
   student: StudentRecord,
   now: Date,
+  statusOnly = false,
 ): void {
   const lockedUntil = safeDate(student.lockedUntil);
 
   if (
-    (student.accountLocked === true && !lockedUntil) ||
+    student.accountLocked === true || (hasValue(student.lockedUntil) && !lockedUntil) ||
     (
       lockedUntil &&
       lockedUntil.getTime() > now.getTime()
@@ -602,7 +606,7 @@ function assertStudentAccountAvailable(
     );
   }
 
-  if (student.loginEnabled !== true || student.isActive !== true || student.credentialsGenerated !== true || Boolean(student.initialCredentialsRevokedAt) || student.journeyExpired === true) {
+  if (student.loginEnabled !== true || student.isActive !== true || student.credentialsGenerated !== true || Boolean(student.initialCredentialsRevokedAt) || (!statusOnly && student.journeyExpired === true)) {
     throw new InternshipStatusApiError(
       "STUDENT_LOGIN_DISABLED",
       "Your student login is currently disabled.",
@@ -621,7 +625,7 @@ function assertStudentAccountAvailable(
         409,
       );
     }
-    if (expiresAt.getTime() <= now.getTime()) {
+    if (!statusOnly && expiresAt.getTime() <= now.getTime()) {
       throw new InternshipStatusApiError(
         "APPLICANT_CREDENTIALS_EXPIRED",
         "Your original 72-hour applicant credential window has expired.",
@@ -630,7 +634,7 @@ function assertStudentAccountAvailable(
     }
   }
 
-  if (isStudentEnrollmentExpired(student as Parameters<typeof isStudentEnrollmentExpired>[0], now)) {
+  if (!statusOnly && isStudentEnrollmentExpired(student as Parameters<typeof isStudentEnrollmentExpired>[0], now)) {
     throw new InternshipStatusApiError(
       "APPLICANT_ENROLLMENT_WINDOW_UNAVAILABLE",
       "Your enrollment window has expired or requires verification.",
@@ -696,13 +700,13 @@ function getAssessmentState(
     score !== null &&
     Number.isSafeInteger(score) &&
     score >= 0 &&
-    (student.flowVersion === 2 || score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS);
+    score <= ASSESSMENT_CONSTANTS.TOTAL_MARKS;
 
   const validPassingScore =
     passingScore !== null &&
     Number.isSafeInteger(passingScore) && passingScore >= 1 &&
-    (student.flowVersion === 2 || passingScore <= ASSESSMENT_CONSTANTS.TOTAL_MARKS) &&
-    (student.flowVersion === 2 || passingScore === DEFAULT_PASSING_SCORE);
+    passingScore <= ASSESSMENT_CONSTANTS.TOTAL_MARKS &&
+    passingScore === DEFAULT_PASSING_SCORE;
 
   const passed =
     ["passed", "evaluated"].includes(assessmentStatus) &&
@@ -1194,11 +1198,9 @@ function getDashboardState(
     credentialsGenerated && !passwordChanged;
 
   const maximumCredentialDuration =
-    INTERNSHIP_FLOW_LIMITS.INITIAL_CREDENTIALS_DAYS *
-    24 *
-    60 *
-    60 *
-    1000;
+    student.flowVersion === 2 && internshipPeriod.endsAt && generatedAt
+      ? Math.max(0, new Date(internshipPeriod.endsAt).getTime() - generatedAt.getTime())
+      : INTERNSHIP_FLOW_LIMITS.INITIAL_CREDENTIALS_DAYS * 86400000;
 
   const credentialsWindowValid =
     generatedAt !== null &&
@@ -1754,6 +1756,7 @@ export async function GET(
 
   try {
     assertTrustedReadOrigin(request);
+    if (new URL(request.url).search) throw new InternshipStatusApiError("INVALID_QUERY", "Query parameters are not supported.", 400);
 
     await connectDB();
 
@@ -1768,6 +1771,7 @@ export async function GET(
     assertStudentAccountAvailable(
       initialStudent,
       new Date(),
+      authenticated.applicantStatusOnly,
     );
 
     const statusOnly = authenticated.applicantStatusOnly;
@@ -1801,7 +1805,7 @@ export async function GET(
 
     const now = new Date();
 
-    assertStudentAccountAvailable(student, now);
+    assertStudentAccountAvailable(student, now, statusOnly);
 
     if (
       String(student._id) !==
@@ -2092,7 +2096,7 @@ export async function GET(
         : {};
 
     const latestStudent = await resolveStudent(authenticated.userId);
-    assertStudentAccountAvailable(latestStudent, new Date());
+    assertStudentAccountAvailable(latestStudent, new Date(), statusOnly);
     snapshotChanged = snapshotChanged || String(latestStudent._id) !== String(student._id) || isoDate(latestStudent.updatedAt) !== currentUpdatedAt || latestStudent.__v !== student.__v;
     const readinessAvailable =
       readinessResult.success === true &&
@@ -2100,13 +2104,15 @@ export async function GET(
       !snapshotChanged;
 
     const checkoutRevision = finiteNumber(student.checkoutRevision) ?? 0;
+    const checkoutLifecycle = normalizeStatus(student.checkoutLifecycleStatus);
+    const checkoutClosed = ["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(checkoutLifecycle) || hasValue(student.checkoutClosedAt);
     const checkoutLedger = payment.hasExistingOrder && payment.validOrderId
       ? await Payment.find({ orderId: payment.orderId }).limit(2).maxTimeMS(8000).lean().exec()
       : [];
     const ledger = asRecord(checkoutLedger[0]);
-    let closureCandidate = !statusOnly && !snapshotChanged && applicationApproved && assessment.passed && selectionValid && !selectionExpired && !payment.verified && !payment.refunded && !payment.hasPaymentEvidence && !payment.reconciliationRequired && payment.hasExistingOrder && planState.valid && Number.isSafeInteger(checkoutRevision) && checkoutRevision >= 0 && checkoutLedger.length === 1 && ledger.studentId === student.studentId && ledger.applicationId === student.applicationId && String(ledger.internshipId ?? "") === String(student.internshipId ?? "") && Boolean(student.paymentAttemptGroupId) && ledger.attemptGroupId === student.paymentAttemptGroupId && !ledger.paymentId && !ledger.verifiedAt && !ledger.archivedAt && ledger.reconciliationRequired !== true && ledger.requiresPaymentReconciliation !== true && !["pending", "processing", "failed"].includes(normalizeStatus(ledger.reconciliationStatus)) && ["pending", "failed", "expired"].includes(normalizeStatus(ledger.status)) && ["pending", "failed", "expired"].includes(payment.status) && !["authorized", "captured"].includes(normalizeStatus(ledger.gatewayPaymentStatus));
+    let closureCandidate = !statusOnly && !snapshotChanged && applicationApproved && assessment.passed && selectionValid && !selectionExpired && !payment.verified && !payment.refunded && !payment.hasPaymentEvidence && !payment.reconciliationRequired && payment.hasExistingOrder && planState.valid && Number.isSafeInteger(checkoutRevision) && checkoutRevision >= 0 && checkoutLedger.length === 1 && (String(ledger.studentId ?? "") === student.studentId || String(ledger.studentId ?? "") === String(student._id)) && ledger.applicationId === student.applicationId && String(ledger.internshipId ?? "") === String(student.internshipId ?? "") && Boolean(student.paymentAttemptGroupId) && ledger.attemptGroupId === student.paymentAttemptGroupId && !ledger.paymentId && !ledger.verifiedAt && !ledger.refundedAt && (finiteNumber(ledger.totalRefundedAmount) ?? 0) === 0 && (!Array.isArray(ledger.paymentAttempts) || ledger.paymentAttempts.every(value => !["authorized", "captured", "refunded"].includes(normalizeStatus(asRecord(value).status)))) && !ledger.archivedAt && ledger.reconciliationRequired !== true && ledger.requiresPaymentReconciliation !== true && !["pending", "processing", "failed"].includes(normalizeStatus(ledger.reconciliationStatus)) && ["pending", "failed", "expired"].includes(normalizeStatus(ledger.status)) && ["pending", "failed", "expired"].includes(payment.status) && !["authorized", "captured"].includes(normalizeStatus(ledger.gatewayPaymentStatus));
     const finalStudent = await resolveStudent(authenticated.userId);
-    assertStudentAccountAvailable(finalStudent, new Date());
+    assertStudentAccountAvailable(finalStudent, new Date(), statusOnly);
     snapshotChanged = snapshotChanged || finalStudent.studentId !== student.studentId || isoDate(finalStudent.updatedAt) !== currentUpdatedAt || finalStudent.__v !== student.__v || Boolean(retryDeadline && retryDeadline.getTime() <= Date.now() && !retryExpired);
     closureCandidate = closureCandidate && !snapshotChanged && !retryExpired && applicationPlanConsistent && applicationPaymentOpen;
     const reconciliationRequired = payment.reconciliationRequired || (!payment.verified && readiness.reconciliationRequired === true && !closureCandidate) || (payment.hasExistingOrder && !payment.verified && !payment.refunded && !closureCandidate && (checkoutExpired || selectionExpired || !planState.valid || payment.status !== "pending"));
@@ -2179,6 +2185,9 @@ export async function GET(
       readiness.ready === true;
 
     const canResumeCheckout =
+      !checkoutClosed &&
+      closureCandidate &&
+      !ledger.checkoutClosure && !ledger.checkoutClosedAt &&
       baseSelectionEligible &&
       (!v2 || dateOfBirthRecorded) &&
       planState.valid &&
@@ -2199,7 +2208,7 @@ export async function GET(
     const effectivePaymentVerified =
       payment.verified &&
       !reconciliationRequired &&
-      !snapshotChanged && applicationPlanConsistent;
+      !snapshotChanged && applicationPlanConsistent && applicationApproved && assessment.passed && emailVerified;
 
     const effectiveOperationsApproved =
       operations.approved &&
@@ -2255,6 +2264,10 @@ export async function GET(
         });
 
     const publicPricing = getPublicInternshipPlans();
+    const finalAuth = await authenticateStudent(request);
+    if (finalAuth.userId !== authenticated.userId || finalAuth.applicantStatusOnly !== statusOnly || snapshotChanged || (retryDeadline && !retryExpired && retryDeadline.getTime() <= Date.now())) {
+      throw new InternshipStatusApiError("SNAPSHOT_CHANGED", "Your account state changed. Refresh or log in again.", 409);
+    }
 
     const publicStatus = snapshotChanged ? {} : getPublicInternshipStatus(result.data.status);
 
@@ -2300,6 +2313,8 @@ export async function GET(
               internshipStatus || "not-started",
             internshipId: isObjectId(String(student.internshipId ?? "")) ? String(student.internshipId) : null,
             checkoutRevision,
+            checkoutLifecycleStatus: checkoutLifecycle,
+            internshipPlanRevision: finiteNumber(student.internshipPlanRevision) ?? 0,
             internshipTrack: assignedDomainName,
             internshipPlan:
               planState.plan?.name ?? "",
@@ -2446,6 +2461,10 @@ export async function GET(
             readinessAvailable,
             canCreateOrder: paymentReady,
             canRetryPayment: paymentReady || canResumeCheckout,
+            canRetryAfterCheckoutClosure: closureCandidate,
+            gatewayStatusLiveChecked: false,
+            gatewayOrderCancelled: false,
+            checkoutLifecycleStatus: checkoutLifecycle,
             retryDeadlineAt: retryDeadline?.toISOString() ?? null,
             retryRemainingSeconds: selectionRemainingSeconds,
             dateOfBirthRequired: v2 && !dateOfBirthRecorded,
@@ -2546,6 +2565,9 @@ export async function GET(
             nextStep,
           },
           flowLimits: {
+            applicantCredentialValidityHours: 72,
+            deadlineStartsAt: "applicant-credentials-issued",
+            retryResetsDeadline: false,
             planSelectionHours:
               INTERNSHIP_FLOW_LIMITS.PLAN_SELECTION_HOURS,
             checkoutMinutes:

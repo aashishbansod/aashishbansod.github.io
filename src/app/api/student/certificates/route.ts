@@ -33,13 +33,13 @@ const CERTIFICATE_POLICY = Object.freeze({
   projectApprovalRequired: true,
   finalAssessmentRequired: false,
   automaticCertificateIssuance: false,
-  automaticPdfGeneration: false,
+  automaticPdfGeneration: true,
   automaticEmailDeliveryAfterIssuance: true,
   uncertainEmailDeliveryAutomaticRetry: false,
   weeklyAssessmentPassingRequired: false,
   weeklyAssessmentResultMode: "score-only",
   weeklyAssessmentScheduleMode: "enrollment",
-  weeklyAssessmentDay: "Saturday",
+
   weeklyAssessmentTimezone: "Asia/Kolkata",
   weeklyAssessmentQuestionCount: 30,
   weeklyAssessmentDurationMinutes: 15,
@@ -51,7 +51,7 @@ const CERTIFICATE_POLICY = Object.freeze({
       amount: 499,
       amountInPaise: 49900,
       currency: "INR",
-      maximumWeekNumber: 5,
+      maximumWeekNumber: 4,
     },
     {
       code: "THREE_MONTHS",
@@ -59,7 +59,7 @@ const CERTIFICATE_POLICY = Object.freeze({
       amount: 999,
       amountInPaise: 99900,
       currency: "INR",
-      maximumWeekNumber: 13,
+      maximumWeekNumber: 12,
     },
     {
       code: "SIX_MONTHS",
@@ -67,7 +67,7 @@ const CERTIFICATE_POLICY = Object.freeze({
       amount: 1699,
       amountInPaise: 169900,
       currency: "INR",
-      maximumWeekNumber: 26,
+      maximumWeekNumber: 25,
     },
   ],
 });
@@ -312,7 +312,7 @@ function assertOrigin(
 ): void {
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
-  if (fetchSite === "cross-site" || fetchSite === "same-site") {
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
     fail(
       "INVALID_ORIGIN",
       "Cross-origin requests are not allowed.",
@@ -331,7 +331,7 @@ function assertOrigin(
     );
   }
 }
-async function assertCertificateSession(request: NextRequest): Promise<void> {
+async function assertCertificateSession(request: NextRequest): Promise<string> {
   const cookies = request.cookies.getAll(STUDENT_DASHBOARD_AUTH_COOKIE_NAME);
   const token = cookies.length === 1 ? cookies[0].value : "";
   const payload = token && token.length <= 8192 ? verifyAccessToken(token) : null;
@@ -343,6 +343,7 @@ async function assertCertificateSession(request: NextRequest): Promise<void> {
   if (!user || user.id !== payload.sub || payload.exp * 1000 <= Date.now()) {
     fail("INVALID_SESSION", "Your certificate session is no longer valid.", 401);
   }
+  return user.id;
 }
 function assertQuery(request: NextRequest): void {
   if (request.nextUrl.searchParams.toString()) {
@@ -444,6 +445,7 @@ async function readBody(
   } finally {
     reader.releaseLock();
   }
+  if (request.signal.aborted) fail("REQUEST_ABORTED", "Request cancelled.", 400);
   if (!size || !content.trim()) {
     fail(
       "INVALID_BODY",
@@ -581,7 +583,7 @@ function getCapabilities(result: unknown) {
   const data = toRecord(result);
   const certificate = toRecord(data?.certificate);
   const plan = CERTIFICATE_POLICY.supportedPlans.find(item => item.code === certificate?.internshipPlanCode);
-  const unlocked = data?.unlocked === true && certificate?.dashboardCertificateUnlocked === true && !!plan && certificate.internshipDurationDays === plan.durationDays && certificate.overallProgressPercentage === 100;
+  const unlocked = data?.unlocked === true && certificate?.dashboardCertificateUnlocked === true && !!plan && certificate.internshipDurationDays === plan.durationDays && certificate.overallProgressPercentage === 100 && certificate.eligibilityApprovalStatus === "approved";
   const approvalVerified = certificate?.eligibilityApprovalStatus === "approved";
   const issued = certificate?.status === "issued" && certificate?.workflowStatus === "issued";
   const restricted = !certificate || !["pending", "issued"].includes(String(certificate.status)) || Boolean(certificate.revokedAt) || (certificate.expiryDate != null && (typeof certificate.expiryDate !== "string" || !Number.isFinite(Date.parse(certificate.expiryDate)) || Date.parse(certificate.expiryDate) <= Date.now()));
@@ -601,10 +603,10 @@ function getCapabilities(result: unknown) {
     weeklyAssessmentPassingRequired: false,
     weeklyAssessmentResultMode: "score-only",
     automaticCertificateIssuance: false,
-  automaticPdfGeneration: false,
+  automaticPdfGeneration: true,
   automaticEmailDeliveryAfterIssuance: true,
   uncertainEmailDeliveryAutomaticRetry: false,
-    automaticPdfGenerationAfterVerification: false,
+    automaticPdfGenerationAfterVerification: true,
     automaticEmailAfterApproval: unlocked && approvalVerified && issued && !restricted,
     studentCanIssue: false,
   };
@@ -618,11 +620,14 @@ function buildResponseData(result: unknown) {
       503,
     );
   }
+  const certificate = toRecord(data.certificate);
+  const plan = CERTIFICATE_POLICY.supportedPlans.find(item => item.code === certificate?.internshipPlanCode);
+  const unlocked = data.unlocked === true && certificate?.dashboardCertificateUnlocked === true && certificate.eligibilityApprovalStatus === "approved" && certificate.overallProgressPercentage === 100 && !!plan && certificate.internshipDurationDays === plan.durationDays;
   return {
-    unlocked: data.unlocked === true && toRecord(data.certificate)?.dashboardCertificateUnlocked === true,
-    certificate: data.unlocked === true && toRecord(data.certificate)?.dashboardCertificateUnlocked === true ? data.certificate : null,
+    unlocked,
+    certificate: unlocked ? data.certificate : null,
     reason: data.reason ?? null,
-    capabilities: getCapabilities(data),
+    capabilities: getCapabilities({ ...data, unlocked }),
     policy: CERTIFICATE_POLICY,
   };
 }
@@ -633,8 +638,9 @@ export async function GET(
   try {
     assertOrigin(request);
     assertQuery(request);
-    await assertCertificateSession(request);
+    const studentId = await assertCertificateSession(request);
     const result = await getStudentCertificate(request);
+    if (await assertCertificateSession(request) !== studentId) fail("SESSION_CHANGED", "Student session changed.", 401);
     return success(
       requestId,
       buildResponseData(result),
@@ -650,13 +656,15 @@ export async function POST(
   try {
     assertOrigin(request, true);
     assertQuery(request);
-    await assertCertificateSession(request);
+    const studentId = await assertCertificateSession(request);
     const body = await readBody(request);
     const input = validateCertificateForm(body);
+    if (await assertCertificateSession(request) !== studentId) fail("SESSION_CHANGED", "Student session changed.", 401);
     const submitted = await submitCertificateForm(
       request,
       input,
     );
+    if (await assertCertificateSession(request) !== studentId) fail("SESSION_CHANGED", "Student session changed. Sign in and check the form status before retrying.", 401);
     const updatedData = {
       unlocked: true,
       certificate: submitted,

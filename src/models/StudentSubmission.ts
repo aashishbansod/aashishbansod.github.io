@@ -193,6 +193,8 @@ function validHttpsUrl(
     return (
       url.protocol === "https:" &&
       url.hostname.length > 0 &&
+      !url.port &&
+      !/[\u0000-\u0020\u007f]/.test(value) &&
       !url.username &&
       !url.password
     );
@@ -256,7 +258,7 @@ export function normalizeStudentFrontendCode(value: unknown): StudentFrontendCod
   const result = { html: "", css: "", javascript: "" };
   for (const key of ["html", "css", "javascript"] as const) {
     const source = value[key];
-    if (typeof source !== "string" || Buffer.byteLength(source, "utf8") > 65536 || source.includes("\\u0000")) {
+    if (typeof source !== "string" || Buffer.byteLength(source, "utf8") > 65536 || source.includes("\u0000")) {
       throw new StudentSubmissionModelError("INVALID_FRONTEND_CODE", "Each source file must be valid text of at most 64 KiB.");
     }
     result[key] = source;
@@ -1080,7 +1082,7 @@ studentSubmissionSchema.index(
 studentSubmissionSchema.pre(
   "validate",
   function () {
-    if (!/^[a-fA-F0-9]{24}$/.test(this.studentId) || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(this.internId)) this.invalidate("internId", "Invalid enrollment identity.");
+    if (!/^[a-fA-F0-9]{24}$/.test(this.studentId) || !/^CNT-[A-Z0-9]{2,12}-[0-9]{4}-[0-9]{4,12}$/.test(this.internId)) this.invalidate("internId", "Invalid enrollment identity.");
     const plan =
       getStudentTaskPlan(
         this.planCode,
@@ -2286,6 +2288,7 @@ export async function submitStudentTask(
   const ownershipFilter = {
     studentId:
       enrollment.studentId,
+    internId: enrollment.internId,
 
     taskId: task.taskId,
 
@@ -2336,6 +2339,7 @@ export async function submitStudentTask(
     throw new StudentSubmissionModelError("TASK_VERSION_CHANGED", "Task policy changed. Refresh before submitting.", 409);
   }
   const submissionTime = new Date();
+  assertStudentTaskEnrollment(enrollment, submissionTime);
   const currentAccess =
     evaluateStudentTaskAccess(
       freshTask,
@@ -2356,7 +2360,7 @@ export async function submitStudentTask(
   }
 
   const taskVersion = Number(
-    task.get("__v"),
+    freshTask.get("__v"),
   );
 
   if (
@@ -2862,7 +2866,7 @@ function normalizeReviewScores(
 }
 
 function assertHistoricalEnrollment(enrollment: StudentTaskEnrollment, now = new Date()): void {
-  if (!enrollment || !/^[a-fA-F0-9]{24}$/.test(enrollment.studentId) || !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(enrollment.internId) || !normalizeStudentTaskDomain(enrollment.domain) || getStudentTaskCurrentDay(enrollment, now) === null || enrollment.mainAdminApproved !== true || enrollment.assessmentPassed !== true || enrollment.paymentVerified !== true || enrollment.paymentReconciliationRequired !== false || enrollment.paymentRefundAmount !== 0 || enrollment.studentOperationsApproved !== true || enrollment.dashboardAccountLocked !== false || !["active", "completed", "expired"].includes(enrollment.internshipStatus) || (enrollment.internshipStatus !== "active" && now.getTime() < enrollment.internshipEndsAt.getTime())) {
+  if (!enrollment || typeof enrollment.studentId !== "string" || typeof enrollment.internId !== "string" || typeof enrollment.domain !== "string" || !/^[a-fA-F0-9]{24}$/.test(enrollment.studentId) || !/^CNT-[A-Z0-9]{2,12}-[0-9]{4}-[0-9]{4,12}$/.test(enrollment.internId) || !normalizeStudentTaskDomain(enrollment.domain) || getStudentTaskCurrentDay(enrollment, now) === null || enrollment.mainAdminApproved !== true || enrollment.assessmentPassed !== true || enrollment.paymentVerified !== true || enrollment.paymentReconciliationRequired !== false || enrollment.paymentRefundAmount !== 0 || enrollment.studentOperationsApproved !== true || enrollment.dashboardAccountLocked !== false || !["active", "completed", "expired"].includes(enrollment.internshipStatus) || (enrollment.internshipStatus !== "active" && now.getTime() < enrollment.internshipEndsAt.getTime())) {
     throw new StudentSubmissionModelError("ENROLLMENT_REVIEW_RESTRICTED", "Verified enrollment evidence is required.", 403);
   }
 }
@@ -4586,6 +4590,7 @@ export async function calculateStudentTaskProgress(
     blockers:
       [...blockers],
 
+    taskCompletionVerified: tasksCompleted && blockers.size === 0,
     automaticCertificateApproval:
       false,
 

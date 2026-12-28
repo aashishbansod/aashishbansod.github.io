@@ -242,6 +242,8 @@ export interface IPayment {
   selectionPassingMarks?: number;
   selectionResultDeclaredAt?: Date | null;
   checkoutRevision?: number;
+  internshipPlanRevision?: number;
+  credentialsGeneratedAt?: Date | null;
   checkoutClosedAt?: Date | null;
   checkoutCloseReason?: string;
   checkoutClosure?: PaymentCheckoutClosure;
@@ -668,6 +670,7 @@ export function hasPaymentSelectionIdentity(payment: IPayment): boolean {
   const score = payment.selectionScore;
   const threshold = payment.selectionPassingMarks;
   const result = payment.selectionResultDeclaredAt;
+  const windowStart = payment.credentialsGeneratedAt ?? result;
   return Boolean(payment.applicantId?.trim() && payment.applicationId?.trim() &&
     /^[a-f0-9]{24}$/i.test(payment.selectionAssessmentId || "") &&
     /^[a-f0-9]{24}$/i.test(payment.selectionAttemptId || "") &&
@@ -677,7 +680,8 @@ export function hasPaymentSelectionIdentity(payment: IPayment): boolean {
     typeof threshold === "number" && Number.isInteger(threshold) && threshold >= 1 && threshold <= 90 && score >= threshold &&
     isValidDate(result) && result.getTime() > 0 && result.getTime() <= Date.now() &&
     isValidDate(payment.selectionWindowExpiresAt) &&
-    payment.selectionWindowExpiresAt.getTime() - result.getTime() === PAYMENT_FLOW_LIMITS.SELECTION_WINDOW_MS &&
+    isValidDate(windowStart) && windowStart.getTime() <= result.getTime() &&
+    payment.selectionWindowExpiresAt.getTime() - windowStart.getTime() === PAYMENT_FLOW_LIMITS.SELECTION_WINDOW_MS &&
     isValidDate(payment.gatewayOrderCreatedAt) && payment.gatewayOrderCreatedAt.getTime() >= result.getTime() &&
     payment.gatewayOrderCreatedAt.getTime() < payment.selectionWindowExpiresAt.getTime() &&
     payment.gatewayOrderCreatedAt.getTime() <= Date.now() + 60000);
@@ -805,6 +809,8 @@ export const paymentSchema = new Schema<IPayment>(
       index: true,
     },
     checkoutRevision: nonNegativeInteger(Number.MAX_SAFE_INTEGER),
+    internshipPlanRevision: nonNegativeInteger(Number.MAX_SAFE_INTEGER),
+    credentialsGeneratedAt: { type: Date, validate: isValidOptionalDate, immutable: true },
     checkoutClosedAt: nullableDate(),
     checkoutCloseReason: optionalText(120),
     checkoutClosure: { type: String, enum: ["", "cancelled", "expired", "failed", "superseded"], default: "" },
@@ -1367,6 +1373,9 @@ paymentSchema.pre(
         this.adminReviewStatus = "pending";
       }
     }
+    if (this.flowVersion === 2 && this.checkoutClosedAt && !this.checkoutClosure) {
+      this.invalidate("checkoutClosure", "A closed checkout requires a closure classification.");
+    }
     if (this.checkoutClosure) {
       if (!isValidDate(this.checkoutClosedAt) || !this.checkoutCloseReason || !isValidDate(this.gatewayClosureCheckedAt) || this.gatewayClosureCheckedAt.getTime() > now || this.checkoutClosedAt.getTime() > now || this.gatewayClosureCheckedAt.getTime() < this.checkoutClosedAt.getTime()) {
         this.invalidate("checkoutClosure", "Checkout closure requires a timestamp, reason and subsequent gateway check.");
@@ -1375,6 +1384,7 @@ paymentSchema.pre(
         this.reconciliationRequired = true;
         this.reconciliationStatus = "pending";
         this.reconciliationReason = "Gateway payment evidence exists for a closed checkout.";
+        this.adminReviewStatus = "pending";
       }
     }
     if (
@@ -1613,7 +1623,7 @@ paymentSchema.pre(
 export function isPaymentCheckoutExpired(
   payment: Pick<
     IPayment,
-    "status" | "checkoutExpiresAt"
+    "status" | "checkoutExpiresAt" | "checkoutClosure" | "checkoutClosedAt"
   >,
   now = new Date(),
 ): boolean {
@@ -1624,7 +1634,7 @@ export function isPaymentCheckoutExpired(
     return false;
   }
   if (
-    payment.status === "expired"
+    payment.status === "expired" || payment.status === "failed" || Boolean(payment.checkoutClosure || payment.checkoutClosedAt)
   ) {
     return true;
   }
@@ -1637,12 +1647,13 @@ export function isPaymentCheckoutExpired(
 export function getPaymentCheckoutRemainingSeconds(
   payment: Pick<
     IPayment,
-    "status" | "checkoutExpiresAt"
+    "status" | "checkoutExpiresAt" | "checkoutClosure" | "checkoutClosedAt"
   >,
   now = new Date(),
 ): number {
   if (
     payment.status !== "pending" ||
+    Boolean(payment.checkoutClosure || payment.checkoutClosedAt) ||
     !isValidDate(payment.checkoutExpiresAt)
   ) {
     return 0;
@@ -1774,6 +1785,7 @@ export function hasVerifiedPaymentEvidence(
 export function hasClosedUnpaidCheckoutEvidence(payment: IPayment, now = new Date()): boolean {
   if (!payment || !isValidDate(now)) return false;
   if (payment.flowVersion === 2 && !hasPaymentSelectionIdentity(payment)) return false;
+  if (payment.flowVersion != null && payment.flowVersion !== 1 && payment.flowVersion !== 2) return false;
   const plan = getPaymentPlanConfig(payment.planCode);
   if (!plan || payment.amount !== plan.amount || payment.currency !== "INR" ||
       payment.planDurationDays !== plan.durationDays || !payment.studentId || !payment.applicationId ||
@@ -1847,9 +1859,10 @@ export function requiresPaymentReconciliation(
     (
       payment.gatewayOrderStatus === "paid" ||
       payment.gatewayPaymentStatus === "captured" ||
+      payment.gatewayPaymentStatus === "authorized" ||
       payment.paymentAttempts?.some(
         (attempt) =>
-          attempt.status === "captured",
+          attempt.status === "captured" || attempt.status === "authorized",
       )
     )
   ) {

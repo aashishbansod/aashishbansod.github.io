@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
+import { getVerifiedStudentProgress } from "@/services/student-progress.service";
+import { approveStudentOperationsCompletion } from "@/services/student-operations.service";
+import { completeInternship } from "@/services/student.service";
 import connectDB from "@/lib/db";
 import Student, {
   STUDENT_INTERNSHIP_PLANS,
@@ -12,6 +15,7 @@ import Student, {
 } from "@/models/Student";
 import {
   getVerifiedAdminFromToken,
+  getVerifiedMainAdminFromToken,
   ADMIN_AUTH_COOKIE_NAME,
   type AuthenticatedAdmin,
 } from "@/lib/auth";
@@ -58,6 +62,10 @@ const PROFILE_FIELDS = new Set([
 const SAFE_FIELDS = [
   "_id",
   "applicationId",
+  "applicantId",
+  "flowVersion",
+  "enrollmentId",
+  "enrolledDomain",
   "fullName",
   "email",
   "emailVerified",
@@ -168,7 +176,6 @@ const SAFE_FIELDS = [
 ] as const;
 const SAFE_PROJECTION = SAFE_FIELDS.join(" ");
 const FLOW_PROJECTION = `${SAFE_PROJECTION} adminApprovedBy internshipId lockedUntil initialCredentialsRevokedAt dashboardCredentialsGeneratedAt paymentRefundAmount paymentReconciliationRequired paymentGatewayOrderStatus paymentGatewayPaymentStatus razorpayOrderId razorpayPaymentId`;
-
 const response = (body: JsonRecord, status = 200): NextResponse =>
   NextResponse.json(body, {
     status,
@@ -180,7 +187,7 @@ const response = (body: JsonRecord, status = 200): NextResponse =>
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
       "X-Robots-Tag": "noindex, nofollow, noarchive",
-      Allow: "GET, HEAD, PUT, PATCH, OPTIONS",
+      Allow: "GET, HEAD, POST, PUT, PATCH, OPTIONS",
       "X-Content-Type-Options": "nosniff",
     },
   });
@@ -448,6 +455,16 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
     await connectDB();
     const params = request.nextUrl.searchParams;
+    if (params.has("view")) {
+      if (params.get("view") !== "completion" || [...params.keys()].some(key => !["view", "id"].includes(key) || params.getAll(key).length !== 1)) return fail("Invalid completion query.", "INVALID_QUERY", 400);
+      const id = params.get("id") ?? "";
+      if (!/^[a-f0-9]{24}$/i.test(id)) return fail("Invalid student identity.", "INVALID_IDENTIFIER", 400);
+      const progress = await getVerifiedStudentProgress(id.toLowerCase());
+      const fresh = await authenticateAdmin(request);
+      if (!fresh || fresh.user.id !== authenticated.user.id) return fail("Admin authorization changed.", "UNAUTHORIZED", 401);
+      const main = await getVerifiedMainAdminFromToken(request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value ?? "");
+      return succeed("Verified completion review retrieved.", { progress, canApproveCompletion: Boolean(main && main.id === fresh.user.id && progress.completionEligible && !progress.certificateEligible), canSynchronizeCompletion: Boolean(main && main.id === fresh.user.id && progress.certificateEligible), certificateGenerated: false });
+    }
     if ([...params.keys()].some(key => !["page", "limit", "search", "status", "plan"].includes(key) || params.getAll(key).length !== 1)) return fail("Invalid query parameters.", "INVALID_QUERY", 400);
     for (const key of ["page", "limit"]) {
       const value = params.get(key);
@@ -615,6 +632,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     const parsed = await readJsonBody(request);
     if ("error" in parsed) return parsed.error;
     const body = parsed.body;
+    if (Object.keys(body).some(key => !["studentId", "applicationId", "id", "updates"].includes(key))) return fail("Unsupported request field.", "INVALID_BODY", 400);
     const studentId = stringValue(body.studentId);
     const applicationId = stringValue(body.applicationId);
     const id = stringValue(body.id);
@@ -747,9 +765,9 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     if (existing.length !== 1) return fail("Student record is missing or ambiguous.", "STUDENT_LOOKUP_FAILED", existing.length ? 409 : 404);
     const current = existing[0];
     if (!current.updatedAt) return fail("Student revision is unavailable.", "REVISION_REQUIRED", 409);
-    if ("fullName" in updates && (current.paymentStatus === "paid" || current.dashboardStatus === "active" || current.certificateStatus === "generated")) return fail("Enrolled student identity changes require the dedicated verification workflow.", "IDENTITY_CHANGE_RESTRICTED", 409);
+    if (("fullName" in updates || "dateOfBirth" in updates) && (current.paymentStatus === "paid" || current.dashboardStatus === "active" || current.certificateStatus === "generated")) return fail("Enrolled student identity changes require the dedicated verification workflow.", "IDENTITY_CHANGE_RESTRICTED", 409);
     const fresh = await authenticateAdmin(request);
-    if (!fresh || fresh.user.adminRole !== authenticated.user.adminRole) return fail("Admin authorization changed.", "UNAUTHORIZED", 401);
+    if (!fresh || fresh.user.id !== authenticated.user.id || fresh.user.adminRole !== authenticated.user.adminRole) return fail("Admin authorization changed.", "UNAUTHORIZED", 401);
     const updated = await Student.findOneAndUpdate(
       { _id: current._id, updatedAt: current.updatedAt },
       { $set: updates },
@@ -797,9 +815,41 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
 export async function DELETE(): Promise<NextResponse> {
   return fail("Permanent student deletion is disabled to preserve application, assessment, payment and internship history.", "STUDENT_DELETE_DISABLED", 405);
 }
-export async function POST(): Promise<NextResponse> {
-  return fail("Student creation must use the application approval workflow.", "METHOD_NOT_ALLOWED", 405);
+export async function POST(request: NextRequest): Promise<NextResponse> {
+  try {
+    if (!verifyMutationOrigin(request)) return fail("Request origin could not be verified.", "INVALID_ORIGIN", 403);
+    const token = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)?.value ?? "";
+    const admin = await getVerifiedMainAdminFromToken(token);
+    if (!admin || !admin.permissions.students) return fail("Main Admin authorization is required.", "FORBIDDEN", 403);
+    const parsed = await readJsonBody(request);
+    if ("error" in parsed) return parsed.error;
+    const { body } = parsed;
+    if (Object.keys(body).some(key => !["action", "id", "reason", "expectedEvidenceDigest"].includes(key))) return fail("Unsupported request field.", "INVALID_BODY", 400);
+    const action = body.action;
+    const id = stringValue(body.id).toLowerCase();
+    const digest = stringValue(body.expectedEvidenceDigest);
+    const reason = stringValue(body.reason);
+    if (action !== "approve-completion" && action !== "sync-completion") return fail("Unsupported action.", "INVALID_ACTION", 400);
+    if (!/^[a-f0-9]{24}$/.test(id) || !/^[a-f0-9]{64}$/.test(digest)) return fail("Student identity and current evidence digest are required.", "INVALID_COMPLETION_REVIEW", 400);
+    if (action === "approve-completion" && (reason.length < 10 || reason.length > 500 || /[\u0000-\u001f\u007f]/.test(reason))) return fail("Provide a review reason of 10 to 500 characters.", "INVALID_REASON", 400);
+    await connectDB();
+    const progress = await getVerifiedStudentProgress(id);
+    if (!progress.progressVerified || !progress.completionEligible || !progress.durationCompleted || progress.overallProgressPercentage !== 100 || progress.progressEvidenceDigest !== digest) return fail("Current verified completion evidence is required.", "COMPLETION_EVIDENCE_INVALID", 409);
+    const fresh = await getVerifiedMainAdminFromToken(token);
+    if (!fresh || fresh.id !== admin.id || !fresh.permissions.students) return fail("Main Admin authorization changed.", "FORBIDDEN", 403);
+    if (action === "approve-completion" && !progress.certificateEligible) {
+      await approveStudentOperationsCompletion(token, id, reason, digest);
+    }
+    const verified = await getVerifiedStudentProgress(id);
+    if (!verified.certificateEligible || verified.progressEvidenceDigest !== digest) return fail("Completion approval requires reconciliation before synchronization.", "COMPLETION_RECONCILIATION_REQUIRED", 409);
+    const result = await completeInternship({ studentId: id, adminToken: token, expectedEvidenceDigest: digest, actor: { id: admin.id, role: admin.adminRole } });
+    if (!result.success) return response({ success: false, code: result.code ?? "COMPLETION_SYNC_REQUIRED", message: "Completion approval exists but Main Student synchronization could not be confirmed. Refresh and retry synchronization.", data: { approvalSaved: true, synchronizationRequired: true, certificateGenerated: false } }, 409);
+    return succeed("Verified internship completion synchronized.", { completionApproved: true, mainStudentSynchronized: true, certificateEligible: true, certificateGenerated: false, operationsCertificateSynchronizationRequired: true, result: result.data });
+  } catch (error) {
+    console.error("[ADMIN STUDENTS] completion failed:", error instanceof Error ? error.name : "UnknownError");
+    return fail("Completion could not be confirmed. Refresh the verified review before retrying.", "COMPLETION_REVIEW_FAILED", 409);
+  }
 }
 export async function OPTIONS(): Promise<NextResponse> {
-  return new NextResponse(null, { status: 204, headers: { Allow: "GET, HEAD, PUT, PATCH, OPTIONS", "Cache-Control": "no-store" } });
+  return new NextResponse(null, { status: 204, headers: { Allow: "GET, HEAD, POST, PUT, PATCH, OPTIONS", "Cache-Control": "no-store" } });
 }

@@ -123,3 +123,139 @@ export function evaluatePlacementAccess(placement: IPlacement, enrollment: Place
 export function serializePlacement(placement: IPlacement, enrollment: PlacementEnrollment, now = new Date()) { const access = evaluatePlacementAccess(placement, enrollment, now); if (!access.visible) return null; return { placementId: placement.placementId, company: placement.company, title: placement.title, description: placement.description, location: placement.location, workMode: placement.workMode, employmentType: placement.employmentType, skills: placement.skills, openings: placement.openings, opensAt: placement.opensAt, closesAt: placement.closesAt, planCode: enrollment.planCode, access, applicationUrl: access.canApply ? placement.applicationUrl : undefined }; }
 export async function listAvailablePlacements(connection: Connection, enrollment: PlacementEnrollment, options: { page?: number; limit?: number } = {}, now = new Date()) { assertStudentTaskEnrollment(enrollment, now); const page = options.page ?? 1; const limit = options.limit ?? 20; if (!Number.isSafeInteger(page) || page < 1 || page > 10000 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new PlacementError("INVALID_PAGINATION", "Invalid pagination."); const model = await getPlacementModel(connection); const filter = { status: "published" as const, publishedAt: { $lte: now }, approvedBy: { $type: "string" as const, $ne: "" }, domainKeys: normalizeStudentTaskDomain(enrollment.domain), "eligibility.planCode": enrollment.planCode, closesAt: { $gt: now } }; const [rows, total] = await Promise.all([model.find(filter).sort({ closesAt: 1, _id: 1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(15000).lean().exec(), model.countDocuments(filter).maxTimeMS(15000).exec()]); return { placements: rows.map(row => serializePlacement(row, enrollment, now)).filter(row => row !== null), total, page, limit, totalPages: Math.ceil(total / limit), generatedAt: now.toISOString() }; }
 export default getPlacementModel;
+
+export const PLACEMENT_INTERVIEW_CATEGORIES = ["personal-hr", "technical", "coding", "aptitude", "project", "behavioral"] as const;
+export const PLACEMENT_INTERVIEW_DIFFICULTIES = ["beginner", "intermediate", "advanced"] as const;
+export const PLACEMENT_INTERVIEW_STATUSES = ["draft", "published", "archived"] as const;
+export type PlacementInterviewCategory = typeof PLACEMENT_INTERVIEW_CATEGORIES[number];
+export type PlacementInterviewDifficulty = typeof PLACEMENT_INTERVIEW_DIFFICULTIES[number];
+export interface PlacementInterviewInput {
+  domain: string;
+  category: PlacementInterviewCategory;
+  topic: string;
+  question: string;
+  answer: string;
+  explanation?: string;
+  solutionCode?: string;
+  interviewTips?: string;
+  difficulty: PlacementInterviewDifficulty;
+}
+const interviewLimits = { domain: 160, topic: 160, question: 8000, answer: 24000, explanation: 24000, solutionCode: 32000, interviewTips: 8000 } as const;
+const interviewSchema = new Schema({
+  questionId: { type: String, required: true, immutable: true, default: () => `CN-INT-${randomUUID().toUpperCase()}` },
+  domain: text(160),
+  domainKey: text(160),
+  category: { type: String, enum: PLACEMENT_INTERVIEW_CATEGORIES, required: true },
+  topic: text(160),
+  question: text(8000),
+  answer: text(24000),
+  explanation: { type: String, maxlength: 24000, default: "" },
+  solutionCode: { type: String, maxlength: 32000, default: "" },
+  interviewTips: { type: String, maxlength: 8000, default: "" },
+  difficulty: { type: String, enum: PLACEMENT_INTERVIEW_DIFFICULTIES, required: true },
+  status: { type: String, enum: PLACEMENT_INTERVIEW_STATUSES, required: true, default: "draft" },
+  createdBy: { ...text(128), immutable: true },
+  updatedBy: text(128),
+  publishedBy: String,
+  publishedAt: Date,
+  archivedAt: Date
+}, { collection: "placementInterviewQuestions", timestamps: true, strict: "throw", strictQuery: "throw", optimisticConcurrency: true, autoIndex: process.env.NODE_ENV !== "production" });
+export type IPlacementInterview = InferSchemaType<typeof interviewSchema>;
+export type PlacementInterviewDocument = HydratedDocument<IPlacementInterview>;
+export type PlacementInterviewModel = Model<IPlacementInterview>;
+const interviewWrites = new WeakSet<object>();
+interviewSchema.pre("validate", function () {
+  const key = normalizeStudentTaskDomain(this.domain);
+  if (!key || key !== this.domainKey) throw new PlacementError("INVALID_DOMAIN", "Invalid interview domain.");
+  if (this.category !== "coding" && this.solutionCode) throw new PlacementError("INVALID_SOLUTION", "Solution code is reserved for coding questions.");
+  if (this.status === "published" && (!this.publishedBy || !validDate(this.publishedAt))) throw new PlacementError("INVALID_PUBLICATION", "Publication evidence required.");
+  if (this.status === "archived" && !validDate(this.archivedAt)) throw new PlacementError("INVALID_ARCHIVE", "Archive evidence required.");
+});
+interviewSchema.pre("save", function () { if (!interviewWrites.has(this)) throw new PlacementError("DIRECT_WRITE_DENIED", "Use authorized interview operations.", 403); });
+interviewSchema.pre(["updateOne", "updateMany", "findOneAndUpdate", "replaceOne", "findOneAndReplace", "deleteOne", "deleteMany", "findOneAndDelete"], function () { throw new PlacementError("DIRECT_WRITE_DENIED", "Direct mutations disabled.", 403); });
+interviewSchema.pre("updateOne", { document: true, query: false }, function () { throw new PlacementError("DIRECT_WRITE_DENIED", "Direct mutations disabled.", 403); });
+interviewSchema.pre("deleteOne", { document: true, query: false }, function () { throw new PlacementError("DIRECT_WRITE_DENIED", "Direct mutations disabled.", 403); });
+interviewSchema.pre("insertMany", function () { throw new PlacementError("DIRECT_WRITE_DENIED", "Bulk insertion disabled.", 403); });
+interviewSchema.pre("bulkWrite", function () { throw new PlacementError("DIRECT_WRITE_DENIED", "Bulk mutation disabled.", 403); });
+interviewSchema.index({ questionId: 1 }, { unique: true });
+interviewSchema.index({ domainKey: 1, status: 1, category: 1, createdAt: -1, _id: -1 });
+interviewSchema.index({ status: 1, updatedAt: -1, _id: -1 });
+export async function getPlacementInterviewModel(connection?: Connection): Promise<PlacementInterviewModel> {
+  const db = connection ?? await connectStudentDB();
+  if (db.readyState !== 1) throw new PlacementError("DATABASE_UNAVAILABLE", "Placement database unavailable.", 503);
+  return (db.models.PlacementInterview as PlacementInterviewModel | undefined) ?? db.model<IPlacementInterview>("PlacementInterview", interviewSchema);
+}
+export async function ensurePlacementInterviewIndexes(connection?: Connection) {
+  await (await getPlacementInterviewModel(connection)).createIndexes();
+}
+function validateInterview(input: PlacementInterviewInput, officialDomains: readonly string[]) {
+  if (!input || typeof input !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(input)) || Object.keys(input).some(k => ![...Object.keys(interviewLimits), "category", "difficulty"].includes(k))) throw new PlacementError("INVALID_INPUT", "Unsupported interview fields.");
+  for (const [field, limit] of Object.entries(interviewLimits)) {
+    const value = input[field as keyof typeof interviewLimits];
+    const required = ["domain", "topic", "question", "answer"].includes(field);
+    if (value === undefined && !required) continue;
+    if (typeof value !== "string" || value.length > limit || value.includes("\0") || (required && !value.trim())) throw new PlacementError("INVALID_INPUT", `Invalid ${field}.`);
+  }
+  if (!PLACEMENT_INTERVIEW_CATEGORIES.includes(input.category) || !PLACEMENT_INTERVIEW_DIFFICULTIES.includes(input.difficulty)) throw new PlacementError("INVALID_INPUT", "Invalid category or difficulty.");
+  const key = normalizeStudentTaskDomain(input.domain);
+  const domain = officialDomains.find(d => normalizeStudentTaskDomain(d) === key);
+  if (!key || !domain) throw new PlacementError("INVALID_DOMAIN", "Select an official internship domain.");
+  return { ...input, domain, domainKey: key };
+}
+async function saveInterview(doc: PlacementInterviewDocument) {
+  interviewWrites.add(doc);
+  try { return await doc.save(); }
+  catch (e) {
+    if (e && typeof e === "object" && (("code" in e && e.code === 11000) || ("name" in e && e.name === "VersionError"))) throw new PlacementError("PLACEMENT_CONFLICT", "Question changed. Reload and retry.", 409);
+    throw e;
+  } finally { interviewWrites.delete(doc); }
+}
+export async function createPlacementInterview(connection: Connection, actor: PlacementActor, input: PlacementInterviewInput, officialDomains: readonly string[]) {
+  assertPlacementActor(actor);
+  const data = validateInterview(input, officialDomains);
+  const model = await getPlacementInterviewModel(connection);
+  return saveInterview(new model({ ...data, createdBy: actor.id, updatedBy: actor.id, status: "draft" }));
+}
+async function loadInterview(connection: Connection, id: string, version: number) {
+  if (typeof id !== "string" || !/^CN-INT-[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}$/.test(id) || !Number.isSafeInteger(version) || version < 0) throw new PlacementError("INVALID_ID", "Valid question ID and version required.");
+  const doc = await (await getPlacementInterviewModel(connection)).findOne({ questionId: id }).maxTimeMS(8000).exec();
+  if (!doc) throw new PlacementError("NOT_FOUND", "Question not found.", 404);
+  if (doc.get("__v") !== version) throw new PlacementError("PLACEMENT_CONFLICT", "Question changed.", 409);
+  return doc;
+}
+export async function updatePlacementInterview(connection: Connection, actor: PlacementActor, id: string, version: number, input: PlacementInterviewInput, officialDomains: readonly string[]) {
+  assertPlacementActor(actor);
+  const doc = await loadInterview(connection, id, version);
+  if (doc.status === "archived") throw new PlacementError("PLACEMENT_LOCKED", "Archived questions cannot be edited.", 409);
+  doc.set(validateInterview(input, officialDomains));
+  doc.updatedBy = actor.id;
+  return saveInterview(doc);
+}
+export async function transitionPlacementInterview(connection: Connection, actor: PlacementActor, id: string, version: number, action: "publish" | "archive", officialDomains: readonly string[]) {
+  assertPlacementActor(actor);
+  const doc = await loadInterview(connection, id, version);
+  if (action === "publish" && doc.status === "draft") {
+    if (!officialDomains.some(d => normalizeStudentTaskDomain(d) === doc.domainKey)) throw new PlacementError("INVALID_DOMAIN", "Domain is not in the official catalog.");
+    doc.status = "published";
+    doc.publishedAt = new Date();
+    doc.publishedBy = actor.id;
+  } else if (action === "archive" && doc.status !== "archived") {
+    doc.status = "archived";
+    doc.archivedAt = new Date();
+  } else throw new PlacementError("INVALID_TRANSITION", "Invalid question transition.", 409);
+  doc.updatedBy = actor.id;
+  return saveInterview(doc);
+}
+export async function listPlacementInterviews(connection: Connection, enrollment: PlacementEnrollment, options: { page?: number; limit?: number; category?: PlacementInterviewCategory } = {}, now = new Date()) {
+  assertStudentTaskEnrollment(enrollment, now);
+  const page = options.page ?? 1;
+  const limit = options.limit ?? 20;
+  if (!Number.isSafeInteger(page) || page < 1 || page > 10000 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (options.category !== undefined && !PLACEMENT_INTERVIEW_CATEGORIES.includes(options.category))) throw new PlacementError("INVALID_INPUT", "Invalid filters.");
+  const filter = { domainKey: normalizeStudentTaskDomain(enrollment.domain), status: "published" as const, publishedAt: { $lte: now }, ...(options.category ? { category: options.category } : {}) };
+  const model = await getPlacementInterviewModel(connection);
+  const [rows, total] = await Promise.all([
+    model.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(8000).lean().exec(),
+    model.countDocuments(filter).maxTimeMS(8000).exec()
+  ]);
+  return { questions: rows.map(q => ({ questionId: q.questionId, domain: q.domain, category: q.category, topic: q.topic, question: q.question, answer: q.answer, explanation: q.explanation, solutionCode: q.solutionCode, interviewTips: q.interviewTips, difficulty: q.difficulty })), page, limit, total, totalPages: Math.ceil(total / limit) };
+}

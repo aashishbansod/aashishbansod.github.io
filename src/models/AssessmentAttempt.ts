@@ -2,7 +2,7 @@ import "server-only";
 
 import mongoose, { Schema, Types, type Model } from "mongoose";
 import { connectDB } from "@/lib/db";
-import { normalizeAssessmentDomain } from "./Assessment";
+import { ASSESSMENT_CONFIG, normalizeAssessmentDomain } from "./Assessment";
 
 export const ASSESSMENT_CONSTANTS = {
   MCQ_COUNT: 90,
@@ -15,8 +15,8 @@ export const ASSESSMENT_CONSTANTS = {
   MCQ_TOTAL_MARKS: 90,
   CODING_TOTAL_MARKS: 0,
   TOTAL_MARKS: 90,
-  PASSING_MARKS: 36,
-  PASSING_PERCENTAGE: 40,
+  PASSING_MARKS: ASSESSMENT_CONFIG.passingMarks,
+  PASSING_PERCENTAGE: ASSESSMENT_CONFIG.passingScore,
   MCQ_DURATION_MINUTES: 90,
   CODING_DURATION_MINUTES: 0,
   TOTAL_DURATION_MINUTES: 90,
@@ -641,11 +641,11 @@ export const AssessmentAttemptSchema = new Schema<IAssessmentAttempt>(
       required: true,
       default: C.PASSING_MARKS,
       immutable: true,
-      min: 1,
-      max: C.TOTAL_MARKS,
+      min: C.PASSING_MARKS,
+      max: C.PASSING_MARKS,
       validate: {
-        validator: (value: number) => safeInteger(value) && value >= 1 && value <= C.TOTAL_MARKS,
-        message: "Passing marks must be an integer between 1 and 90.",
+        validator: (value: number) => value === C.PASSING_MARKS,
+        message: "Passing marks must match the official selection policy.",
       },
     },
     passed: {
@@ -771,6 +771,7 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
 
   if (document.flowVersion === 2) {
     const key = normalizeAssessmentDomain(document.domain);
+    if (this.isNew && document.status !== "in-progress") document.invalidate("status", "New selection attempts must start in progress.");
     if (this.isNew) document.domainKey = key;
     if (!key || document.domainKey !== key || normalizeAssessmentDomain(document.internshipTrack) !== key) {
       document.invalidate("domainKey", "Assessment and internship domains must match.");
@@ -807,7 +808,7 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
     document.invalidate("resultSynchronizedAt", "Only an officially declared result may be synchronized.");
   }
 
-  if (document.passed && !["passed", "evaluating"].includes(document.status)) {
+  if (document.passed && document.status !== "passed") {
     document.invalidate("passed", "Only a passed assessment may grant eligibility.");
   }
   if (document.status === "in-progress" && (document.percentage !== 0 || document.codingScore !== 0 || document.evaluatedAt || document.submittedBy || document.currentPhase !== "mcq" || document.passed || document.totalScore !== 0 || document.mcqScore !== 0 || document.resultDeclaredAt || document.submittedAt || answers.some((answer) => answer.marksAwarded !== 0))) {
@@ -815,6 +816,10 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
   }
 
   for (const answer of answers) {
+    if (validDate(answer.answeredAt) && answer.answeredAt.getTime() > Date.now()) {
+      document.invalidate("mcqAnswers", "Answer timestamps cannot be in the future.");
+      break;
+    }
     if (validDate(document.startedAt) && validDate(answer.answeredAt) && answer.answeredAt < document.startedAt) {
       document.invalidate("mcqAnswers", "An answer cannot precede the assessment start.");
       break;
@@ -893,7 +898,7 @@ AssessmentAttemptSchema.pre("validate", function validateAttemptConsistency() {
     document.invalidate("totalScore", "Total score must equal the MCQ score.");
   }
 
-  if (!safeInteger(document.passingMarks) || document.passingMarks < 1 || document.passingMarks > C.TOTAL_MARKS || (document.flowVersion !== 2 && document.passingMarks !== C.PASSING_MARKS)) {
+  if (!safeInteger(document.passingMarks) || document.passingMarks < 1 || document.passingMarks > C.TOTAL_MARKS || document.passingMarks !== C.PASSING_MARKS) {
     document.invalidate("passingMarks", "Invalid assessment passing threshold.");
   }
 
@@ -1109,7 +1114,7 @@ function assertActiveSelectionAutosave(attempt: IAssessmentAttempt, now: Date): 
     reject("status", "Active assessment contains incompatible result evidence.");
   }
   if (!safeInteger(attempt.passingMarks) || attempt.passingMarks < 1 || attempt.passingMarks > C.TOTAL_MARKS ||
-      (attempt.flowVersion !== 2 && attempt.passingMarks !== C.PASSING_MARKS)) {
+      attempt.passingMarks !== C.PASSING_MARKS) {
     reject("passingMarks", "Invalid official passing threshold.");
   }
 }
@@ -1124,6 +1129,7 @@ export async function persistSelectionAnswerChanges(
     throw new Error("SELECTION_ATTEMPT_NOT_OPEN");
   }
   if (attempt.$session() !== session) throw new Error("SELECTION_ANSWER_WRITE_CONFLICT");
+  if (!validDate(now) || now.getTime() > Date.now()) throw new Error("INVALID_SELECTION_TIMESTAMP");
   assertActiveSelectionAutosave(attempt, now);
   const previousRevision = new Date(attempt.updatedAt.getTime());
   const answers = mergeSelectionAnswers(attempt, changes, now);
@@ -1185,6 +1191,7 @@ export async function persistSelectionFinalResult(
   if (!session.inTransaction() || attempt.$session() !== session || attempt.isNew || attempt.isModified() || !validDate(attempt.updatedAt) || !validDate(now) || !validDate(attempt.finalDeadline)) {
     throw new Error("SELECTION_ATTEMPT_NOT_OPEN");
   }
+  if (now.getTime() > Date.now()) throw new Error("INVALID_SELECTION_TIMESTAMP");
   const expired = now >= attempt.finalDeadline;
   const activeCheckTime = expired ? new Date(attempt.finalDeadline.getTime() - 1) : now;
   assertActiveSelectionAutosave(attempt, activeCheckTime);
@@ -1236,8 +1243,9 @@ export function getAssessmentPlanEligibility(
   now: Date = new Date(),
   credentialsExpiresAt?: Date,
 ): { eligible: boolean; selectionDeadline: Date | null; expired: boolean } {
+  if (!attempt) return { eligible: false, selectionDeadline: null, expired: false };
   const threshold = attempt.passingMarks ?? C.PASSING_MARKS;
-  const passed = safeInteger(threshold) && threshold >= 1 && threshold <= C.TOTAL_MARKS && attempt.status === "passed" && attempt.passed === true &&
+  const passed = threshold === C.PASSING_MARKS && attempt.status === "passed" && attempt.passed === true &&
     safeInteger(attempt.totalScore) && attempt.totalScore >= (attempt.passingMarks ?? C.PASSING_MARKS) &&
     attempt.totalScore <= C.TOTAL_MARKS;
   if (!passed || !validDate(attempt.resultDeclaredAt) || !validDate(now) || attempt.resultDeclaredAt.getTime() > now.getTime()) {
@@ -1259,7 +1267,7 @@ export function getAssessmentPlanEligibility(
 
 export function hasOfficialAssessmentEvidence(attempt: IAssessmentAttempt, now = new Date()): boolean {
   if (attempt?.flowVersion === 2 && (!nonEmpty(attempt.applicationId) || !nonEmpty(attempt.applicantId) || !mongoose.isValidObjectId(attempt.assessmentRef) || !safeInteger(attempt.assessmentVersion) || attempt.assessmentVersion < 1 || attempt.assessmentVersion > 10000 || attempt.assessmentKind !== "selection" || !attempt.domainKey || attempt.domainKey !== normalizeAssessmentDomain(attempt.domain) || attempt.domainKey !== normalizeAssessmentDomain(attempt.internshipTrack))) return false;
-  if (!attempt || !validDate(now) || !["passed", "failed"].includes(attempt.status) ||
+  if (!attempt || ![1, 2].includes(attempt.flowVersion ?? 1) || !validDate(now) || !["passed", "failed"].includes(attempt.status) ||
       !nonEmpty(attempt.attemptId) || !nonEmpty(attempt.assessmentId) ||
       !mongoose.isValidObjectId(attempt.studentId) ||
       (attempt.resultSynchronizedAt != null && (!validDate(attempt.resultSynchronizedAt) ||
@@ -1283,7 +1291,7 @@ export function hasOfficialAssessmentEvidence(attempt: IAssessmentAttempt, now =
       attempt.mcqAnswers.length > C.MCQ_COUNT ||
       (attempt.submittedBy === "student" && attempt.mcqAnswers.length !== C.MCQ_COUNT) ||
       attempt.codingScore !== 0 || (attempt.codingAnswers?.length ?? 0) !== 0 ||
-      (!safeInteger(attempt.passingMarks) || attempt.passingMarks < 1 || attempt.passingMarks > C.TOTAL_MARKS || (attempt.flowVersion !== 2 && attempt.passingMarks !== C.PASSING_MARKS))) return false;
+      (!safeInteger(attempt.passingMarks) || attempt.passingMarks < 1 || attempt.passingMarks > C.TOTAL_MARKS || attempt.passingMarks !== C.PASSING_MARKS)) return false;
 
   const key = attempt.answerKey instanceof Map ? attempt.answerKey : new Map(Object.entries(attempt.answerKey));
   const ids = new Set(attempt.questions.map(question => question.questionId));
@@ -1317,7 +1325,7 @@ AssessmentAttemptSchema.index({ applicationId: 1 }, { name: "selection_applicati
 AssessmentAttemptSchema.index({ domainKey: 1, status: 1, resultDeclaredAt: -1 });
 
 export function getDomainSelectionEligibility(attempt: IAssessmentAttempt, identity: { applicationId: string; applicantId: string; studentId: Types.ObjectId | string; domain: string; credentialsExpiresAt?: Date }, now = new Date()): ReturnType<typeof getAssessmentPlanEligibility> {
-  if (attempt.flowVersion !== 2 || attempt.applicationId !== identity.applicationId || attempt.applicantId !== identity.applicantId || String(attempt.studentId) !== String(identity.studentId) || attempt.domainKey !== normalizeAssessmentDomain(identity.domain)) {
+  if (!attempt || !identity || !validDate(identity.credentialsExpiresAt) || attempt.flowVersion !== 2 || attempt.applicationId !== identity.applicationId || attempt.applicantId !== identity.applicantId || String(attempt.studentId) !== String(identity.studentId) || attempt.domainKey !== normalizeAssessmentDomain(identity.domain)) {
     return { eligible: false, selectionDeadline: null, expired: false };
   }
   return getVerifiedAssessmentPlanEligibility(attempt, now, identity.credentialsExpiresAt);
@@ -1356,7 +1364,7 @@ AssessmentAttemptSchema.pre(["updateOne", "findOneAndUpdate"], function () {
       for (const path of Object.keys(value)) if (protectedPaths.has(path.split(".")[0])) throw new Error("Assessment identity and snapshot cannot be modified.");
     } else if (protectedPaths.has(operator.split(".")[0])) throw new Error("Assessment identity and snapshot cannot be modified.");
   }
-  this.setQuery({ $and: [this.getFilter(), { flowVersion: { $ne: 2 } }] });
+  this.setQuery({ $and: [this.getFilter(), { flowVersion: { $ne: 2 }, status: { $nin: ["passed", "failed", "expired", "cancelled"] } }] });
   this.setOptions({ runValidators: true, strict: "throw" });
 });
 

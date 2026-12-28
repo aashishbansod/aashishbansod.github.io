@@ -10,12 +10,14 @@ import { requireStudentAdminCertificateAction, assertStudentAdminRequestOrigin, 
 
 import { getStudentOperationsModel, hasStudentOperationsMainAdminApproval, hasStudentOperationsPassedAssessment, hasStudentOperationsVerifiedPayment, hasStudentOperationsApproval } from "@/models/StudentOperations";
 
-import { getCertificateModel, getCertificatePlan, getCertificateExpectedWeeklyAssessments, CERTIFICATE_VALIDATION_SELECT, CERTIFICATE_LIMITS, canAccessCertificateWithLiveProgress, canSubmitCertificateForm, serializeStudentCertificate, serializePublicCertificate, evaluateCertificateEligibility, type CertificateEligibilityEvidence } from "@/models/Certificate";
+import { getCertificateModel, getCertificatePlan, getCertificateExpectedWeeklyAssessments, CERTIFICATE_VALIDATION_SELECT, CERTIFICATE_LIMITS, canAccessCertificateWithLiveProgress, canSubmitCertificateForm, canDownloadCertificate, serializeStudentCertificate, serializePublicCertificate, evaluateCertificateEligibility, type CertificateEligibilityEvidence } from "@/models/Certificate";
 
 import { getVerifiedStudentProgress } from "@/services/student-progress.service";
 
 import { getStudentProjectSubmissionModel } from "@/models/StudentProjectSubmission";
+
 import { getStudentProjectModel, normalizeStudentProjectDomain } from "@/models/StudentProject";
+
 import { connectStudentDB } from "@/lib/db";
 
 import { generateCertificatePdf } from "@/services/certificate-pdf.service";
@@ -24,7 +26,6 @@ import { storeCertificatePdf, readCertificatePdf, type CertificateStorageReferen
 
 import { queueCertificateEmail } from "@/services/certificate-email.service";
 
-import { isCertificateValid } from "@/models/Certificate";
 
 export class CertificateServiceError extends Error {
 
@@ -154,7 +155,7 @@ async function live(studentId: string) {
 
   const plan = getCertificatePlan(progress.planCode);
 
-  if (!plan || progress.durationDays !== plan.durationDays || progress.internshipEndsAt.getTime() - progress.internshipStartedAt.getTime() !== plan.durationDays * 86400000 || progress.internshipEndsAt.getTime() > Date.now()) fail("ENROLLMENT_MISMATCH", "Verified plan and completed duration required.", 409);
+  if (!plan || progress.completionApprovalStatus !== "approved" || progress.completionApprovalMatches !== true || !/^[a-f0-9]{64}$/.test(progress.progressEvidenceDigest) || progress.durationDays !== plan.durationDays || progress.internshipEndsAt.getTime() - progress.internshipStartedAt.getTime() !== plan.durationDays * 86400000 || progress.internshipEndsAt.getTime() > Date.now()) fail("ENROLLMENT_MISMATCH", "Verified plan and completed duration required.", 409);
 
   if (progress.studentId !== studentId || progress.overallProgressPercentage !== 100 || !progress.progressVerified || !progress.completionEligible || !progress.certificateEligible || !progress.durationCompleted || progress.blockers.length) fail("CERTIFICATE_LOCKED", "Verified completion and Main Admin approval are required.", 403);
 
@@ -182,7 +183,7 @@ export async function getStudentCertificate(request: NextRequest) {
 
   }
 
-  if (certificate.status === "issued" && isCertificateValid(certificate as unknown as Parameters<typeof isCertificateValid>[0]) && certificate.studentDownloadEnabled === true) {
+  if (certificate.status === "issued" && canDownloadCertificate(certificate as unknown as Parameters<typeof canDownloadCertificate>[0], studentId)) {
 
     if (await session(request) !== studentId) fail("SESSION_CHANGED", "Student session changed.", 401);
 
@@ -228,7 +229,10 @@ export async function requestCertificateReview(request: NextRequest, studentId: 
 
   if ((await requireStudentAdminCertificateReview(request)).id !== actor.id) fail("SESSION_CHANGED", "Administrator session changed.", 401);
 
-  await live(studentId);
+  const latestProgress = await live(studentId);
+  if (latestProgress.progressEvidenceDigest !== progress.progressEvidenceDigest) fail("COMPLETION_EVIDENCE_CHANGED", "Completion evidence changed. Refresh before retrying.", 409);
+  const latestOperations = await operationsFor(studentId);
+  if (String(latestOperations._id) !== String(row._id) || latestOperations.progressEvidenceDigest !== progress.progressEvidenceDigest || latestOperations.paymentRecordId !== row.paymentRecordId) fail("ENROLLMENT_MISMATCH", "Enrollment evidence changed.", 409);
 
   const model = await getCertificateModel();
 
@@ -283,41 +287,77 @@ export async function approveCertificateEligibility(request: NextRequest, studen
   if (!plan || certificate.internshipDurationDays !== plan.durationDays || certificate.operationsStudentId !== String(row._id) || certificate.applicationId !== row.applicationId || certificate.paymentRecordId !== row.paymentRecordId || certificate.paymentOrderId !== row.razorpayOrderId || certificate.paymentTransactionId !== row.razorpayPaymentId || optionalDate(certificate.internshipStartedAt)?.getTime() !== progress.internshipStartedAt.getTime() || optionalDate(certificate.internshipEndsAt)?.getTime() !== progress.internshipEndsAt.getTime()) fail("ENROLLMENT_MISMATCH", "Certificate enrollment evidence changed.", 409);
 
   const connection = await connectStudentDB();
+
   const [submissions, catalog] = await Promise.all([
+
     getStudentProjectSubmissionModel(connection),
+
     getStudentProjectModel(connection)
+
   ]);
+
   const domainKey = normalizeStudentProjectDomain(progress.domain);
+
   const finals = await catalog.find({
+
     domainKey, status: "published", projectType: "final", requiredForCompletion: true,
+
     $or: [{ scheduleScope: "shared" }, { planCode: progress.planCode, durationDays: progress.durationDays }]
+
   }).select("+document").limit(1001).maxTimeMS(8000).lean().exec();
+
   if (!progress.projects.completed || progress.projects.approved !== progress.projects.required || !finals.length || finals.length > 1000) fail("PROJECT_EVIDENCE_REQUIRED", "All required projects and a final project must be approved.", 409);
+
   const finalIds = finals.map(item => item.projectId);
+
   const projects = await submissions.find({
+
     studentId, internId: progress.internId, domainKey, planCode: progress.planCode,
+
     internshipStartedAt: progress.internshipStartedAt, internshipEndsAt: progress.internshipEndsAt,
+
     projectId: { $in: finalIds }, status: "approved"
+
   }).select("+attempts").limit(1001).maxTimeMS(8000).lean().exec();
+
   if (projects.length !== finals.length) fail("PROJECT_EVIDENCE_REQUIRED", "Approved final project evidence required.", 409);
+
   const verified = finals.map(item => {
+
     const matches = projects.filter(entry => entry.projectId === item.projectId);
+
     const project = matches[0];
+
     const review = project?.attempts?.[project.attempts.length - 1];
+
     const reviewedAt = optionalDate(review?.reviewedAt);
+
     const approvedAt = optionalDate(project?.approvedAt);
+
     if (matches.length !== 1 || !project || !review || review.status !== "approved" ||
+
         String(project.projectObjectId) !== String(item._id) || project.projectVersion !== item.__v ||
+
         !review.reviewedBy || !["Main Admin", "Student Operations Admin"].includes(String(review.reviewedByRole)) ||
+
         !reviewedAt || reviewedAt > new Date() ||
+
         !approvedAt || approvedAt.getTime() !== reviewedAt.getTime() ||
+
         !review.zip || !/^[a-f0-9]{24}$/i.test(review.zip.storageId) || !/^[a-f0-9]{64}$/.test(review.zip.sha256)) {
+
       fail("PROJECT_EVIDENCE_REQUIRED", "Verified final project ZIP review required.", 409);
+
     }
+
     return { project, review };
+
   });
+
   verified.sort((a, b) => b.review.reviewedAt!.getTime() - a.review.reviewedAt!.getTime() || a.project.projectId.localeCompare(b.project.projectId));
+
   const { project, review } = verified[0];
+
   const now = new Date();
 
   if (!hasStudentOperationsMainAdminApproval(row, now) || !hasStudentOperationsPassedAssessment(row) || !hasStudentOperationsVerifiedPayment(row, now) || !hasStudentOperationsApproval(row, now)) fail("ENROLLMENT_EVIDENCE_INVALID", "Verified enrollment evidence required.", 409);
@@ -330,7 +370,8 @@ export async function approveCertificateEligibility(request: NextRequest, studen
 
   if (await mainAdmin(request) !== actorId) fail("SESSION_CHANGED", "Administrator session changed.", 401);
 
-  await live(studentId);
+  const latestProgress = await live(studentId);
+  if (latestProgress.progressEvidenceDigest !== progress.progressEvidenceDigest) fail("COMPLETION_EVIDENCE_CHANGED", "Completion evidence changed. Refresh before retrying.", 409);
 
   certificate.set({ eligibilityEvidence: evidence, overallProgressPercentage: 100, eligibilityApprovalStatus: "approved", eligibilityApprovedBy: actorId, eligibilityApprovedByRole: "Super Admin", eligibilityApprovedAt: now, dashboardCertificateUnlocked: true, dashboardCertificateUnlockedAt: now, dashboardCertificateUnlockedBy: actorId, workflowStatus: "eligibility-approved", formStatus: "available" });
 
@@ -476,7 +517,14 @@ export async function reviewCertificateForm(request: NextRequest, studentId: str
 
   certificate.auditTrail.push({ action: verified ? "form-verified" : "correction-requested", actorId, actorRole: actor.role, occurredAt: now });
 
-  return { ...await saveTransition(certificate), pdfGenerationRequired: verified };
+  const result = await saveTransition(certificate);
+  if (!verified) return { ...result, pdfGenerationRequired: false };
+  try {
+    const draft = await generateCertificateDraft(request, studentId, input.revision);
+    return { ...result, ...draft, pdfGenerationRequired: false };
+  } catch {
+    return { ...result, pdfGenerationRequired: true };
+  }
 
 }
 
@@ -738,7 +786,13 @@ export async function issueCertificate(request: NextRequest, studentId: string, 
 
   const result = await saveTransition(certificate);
 
-  return { ...result, downloadEnabled: true, emailQueued: false };
+  try {
+    if (await mainAdmin(request) !== actorId) return { ...result, downloadEnabled: true, emailQueued: false, emailRetryRequired: true };
+    const delivery = await queueCertificateEmail(request, { certificateId: certificateIdentity(result.certificateId), mainStudentId: studentId });
+    return { ...result, downloadEnabled: true, emailQueued: true, delivery };
+  } catch {
+    return { ...result, downloadEnabled: true, emailQueued: false, emailRetryRequired: true };
+  }
 
 }
 
@@ -754,10 +808,11 @@ export async function approveAndSendCertificate(request: NextRequest, studentId:
 
   if (!Number.isSafeInteger(revision) || revision < 1 || revision > CERTIFICATE_LIMITS.MAX_FORM_REVISIONS || !existing || existing.formRevision !== revision) fail("FORM_CHANGED", "Current certificate revision required.", 409);
 
-  if (existing.status === "issued" && !isCertificateValid(existing as unknown as Parameters<typeof isCertificateValid>[0])) fail("CERTIFICATE_NOT_DELIVERABLE", "Valid issued certificate required.", 409);
+  if (existing.status === "issued" && !canDownloadCertificate(existing as unknown as Parameters<typeof canDownloadCertificate>[0], studentId)) fail("CERTIFICATE_NOT_DELIVERABLE", "Valid issued certificate required.", 409);
 
   const result = existing.status === "issued" ? { certificateId: existing.certificateId, status: existing.status } : await issueCertificate(request, studentId, revision);
 
+  if ("emailQueued" in result && result.emailQueued === true) return result;
   if (await mainAdmin(request) !== actorId) fail("SESSION_CHANGED", "Administrator session changed.", 401);
 
   try {
@@ -780,13 +835,13 @@ export async function downloadStudentCertificate(request: NextRequest) {
 
   const certificate = await certificateFor(studentId);
 
-  if (!certificate || !isCertificateValid(certificate as unknown as Parameters<typeof isCertificateValid>[0]) || certificate.studentDownloadEnabled !== true) fail("DOWNLOAD_LOCKED", "Issued certificate required.", 403);
+  if (!certificate || !canDownloadCertificate(certificate as unknown as Parameters<typeof canDownloadCertificate>[0], studentId)) fail("DOWNLOAD_LOCKED", "Issued certificate required.", 403);
 
   const pdf = await readCertificatePdf(reference(certificate));
 
   const latest = await certificateFor(studentId);
 
-  if (!latest || !isCertificateValid(latest as unknown as Parameters<typeof isCertificateValid>[0]) || latest.studentDownloadEnabled !== true || latest.pdfSha256 !== pdf.pdfSha256 || latest.pdfVersion !== certificate.pdfVersion || latest.certificateId !== certificate.certificateId || await session(request) !== studentId) fail("DOWNLOAD_LOCKED", "Certificate access changed.", 403);
+  if (!latest || !canDownloadCertificate(latest as unknown as Parameters<typeof canDownloadCertificate>[0], studentId) || latest.pdfSha256 !== pdf.pdfSha256 || latest.pdfVersion !== certificate.pdfVersion || latest.certificateId !== certificate.certificateId || await session(request) !== studentId) fail("DOWNLOAD_LOCKED", "Certificate access changed.", 403);
 
   return pdf;
 

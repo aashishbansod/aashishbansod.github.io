@@ -75,6 +75,8 @@ export const ASSESSMENT_CONFIG = Object.freeze({
   passingScore: 40,
   passingMarks: 36,
   negativeMarking: 0,
+  applicantValidityHours: 72,
+  checkoutValidityMinutes: 10,
   sections: Object.freeze({
     easy: Object.freeze({
       section: "easy" as const,
@@ -176,8 +178,8 @@ function applyFixedConfiguration(assessment: IAssessment): void {
   assessment.totalQuestions = ASSESSMENT_CONFIG.totalQuestions;
   assessment.totalMarks = ASSESSMENT_CONFIG.totalMarks;
   assessment.marksPerQuestion = ASSESSMENT_CONFIG.marksPerQuestion;
-  assessment.passingScore = assessment.passingScore ?? ASSESSMENT_CONFIG.passingScore;
-  assessment.passingMarks = Math.ceil(assessment.totalMarks * assessment.passingScore / 100);
+  assessment.passingScore = ASSESSMENT_CONFIG.passingScore;
+  assessment.passingMarks = ASSESSMENT_CONFIG.passingMarks;
   assessment.assessmentKind = "selection";
   assessment.maxAttempts = 1;
   assessment.negativeMarking = ASSESSMENT_CONFIG.negativeMarking;
@@ -305,8 +307,8 @@ function sanitizeEditableValues(
   }
   if (Object.prototype.hasOwnProperty.call(sanitized, "passingScore")) {
     const score = sanitized.passingScore;
-    if (typeof score !== "number" || !Number.isInteger(score) || score < 1 || score > 100) throw new Error("Passing percentage must be an integer between 1 and 100.");
-    sanitized.passingMarks = Math.ceil(90 * score / 100);
+    if (typeof score !== "number" || !Number.isInteger(score) || score !== ASSESSMENT_CONFIG.passingScore) throw new Error("Passing percentage must be 40.");
+    sanitized.passingMarks = ASSESSMENT_CONFIG.passingMarks;
   }
   return sanitized;
 }
@@ -370,6 +372,8 @@ function buildSafeUpdate(
     $set: {
       ...setValues,
       ...fixedConfiguration,
+      passingScore: ASSESSMENT_CONFIG.passingScore,
+      passingMarks: ASSESSMENT_CONFIG.passingMarks,
     },
   };
 
@@ -519,16 +523,16 @@ const AssessmentSchema = new Schema<IAssessment>(
       type: Number,
       required: true,
       default: ASSESSMENT_CONFIG.passingScore,
-      min: 1,
-      max: 100,
+      min: ASSESSMENT_CONFIG.passingScore,
+      max: ASSESSMENT_CONFIG.passingScore,
       validate: Number.isInteger,
     },
     passingMarks: {
       type: Number,
       required: true,
       default: ASSESSMENT_CONFIG.passingMarks,
-      min: 1,
-      max: 90,
+      min: ASSESSMENT_CONFIG.passingMarks,
+      max: ASSESSMENT_CONFIG.passingMarks,
       validate: Number.isInteger,
     },
     negativeMarking: {
@@ -680,6 +684,8 @@ AssessmentSchema.pre("validate", function () {
   } else if (this.status === "draft") {
     this.isActive = true;
     this.isSelectable = false;
+    this.set("publishedAt", undefined);
+    this.set("publishedBy", undefined);
   } else if (this.status === "archived") {
     this.isActive = false;
     this.isSelectable = false;
@@ -687,10 +693,15 @@ AssessmentSchema.pre("validate", function () {
 });
 
 AssessmentSchema.pre("save", async function () {
-  if (!this.isNew && ["domain", "passingScore", "version"].some((key) => this.isModified(key))) {
+  if (!this.isNew && ["title", "description", "domain", "passingScore", "version"].some((key) => this.isModified(key))) {
     const previous = await this.model("Assessment").findById(this._id).select("status").session(this.$session()).lean<{ status: AssessmentStatus }>();
     if (!previous || previous.status !== "draft") throw new Error("Published or archived assessment configuration cannot be changed. Create a new draft.");
     this.$where = { ...this.$where, status: "draft" };
+  }
+  if (!this.isNew && this.isModified("status")) {
+    const previous = await this.model("Assessment").findById(this._id).select("status updatedAt").session(this.$session()).lean<{ status: AssessmentStatus; updatedAt: Date }>();
+    if (!previous || previous.status === "archived") throw new Error("Archived assessment lifecycle is locked.");
+    this.$where = { status: previous.status, updatedAt: previous.updatedAt, ...this.$where };
   }
   this.domain = this.domain.trim();
   this.domainKey = normalizeAssessmentDomain(this.domain);
@@ -705,6 +716,8 @@ AssessmentSchema.pre("save", async function () {
   } else if (this.status === "draft") {
     this.isActive = true;
     this.isSelectable = false;
+    this.set("publishedAt", undefined);
+    this.set("publishedBy", undefined);
   } else if (this.status === "archived") {
     this.isActive = false;
     this.isSelectable = false;
@@ -742,9 +755,12 @@ function installUpdateGuards(): void {
       if (Object.keys(values).length) throw new Error("Insert-only assessment updates are not permitted.");
       delete raw.$setOnInsert;
     }
-    const safe = buildSafeUpdate(raw);
     const changed = isPlainObject(raw.$set) ? raw.$set : raw;
-    if (["domain", "passingScore", "version"].some((key) => Object.prototype.hasOwnProperty.call(changed, key))) {
+    if (["status", "publishedBy", "domain", "version"].some((key) => Object.prototype.hasOwnProperty.call(changed, key))) {
+      throw new Error("Assessment lifecycle and identity changes require a validated document save.");
+    }
+    const safe = buildSafeUpdate(raw);
+    if (["title", "description", "domain", "passingScore", "version", "adminNotes"].some((key) => Object.prototype.hasOwnProperty.call(changed, key))) {
       this.setQuery({ $and: [this.getFilter(), { status: "draft" }] });
     }
     safe.$set = { ...safe.$set, updatedAt: new Date() };
@@ -767,6 +783,16 @@ function installUpdateGuards(): void {
 }
 
 installUpdateGuards();
+
+AssessmentSchema.pre("deleteOne", { document: true, query: true }, function () {
+  throw new Error("Assessment deletion is disabled. Archive the assessment instead.");
+});
+AssessmentSchema.pre("deleteMany", function () {
+  throw new Error("Assessment deletion is disabled. Archive the assessment instead.");
+});
+AssessmentSchema.pre("findOneAndDelete", function () {
+  throw new Error("Assessment deletion is disabled. Archive the assessment instead.");
+});
 
 AssessmentSchema.index(
   {
@@ -831,7 +857,7 @@ export function isSelectionAssessmentAvailable(assessment: Pick<IAssessment, "do
     assessment.status === "published" && assessment.isActive === true && assessment.isSelectable === true && /^[a-fA-F0-9]{24}$/.test(String(assessment.publishedBy ?? "")) &&
     assessment.publishedAt instanceof Date && Number.isFinite(assessment.publishedAt.getTime()) && assessment.publishedAt.getTime() <= now.getTime() &&
     assessment.totalQuestions === 90 && assessment.totalMarks === 90 && Number.isInteger(assessment.passingScore) &&
-    assessment.passingScore >= 1 && assessment.passingScore <= 100 && assessment.passingMarks === Math.ceil(90 * assessment.passingScore / 100));
+    assessment.passingScore === ASSESSMENT_CONFIG.passingScore && assessment.passingMarks === ASSESSMENT_CONFIG.passingMarks);
 }
 
 export { AssessmentSchema };

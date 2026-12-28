@@ -511,7 +511,6 @@ const StudentSchema = new Schema(
     razorpayPaymentId: textField(120),
     paymentAttemptGroupId: {
       ...textField(120),
-      index: true,
     },
     checkoutLifecycleStatus: {
       type: String,
@@ -519,6 +518,13 @@ const StudentSchema = new Schema(
       default: "none",
     },
     checkoutRevision: integerField(),
+    internshipPlanRevision: integerField(),
+    internshipPlanChangedAt: nullableDate,
+    checkoutGatewayCheckedAt: nullableDate,
+    checkoutRetryAuthorizedAt: nullableDate,
+    checkoutRetryAuthorizedRevision: { ...integerField(), default: null },
+    paymentReviewQueuedAt: nullableDate,
+    paymentReconciliationReason: textField(500),
     checkoutClosedAt: nullableDate,
     checkoutCloseReason: textField(120),
     paymentReconciliationRequired: booleanField,
@@ -1055,8 +1061,9 @@ export function getStudentSelectionDeadline(student: StudentFlowRecord): Date | 
       !validDate(student.internshipSelectionDeadlineAt) ||
       student.internshipSelectionDeadlineAt.getTime() > deadline ||
       student.internshipSelectionDeadlineAt.getTime() <= student.resultDeclaredAt.getTime()) return null;
-  return new Date(Math.min(student.internshipSelectionDeadlineAt.getTime(),
-    student.flowVersion === 2 && validDate(student.credentialsExpiresAt) ? student.credentialsExpiresAt.getTime() : deadline));
+  const applicantDeadline = student.flowVersion === 2 ? getStudentApplicantDeadline(student) : null;
+  if (student.flowVersion === 2 && !applicantDeadline) return null;
+  return new Date(Math.min(student.internshipSelectionDeadlineAt.getTime(), applicantDeadline?.getTime() ?? deadline));
 }
 export function hasStudentValidApplicantCredentials(student: StudentFlowRecord, now = new Date()): boolean {
   if (!validDate(now) || !isFutureDate(student.credentialsExpiresAt, now)) return false;
@@ -1083,12 +1090,29 @@ export function isStudentEnrollmentExpired(student: StudentFlowRecord, now = new
   return !isFutureDate(student.credentialsExpiresAt, now) ||
     Boolean(student.journeyExpiresAt && !isFutureDate(student.journeyExpiresAt, now));
 }
+export function getStudentApplicantDeadline(student: StudentFlowRecord): Date | null {
+  if (!validDate(student.credentialsGeneratedAt) || !validDate(student.credentialsExpiresAt)) return null;
+  const deadline = student.credentialsGeneratedAt.getTime() + STUDENT_FLOW_LIMITS.INITIAL_CREDENTIALS_MS;
+  if (student.credentialsExpiresAt.getTime() !== deadline) return null;
+  return new Date(deadline);
+}
+export function canStudentRetryPayment(student: StudentFlowRecord, now = new Date()): boolean {
+  if (!canStudentSelectInternshipPlan(student, now)) return false;
+  if (!student.razorpayOrderId && !student.paymentAttemptGroupId) {
+    return student.paymentStatus !== "pending" && ["none", "cancelled", "failed", "expired", "superseded"].includes(student.checkoutLifecycleStatus ?? "none");
+  }
+  return ["cancelled", "failed", "expired", "superseded"].includes(student.checkoutLifecycleStatus ?? "") &&
+    student.paymentGatewayOrderStatus === "created" &&
+    ["", "failed"].includes(student.paymentGatewayPaymentStatus ?? "") &&
+    validDate(student.checkoutGatewayCheckedAt) && validDate(student.checkoutRetryAuthorizedAt) &&
+    student.checkoutRetryAuthorizedRevision === student.checkoutRevision &&
+    student.checkoutRetryAuthorizedAt.getTime() >= student.checkoutGatewayCheckedAt.getTime() &&
+    (!validDate(student.checkoutClosedAt) || student.checkoutGatewayCheckedAt.getTime() >= student.checkoutClosedAt.getTime()) &&
+    student.checkoutRetryAuthorizedAt.getTime() <= now.getTime() &&
+    now.getTime() - student.checkoutGatewayCheckedAt.getTime() <= 60_000;
+}
 export function canStudentReplaceInternshipPlan(student: StudentFlowRecord, now = new Date()): boolean {
-  return canStudentSelectInternshipPlan(student, now) &&
-    !student.razorpayOrderId && !student.razorpayPaymentId && !student.paymentAttemptGroupId &&
-    !student.paymentCompletedAt && !student.paymentVerifiedAt && !student.paymentRefundedAt &&
-    !student.paymentReconciliationRequired &&
-    !["created", "pending", "verified", "reconciliation-required"].includes(student.checkoutLifecycleStatus ?? "none");
+  return canStudentRetryPayment(student, now);
 }
 export function canStudentSelectInternshipPlan(
   student: StudentFlowRecord,
@@ -1113,7 +1137,8 @@ export function canStudentSelectInternshipPlan(
     validDate(student.resultDeclaredAt) &&
     student.internshipSelectionWindowStartedAt.getTime() === student.resultDeclaredAt.getTime() &&
     validDate(student.internshipSelectionDeadlineAt) &&
-    student.internshipSelectionDeadlineAt.getTime() === student.resultDeclaredAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS &&
+    student.internshipSelectionDeadlineAt.getTime() <= student.resultDeclaredAt.getTime() + STUDENT_FLOW_LIMITS.PLAN_SELECTION_MS &&
+    isFutureDate(getStudentSelectionDeadline(student), now) &&
     isFutureDate(
       student.internshipSelectionDeadlineAt,
       now,
@@ -1166,6 +1191,7 @@ export function canStudentUseCheckout(
     student.razorpayCheckoutExpiresAt.getTime() <= student.razorpayCheckoutCreatedAt.getTime() + STUDENT_FLOW_LIMITS.PAYMENT_CHECKOUT_MS &&
     validDate(student.internshipSelectionDeadlineAt) &&
     student.razorpayCheckoutExpiresAt.getTime() <= student.internshipSelectionDeadlineAt.getTime() &&
+    (student.flowVersion !== 2 || (validDate(student.credentialsExpiresAt) && student.razorpayCheckoutExpiresAt.getTime() <= student.credentialsExpiresAt.getTime())) &&
     isFutureDate(
       student.razorpayCheckoutExpiresAt,
       now,
@@ -1297,6 +1323,15 @@ export function canStudentAccessInitialPortal(
     !isStudentEnrollmentExpired(student, now)
   );
 }
+export function getStudentApplicantStage(student: StudentFlowRecord, now = new Date()) {
+  if (!hasStudentMainAdminApproval(student)) return "blocked" as const;
+  if (hasStudentVerifiedPayment(student)) return student.studentOpsApprovalStatus === "approved" ? "approved" as const : student.studentOpsApprovalStatus === "rejected" ? "blocked" as const : "review" as const;
+  if (student.paymentReconciliationRequired || student.paymentStatus === "paid" || student.razorpayPaymentId || student.paymentGatewayPaymentStatus === "authorized" || student.paymentGatewayPaymentStatus === "captured") return "verification" as const;
+  if (!canStudentAccessInitialPortal(student, now)) return "expired-or-blocked" as const;
+  if (student.resultStatus === "failed") return "assessment-failed" as const;
+  if (!hasStudentPassedAssessment(student)) return "assessment" as const;
+  return getStudentInternshipPlan(student.internshipPlanCode || student.internshipPlan) ? "payment" as const : "plan" as const;
+}
 StudentSchema.pre(
   "validate",
   function validateStudentFlow(
@@ -1328,7 +1363,7 @@ StudentSchema.pre(
     if (this.resultStatus === "passed" && !hasStudentPassedAssessment(this)) this.invalidate("resultStatus", "Invalid selection result.");
     if (this.resultStatus === "failed" && (this.assessmentScore == null || this.assessmentScore >= this.assessmentPassingScore || !validDate(this.resultDeclaredAt))) this.invalidate("resultStatus", "Invalid failed selection result.");
     if (this.internshipPlanCode && !hasStudentPassedAssessment(this)) this.invalidate("internshipPlanCode", "Selection assessment must be passed first.");
-    if (this.paymentStatus === "paid" && this.studentOpsStatus === "not-ready") this.invalidate("studentOpsStatus", "Verified payment must enter enrollment review.");
+
     if (this.studentOpsApprovalStatus === "approved" && (!hasMatchingEnrollmentDomain(this) || !this.initialCredentialsRevokedAt || this.loginEnabled)) this.invalidate("enrollmentId", "Final approval requires matching enrollment and revoked applicant access.");
     if (this.dashboardLoginEnabled && !canStudentActivateDashboard(this)) this.invalidate("dashboardLoginEnabled", "Verified final enrollment is required.");
     if (this.dashboardStudentId && !hasStudentIndependentInternIdentity(this)) this.invalidate("dashboardStudentId", "Permanent intern identity must differ from applicant credentials.");
@@ -1360,6 +1395,9 @@ StudentSchema.pre(
     this.isModified("internshipDurationDays");
   const paymentChanged =
     this.isNew ||
+    this.isModified("checkoutLifecycleStatus") ||
+    this.isModified("paymentReconciliationRequired") ||
+    this.isModified("paymentRefundAmount") ||
     this.isModified("paymentStatus") ||
     this.isModified("paymentAmount") ||
     this.isModified("paymentCurrency") ||
@@ -1394,6 +1432,9 @@ StudentSchema.pre(
       "internshipPlanCode",
       "Internship plan and plan code do not match.",
     );
+  }
+  if (planChanged && !this.isNew && (this.paymentStatus === "paid" || this.paymentStatus === "refunded" || this.paymentVerifiedAt || this.paymentCompletedAt || this.razorpayPaymentId || this.paymentReconciliationRequired)) {
+    this.invalidate("internshipPlanCode", "Payment evidence locks the internship plan.");
   }
   if (plan && planChanged) {
     this.internshipPlanCode = plan.code;
@@ -1559,10 +1600,11 @@ StudentSchema.pre(
     validDate(this.razorpayCheckoutCreatedAt) &&
     !this.razorpayCheckoutExpiresAt
   ) {
-    this.razorpayCheckoutExpiresAt = new Date(
-      this.razorpayCheckoutCreatedAt.getTime() +
-        STUDENT_FLOW_LIMITS.PAYMENT_CHECKOUT_MS,
-    );
+    this.razorpayCheckoutExpiresAt = new Date(Math.min(
+      this.razorpayCheckoutCreatedAt.getTime() + STUDENT_FLOW_LIMITS.PAYMENT_CHECKOUT_MS,
+      getStudentSelectionDeadline(this)?.getTime() ?? Number.POSITIVE_INFINITY,
+      this.flowVersion === 2 ? (getStudentApplicantDeadline(this)?.getTime() ?? 0) : Number.POSITIVE_INFINITY,
+    ));
   }
   if (
     validDate(this.razorpayCheckoutCreatedAt) &&
@@ -1626,9 +1668,16 @@ StudentSchema.pre(
       );
     }
   }
+  if (this.flowVersion === 2 && this.isModified("paymentStatus") && this.paymentStatus === "paid" && hasStudentVerifiedPayment(this) && this.studentOpsApprovalStatus === "pending") {
+    this.studentOpsStatus = "pending-review";
+    this.internshipStatus = "payment-completed";
+    if (!this.paymentReviewQueuedAt) this.paymentReviewQueuedAt = now;
+    if (this.operationsSyncStatus !== "synced") this.operationsSyncStatus = "pending";
+  }
   if (
     this.paymentStatus === "paid" &&
-    (paymentChanged || planChanged)
+    (paymentChanged || planChanged) &&
+    !this.paymentReconciliationRequired && !this.paymentRefundedAt && this.paymentRefundAmount === 0
   ) {
     if (!hasStudentVerifiedPayment(this)) {
       this.invalidate(

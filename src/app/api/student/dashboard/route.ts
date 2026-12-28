@@ -9,14 +9,19 @@ import { getVerifiedStudentProgress, type VerifiedStudentProgress } from "@/serv
 import { getCertificateModel, CERTIFICATE_VALIDATION_SELECT, canAccessCertificateWithLiveProgress, serializeStudentCertificate } from "@/models/Certificate";
 import { normalizeStudentTaskDomain, listAvailableStudentTasks, type StudentTaskEnrollment } from "@/models/StudentTask";
 import StudentModel from "@/models/Student";
+import Application from "@/models/Application";
+import { normalizeAssessmentDomain } from "@/models/Assessment";
+import { getAssessmentAttemptModel, hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
 import { getStudentOperationsModel, isStudentOperationsSessionValid } from "@/models/StudentOperations";
 import Payment, {
   hasVerifiedPaymentEvidence,
+  hasPaymentSelectionIdentity,
   PAYMENT_PLAN_CONFIG,
 } from "@/models/Payment";
 import {
   STUDENT_DASHBOARD_AUTH_COOKIE_NAME,
   verifyAccessToken,
+  getVerifiedStudentDashboardFromToken,
   isStudentDashboardSession,
 } from "@/lib/auth";
 export const runtime = "nodejs";
@@ -38,6 +43,8 @@ const PLAN_CONFIG = {
 const NO_STORE_HEADERS = {
   "Cache-Control":
     "private, no-store, no-cache, max-age=0, must-revalidate",
+  "CDN-Cache-Control": "no-store",
+  "X-Robots-Tag": "noindex, nofollow",
   Pragma: "no-cache",
   Expires: "0",
   "X-Content-Type-Options": "nosniff",
@@ -50,6 +57,13 @@ const STUDENT_PROJECTION = [
   "_id",
   "flowVersion",
   "applicantId",
+  "selectionAssessmentId",
+  "selectionAttemptId",
+  "selectionAssessmentDomain",
+  "assessmentPassingScore",
+  "resultDeclaredAt",
+  "paymentCompletedAt",
+  "initialCredentialsRevokedAt",
   "studentId",
   "applicationId",
   "internshipId",
@@ -543,7 +557,7 @@ function assertOrigin(
 async function authenticateDashboardStudent() {
   const cookieStore = await cookies();
   const token = cookieStore.getAll(STUDENT_DASHBOARD_AUTH_COOKIE_NAME).length === 1 ? cookieStore.get(STUDENT_DASHBOARD_AUTH_COOKIE_NAME)?.value : undefined;
-  if (!token) {
+  if (!token || token.length > 8192) {
     throw new DashboardError(
       401,
       "DASHBOARD_AUTH_REQUIRED",
@@ -589,6 +603,10 @@ async function authenticateDashboardStudent() {
       "INVALID_DASHBOARD_IDENTITY",
       "Your dashboard identity is invalid.",
     );
+  }
+  const verifiedSession = await getVerifiedStudentDashboardFromToken(token);
+  if (!verifiedSession || verifiedSession.id !== payload.sub) {
+    throw new DashboardError(401, "INVALID_DASHBOARD_SESSION", "Please sign in again using your current Intern ID.");
   }
   await connectDB();
   const student = await StudentModel.findById(
@@ -964,6 +982,7 @@ async function verifyPaymentLedger(
     statusValue(
       record.adminReviewStatus,
     ) === "rejected" ||
+    (student.flowVersion === 2 && (!hasPaymentSelectionIdentity(payment) || record.applicantId !== student.applicantId || String(record.selectionAssessmentId) !== String(student.selectionAssessmentId) || String(record.selectionAttemptId) !== String(student.selectionAttemptId) || record.selectionScore !== student.assessmentScore || record.selectionPassingMarks !== student.assessmentPassingScore || timestamp(record.selectionResultDeclaredAt) !== timestamp(student.resultDeclaredAt))) ||
     !hasVerifiedPaymentEvidence(payment)
   ) {
     throw new DashboardError(
@@ -980,6 +999,24 @@ async function verifyPaymentLedger(
       record.verificationSource,
     ),
   };
+}
+async function verifyOfficialEnrollment(student: SafeRecord, plan: ReturnType<typeof resolvePlan>) {
+  if (student.flowVersion !== 2) return;
+  const domain = normalizeAssessmentDomain(firstString(student.selectionAssessmentDomain));
+  const attemptId = String(student.selectionAttemptId ?? "");
+  const assessmentId = String(student.selectionAssessmentId ?? "");
+  if (!domain || domain !== normalizeAssessmentDomain(firstString(student.internshipTrack, student.selectedInternshipDomain, student.internshipDomain)) || !/^[a-f0-9]{24}$/i.test(attemptId) || !/^[a-f0-9]{24}$/i.test(assessmentId) || !safeString(student.applicantId) || !safeString(student.applicationId)) {
+    throw new DashboardError(409, "ENROLLMENT_SYNC_REQUIRED", "Official enrollment identity requires verification.");
+  }
+  const Attempt = await getAssessmentAttemptModel();
+  const [attempt, applications] = await Promise.all([
+    Attempt.findOne({ _id: attemptId, studentId: String(student._id), flowVersion: 2 }).select("+answerKey").maxTimeMS(8000).exec(),
+    Application.find({ applicationId: safeString(student.applicationId), flowVersion: 2 }).limit(2).maxTimeMS(8000).lean().exec(),
+  ]);
+  const app = asRecord(applications[0]);
+  if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.applicationId !== student.applicationId || attempt.applicantId !== student.applicantId || String(attempt.assessmentRef) !== assessmentId || attempt.domainKey !== domain || attempt.totalScore !== student.assessmentScore || attempt.passingMarks !== 36 || student.assessmentPassingScore !== 36 || timestamp(attempt.resultDeclaredAt) !== timestamp(student.resultDeclaredAt) || timestamp(attempt.resultSynchronizedAt) !== timestamp(attempt.resultDeclaredAt) || applications.length !== 1 || app.status !== "approved" || app.emailVerified !== true || app.applicantId !== student.applicantId || app.studentId !== student.studentId || safeString(app.email, 254).toLowerCase() !== safeString(student.email, 254).toLowerCase() || String(app.approvedBy) !== String(student.adminApprovedBy) || timestamp(app.approvedAt) !== timestamp(student.adminApprovedAt) || app.assessmentStatus !== "passed" || String(app.selectionAttemptId) !== attemptId || String(app.selectionAssessmentId) !== assessmentId || app.selectionAssessmentMarks !== student.assessmentScore || app.selectionPassingMarks !== 36 || timestamp(app.selectionCompletedAt) !== timestamp(student.resultDeclaredAt) || normalizeAssessmentDomain(firstString(app.internshipDomain, app.internshipTrack)) !== domain || app.planCode !== plan.code || String(app.internshipId) !== String(student.internshipId) || app.paymentStatus !== "paid" || app.paymentId !== student.razorpayPaymentId || timestamp(app.paymentPaidAt) === null || timestamp(app.paymentPaidAt) !== timestamp(student.paymentCompletedAt)) {
+    throw new DashboardError(409, "ENROLLMENT_SYNC_REQUIRED", "Official application, assessment or payment records require synchronization.");
+  }
 }
 async function authorizeWorkspace(
   student: SafeRecord,
@@ -1138,10 +1175,7 @@ async function authorizeWorkspace(
     );
   }
   if (statusValue(student.paymentStatus) !== "paid") throw new DashboardError(403, "PAYMENT_NOT_VERIFIED", "Your enrollment payment requires verification.");
-  const payment = await verifyPaymentLedger(
-    student,
-    plan,
-  );
+  const [payment] = await Promise.all([verifyPaymentLedger(student, plan), verifyOfficialEnrollment(student, plan)]);
   const currentDay = Math.min(
     plan.durationDays,
     Math.max(
@@ -1240,7 +1274,7 @@ function buildPermissions(
     profile: readable,
     progress: readable,
     tasks:
-      readable &&
+      workspace.active &&
       stored.tasks !== false,
     attendance:
       workspace.active &&
@@ -1302,8 +1336,7 @@ function sanitizeTasks(
       !title ||
       seen.has(id) ||
       !domain ||
-      domain.toLowerCase() !==
-        workspace.domain.toLowerCase() ||
+      normalizeStudentTaskDomain(domain) !== normalizeStudentTaskDomain(workspace.domain) ||
       planCode !== workspace.plan.code ||
       dayNumber === null ||
       dayNumber < 1 ||
@@ -1811,11 +1844,11 @@ async function loadTodayTaskFeed(student: SafeRecord, workspace: Workspace, now:
   const result = await listAvailableStudentTasks(connection, enrollment, { page: 1, limit: 20, dayNumber: workspace.currentDay }, now);
   return {
     total: result.total,
-    records: result.tasks.filter(task => task.access.unlocked).map(task => ({
+    records: sanitizeTasks(result.tasks.filter(task => task.access.unlocked).map(task => ({
       id: task.id, title: task.title, description: task.description, domain: task.domain,
       planCode: task.planCode, dayNumber: task.dayNumber, status: task.status,
       difficulty: task.difficulty, estimatedMinutes: task.estimatedMinutes, dueAt: task.access.dueAt,
-    })),
+    })), workspace) ?? [],
   };
 }
 async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, now: Date, sessionExpiresAt: string) {
@@ -2169,7 +2202,8 @@ export async function HEAD(
     headers: result.headers,
   });
 }
-export async function OPTIONS() {
+export async function OPTIONS(request: Request) {
+  try { assertOrigin(request); } catch (error) { return errorResponse(error, randomUUID()); }
   return new NextResponse(null, {
     status: 204,
     headers: {

@@ -19,6 +19,21 @@ export function isKnownStudentAdminPermission(
 }
 
 export const STUDENT_ADMIN_OPERATION_PERMISSIONS = Object.freeze({
+  dashboard: Object.freeze(["dashboard"] as const),
+  applications: Object.freeze(["applications", "students", "payments", "reviewVerifiedPayments"] as const),
+  internshipApproval: Object.freeze(["applications", "students", "internships", "payments", "reviewVerifiedPayments", "approveInternships"] as const),
+  internshipRejection: Object.freeze(["applications", "students", "internships", "payments", "reviewVerifiedPayments", "rejectInternships"] as const),
+  credentialGeneration: Object.freeze(["applications", "students", "internships", "payments", "reviewVerifiedPayments", "approveInternships", "generateDashboardCredentials"] as const),
+  dashboardActivation: Object.freeze(["applications", "dashboard", "students", "internships", "payments", "reviewVerifiedPayments", "approveInternships", "generateDashboardCredentials", "activateStudentDashboard"] as const),
+  dashboardSuspension: Object.freeze(["students", "suspendStudentDashboard"] as const),
+  taskManagement: Object.freeze(["internships", "manageInternshipTasks"] as const),
+  taskEvaluation: Object.freeze(["internships", "manageInternshipTasks", "evaluateInternshipTasks"] as const),
+  assessmentManagement: Object.freeze(["internships", "manageInternshipAssessments"] as const),
+  projectManagement: Object.freeze(["internships", "manageInternshipProjects"] as const),
+  certificateView: Object.freeze(["certificates"] as const),
+  certificateReview: Object.freeze(["certificates", "reviewCertificates"] as const),
+  certificatePreview: Object.freeze(["certificates", "reviewCertificates"] as const),
+  certificateDraft: Object.freeze(["certificates", "reviewCertificates"] as const),
   emailCenter: Object.freeze(["manageEmailCenter"] as const),
 
   internshipInvitation: Object.freeze([
@@ -86,19 +101,24 @@ function isPermissionRecord(
     return false;
   }
 
-  const prototype: unknown = Object.getPrototypeOf(value);
-
-  return prototype === Object.prototype || prototype === null;
+  try {
+    const prototype: unknown = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  } catch {
+    return false;
+  }
 }
 
 function readOwnPermission(
   permissions: Record<string, unknown>,
   permission: StudentAdminPermission,
 ): boolean {
-  const descriptor = Object.getOwnPropertyDescriptor(
-    permissions,
-    permission,
-  );
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = Object.getOwnPropertyDescriptor(permissions, permission);
+  } catch {
+    return false;
+  }
 
   return (
     descriptor !== undefined &&
@@ -147,6 +167,7 @@ export function isValidStudentAdminPermissionPayload(
     return false;
   }
 
+  try {
   const keys = Reflect.ownKeys(value);
 
   if (
@@ -169,6 +190,9 @@ export function isValidStudentAdminPermissionPayload(
       typeof descriptor.value === "boolean"
     );
   });
+  } catch {
+    return false;
+  }
 }
 
 export function hasStudentAdminPermission(
@@ -329,4 +353,28 @@ export function areStudentAdminPermissionsEqual(
       readOwnPermission(first, permission) ===
       readOwnPermission(second, permission),
   );
+}
+export function canPerformApprovedStudentAdminOperation(
+  effectivePermissions: unknown,
+  mainAdminApproved: unknown,
+  operation: unknown,
+): boolean {
+  if (!isKnownStudentAdminOperation(operation)) return false;
+  if (operation !== "dashboard" && mainAdminApproved !== true) return false;
+  return canPerformStudentAdminOperation(effectivePermissions, operation);
+}
+
+export function getStudentAdminOperationCapabilities(
+  effectivePermissions: unknown,
+  mainAdminApproved: unknown,
+): Readonly<Record<StudentAdminOperation, boolean>> {
+  const capabilities = Object.create(null) as Record<StudentAdminOperation, boolean>;
+  for (const operation of Object.keys(STUDENT_ADMIN_OPERATION_PERMISSIONS)) {
+    if (isKnownStudentAdminOperation(operation)) {
+      capabilities[operation] = canPerformApprovedStudentAdminOperation(
+        effectivePermissions, mainAdminApproved, operation,
+      );
+    }
+  }
+  return Object.freeze(capabilities);
 }

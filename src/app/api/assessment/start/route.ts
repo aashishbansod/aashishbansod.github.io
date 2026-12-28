@@ -1,6 +1,6 @@
 import "server-only";
 import { normalizeAssessmentDomain } from "@/models/Assessment";
-import { STUDENT_AUTH_COOKIE_NAME } from "@/lib/auth";
+import { STUDENT_AUTH_COOKIE_NAME, getVerifiedApplicantFromToken } from "@/lib/auth";
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { POST as studentAssessmentPost } from "@/app/api/student/assessment/route";
@@ -34,7 +34,7 @@ function json(value: unknown, status = 200): NextResponse { return NextResponse.
 function fail(message: string, code: string, status: number): NextResponse { return json({ success: false, message, code, error: { code, message } }, status); }
 function sameOrigin(request: NextRequest): boolean {
   const site = request.headers.get("sec-fetch-site");
-  if (site === "cross-site" || site === "same-site") return false;
+  if (site && site !== "same-origin" && site !== "none") return false;
   const source = request.headers.get("origin") ?? request.headers.get("referer");
   if (!source) return false;
   try { return new URL(source).origin === request.nextUrl.origin; } catch { return false; }
@@ -63,7 +63,7 @@ async function validateBody(request: NextRequest): Promise<NextResponse | null> 
   } catch { return fail("Invalid request body.", "INVALID_BODY", 400); }
   finally { reader.releaseLock(); }
   if (length !== null && size !== Number(length)) return fail("Request length mismatch.", "INVALID_CONTENT_LENGTH", 400);
-  if (!raw.trim()) return null;
+  if (!raw.length) return null;
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return fail("Content-Type must be application/json.", "UNSUPPORTED_CONTENT_TYPE", 415);
   try {
     const value: unknown = JSON.parse(raw);
@@ -79,6 +79,7 @@ function internalRequest(request: NextRequest, path: string, method: "GET" | "PO
   if (method === "POST") url.searchParams.set("scope", "selection");
   const headers = new Headers(request.headers);
   headers.set("cache-control", "no-store");
+  for (const key of ["x-user-id", "x-user-role", "x-student-id", "x-admin-id", "x-applicant-id", "authorization"]) headers.delete(key);
   for (const key of ["content-length", "content-encoding", "transfer-encoding"]) headers.delete(key);
   headers.set("content-type", "application/json");
   return new NextRequest(url, { method, headers, ...(method === "POST" ? { body: JSON.stringify({ action: "start" }) } : {}) });
@@ -102,7 +103,7 @@ function serializeStart(data: RecordValue, requestId: string, resumed: boolean):
   const startedAt = text(attempt.startedAt);
   const deadline = text(attempt.deadline);
   const start = Date.parse(startedAt), end = Date.parse(deadline), now = Date.now();
-  if (!id || !domainKey(domain) || domainKey(domain) !== domainKey(student.applicationDomain ?? student.internshipTrack ?? student.domain) || !Number.isInteger(threshold) || threshold < 1 || threshold > 90 || duration !== 90 || !Number.isFinite(start) || !Number.isFinite(end) || start > now || Math.abs(end - start - duration * 60000) > 1000 || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(text(attempt.attemptId)) || attempt.status !== "in-progress") return fail("The assessment attempt requires administrative review.", "INVALID_ATTEMPT_STATE", 409);
+  if (!text(student.studentId) || !text(student.applicationId) || !id || !domainKey(domain) || domainKey(domain) !== domainKey(student.applicationDomain ?? student.internshipTrack ?? student.domain) || !Number.isInteger(threshold) || threshold !== 36 || duration !== 90 || !Number.isFinite(start) || !Number.isFinite(end) || start > now || end - start !== duration * 60000 || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(text(attempt.attemptId)) || attempt.status !== "in-progress") return fail("The assessment attempt requires administrative review.", "INVALID_ATTEMPT_STATE", 409);
   if (end <= now) return fail("Assessment time has expired. Refresh to complete submission.", "ATTEMPT_STATE_CHANGED", 409);
   const questions = (Array.isArray(attempt.questions) ? attempt.questions : []).map(value => {
     const q = record(value);
@@ -115,7 +116,7 @@ function serializeStart(data: RecordValue, requestId: string, resumed: boolean):
   questions.sort((a, b) => a.order - b.order);
   if (questions.some((q, index) => q.difficulty !== (index < 30 ? "easy" : index < 60 ? "medium" : "hard"))) return fail("Invalid assessment section order.", "INVALID_QUESTION_BANK", 409);
   const safeAttempt = { answeredCount: answers.length, attemptId: text(attempt.attemptId), status: "in-progress", questions, answers, startedAt, deadline, finalDeadline: deadline, remainingSeconds: Math.ceil((end - now) / 1000) };
-  const safeAssessment = { id, assessmentId: id, title: text(assessment.title), domain, questionCount: 90, totalQuestions: 90, totalMarks: 90, passingMarks: threshold, passingPercentage: threshold / 90 * 100, durationMinutes: duration };
+  const safeAssessment = { id, assessmentId: id, title: text(assessment.title), domain, questionCount: 90, totalQuestions: 90, totalMarks: 90, passingMarks: threshold, passingPercentage: 40, durationMinutes: duration };
   return json({ success: true, data: { student: { studentId: text(student.studentId), applicationId: text(student.applicationId), fullName: text(student.fullName), domain, internshipTrack: domain }, attempt: safeAttempt, assessment: safeAssessment, ...safeAttempt, serverTime: new Date(now).toISOString() }, attempt: safeAttempt, assessment: safeAssessment, resumed, meta: { requestId, resumed, serverTime: new Date(now).toISOString() } }, resumed ? 200 : 201);
 }
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -123,7 +124,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
     if (!sameOrigin(request)) return fail("Cross-origin requests are not allowed.", "CROSS_ORIGIN_REQUEST_BLOCKED", 403);
     const tokens = request.cookies.getAll(STUDENT_AUTH_COOKIE_NAME);
-    if (tokens.length !== 1 || !tokens[0]?.value) return fail("Applicant login required.", "AUTH_REQUIRED", 401);
+    if (tokens.length !== 1 || !tokens[0]?.value || tokens[0].value.length > 8192) return fail("Applicant login required.", "AUTH_REQUIRED", 401);
+    const applicant = await getVerifiedApplicantFromToken(tokens[0].value);
+    if (!applicant) return fail("Applicant session is invalid or expired.", "AUTH_REQUIRED", 401);
     const invalid = await validateBody(request);
     if (invalid) return invalid;
     const before = await readState(request);
@@ -133,6 +136,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return serializeStart(before.data, requestId, true);
     }
     if (before.data.status !== "not-started") return fail("This assessment cannot be restarted.", "ATTEMPT_STATE_CHANGED", 409);
+    if (!(await getVerifiedApplicantFromToken(tokens[0].value))) return fail("Applicant session is invalid or expired.", "AUTH_REQUIRED", 401);
     const result = await studentAssessmentPost(internalRequest(request, "/api/student/assessment", "POST"));
     if (!result.ok) {
       const rejected = record(await result.clone().json().catch(() => null));
@@ -147,6 +151,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (!after.data.attempt) return fail("The selection attempt could not be verified. Refresh or contact support.", "ATTEMPT_NOT_VERIFIED", 409);
     if (committedId && text(record(after.data.attempt).attemptId) !== committedId) return fail("Assessment attempt identity mismatch.", "ATTEMPT_NOT_VERIFIED", 409);
     if (record(after.data.attempt).status !== "in-progress") return fail("This assessment has already ended. Refresh to view your result.", "ATTEMPT_STATE_CHANGED", 409);
+    if (!(await getVerifiedApplicantFromToken(tokens[0].value))) return fail("Applicant session is invalid or expired.", "AUTH_REQUIRED", 401);
     return serializeStart(after.data, requestId, result.status !== 201);
   } catch (error) {
     console.error("[assessment/start]", { requestId, name: error instanceof Error ? error.name : "UnknownError" });
@@ -157,5 +162,8 @@ export async function GET() { return fail("Method not allowed. Use POST.", "METH
 export async function PUT() { return GET(); }
 export async function PATCH() { return GET(); }
 export async function DELETE() { return GET(); }
-export async function OPTIONS() { return new NextResponse(null, { status: 204, headers: HEADERS }); }
+export async function OPTIONS(request: NextRequest) {
+  if (!sameOrigin(request)) return fail("Cross-origin requests are not allowed.", "CROSS_ORIGIN_REQUEST_BLOCKED", 403);
+  return new NextResponse(null, { status: 204, headers: HEADERS });
+}
 export async function HEAD() { return new NextResponse(null, { status: 405, headers: HEADERS }); }

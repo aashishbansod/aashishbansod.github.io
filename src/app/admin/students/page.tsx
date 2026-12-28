@@ -252,12 +252,13 @@ function planName(student: Student): string {
 
 function paymentLabel(student: Student): string {
   if (normalizedStatus(student.paymentStatus) === "refunded") return "Refunded";
-  if (student.planFlow?.paymentVerified === true) return "Paid · student record";
+  if (student.planFlow?.paymentVerified === true) return "Paid · ledger verified";
   if (normalizedStatus(student.paymentStatus) === "paid") return "Paid · review required";
   return safeText(student.paymentStatus, "Not recorded");
 }
 
 function journeyStage(student: Student): string {
+  if (student.internshipStatus === "completed") return "Internship completed";
   if (student.planFlow?.dashboardAccessEligible === true) return "Dashboard eligible · record";
   if (student.planFlow?.paymentVerified === true) return student.studentOpsApprovalStatus === "approved" ? "Operations approved" : "Operations review";
   if (normalizedStatus(student.paymentStatus) === "paid") return "Payment review required";
@@ -384,6 +385,58 @@ function StatusPill({ value }: { value: string }) {
   );
 }
 
+interface CompletionReview {
+  progress: { studentId: string; internId: string; overallProgressPercentage: number; progressVerified: boolean; completionEligible: boolean; durationCompleted: boolean; certificateEligible: boolean; progressEvidenceDigest: string; completionApprovalStatus?: string; blockers?: string[]; taskCompletionPercentage?: number; weeklyAssessmentPercentage?: number; coding?: { percentage?: number }; projects?: { percentage?: number }; attendance?: { percentage?: number } };
+  canApproveCompletion: boolean;
+  canSynchronizeCompletion: boolean;
+}
+
+function CompletionPanel({ id, onChanged }: { id: string; onChanged: () => void }) {
+  const [review, setReview] = useState<CompletionReview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [reason, setReason] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const lock = useRef(false);
+  const loadedAt = useRef(0);
+  const [fresh, setFresh] = useState(false);
+  useEffect(() => { const timer = window.setInterval(() => setFresh(Date.now() - loadedAt.current < 60000), 1000); return () => window.clearInterval(timer); }, []);
+  async function run(action?: "approve-completion" | "sync-completion") {
+    if (lock.current || !/^[a-f0-9]{24}$/i.test(id)) return;
+    const p = review?.progress;
+    if (action && (!p || !confirmed || Date.now() - loadedAt.current >= 60000 || !p.progressVerified || !p.completionEligible || !p.durationCompleted || p.overallProgressPercentage !== 100 || !/^[a-f0-9]{64}$/.test(p.progressEvidenceDigest) || (action === "approve-completion" ? !review.canApproveCompletion || reason.trim().length < 10 || reason.trim().length > 500 || /[\x00-\x1f\x7f]/.test(reason) : !review.canSynchronizeCompletion))) return;
+    lock.current = true; setBusy(true); setMessage(""); setConfirmed(false); setReview(null); setFresh(false);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(action ? API_URL : `${API_URL}?view=completion&id=${encodeURIComponent(id)}`, { method: action ? "POST" : "GET", credentials: "same-origin", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json", ...(action ? { "Content-Type": "application/json" } : {}) }, ...(action && p ? { body: JSON.stringify({ action, id, expectedEvidenceDigest: p.progressEvidenceDigest, ...(action === "approve-completion" ? { reason: reason.trim() } : {}) }) } : {}) });
+      if (response.status === 401) { window.location.replace("/admin/login"); return; }
+      const payload = await response.json();
+      if (!response.ok || payload.success !== true) throw new Error(safeText(payload.message, "Completion review unavailable."));
+      if (action) {
+        if (payload.data?.mainStudentSynchronized !== true || payload.data?.certificateEligible !== true) throw new Error("Synchronization not confirmed. Reload verified progress.");
+        setMessage("Completion synchronized. Certificate issuance remains a separate step."); setReason(""); onChanged();
+      } else {
+        const data = payload.data as CompletionReview;
+        if (!data?.progress || data.progress.studentId !== id || typeof data.progress.overallProgressPercentage !== "number" || !Number.isFinite(data.progress.overallProgressPercentage) || data.progress.overallProgressPercentage < 0 || data.progress.overallProgressPercentage > 100) throw new Error("Invalid progress response.");
+        setReview(data); loadedAt.current = Date.now(); setFresh(true);
+      }
+    } catch (error) { setMessage(`${error instanceof Error ? error.message : "Request failed."} Reload verified progress before retrying.`); }
+    finally { window.clearTimeout(timeout); lock.current = false; setBusy(false); }
+  }
+  const p = review?.progress;
+  const eligible = fresh && p?.progressVerified === true && p.completionEligible === true && p.durationCompleted === true && p.overallProgressPercentage === 100 && /^[a-f0-9]{64}$/.test(p.progressEvidenceDigest);
+  return <section className="space-y-4 rounded-2xl border border-blue-200 bg-blue-50/40 p-4">
+    <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-black text-blue-950">Verified completion review</h3><button type="button" disabled={busy} onClick={() => void run()} className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">{busy ? "Processing…" : "Load verified progress"}</button></div>
+    <p className="text-xs text-slate-600">Server evidence and Main Admin permission are required. Approval does not issue a certificate automatically.</p>
+    {message && <p role="status" className="break-words rounded-xl bg-white p-3 text-sm text-slate-700">{message}</p>}
+    {p && <><div className="grid gap-2 sm:grid-cols-2">{[["Overall progress", p.overallProgressPercentage], ["Daily tasks", p.taskCompletionPercentage], ["Weekly assessments", p.weeklyAssessmentPercentage], ["Coding", p.coding?.percentage], ["Projects", p.projects?.percentage], ["Attendance", p.attendance?.percentage]].map(([label, value]) => <Detail key={String(label)} label={String(label)} value={typeof value === "number" && Number.isFinite(value) ? `${value}%` : "Not confirmed"} />)}<Detail label="Duration completed" value={p.durationCompleted === true ? "Yes" : "No"}/><Detail label="Evidence verified" value={p.progressVerified === true ? "Yes" : "No"}/><Detail label="Completion approval" value={safeText(p.completionApprovalStatus)}/><Detail label="Certificate eligibility" value={p.certificateEligible === true ? "Eligible" : "Not eligible"}/></div>
+    {Array.isArray(p.blockers) && p.blockers.length > 0 && <div className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">{p.blockers.filter(v => typeof v === "string").map((v,i) => <p key={i}>{v}</p>)}</div>}
+    {!fresh && <p className="text-sm text-amber-800">Review expired. Reload evidence.</p>}
+    {eligible && (review?.canApproveCompletion === true || review?.canSynchronizeCompletion === true) && <div className="space-y-3">{review.canApproveCompletion === true && <textarea aria-label="Completion approval reason" value={reason} onChange={e => { setReason(e.target.value); setConfirmed(false); }} maxLength={500} placeholder="Review reason (10–500 characters)" className="w-full rounded-xl border border-slate-200 bg-white p-3 text-sm"/>}<label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)}/>I confirm the verified completion evidence.</label><button type="button" disabled={busy || !confirmed || (review.canApproveCompletion === true && (reason.trim().length < 10 || /[\x00-\x1f\x7f]/.test(reason)))} onClick={() => void run(review.canApproveCompletion === true ? "approve-completion" : "sync-completion")} className="rounded-xl bg-blue-700 px-4 py-3 text-sm font-bold text-white disabled:opacity-40">{review.canApproveCompletion === true ? "Approve and synchronize completion" : "Synchronize approved completion"}</button></div>}</>}
+  </section>;
+}
+
 export default function AdminStudentsPage() {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [planFilter, setPlanFilter] = useState("all");
@@ -409,7 +462,7 @@ export default function AdminStudentsPage() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setSearch(searchInput.trim());
+      setSearch(searchInput.normalize("NFKC").trim().slice(0, 100));
       setPage(1);
     }, 300);
     return () => window.clearTimeout(timer);
@@ -866,7 +919,7 @@ export default function AdminStudentsPage() {
                 onChange={(event) => setSearchInput(event.target.value)}
                 placeholder="Search name, Student ID, email, college or domain..."
                 aria-label="Search students"
-                maxLength={120}
+                maxLength={100}
                 className="h-12 w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-4 text-sm outline-none transition placeholder:text-slate-400 focus:border-blue-400 focus:bg-white focus:ring-4 focus:ring-blue-50"
               />
               {searchInput ? (
@@ -903,6 +956,14 @@ export default function AdminStudentsPage() {
                   <option value="verified">Email verified</option>
                   <option value="assessment_passed">Assessment passed</option>
                   <option value="assessment_failed">Assessment failed</option>
+<option value="paid">Recorded paid</option>
+<option value="payment_pending">Payment pending</option>
+<option value="operations_pending">Student Admin review</option>
+<option value="dashboard_active">Dashboard active</option>
+<option value="selection_expired">Selection expired</option>
+<option value="internship_expired">Internship expired</option>
+<option value="completed">Completed</option>
+
                 </select>
               </label>
 
@@ -1360,6 +1421,7 @@ export default function AdminStudentsPage() {
                 </section>
               </div>
 
+              {selectedStudent._id && /^[a-f0-9]{24}$/i.test(selectedStudent._id) && selectedStudent.planFlow?.paymentVerified === true && <div className="px-5 pb-5 sm:px-6"><CompletionPanel key={selectedStudent._id} id={selectedStudent._id} onChanged={() => void loadStudents("refresh")} /></div>}
               <div className="flex justify-end border-t border-slate-100 bg-slate-50/70 p-4 sm:px-6">
                 <button
                   type="button"

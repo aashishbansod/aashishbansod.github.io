@@ -21,6 +21,8 @@ import connectDB from "@/lib/db";
 import {
   createAccessToken,
   getVerifiedStudentCertificateFromToken,
+  getVerifiedApplicantStatusFromToken,
+  getVerifiedApplicantFromToken,
   verifyAccessToken,
   verifyPassword,
   hashPassword,
@@ -310,9 +312,8 @@ function getAdminSecurity(admin: DatabaseRecord): DatabaseRecord {
   return asRecord(admin.security);
 }
 function isLocked(lockedFlag: unknown, lockedUntilValue: unknown): boolean {
-  if (lockedFlag !== true) return false;
   const lockedUntil = dateValue(lockedUntilValue);
-  return !lockedUntil || lockedUntil.getTime() > Date.now();
+  return lockedUntil ? lockedUntil.getTime() > Date.now() : lockedFlag === true;
 }
 function lockRemaining(lockedUntilValue: unknown): number {
   const lockedUntil = dateValue(lockedUntilValue);
@@ -502,7 +503,7 @@ function sanitizeStudent(
     ...(stringValue(student.phone) ? { phone: stringValue(student.phone) } : {}),
     isEmailVerified: student.emailVerified === true,
     authenticationMode: mode,
-    applicationId: stringValue(student.applicationId),
+    applicationId: idString(student.applicationId),
     flowVersion: numberValue(student.flowVersion, 1),
     applicantId: stringValue(student.applicantId),
     applicationDomain: stringValue(student.applicationDomain),
@@ -612,7 +613,7 @@ async function updateAdminLogin(admin: DatabaseRecord): Promise<boolean> {
       role: stringValue(admin.role),
       "security.sessionVersion": getAdminSecurity(admin).sessionVersion ?? { $exists: false },
       $or: [
-        { "security.accountLocked": { $ne: true } },
+        { "security.accountLocked": { $ne: true }, $or: [{ "security.lockedUntil": null }, { "security.lockedUntil": { $lte: new Date() } }] },
         { "security.lockedUntil": { $lte: new Date() } },
       ],
     } as never),
@@ -644,7 +645,7 @@ async function updateStudentAdminLogin(
       mainAdminApprovalStatus: admin.mainAdminApprovalStatus,
       permissionsVersion: admin.permissionsVersion ?? { $exists: false },
       "security.sessionVersion": getAdminSecurity(admin).sessionVersion ?? { $exists: false },
-      $or: [{ "security.accountLocked": { $ne: true } }, { "security.lockedUntil": { $lte: new Date() } }],
+      $or: [{ "security.accountLocked": { $ne: true }, $or: [{ "security.lockedUntil": null }, { "security.lockedUntil": { $lte: new Date() } }] }, { "security.lockedUntil": { $lte: new Date() } }],
     } as never),
     {
       $set: {
@@ -670,7 +671,7 @@ async function updateStudentMainLogin(student: DatabaseRecord): Promise<boolean>
       applicantSessionVersion: student.applicantSessionVersion ?? { $exists: false },
       applicationStatus: stringValue(student.applicationStatus),
       adminApprovalStatus: stringValue(student.adminApprovalStatus),
-      $or: [{ accountLocked: { $ne: true } }, { lockedUntil: { $lte: new Date() } }],
+      $or: [{ accountLocked: { $ne: true }, $or: [{ "lockedUntil": null }, { "lockedUntil": { $lte: new Date() } }] }, { lockedUntil: { $lte: new Date() } }],
     } as never),
     {
       $set: {
@@ -712,7 +713,7 @@ async function updateStudentDashboardLogin(
       internshipStartedAt: student.internshipStartedAt,
       dashboardStudentId: student.dashboardStudentId,
       dashboardDeactivatedAt: null,
-      $or: [{ dashboardAccountLocked: { $ne: true } }, { dashboardLockedUntil: { $lte: new Date() } }],
+      $or: [{ dashboardAccountLocked: { $ne: true }, $or: [{ "dashboardLockedUntil": null }, { "dashboardLockedUntil": { $lte: new Date() } }] }, { dashboardLockedUntil: { $lte: new Date() } }],
     } as never),
     {
       $set: {
@@ -1132,7 +1133,8 @@ async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<Log
   if (!stringValue(student.applicationId) || student.initialCredentialsRevokedAt || student.isActive !== true || studentMainIsLocked(student)) {
     return failure("Initial portal access is no longer available.", "LOGIN_DISABLED");
   }
-  if (student.journeyExpired === true) {
+  const statusOnly = isStatus(student.paymentStatus, "paid") || student.paymentReconciliationRequired === true;
+  if (student.journeyExpired === true && !statusOnly) {
     console.warn("[CyberNet Auth] Applicant access denied", { blocker: "JOURNEY_EXPIRED_FLAG" });
     return failure("Initial portal access requires Main Admin verification.", "CREDENTIALS_EXPIRED");
   }
@@ -1141,24 +1143,21 @@ async function validateMainStudentWorkflow(student: DatabaseRecord): Promise<Log
   if (student.flowVersion === 2) {
     const issued = dateValue(student.credentialsGeneratedAt)?.getTime();
     const expiry = dateValue(student.credentialsExpiresAt)?.getTime();
-    if (issued === undefined || expiry === undefined || issued > now || expiry <= issued || expiry > issued + 72 * 3600000) {
+    if (issued === undefined || expiry === undefined || issued > now || expiry !== issued + 72 * 3600000) {
       console.warn("[CyberNet Auth] Applicant access denied", { blocker: "INVALID_ORIGINAL_CREDENTIAL_WINDOW" });
       return failure("Applicant credential dates require Main Admin verification.", "CREDENTIALS_EXPIRED");
     }
-    if (expiry <= now) return failure("Your original applicant credentials have expired.", "CREDENTIALS_EXPIRED");
+    if (expiry <= now && !statusOnly) return failure("Your original applicant credentials have expired.", "CREDENTIALS_EXPIRED");
     const journey = dateValue(student.journeyExpiresAt)?.getTime();
-    if (student.journeyExpiresAt != null && (journey === undefined || journey <= now)) {
+    if (!statusOnly && student.journeyExpiresAt != null && (journey === undefined || journey <= now)) {
       console.warn("[CyberNet Auth] Applicant access denied", { blocker: "JOURNEY_DEADLINE_CONFLICT" });
       return failure("Applicant access dates require Main Admin verification.", "CREDENTIALS_EXPIRED");
     }
   }
-  if (isStatus(student.paymentStatus, "paid") || student.paymentReconciliationRequired === true) {
+  if (statusOnly) {
     const issued = dateValue(student.credentialsGeneratedAt)?.getTime();
     const expiry = dateValue(student.credentialsExpiresAt)?.getTime();
-    const journey = dateValue(student.journeyExpiresAt)?.getTime();
-    if (issued === undefined || expiry === undefined || issued > now || expiry <= now || expiry <= issued || expiry > issued + 72 * 3600000 || (student.journeyExpiresAt != null && (journey === undefined || journey <= now))) {
-      return failure("Your original applicant credentials have expired.", "CREDENTIALS_EXPIRED");
-    }
+    if (issued === undefined || expiry === undefined || issued > now || expiry <= issued || expiry > issued + 72 * 3600000) return failure("Applicant credential dates require Main Admin verification.", "CREDENTIALS_EXPIRED");
     return null;
   }
   const passed = hasStudentPassedAssessment(student as Parameters<typeof hasStudentPassedAssessment>[0]);
@@ -1215,7 +1214,7 @@ async function resolveAuthenticatedApplicantJourney(student: DatabaseRecord): Pr
       stringValue(student.paymentCurrency).toUpperCase() === "INR";
     return selected
       ? { applicantJourneyStage: "payment", applicantNextPath: "/student/payment" }
-      : { applicantJourneyStage: "assessment-result", applicantNextPath: "/assessment" };
+      : { applicantJourneyStage: "internship-selection", applicantNextPath: "/student/internships" };
   }
   if (isStatus(student.resultStatus, "failed") || isStatus(student.assessmentStatus, "failed", "evaluated")) {
     return { applicantJourneyStage: "assessment-result", applicantNextPath: "/assessment" };
@@ -1276,15 +1275,19 @@ async function authenticateStudentMain(
   const currentError = await validateMainStudentWorkflow(currentStudent);
   if (currentError) return currentError;
   const currentUser: AuthUser = { ...sanitizeStudent(currentStudent, "student"), ...await resolveAuthenticatedApplicantJourney(currentStudent) };
-  const deadline = isStatus(currentStudent.paymentStatus, "paid") || currentStudent.paymentReconciliationRequired === true ? null : dateValue(isStatus(currentStudent.resultStatus, "passed") ? currentStudent.internshipSelectionDeadlineAt : currentStudent.credentialsExpiresAt);
+  const statusOnly = currentUser.applicantJourneyStage === "payment-review" || currentUser.applicantJourneyStage === "admission-review";
+  const deadline = dateValue(isStatus(currentStudent.resultStatus, "passed") ? currentStudent.internshipSelectionDeadlineAt : currentStudent.credentialsExpiresAt);
   const deadlines = [deadline, dateValue(currentStudent.credentialsExpiresAt), dateValue(currentStudent.journeyExpiresAt)].filter((value): value is Date => value !== null);
-  const expiresIn = deadlines.length ? Math.min(AUTH_SESSION_MAX_AGE, Math.floor((Math.min(...deadlines.map(value => value.getTime())) - Date.now()) / 1000)) : AUTH_SESSION_MAX_AGE;
+  const expiresIn = statusOnly ? Math.min(AUTH_SESSION_MAX_AGE, 900) : deadlines.length ? Math.min(AUTH_SESSION_MAX_AGE, Math.floor((Math.min(...deadlines.map(value => value.getTime())) - Date.now()) / 1000)) : 0;
   if (expiresIn < 1) return failure("Student credentials have expired.", "CREDENTIALS_EXPIRED");
+  const token = createUserToken(currentUser, expiresIn);
+  const authorized = statusOnly ? await getVerifiedApplicantStatusFromToken(token) : await getVerifiedApplicantFromToken(token);
+  if (!authorized) return failure("Applicant authorization changed. Please contact Main Admin or sign in again.", "SESSION_CHANGED");
   return {
     success: true,
     message: "Student login successful.",
     user: currentUser,
-    token: createUserToken(currentUser, expiresIn),
+    token,
     expiresIn,
   };
 }

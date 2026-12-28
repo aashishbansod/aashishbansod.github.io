@@ -519,6 +519,9 @@ function errorResponse(
 
         message: error.message,
 
+        checkoutAllowed: false,
+        retryable: false,
+        ...(error.details.reconciliationRequired === true || error.code === "PAYMENT_RECONCILIATION_REQUIRED" ? { reconciliationRequired: true, refreshStatusRequired: true } : {}),
         ...error.details,
 
       },
@@ -556,6 +559,7 @@ function errorResponse(
       message:
 
         "Unable to prepare payment safely. Refresh payment status or contact support.",
+      checkoutAllowed: false, retryable: false, refreshStatusRequired: true,
 
     },
 
@@ -980,7 +984,7 @@ function assertStudentAccount(
 
   }
 
-  if (student.accountLocked === true) {
+  if (student.accountLocked === true || (toDate(student.lockedUntil)?.getTime() ?? 0) > now) {
 
     const lockedUntil = toDate(
 
@@ -2194,15 +2198,10 @@ async function assertPaymentLedger(student: StudentRecord): Promise<void> {
 
   const studentId = cleanString(student.studentId);
 
-  const records = Payment.find({
-
-    $or: studentId
-
-      ? [{ studentId: String(student._id) }, { studentId }]
-
-      : [{ studentId: String(student._id) }],
-
-  })
+  const identities: Array<{ studentId?: string; applicationId?: string; applicantId?: string; orderId?: string }> = [{ studentId: String(student._id) }, { studentId }, { applicationId: cleanString(student.applicationId) }];
+  if (cleanString(student.applicantId)) identities.push({ applicantId: cleanString(student.applicantId) });
+  if (cleanString(student.razorpayOrderId)) identities.push({ orderId: cleanString(student.razorpayOrderId) });
+  const records = Payment.find({ $or: identities })
 
     .maxTimeMS(8000).lean().cursor({ batchSize: 100 });
 
@@ -2210,6 +2209,7 @@ async function assertPaymentLedger(student: StudentRecord): Promise<void> {
 
   let matches = 0;
 
+  try {
   for await (const record of records) {
 
     if (String(record.studentId) !== String(student.studentId) || record.applicationId !== student.applicationId || normalizeEmail(record.email) !== normalizeEmail(student.email) || record.reconciliationRequired === true) {
@@ -2240,7 +2240,7 @@ async function assertPaymentLedger(student: StudentRecord): Promise<void> {
 
     if (record.orderId !== order && hasClosedUnpaidCheckoutEvidence(record)) continue;
 
-    if (order && record.orderId === order && record.status === "pending" && parsePlanCode(record.planCode) === parsePlanCode(student.internshipPlanCode) && toNumber(record.amount) === toNumber(student.paymentAmount) && record.currency === "INR" && !record.archivedAt && !record.paymentId && !record.verifiedAt && String(record.internshipId) === String(student.internshipId) && record.attemptGroupId === student.paymentAttemptGroupId && !["authorized", "captured"].includes(normalizeStatus(record.gatewayPaymentStatus)) && !["pending", "processing", "failed"].includes(normalizeStatus(record.reconciliationStatus))) {
+    if (order && record.orderId === order && record.status === "pending" && !record.checkoutClosure && !record.checkoutClosedAt && !record.refundedAt && !record.gatewayPaymentCapturedAt && normalizeStatus(record.gatewayOrderStatus) !== "paid" && !["authorized", "captured", "refunded"].includes(normalizeStatus(record.gatewayPaymentStatus)) && !(record.paymentAttempts ?? []).some(attempt => ["authorized", "captured", "refunded"].includes(normalizeStatus(attempt.status))) && (toNumber(record.totalRefundedAmountInPaise) ?? 0) === 0 && (toNumber(record.totalRefundedAmount) ?? 0) === 0 && parsePlanCode(record.planCode) === parsePlanCode(student.internshipPlanCode) && toNumber(record.amount) === toNumber(student.paymentAmount) && record.currency === "INR" && !record.archivedAt && !record.paymentId && !record.verifiedAt && String(record.internshipId) === String(student.internshipId) && record.attemptGroupId === student.paymentAttemptGroupId && !["authorized", "captured"].includes(normalizeStatus(record.gatewayPaymentStatus)) && !["pending", "processing", "failed"].includes(normalizeStatus(record.reconciliationStatus))) {
 
       matches++;
 
@@ -2250,6 +2250,10 @@ async function assertPaymentLedger(student: StudentRecord): Promise<void> {
 
     fail("PAYMENT_RECONCILIATION_REQUIRED", "Existing payment activity requires review.", 409);
 
+  }
+
+  } finally {
+    await records.close().catch(() => undefined);
   }
 
   if (matches !== (order ? 1 : 0) || Boolean(order) !== Boolean(student.paymentAttemptGroupId)) {
@@ -2381,15 +2385,19 @@ export async function POST(
 
       const status = Number.isInteger(result.status) && result.status >= 400 && result.status <= 599 ? result.status : 503;
 
-      return jsonResponse({ success: false, code: result.code, message: result.message, reconciliationRequired: /RECONCILIATION|CONFLICT|REFUND|MISMATCH|CHECKOUT_EXPIRED|SAVE_FAILED|EXISTING_ORDER|PAYMENT_IN_PROGRESS|HISTORY_UNCONFIRMED/.test(result.code), retryable: result.code === "PAYMENT_ORDER_CREATION_IN_PROGRESS", refreshStatusRequired: /RECONCILIATION|CONFLICT|REFUND|MISMATCH|CHECKOUT_EXPIRED|SAVE_FAILED|EXISTING_ORDER|PAYMENT_IN_PROGRESS|HISTORY_UNCONFIRMED|RESERVATION/.test(result.code) }, status, requestId);
+      return jsonResponse({ success: false, checkoutAllowed: false, code: result.code, message: result.message, reconciliationRequired: /RECONCILIATION|CONFLICT|REFUND|MISMATCH|CHECKOUT_EXPIRED|SAVE_FAILED|EXISTING_ORDER|PAYMENT_IN_PROGRESS|HISTORY_UNCONFIRMED/.test(result.code), retryable: result.code === "PAYMENT_ORDER_CREATION_IN_PROGRESS", refreshStatusRequired: /RECONCILIATION|CONFLICT|REFUND|MISMATCH|CHECKOUT_EXPIRED|SAVE_FAILED|EXISTING_ORDER|PAYMENT_IN_PROGRESS|HISTORY_UNCONFIRMED|RESERVATION/.test(result.code) }, status, requestId);
 
     }
 
     const data = result.data;
 
+    const confirmedAuth = await authenticateStudent(request);
+    if (confirmedAuth.userId !== auth.userId) fail("PAYMENT_STATE_CHANGED", "Applicant session changed during checkout.", 409, { reconciliationRequired: true });
     const current = await loadStudent(auth.userId);
 
     if (current.flowVersion !== context.student.flowVersion || current.applicantId !== context.student.applicantId ||
+        normalizeEmail(current.email) !== context.email ||
+        (toNumber(current.internshipPlanRevision) ?? 0) !== (toNumber(context.student.internshipPlanRevision) ?? 0) ||
 
         String(current.selectionAttemptId ?? "") !== String(context.student.selectionAttemptId ?? "") ||
 
@@ -2471,7 +2479,7 @@ export async function POST(
 
       paymentRetryRemainingSeconds: Math.max(0, Math.ceil((selection.retryDeadlineAt.getTime() - responseTime) / 1000)),
 
-      resumeCheckoutAllowed: true, retryPaymentAllowed: false,
+      checkoutAllowed: true, resumeCheckoutAllowed: true, retryPaymentAllowed: false,
 
       retryRequiresSafeClosure: true,
 

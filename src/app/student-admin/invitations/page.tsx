@@ -22,9 +22,9 @@ import type { ChangeEvent, FormEvent } from "react";
 
 const API = "/api/student-admin/invitations";
 const TEMPLATE = "INTERNSHIP_APPLICATION_OPEN";
-const REQUEST_TIMEOUT_MS = 300_000;
+const REQUEST_TIMEOUT_MS = 75_000;
 const CONFIG_TIMEOUT_MS = 20_000;
-const MAX_INPUT_CHARACTERS = 2_000_000;
+const MAX_INPUT_CHARACTERS = 100_000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -77,6 +77,7 @@ type Reply = {
     results?: Result[];
     status?: string;
     recipientCount?: number;
+    truncated?: boolean;
     createdAt?: string;
     updatedAt?: string;
     enabled?: boolean;
@@ -230,7 +231,10 @@ function validateConfig(value: unknown): Config {
     typeof data.enabled !== "boolean" ||
     data.template !== TEMPLATE ||
     typeof data.subject !== "string" ||
-    !data.subject.trim()
+    !data.subject.trim() ||
+    data.mainAdminApprovalRequired !== true ||
+    !finitePositiveInteger(data.invitationFlowVersion) ||
+    !finitePositiveInteger(data.planPolicyVersion)
   ) {
     throw new Error("Invalid invitation configuration.");
   }
@@ -240,6 +244,13 @@ function validateConfig(value: unknown): Config {
       ? (data.limits as Limits)
       : undefined;
 
+  const plans = data.plans as Partial<Record<PlanCode, Plan>> | undefined;
+  for (const [code, days, months, amount] of [["ONE_MONTH", 30, 1, 499], ["THREE_MONTHS", 90, 3, 999], ["SIX_MONTHS", 180, 6, 1699]] as const) {
+    const plan = plans?.[code];
+    if (!plan || plan.days !== days || plan.months !== months || plan.amount !== amount || plan.amountInPaise !== amount * 100 || plan.currency !== "INR") throw new Error("Internship plan policy mismatch.");
+  }
+  const limit = getServerBatchLimit({ enabled: data.enabled, template: TEMPLATE, subject: data.subject, limits });
+  if (limit === null || limit > 200) throw new Error("Invalid server batch capacity.");
   return {
     enabled: data.enabled,
     template: TEMPLATE,
@@ -285,7 +296,7 @@ function validateResult(value: unknown): Result | null {
   const message =
     typeof row.message === "string" ? row.message.trim().slice(0, 1000) : "";
 
-  if (!email || !status || !message) return null;
+  if (!validEmail(email) || !status || !message) return null;
   return { email, status, message };
 }
 
@@ -396,6 +407,8 @@ export default function InvitationsPage() {
   const [lookup, setLookup] = useState("");
   const [batchStatus, setBatchStatus] = useState("");
   const [pending, setPending] = useState<PendingBatch | null>(null);
+  const [coverage, setCoverage] = useState(0);
+  const [filter, setFilter] = useState<ResultStatus | "all">("all");
   const [copied, setCopied] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const lock = useRef(false);
@@ -423,6 +436,8 @@ export default function InvitationsPage() {
   }, [results]);
 
   const ready =
+    !loading &&
+    serverBatchLimit !== null &&
     config?.enabled === true &&
     config.template === TEMPLATE &&
     emails.length > 0 &&
@@ -433,7 +448,10 @@ export default function InvitationsPage() {
     !busy;
 
   const loadConfig = useCallback(async () => {
+    if (lock.current) return;
+    lock.current = true;
     setLoading(true);
+    setConfig(null);
     setError("");
 
     try {
@@ -448,6 +466,7 @@ export default function InvitationsPage() {
           : "Unable to load the invitation center.",
       );
     } finally {
+      lock.current = false;
       setLoading(false);
     }
   }, []);
@@ -461,17 +480,16 @@ export default function InvitationsPage() {
   }, [loadConfig]);
 
   const applyResults = useCallback((reply: Reply) => {
-    const rows = Array.isArray(reply.data?.results)
-      ? reply.data.results
-          .map(validateResult)
-          .filter((row): row is Result => row !== null)
-      : [];
-
-    setResults(rows);
-    setReference(reply.data?.requestId || reply.requestId || "");
-    setBatchStatus(
-      typeof reply.data?.status === "string" ? reply.data.status : "",
-    );
+    const data = reply.data;
+    if (!data || !UUID_PATTERN.test(data.requestId ?? "") || !Array.isArray(data.results) || !["queued", "processing", "completed", "review-required"].includes(data.status ?? "") || !Number.isSafeInteger(data.recipientCount) || (data.recipientCount ?? 0) < 1) throw new Error("Invalid batch response. Preserve the original request key.");
+    const rows = data.results.map(validateResult);
+    if (rows.some(row => row === null) || new Set(rows.map(row => row?.email)).size !== rows.length || rows.length > (data.recipientCount ?? 0)) throw new Error("Invalid recipient results.");
+    setResults(rows.filter((row): row is Result => row !== null));
+    setReference(data.requestId ?? "");
+    setLookup(data.requestId ?? "");
+    setCoverage(data.recipientCount ?? 0);
+    setBatchStatus(data.status ?? "");
+    setFilter("all");
   }, []);
 
   async function dispatch(batch: PendingBatch) {
@@ -503,7 +521,7 @@ export default function InvitationsPage() {
       );
 
       applyResults(reply);
-      setNotice(reply.message || "Invitation batch queued successfully.");
+      setNotice(reply.data?.status === "review-required" ? "Batch requires administrator reconciliation. Do not resend." : reply.message || "Invitation batch queued successfully.");
       setPending(null);
       setRaw("");
       setConsent(false);
@@ -547,8 +565,8 @@ export default function InvitationsPage() {
     });
   }
 
-  async function checkBatch() {
-    const id = lookup.trim().toLowerCase();
+  async function checkBatch(referenceOverride?: string) {
+    const id = (referenceOverride ?? lookup).trim().toLowerCase();
     if (lock.current || !UUID_PATTERN.test(id)) {
       if (id) setError("Enter a valid batch request ID.");
       return;
@@ -598,12 +616,15 @@ export default function InvitationsPage() {
   async function importFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
+    if (!file || lock.current || pending) return;
+    lock.current = true;
+    setBusy(true);
+    try {
 
     setError("");
 
-    if (file.size > 2_000_000) {
-      setError("Import file is too large. Use a text or CSV file up to 2 MB.");
+    if (file.size > 100_000) {
+      setError("Import file is too large. Use a text or CSV file up to 100 KB.");
       return;
     }
 
@@ -627,6 +648,7 @@ export default function InvitationsPage() {
     } catch {
       setError("The recipient file could not be read.");
     }
+    } finally { lock.current = false; setBusy(false); }
   }
 
   function clearComposer() {
@@ -636,10 +658,17 @@ export default function InvitationsPage() {
     setError("");
   }
 
+  useEffect(() => {
+    if (!pending && !busy) return;
+    const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [pending, busy]);
+
   const sendLabel =
     emails.length === 1
-      ? "Send invitation"
-      : `Send ${emails.length.toLocaleString()} invitations`;
+      ? "Queue invitation"
+      : `Queue ${emails.length.toLocaleString()} invitations`;
 
   return (
     <main className="min-h-full bg-[radial-gradient(circle_at_top_left,_rgba(37,99,235,0.08),_transparent_28%),linear-gradient(to_bottom,_#f8fafc,_#ffffff_340px)] px-4 py-6 text-slate-950 sm:px-6 lg:px-8">
@@ -653,7 +682,7 @@ export default function InvitationsPage() {
               </span>
               <span className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-700">
                 <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                Main Admin approved access
+                Main Admin controlled access
               </span>
             </div>
             <h1 className="text-3xl font-black tracking-tight sm:text-4xl">
@@ -669,7 +698,7 @@ export default function InvitationsPage() {
           <button
             type="button"
             onClick={() => void loadConfig()}
-            disabled={loading || busy}
+            disabled={loading || busy || Boolean(pending)}
             className={secondary}
           >
             <RefreshCw
@@ -920,9 +949,7 @@ export default function InvitationsPage() {
                     <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
                       This server currently accepts up to{" "}
                       <strong>{serverBatchLimit.toLocaleString()}</strong>{" "}
-                      recipients in one request. The page does not impose its own
-                      50-recipient cap; update the API configuration before
-                      sending a larger batch.
+                      recipients in one request. Split larger authorized lists into separate batches.
                     </div>
                   )}
 
@@ -1022,7 +1049,7 @@ export default function InvitationsPage() {
 
               <section className={`${panel} overflow-hidden`}>
                 <div className="border-b border-slate-100 px-5 py-5 sm:px-6">
-                  <h2 className="text-xl font-black">Official email preview</h2>
+                  <h2 className="text-xl font-black">Illustrative email preview</h2>
                   <p className="mt-1 break-words text-sm text-slate-500">
                     Subject: {config.subject}
                   </p>
@@ -1104,7 +1131,7 @@ export default function InvitationsPage() {
                   <button
                     type="button"
                     onClick={() => void checkBatch()}
-                    disabled={busy || !UUID_PATTERN.test(lookup.trim())}
+                    disabled={busy || loading || !UUID_PATTERN.test(lookup.trim())}
                     className={`${secondary} shrink-0`}
                   >
                     <Search className="h-4 w-4" aria-hidden="true" />
@@ -1147,6 +1174,7 @@ export default function InvitationsPage() {
                 </div>
               )}
 
+              {reference && <div className="flex flex-wrap items-center gap-3 px-6 py-4 text-sm"><span>{results.length} of {coverage} recipient records shown. Skipped recipients may not appear in subsequent status responses.</span><select aria-label="Filter delivery status" value={filter} onChange={event => setFilter(event.target.value as ResultStatus | "all")} className="rounded-xl border border-slate-200 p-2"><option value="all">All statuses</option>{(["sent", "queued", "processing", "failed", "skipped", "uncertain"] as const).map(status => <option key={status} value={status}>{status}</option>)}</select><button type="button" className={secondary} disabled={busy || loading} onClick={() => void checkBatch(reference)}>Refresh batch</button></div>}
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[760px] text-left text-sm">
                   <thead className="bg-slate-50 text-xs uppercase tracking-[0.12em] text-slate-500">
@@ -1157,7 +1185,7 @@ export default function InvitationsPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {results.map((result, index) => (
+                    {results.filter(result => filter === "all" || result.status === filter).map((result, index) => (
                       <tr
                         key={`${result.email}-${index}`}
                         className="border-t border-slate-100"

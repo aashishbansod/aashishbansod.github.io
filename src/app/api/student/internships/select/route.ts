@@ -117,6 +117,7 @@ const STUDENT_PROJECTION = [
   "journeyExpiresAt",
   "initialCredentialsRevokedAt",
   "checkoutRevision",
+  "internshipPlanRevision",
   "checkoutLifecycleStatus",
   "checkoutClosedAt",
   "isActive",
@@ -201,6 +202,8 @@ const INTERNSHIP_PROJECTION = [
   "applicationRequired",
   "startDate",
   "endDate",
+  "maxStudents",
+  "enrolledStudents",
 ].join(" ");
 
 type PlainRecord = Record<string, unknown>;
@@ -995,6 +998,7 @@ function assertStudentAccountAvailable(
 
   if (
     student.accountLocked === true ||
+    (student.lockedUntil != null && !lockedUntil) ||
     (
       lockedUntil &&
       lockedUntil.getTime() > now.getTime()
@@ -1007,7 +1011,7 @@ function assertStudentAccountAvailable(
     );
   }
 
-  if (student.isActive === false || student.loginEnabled !== true || student.credentialsGenerated !== true || Boolean(student.initialCredentialsRevokedAt)) {
+  if (student.isActive !== true || student.loginEnabled !== true || student.credentialsGenerated !== true || Boolean(student.initialCredentialsRevokedAt)) {
     throw new InternshipSelectionApiError(
       "STUDENT_LOGIN_DISABLED",
       "Your student login is currently disabled.",
@@ -1094,7 +1098,7 @@ async function assertAssessmentPassed(student: StudentRecord): Promise<void> {
   const storedDeadline = safeDate(refreshed.internshipSelectionDeadlineAt);
   const boundedDeadline = official?.selectionDeadline ? getRetryDeadline(refreshed, official.selectionDeadline) : null;
   if (!attempt || !official?.selectionDeadline || !declared ||
-      score === null || !Number.isInteger(score) || !Number.isInteger(threshold) || threshold < 1 || threshold > ASSESSMENT_CONSTANTS.TOTAL_MARKS || score < threshold || attempt.passingMarks !== threshold || attempt.status !== "passed" || (v2 && (attempt.flowVersion !== 2 || attempt.domainKey !== assignedDomain || attempt.assessmentKind !== "selection" || attempt.applicantId !== refreshed.applicantId || String(attempt.applicationId) !== String(refreshed.applicationId) || String(attempt.assessmentRef) !== String(refreshed.selectionAssessmentId))) ||
+      score === null || !Number.isInteger(score) || !Number.isInteger(threshold) || threshold !== ASSESSMENT_CONSTANTS.PASSING_MARKS || score < threshold || attempt.passingMarks !== threshold || attempt.status !== "passed" || (v2 && (attempt.flowVersion !== 2 || attempt.domainKey !== assignedDomain || attempt.assessmentKind !== "selection" || attempt.applicantId !== refreshed.applicantId || String(attempt.applicationId) !== String(refreshed.applicationId) || String(attempt.assessmentRef) !== String(refreshed.selectionAssessmentId))) ||
       score > ASSESSMENT_CONSTANTS.TOTAL_MARKS || attempt.totalScore !== score ||
       normalizeStatus(refreshed.assessmentStatus) !== "passed" || normalizeStatus(refreshed.resultStatus) !== "passed" ||
       !normalizeDomain(attempt.domain) || normalizeDomain(attempt.domain) !== normalizeDomain(getAssignedStudentDomain(refreshed)) ||
@@ -1169,7 +1173,10 @@ async function assertApplicationEvidence(student: StudentRecord, requirePlan = f
 
 async function assertPaymentLedgerAvailable(student: StudentRecord): Promise<void> {
   const records = await Payment.find({
-    $or: [{ studentId: String(student._id) }, { studentId: student.studentId }],
+    $or: [{ studentId: String(student._id) }, { studentId: student.studentId },
+      ...(student.applicationId ? [{ applicationId: student.applicationId }] : []),
+      ...(student.applicantId ? [{ applicantId: student.applicantId }] : []),
+      ...(student.razorpayOrderId ? [{ orderId: student.razorpayOrderId }] : [])],
   }).limit(101).maxTimeMS(8000).lean().exec();
   if (records.length > 100) {
     throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Your payment history requires administrative review.", 409);
@@ -1181,7 +1188,7 @@ async function assertPaymentLedgerAvailable(student: StudentRecord): Promise<voi
       throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Payment ownership or reconciliation requires review.", 409);
     }
     if (record.orderId !== existingOrder && hasClosedUnpaidCheckoutEvidence(record)) continue;
-    if (existingOrder && record.orderId === existingOrder && record.status === "pending" && !record.archivedAt && !record.paymentId && !record.verifiedAt && String(record.internshipId) === String(student.internshipId) && record.attemptGroupId === student.paymentAttemptGroupId && !["authorized", "captured"].includes(normalizeStatus(record.gatewayPaymentStatus)) && !["pending", "processing", "failed"].includes(normalizeStatus(record.reconciliationStatus))) {
+    if (existingOrder && record.orderId === existingOrder && record.status === "pending" && !record.checkoutCloseReason && !record.archivedAt && !record.paymentId && !record.verifiedAt && String(record.internshipId) === String(student.internshipId) && record.attemptGroupId === student.paymentAttemptGroupId && !["authorized", "captured"].includes(normalizeStatus(record.gatewayPaymentStatus)) && !["pending", "processing", "failed"].includes(normalizeStatus(record.reconciliationStatus))) {
       if (student.flowVersion === 2 && (!hasPaymentSelectionIdentity(record) || record.applicantId !== student.applicantId || String(record.selectionAttemptId) !== String(student.selectionAttemptId) || String(record.selectionAssessmentId) !== String(student.selectionAssessmentId) || normalizeDomain(record.applicationDomain) !== normalizeDomain(getAssignedStudentDomain(student)) || record.selectionScore !== student.assessmentScore || record.selectionPassingMarks !== student.assessmentPassingScore || safeDate(record.selectionResultDeclaredAt)?.getTime() !== safeDate(student.resultDeclaredAt)?.getTime())) {
         throw new InternshipSelectionApiError("PAYMENT_RECONCILIATION_REQUIRED", "Checkout assessment identity requires review.", 409);
       }
@@ -1291,7 +1298,12 @@ function getRetryDeadline(student: StudentRecord, selectionDeadline: unknown): D
       (student.journeyExpiresAt != null && !journey)) {
     throw new InternshipSelectionApiError("SELECTION_WINDOW_UNAVAILABLE", "Your enrollment deadline requires administrative review.", 409);
   }
-  return new Date(Math.min(selection.getTime(), credentials?.getTime() ?? Infinity, journey?.getTime() ?? Infinity));
+  const issued = safeDate(student.credentialsGeneratedAt);
+  const original = issued ? issued.getTime() + 72 * 60 * 60 * 1000 : null;
+  if (student.flowVersion === 2 && (!issued || issued.getTime() > Date.now() || original !== credentials?.getTime())) {
+    throw new InternshipSelectionApiError("CREDENTIAL_WINDOW_CONFLICT", "Your original applicant credential window requires review.", 409);
+  }
+  return new Date(Math.min(selection.getTime(), credentials?.getTime() ?? Infinity, journey?.getTime() ?? Infinity, original ?? Infinity));
 }
 
 function assertSelectionWindow(
@@ -1463,6 +1475,11 @@ function assertInternshipAvailable(
     );
   }
 
+  const capacity = finiteNumber(internship.maxStudents);
+  const enrolled = finiteNumber(internship.enrolledStudents);
+  if (capacity === null || enrolled === null || !Number.isSafeInteger(capacity) || !Number.isSafeInteger(enrolled) || capacity < 0 || enrolled < 0 || (capacity > 0 && enrolled >= capacity)) {
+    throw new InternshipSelectionApiError("INTERNSHIP_CAPACITY_UNAVAILABLE", "This internship has no available capacity or requires administrative review.", 409);
+  }
   const startDate = safeDate(internship.startDate);
   if (internship.startDate != null && internship.startDate !== "" && (!startDate || startDate.getTime() > now.getTime())) {
     throw new InternshipSelectionApiError("INTERNSHIP_UNAVAILABLE", "This internship program is not currently available.", 409);
@@ -1560,7 +1577,7 @@ function assertInternshipPlanConfiguration(
     storedPlanCode !== plan.planCode ||
     storedMonths !== plan.durationMonths ||
     storedCurrency !== plan.currency ||
-    (!hasRupeePrice && !hasPaisePrice) ||
+    (!hasRupeePrice || !hasPaisePrice || !hasDurationDays) ||
     !validRupeePrice ||
     !validPaisePrice ||
     (
@@ -1884,6 +1901,7 @@ function buildSelectionResponse(
     retryRemainingSeconds > 0 &&
     Boolean(existingOrderId) &&
     checkout.valid &&
+    !["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(normalizeStatus(student.checkoutLifecycleStatus)) &&
     !checkout.expired &&
     !selection.expired &&
     normalizeStatus(
@@ -1923,9 +1941,9 @@ function buildSelectionResponse(
     selectionWindowStartedAt:
       selection.startedAt,
     selectionDeadlineAt:
-      selection.deadlineAt,
+      retryDeadline.toISOString(),
     selectionRemainingSeconds:
-      selection.remainingSeconds,
+      retryRemainingSeconds,
     selectionWindowExpired:
       selection.expired,
     selectionWindowHours:
@@ -1941,6 +1959,9 @@ function buildSelectionResponse(
     checkoutExpired:
       Boolean(existingOrderId) && checkout.expired,
     checkoutRevision: finiteNumber(student.checkoutRevision) ?? 0,
+    internshipPlanRevision: finiteNumber(student.internshipPlanRevision) ?? 0,
+    serverTime: now.toISOString(),
+    deadlineResetsOnRetry: false,
     existingOrderId:
       existingOrderId || null,
     canResumeCheckout,
@@ -2267,6 +2288,7 @@ export async function POST(
       if (
         !sameSelection ||
         !checkout.valid ||
+        ["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(normalizeStatus(student.checkoutLifecycleStatus)) ||
         checkout.expired ||
         getRetryDeadline(student, getInternshipSelectionWindow(student).deadlineAt).getTime() <= Date.now() ||
         normalizeStatus(
@@ -2402,6 +2424,7 @@ export async function POST(
       }
 
       await assertApplicationEvidence(latestStudent, true);
+      assertSelectionWindow(latestStudent, new Date());
       return success(
         "INTERNSHIP_SELECTION_EXISTS",
         "Your internship selection is already saved. Continue with your existing payment attempt.",
@@ -2682,6 +2705,7 @@ export async function POST(
       );
     }
 
+    assertSelectionWindow(selectedStudent, new Date());
     const resultData =
       asRecord(result.data);
 
@@ -2703,7 +2727,7 @@ export async function POST(
           plan,
           authorizedTrack,
           startPreference,
-          selectedNow,
+          new Date(),
         ),
         paymentReady:
           paymentReadiness.data.ready,
@@ -2825,7 +2849,7 @@ export async function DELETE(
     return success("INTERNSHIP_SELECTION_RELEASED", "Choose another plan within your original selection window.", {
       expired: false,
       selectionWindowExpired: false,
-      selectionDeadlineAt: selection.deadlineAt,
+      selectionDeadlineAt: getRetryDeadline(student, selection.deadlineAt).toISOString(),
       selectionRemainingSeconds: Math.max(0, Math.floor((getRetryDeadline(student, selection.deadlineAt).getTime() - Date.now()) / 1000)),
       paymentStatus: "unpaid",
       dashboardStatus: "locked",

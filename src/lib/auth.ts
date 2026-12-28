@@ -579,13 +579,25 @@ async function verifyApplicantSession(token: string, allowStatusOnly: boolean): 
   if (!payload || payload.role !== "student" || payload.sessionType !== "student" || !/^[a-f0-9]{24}$/i.test(payload.sub)) return null;
   try {
     await connectDB();
-    const { default: StudentModel, canStudentAccessInitialPortal } = await import("@/models/Student");
+    const { default: StudentModel, canStudentAccessInitialPortal, hasStudentMainAdminApproval, getStudentSelectionDeadline } = await import("@/models/Student");
     const student = await StudentModel.findById(payload.sub).maxTimeMS(8000).lean().exec();
-    if (!student || !canStudentAccessInitialPortal(student) || student.emailVerified !== true) return null;
+    if (!student || student.emailVerified !== true || !hasStudentMainAdminApproval(student) || student.isActive !== true || student.loginEnabled !== true || student.credentialsGenerated !== true || student.initialCredentialsRevokedAt != null || student.accountLocked === true) return null;
+    if (student.lockedUntil != null) {
+      const lock = new Date(student.lockedUntil).getTime();
+      if (!Number.isFinite(lock) || lock > Date.now()) return null;
+    }
     const statusOnly = student.paymentStatus === "paid" ||
       student.paymentStatus === "refunded" ||
       student.paymentReconciliationRequired === true;
-    if (statusOnly && !allowStatusOnly) return null;
+    if (statusOnly) {
+      if (!allowStatusOnly || payload.exp - payload.iat > 900) return null;
+    } else {
+      if (!canStudentAccessInitialPortal(student)) return null;
+      if (student.resultStatus === "passed") {
+        const deadline = getStudentSelectionDeadline(student);
+        if (!deadline || deadline.getTime() <= Date.now() || payload.exp * 1000 > deadline.getTime()) return null;
+      }
+    }
     const identifier = payload.identifier.toLowerCase();
     if (![student.studentId, student.applicantId, student.email].some(value => typeof value === "string" && value.toLowerCase() === identifier)) return null;
     const version = student.applicantSessionVersion ?? 0;
@@ -600,9 +612,15 @@ async function verifyApplicantSession(token: string, allowStatusOnly: boolean): 
       const issuedMs = new Date(issued).getTime();
       const expiresMs = new Date(expires).getTime();
       const now = Date.now();
-      if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || issuedMs > now || expiresMs <= issuedMs || now >= Math.min(expiresMs, issuedMs + APPLICANT_AUTH_MAX_AGE_SECONDS * 1000) || payload.exp * 1000 > Math.min(expiresMs, issuedMs + APPLICANT_AUTH_MAX_AGE_SECONDS * 1000)) return null;
+      if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || issuedMs > now || expiresMs !== issuedMs + APPLICANT_AUTH_MAX_AGE_SECONDS * 1000) return null;
+      if (!statusOnly && (now >= expiresMs || payload.exp * 1000 > expiresMs)) return null;
       if (student.initialCredentialsRevokedAt != null || student.loginEnabled !== true) return null;
       if (student.dashboardStudentId && key(student.dashboardStudentId) === identifier) return null;
+      if (payload.sessionVersion === undefined) return null;
+    }
+    if (!statusOnly && student.journeyExpiresAt != null) {
+      const journeyEnd = new Date(student.journeyExpiresAt).getTime();
+      if (!Number.isFinite(journeyEnd) || journeyEnd <= Date.now() || payload.exp * 1000 > journeyEnd) return null;
     }
     for (const boundary of [student.passwordChangedAt, student.credentialsGeneratedAt]) {
       if (boundary == null) continue;
@@ -653,7 +671,12 @@ export async function getVerifiedStudentDashboardFromToken(token: string): Promi
     await connectDB();
     const { default: StudentModel, canStudentAccessDashboard } = await import("@/models/Student");
     const student = await StudentModel.findById(payload.sub).maxTimeMS(8000).lean().exec();
-    if (!student || student.dashboardStudentId !== payload.identifier) return null;
+    if (!student || student.dashboardStudentId !== payload.identifier || student.isActive !== true || student.accountLocked === true || student.dashboardAccountLocked === true) return null;
+    for (const boundary of [student.lockedUntil, student.dashboardLockedUntil]) {
+      if (boundary == null) continue;
+      const until = new Date(boundary).getTime();
+      if (!Number.isFinite(until) || until > Date.now()) return null;
+    }
     if (student.flowVersion === 2) {
       if (!canStudentAccessDashboard(student, now) || student.emailVerified !== true || record.flowVersion !== 2) return null;
       if (!student.applicantId || student.applicantId.toLowerCase() === payload.identifier.toLowerCase() || student.studentId?.toLowerCase() === payload.identifier.toLowerCase()) return null;

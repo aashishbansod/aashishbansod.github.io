@@ -3,12 +3,13 @@ import { NextRequest, NextResponse } from "next/server";
 import Assessment, { normalizeAssessmentDomain, isSelectionAssessmentAvailable } from "@/models/Assessment";
 import Application from "@/models/Application";
 import mongoose from "mongoose";
+import { getPaymentStatus } from "@/services/payment.service";
 import connectDB from "@/lib/db";
-import StudentModel, { hasStudentMainAdminApproval, canStudentSelectInternshipPlan, canStudentStartCheckout, canStudentUseCheckout, canStudentReplaceInternshipPlan, hasStudentVerifiedPayment, canStudentAccessDashboard, getStudentInternshipPlan, STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
+import StudentModel, { hasStudentMainAdminApproval, canStudentSelectInternshipPlan, canStudentStartCheckout, canStudentUseCheckout, canStudentReplaceInternshipPlan, canStudentRetryPayment, hasStudentVerifiedPayment, canStudentAccessDashboard, getStudentInternshipPlan, STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
 import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getVerifiedAssessmentPlanEligibility, hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
 import {
   STUDENT_AUTH_COOKIE_NAME,
-  getVerifiedApplicantFromToken,
+  getVerifiedApplicantStatusFromToken,
 } from "@/lib/auth";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -96,6 +97,8 @@ function jsonResponse(body: unknown, status = 200): NextResponse {
       "Cross-Origin-Resource-Policy": "same-origin",
       "Referrer-Policy": "same-origin",
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+      "X-Robots-Tag": "noindex, nofollow, noarchive",
+      Allow: "GET, OPTIONS",
     },
   });
 }
@@ -148,8 +151,8 @@ function percentage(score: number): number {
   return Number(((score / TOTAL_MARKS) * 100).toFixed(2));
 }
 function isLocked(student: StudentRecord): boolean {
-  if (student.accountLocked !== true) return false;
-  if (!student.lockedUntil) return true;
+  if (!student.lockedUntil) return student.accountLocked === true;
+  if (student.accountLocked === true) return true;
   const until = new Date(String(student.lockedUntil));
   return Number.isNaN(until.getTime()) || until.getTime() > Date.now();
 }
@@ -164,10 +167,10 @@ async function authenticateStudent(request: NextRequest) {
   if (applicantCookies.length !== 1) return null;
   const token = applicantCookies[0]?.value;
   if (!token) return null;
-  const user = await getVerifiedApplicantFromToken(token);
+  const user = await getVerifiedApplicantStatusFromToken(token);
   const rawUserId = user?.id ?? "";
   if (!user || user.role !== "student" || user.sessionType !== "student" || !/^[a-f0-9]{24}$/i.test(rawUserId)) return null;
-  return { id: new mongoose.Types.ObjectId(rawUserId), sessionVersion: user.sessionVersion ?? 0 };
+  return { id: new mongoose.Types.ObjectId(rawUserId), sessionVersion: user.sessionVersion ?? 0, statusOnly: user.applicantStatusOnly };
 }
 function answerCounts(attempt: AttemptRecord) {
   const questions = Array.isArray(attempt.questions)
@@ -212,7 +215,7 @@ function isFinalStatus(status: string): boolean {
 }
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
-    if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "")) return errorResponse("Cross-site requests are not allowed.", "CROSS_SITE_REQUEST", 403);
+    if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "") || (request.headers.has("origin") && request.headers.get("origin") !== request.nextUrl.origin)) return errorResponse("Cross-site requests are not allowed.", "CROSS_SITE_REQUEST", 403);
     const params = request.nextUrl.searchParams;
     if ([...params.keys()].some(key => key !== "attemptId") || params.getAll("attemptId").length > 1 || (params.has("attemptId") && !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.get("attemptId") ?? ""))) return errorResponse("Invalid assessment query.", "INVALID_QUERY", 400);
     const auth = await authenticateStudent(request);
@@ -252,7 +255,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           "paymentAmount",
           "paymentCurrency",
           "journeyExpired",
-          "journeyExpiresAt", "adminApprovedBy", "adminApprovedAt", "internshipId", "initialCredentialsRevokedAt", "paymentRefundedAt", "paymentRefundAmount", "paymentReconciliationRequired", "paymentGatewayOrderStatus", "paymentGatewayPaymentStatus", "enrollmentId", "enrolledDomain", "dashboardCredentialsGeneratedAt", "flowVersion", "applicantId", "applicationDomain", "selectionAssessmentDomain", "selectionAssessmentId", "selectionAttemptId", "isActive", "adminApprovalStatus", "resultStatus", "assessmentPassingScore", "internshipPlanCode", "internshipSelectionAt", "internshipSelectionWindowStartedAt", "internshipSelectionDeadlineAt", "internshipSelectionWindowExpired", "internshipDurationMonths", "internshipDurationDays", "paymentCompletedAt", "paymentVerifiedAt", "paymentVerificationSource", "razorpayOrderId", "razorpayPaymentId", "studentOpsApprovalStatus", "studentOpsApprovedBy", "studentOpsApprovedAt", "studentOpsStatus", "dashboardStatus", "dashboardLoginEnabled", "dashboardCredentialsGenerated", "dashboardStudentId", "dashboardCredentialsExpiresAt", "dashboardDeactivatedAt", "dashboardAccountLocked", "dashboardLockedUntil", "internshipStartedAt", "internshipEndsAt", "credentialsExpiresAt", "credentialsGeneratedAt", "credentialsGenerated", "emailVerified", "applicantSessionVersion", "assessmentAttemptCount", "checkoutLifecycleStatus", "paymentAttemptGroupId", "razorpayCheckoutCreatedAt", "razorpayCheckoutExpiresAt", "operationsSyncStatus",
+          "journeyExpiresAt", "adminApprovedBy", "adminApprovedAt", "internshipId", "initialCredentialsRevokedAt", "paymentRefundedAt", "paymentRefundAmount", "paymentReconciliationRequired", "paymentGatewayOrderStatus", "paymentGatewayPaymentStatus", "enrollmentId", "enrolledDomain", "dashboardCredentialsGeneratedAt", "flowVersion", "applicantId", "applicationDomain", "selectionAssessmentDomain", "selectionAssessmentId", "selectionAttemptId", "isActive", "adminApprovalStatus", "resultStatus", "assessmentPassingScore", "internshipPlanCode", "internshipSelectionAt", "internshipSelectionWindowStartedAt", "internshipSelectionDeadlineAt", "internshipSelectionWindowExpired", "internshipDurationMonths", "internshipDurationDays", "paymentCompletedAt", "paymentVerifiedAt", "paymentVerificationSource", "razorpayOrderId", "razorpayPaymentId", "studentOpsApprovalStatus", "studentOpsApprovedBy", "studentOpsApprovedAt", "studentOpsStatus", "dashboardStatus", "dashboardLoginEnabled", "dashboardCredentialsGenerated", "dashboardStudentId", "dashboardCredentialsExpiresAt", "dashboardDeactivatedAt", "dashboardAccountLocked", "dashboardLockedUntil", "internshipStartedAt", "internshipEndsAt", "credentialsExpiresAt", "credentialsGeneratedAt", "credentialsGenerated", "emailVerified", "applicantSessionVersion", "assessmentAttemptCount", "checkoutLifecycleStatus", "paymentAttemptGroupId", "razorpayCheckoutCreatedAt", "razorpayCheckoutExpiresAt", "operationsSyncStatus", "checkoutRevision", "checkoutClosedAt", "checkoutGatewayCheckedAt", "checkoutRetryAuthorizedAt", "checkoutRetryAuthorizedRevision",
         ].join(" "),
       )
       .maxTimeMS(8000)
@@ -270,12 +273,12 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       return errorResponse("Student login is currently disabled.", "LOGIN_DISABLED", 403);
     }
     const credentialExpiry = dateOrNull(studentDoc.credentialsExpiresAt);
-    if (!credentialExpiry || new Date(credentialExpiry).getTime() <= Date.now() || studentDoc.credentialsGenerated !== true) return errorResponse("Student credentials have expired or are unavailable.", "CREDENTIALS_EXPIRED", 403);
+    if (!credentialExpiry || (!auth.statusOnly && new Date(credentialExpiry).getTime() <= Date.now()) || studentDoc.credentialsGenerated !== true) return errorResponse("Student credentials have expired or are unavailable.", "CREDENTIALS_EXPIRED", 403);
     if (studentDoc.flowVersion === 2) {
       const issuedAt = dateOrNull(studentDoc.credentialsGeneratedAt);
       if (!issuedAt || Date.parse(issuedAt) > Date.now() || Date.parse(credentialExpiry) - Date.parse(issuedAt) !== 72 * 60 * 60 * 1000) return errorResponse("Applicant credential timestamps require administrative review.", "CREDENTIAL_EXPIRY_CONFLICT", 409);
     }
-    if (isJourneyExpired(student)) {
+    if (!auth.statusOnly && isJourneyExpired(student)) {
       return errorResponse("Your internship journey has expired.", "JOURNEY_EXPIRED", 403);
     }
     if (!hasStudentMainAdminApproval(studentDoc)) {
@@ -320,12 +323,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
     const studentAssessmentStatus = statusOf(student.assessmentStatus);
     if (!attemptDoc) {
+      if (auth.statusOnly) return errorResponse("Official assessment result is unavailable.", "RESULT_SYNC_REQUIRED", 409);
       if (application.assessmentStatus !== "not_started" || (studentDoc.assessmentAttemptCount ?? 0) > 0) return errorResponse("Assessment record requires administrative review.", "ATTEMPT_MISSING", 409);
       if (studentDoc.flowVersion === 2 && studentDoc.selectionAttemptId) return errorResponse("Your assessment record requires administrative review.", "ATTEMPT_MISSING", 409);
       if (!["", "not-started", "pending"].includes(studentAssessmentStatus)) return errorResponse("Your assessment record requires administrative review.", "ATTEMPT_MISSING", 409);
       const published = await Assessment.find({ domainKey, status: "published", isActive: true, isSelectable: true }).limit(2).maxTimeMS(8000).lean().exec();
       const config = published[0];
-      if (published.length !== 1 || !config || !isSelectionAssessmentAvailable(config, domain)) return errorResponse("No unique published assessment is available for your domain.", "ASSESSMENT_UNAVAILABLE", 409);
+      if (published.length !== 1 || !config || !isSelectionAssessmentAvailable(config, domain) || config.passingMarks !== PASSING_MARKS || config.totalDurationMinutes !== 90) return errorResponse("No unique published assessment is available for your domain.", "ASSESSMENT_UNAVAILABLE", 409);
       return jsonResponse({ success: true, data: { available: false, status: "not-started", student: studentInfo, attempt: null, result: null, assessment: { ...baseAssessment(), assessmentId: config.assessmentId, title: config.title, domain, passingMarks: config.passingMarks, passingPercentage: config.passingMarks / TOTAL_MARKS * 100, durationMinutes: config.totalDurationMinutes }, eligibility: eligibilityPayload(false, config.passingMarks), serverTime: new Date().toISOString() } });
     }
     const attempt = attemptDoc as unknown as AttemptRecord;
@@ -337,20 +341,21 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     if (studentDoc.flowVersion === 2 && (String(application.selectionAttemptId) !== String(attemptDoc._id) || String(application.selectionAssessmentId) !== String(attemptDoc.assessmentRef) || normalizeAssessmentDomain(cleanString(application.selectionAssessmentDomain)) !== domainKey || application.selectionPassingMarks !== attemptDoc.passingMarks)) return errorResponse("Application assessment identity mismatch.", "ATTEMPT_MISMATCH", 409);
     if (studentDoc.flowVersion !== 2 && attemptDoc.flowVersion === 2) return errorResponse("Assessment identity mismatch.", "ATTEMPT_MISMATCH", 409);
     const threshold = attemptDoc.passingMarks ?? (studentDoc.flowVersion === 2 ? 0 : PASSING_MARKS);
-    if (studentDoc.assessmentPassingScore !== threshold || !Number.isInteger(threshold) || threshold < 1 || threshold > TOTAL_MARKS || (studentDoc.flowVersion !== 2 && threshold !== PASSING_MARKS)) return errorResponse("Invalid passing threshold.", "INVALID_THRESHOLD", 409);
+    if (studentDoc.assessmentPassingScore !== threshold || !Number.isInteger(threshold) || threshold !== PASSING_MARKS) return errorResponse("Invalid passing threshold.", "INVALID_THRESHOLD", 409);
     const assessmentInfo = { ...baseAssessment(), assessmentId: cleanString(attempt.assessmentId), title: `${domain} Technical Assessment`, domain, passingMarks: threshold, passingPercentage: threshold / TOTAL_MARKS * 100 };
     const attemptStatus = statusOf(attempt.status);
     const counts = answerCounts(attempt);
     const finalDeadline = dateOrNull(attempt.finalDeadline);
     const expired = finalDeadline ? new Date(finalDeadline).getTime() <= Date.now() : false;
     if (attemptStatus === "in-progress") {
+      if (auth.statusOnly) return errorResponse("Assessment access is no longer available.", "ASSESSMENT_ACCESS_EXPIRED", 403);
       const now = new Date();
       const start = dateOrNull(attempt.startedAt);
       if (!Array.isArray(attemptDoc.questions) || !Array.isArray(attemptDoc.mcqAnswers) || attemptDoc.currentPhase !== "mcq") return errorResponse("Assessment snapshot requires administrative review.", "INVALID_ATTEMPT_STATE", 409);
       const ids = new Set(attemptDoc.questions.map(q => q.questionId));
       const orders = new Set(attemptDoc.questions.map(q => q.order));
       const saved = attemptDoc.mcqAnswers;
-      if (!start || !finalDeadline || Date.parse(start) > now.getTime() || Date.parse(finalDeadline) - Date.parse(start) !== ASSESSMENT_CONSTANTS.TOTAL_DURATION_MINUTES * 60000 || studentDoc.assessmentStatus !== "in-progress" || application.assessmentStatus !== "active" || studentDoc.assessmentPassingScore !== threshold || attemptDoc.questions.length !== MCQ_COUNT || ids.size !== MCQ_COUNT || orders.size !== MCQ_COUNT || ["easy", "medium", "hard"].some(d => attemptDoc.questions.filter(q => q.difficulty === d).length !== 30) || attemptDoc.questions.some(q => !q.questionId || !q.question || q.section !== "mcq" || q.marks !== 1 || !Number.isInteger(q.order) || q.order < 1 || q.order > MCQ_COUNT || q.difficulty !== (q.order <= 30 ? "easy" : q.order <= 60 ? "medium" : "hard") || q.options?.length !== 4 || new Set(q.options).size !== 4 || q.options.some(o => typeof o !== "string" || !o.trim())) || new Set(saved.map(a => a.questionId)).size !== saved.length || saved.some(a => !ids.has(a.questionId) || !/^[A-D]$/.test(a.answer) || a.marksAwarded !== 0 || !(a.answeredAt instanceof Date) || !dateOrNull(a.answeredAt) || a.answeredAt.getTime() < Date.parse(start) || a.answeredAt.getTime() >= Date.parse(finalDeadline) || a.answeredAt.getTime() > now.getTime())) return errorResponse("Assessment snapshot requires administrative review.", "INVALID_ATTEMPT_STATE", 409);
+      if (!start || !finalDeadline || Date.parse(start) > now.getTime() || Date.parse(finalDeadline) > Date.parse(credentialExpiry) || Date.parse(finalDeadline) - Date.parse(start) !== ASSESSMENT_CONSTANTS.TOTAL_DURATION_MINUTES * 60000 || studentDoc.assessmentStatus !== "in-progress" || application.assessmentStatus !== "active" || studentDoc.assessmentPassingScore !== threshold || attemptDoc.questions.length !== MCQ_COUNT || ids.size !== MCQ_COUNT || orders.size !== MCQ_COUNT || ["easy", "medium", "hard"].some(d => attemptDoc.questions.filter(q => q.difficulty === d).length !== 30) || attemptDoc.questions.some(q => !q.questionId || !q.question || q.section !== "mcq" || q.marks !== 1 || !Number.isInteger(q.order) || q.order < 1 || q.order > MCQ_COUNT || q.difficulty !== (q.order <= 30 ? "easy" : q.order <= 60 ? "medium" : "hard") || q.options?.length !== 4 || new Set(q.options).size !== 4 || q.options.some(o => typeof o !== "string" || !o.trim())) || new Set(saved.map(a => a.questionId)).size !== saved.length || saved.some(a => !ids.has(a.questionId) || !/^[A-D]$/.test(a.answer) || a.marksAwarded !== 0 || !(a.answeredAt instanceof Date) || !dateOrNull(a.answeredAt) || a.answeredAt.getTime() < Date.parse(start) || a.answeredAt.getTime() >= Date.parse(finalDeadline) || a.answeredAt.getTime() > now.getTime())) return errorResponse("Assessment snapshot requires administrative review.", "INVALID_ATTEMPT_STATE", 409);
       return jsonResponse({
         success: true,
         message: expired
@@ -510,12 +515,14 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const deadline = window.selectionDeadline && storedDeadline
       ? new Date(Math.min(window.selectionDeadline.getTime(), Date.parse(storedDeadline), credentialDeadline, journeyDeadline ? Date.parse(journeyDeadline) : Infinity))
       : null;
-    const selectionExpired = window.expired || studentDoc.internshipSelectionWindowExpired === true || Boolean(deadline && deadline <= now);
+    const selectionExpired = !deadline || window.expired || studentDoc.internshipSelectionWindowExpired === true || Boolean(deadline && deadline <= now);
     const plan = getStudentInternshipPlan(studentDoc.internshipPlanCode || studentDoc.internshipPlan);
     const selectedPlan = plan?.name ?? "";
     const selected = Boolean(plan && studentDoc.internshipSelectionAt);
     const paymentStatus = cleanString(student.paymentStatus) || "unpaid";
-    const verified = passed && synchronized && selected && hasStudentVerifiedPayment(studentDoc);
+    const paymentMirrorVerified = passed && synchronized && selected && hasStudentVerifiedPayment(studentDoc);
+    const paymentEvidence = paymentMirrorVerified ? await getPaymentStatus(cleanString(student.studentId)) : null;
+    const verified = paymentMirrorVerified && paymentEvidence?.success === true && paymentEvidence.data?.paymentVerified === true;
     const retryDeadline = deadline;
     const retryWindowExpired = Boolean(retryDeadline && retryDeadline <= now);
     const paymentEvidencePending = !verified && Boolean(studentDoc.paymentReconciliationRequired || studentDoc.razorpayPaymentId || studentDoc.paymentCompletedAt || studentDoc.paymentVerifiedAt || paymentStatus === "paid" || application.paymentStatus === "paid" || studentDoc.checkoutLifecycleStatus === "verified" || studentDoc.checkoutLifecycleStatus === "reconciliation-required");
@@ -525,7 +532,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const reviewReady = verified && applicationPaymentMatches && (studentDoc.flowVersion !== 2 || (studentDoc.operationsSyncStatus === "synced" && application.enrollmentReviewStatus === studentDoc.studentOpsApprovalStatus));
     const modelSelectionAllowed = canStudentSelectInternshipPlan(studentDoc, now);
     const modelCheckoutAllowed = selected && canStudentStartCheckout(studentDoc, now);
-    const open = passed && synchronized && window.eligible && !selectionExpired && Boolean(deadline && deadline > now) && !paymentEvidencePending && !paymentClosed;
+    const open = !auth.statusOnly && passed && synchronized && window.eligible && !selectionExpired && Boolean(deadline && deadline > now) && !paymentEvidencePending && !paymentClosed;
     const selectionAllowed = open && !verified && !selected && !studentDoc.razorpayOrderId && !studentDoc.paymentAttemptGroupId && modelSelectionAllowed;
     const checkoutAllowed = open && !retryWindowExpired && Boolean(retryDeadline && retryDeadline > now) && !verified && selected && applicationPlanMatches && modelCheckoutAllowed;
     const eligibilityBlocker = selectionAllowed || checkoutAllowed || verified ? null
@@ -543,11 +550,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       : "ENROLLMENT_STATE_CONFLICT";
     const resumeCheckoutAllowed = checkoutAllowed && canStudentUseCheckout(studentDoc, now);
     const checkoutClosureRequired = checkoutAllowed && Boolean(studentDoc.razorpayOrderId) && !resumeCheckoutAllowed;
-    const retryPaymentAllowed = checkoutAllowed && !resumeCheckoutAllowed && !checkoutClosureRequired;
-    const changePlanAllowed = checkoutAllowed && canStudentReplaceInternshipPlan(studentDoc, now);
+    const retryPaymentAllowed = checkoutAllowed && !resumeCheckoutAllowed && !checkoutClosureRequired && canStudentRetryPayment(studentDoc, now);
+    const changePlanAllowed = checkoutAllowed && !studentDoc.razorpayOrderId && !studentDoc.paymentAttemptGroupId && canStudentReplaceInternshipPlan(studentDoc, now);
     const dashboardAllowed = reviewReady && canStudentAccessDashboard(studentDoc, now);
     const internshipStatus = cleanString(student.internshipStatus) || "locked";
-    const applicantJourneyStage = !passed ? "assessment-failed" : !synchronized ? "administrative-review" : verified ? "payment-verified" : paymentEvidencePending ? "payment-reconciliation" : checkoutAllowed ? "payment-required" : selectionAllowed ? "internship-selection" : "administrative-review";
+    const applicantJourneyStage = !passed ? "assessment-failed" : !synchronized ? "administrative-review" : verified ? "payment-verified" : paymentEvidencePending ? "payment-reconciliation" : paymentClosed ? "administrative-review" : selectionExpired ? "plan-selection-expired" : checkoutAllowed ? "payment-required" : selectionAllowed ? "internship-selection" : "administrative-review";
     const applicantNextPath = passed && synchronized && (verified || paymentEvidencePending || checkoutAllowed) ? "/student/payment" : selectionAllowed ? "/student/internships" : "/assessment";
     const planFlow = {
       navigationMode: "manual" as const,
@@ -559,6 +566,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       applicantNextPath,
       selectionDeadlineAt: deadline?.toISOString() ?? null,
       selectionWindowHours: ASSESSMENT_CONSTANTS.PLAN_SELECTION_WINDOW_HOURS,
+      credentialValidityHours: 72,
+      checkoutValidityMinutes: 10,
+      expiryResetsOnRetry: false,
+      statusOnly: auth.statusOnly,
+      credentialsGeneratedAt: dateOrNull(studentDoc.credentialsGeneratedAt),
       remainingSeconds: deadline && !selectionExpired ? Math.max(0, Math.ceil((deadline.getTime() - now.getTime()) / 1000)) : 0,
       selectionWindowExpired: selectionExpired,
       credentialsExpiresAt: credentialExpiry,

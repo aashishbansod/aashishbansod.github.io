@@ -31,7 +31,7 @@ export const STUDENT_OPERATIONS_FLOW_LIMITS = Object.freeze({
   WEEKLY_ASSESSMENT_DURATION_MINUTES: 15,
   WEEKLY_ASSESSMENT_ATTEMPT_LIMIT: 1,
   WEEKLY_ASSESSMENT_TIMEZONE: "Asia/Kolkata",
-  WEEKLY_ASSESSMENT_DAY: "Saturday",
+  WEEKLY_ASSESSMENT_DAY: "enrollment-relative",
   WEEKLY_ASSESSMENT_PASSING_REQUIRED: false,
 });
 
@@ -39,7 +39,7 @@ export const STUDENT_OPERATIONS_INTERNSHIP_PLANS = {
   ONE_MONTH: {
     durationMonths: 1,
     durationDays: 30,
-    maximumWeekNumber: 5,
+    maximumWeekNumber: 4,
     amount: INTERNSHIP_PLAN_PRICES.ONE_MONTH,
     currency: "INR",
     legacyLabel: "1 month",
@@ -47,7 +47,7 @@ export const STUDENT_OPERATIONS_INTERNSHIP_PLANS = {
   THREE_MONTHS: {
     durationMonths: 3,
     durationDays: 90,
-    maximumWeekNumber: 13,
+    maximumWeekNumber: 12,
     amount: INTERNSHIP_PLAN_PRICES.THREE_MONTHS,
     currency: "INR",
     legacyLabel: "3 months",
@@ -55,7 +55,7 @@ export const STUDENT_OPERATIONS_INTERNSHIP_PLANS = {
   SIX_MONTHS: {
     durationMonths: 6,
     durationDays: 180,
-    maximumWeekNumber: 26,
+    maximumWeekNumber: 25,
     amount: INTERNSHIP_PLAN_PRICES.SIX_MONTHS,
     currency: "INR",
     legacyLabel: "6 months",
@@ -1009,6 +1009,12 @@ const StudentOperationsSchema = new Schema(
 
     certificateRevocationReason: optionalText(1000),
 
+    progressVerifiedAt: nullableDate,
+    progressEvidenceDigest: { type: String, default: "", match: /^(?:[a-f0-9]{64})?$/ },
+    completionApprovalStatus: { type: String, enum: ["pending", "approved", "rejected"], default: "pending" },
+    completionApprovedBy: { type: String, default: "", match: /^(?:[a-f0-9]{24})?$/i },
+    completionApprovedAt: nullableDate,
+    completionReviewReason: optionalText(1000),
     notes: optionalText(3000),
 
     auditHistory: {
@@ -1102,7 +1108,7 @@ export function hasStudentOperationsSelectionIdentity(record: StudentOperationsA
 export function hasStudentOperationsPassedAssessment(record: StudentOperationsAccessRecord): boolean {
   const threshold = record.flowVersion === 2 ? record.assessmentPassingScore : ASSESSMENT_CONSTANTS.PASSING_MARKS;
   return hasStudentOperationsSelectionIdentity(record) &&
-    typeof threshold === "number" && Number.isSafeInteger(threshold) && threshold >= 1 && threshold <= ASSESSMENT_CONSTANTS.TOTAL_MARKS &&
+    typeof threshold === "number" && Number.isSafeInteger(threshold) && threshold === ASSESSMENT_CONSTANTS.PASSING_MARKS &&
     (record.flowVersion === 2 || record.assessmentPassingScore == null || record.assessmentPassingScore === threshold) &&
     record.resultStatus === "passed" && (record.assessmentStatus === "passed" || record.assessmentStatus === "evaluated") &&
     typeof record.assessmentScore === "number" && Number.isSafeInteger(record.assessmentScore) &&
@@ -1222,7 +1228,7 @@ export function hasStudentOperationsVerifiedPayment(
           created.getTime() < record.internshipSelectionAt.getTime() || expires.getTime() <= created.getTime() ||
           expires.getTime() - created.getTime() > STUDENT_OPERATIONS_FLOW_LIMITS.CHECKOUT_EXPIRY_MINUTES * MINUTE_MS ||
           expires.getTime() > deadline.getTime() || record.paymentCompletedAt.getTime() < created.getTime() ||
-          record.paymentCompletedAt.getTime() > expires.getTime() || record.paymentCompletedAt.getTime() >= deadline.getTime()) return false;
+          record.paymentCompletedAt.getTime() >= expires.getTime() || record.paymentCompletedAt.getTime() >= deadline.getTime()) return false;
     }
   }
 
@@ -1850,6 +1856,16 @@ export interface StudentOperationsLiveProgressEvidence {
   blockers: readonly string[];
 }
 
+export function hasStudentOperationsCompletionApproval(record: StudentOperationsAccessRecord, now = new Date()): boolean {
+  return record.completionApprovalStatus === "approved" &&
+    typeof record.completionApprovedBy === "string" && /^[a-f0-9]{24}$/i.test(record.completionApprovedBy) &&
+    typeof record.progressEvidenceDigest === "string" && /^[a-f0-9]{64}$/.test(record.progressEvidenceDigest) &&
+    isHistoricalDate(record.progressVerifiedAt, now) && isHistoricalDate(record.completionApprovedAt, now) &&
+    isHistoricalDate(record.internshipEndsAt, now) &&
+    record.progressVerifiedAt.getTime() >= record.internshipEndsAt.getTime() &&
+    record.completionApprovedAt.getTime() >= record.progressVerifiedAt.getTime();
+}
+
 export function hasStudentOperationsVerifiedCompletion(
   record: StudentOperationsAccessRecord,
   progress: StudentOperationsLiveProgressEvidence | null | undefined,
@@ -1880,7 +1896,8 @@ export function hasStudentOperationsVerifiedCompletion(
     end.getTime() - start.getTime() === plan.durationDays * DAY_MS &&
     isHistoricalDate(completed, now) && completed.getTime() >= end.getTime() &&
     record.operationsStatus === "completed" && record.studentOpsStatus === "completed" &&
-    record.learningStatus === "completed"
+    record.learningStatus === "completed" &&
+    (record.flowVersion !== 2 || hasStudentOperationsCompletionApproval(record, now))
   );
 }
 
@@ -2950,6 +2967,18 @@ StudentOperationsSchema.pre(
       this.invalidate("placementStatus", "Placement status requires reviewer evidence.");
     }
 
+    if (this.flowVersion === 2 && (this.isNew || this.isModified("completionApprovalStatus") || this.isModified("operationsStatus") || this.isModified("studentOpsStatus") || this.isModified("certificateStatus"))) {
+      const completed = this.operationsStatus === "completed" || this.studentOpsStatus === "completed";
+      const certificateReady = typeof this.certificateStatus === "string" && ["eligible", "generated", "verified"].includes(this.certificateStatus);
+      if ((completed || certificateReady || this.completionApprovalStatus === "approved") &&
+          (!hasStudentOperationsCompletionApproval(this, now) || !hasStudentOperationsMainAdminApproval(this, now) || !hasStudentOperationsVerifiedPayment(this, now) || !hasStudentOperationsApproval(this, now))) {
+        this.invalidate("completionApprovalStatus", "Completion requires verified progress and Main Admin approval evidence.");
+      }
+      if (certificateReady && (!completed || this.learningStatus !== "completed" || this.learningProgressPercentage !== 100)) {
+        this.invalidate("certificateStatus", "Certificate eligibility requires completed internship and verified progress.");
+      }
+    }
+
     const historicalDates = [
       ["emailVerifiedAt", this.emailVerifiedAt],
       ["adminApprovedAt", this.adminApprovedAt],
@@ -3712,6 +3741,11 @@ StudentOperationsSchema.index(
 StudentOperationsSchema.index(
   { flowVersion: 1, operationsStatus: 1, syncStatus: 1, applicationDomain: 1, createdAt: -1 },
   { name: "operations_enrollment_review_queue" },
+);
+
+StudentOperationsSchema.index(
+  { completionApprovalStatus: 1, internshipEndsAt: 1, operationsStatus: 1 },
+  { name: "operations_completion_approval_queue" },
 );
 
 export default getStudentOperationsModel;

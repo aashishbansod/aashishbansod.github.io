@@ -217,6 +217,7 @@ function fail(
       success: false,
       verified: false,
       canCreateAnotherOrder: false,
+      retryVerificationOnly: true,
       code,
       message,
       reconciliationRequired: /RECONCILIATION|REVIEW_REQUIRED|CONFIRMATION_PENDING|MISMATCH|SYNC_REQUIRED|INTERNAL_ERROR|ORDER_NOT_FOUND/.test(code),
@@ -560,10 +561,10 @@ async function loadLedger(orderId: string): Promise<UnknownRecord> {
   return ledger;
 }
 
-function assertBinding(student: UnknownRecord, ledger: UnknownRecord, input: VerificationInput): void {
+function assertBinding(student: UnknownRecord, ledger: UnknownRecord, input: VerificationInput, confirmed = false): void {
   const plan = PAYMENT_PLAN_CONFIG[input.planCode];
   ensure(text(student.studentId) && text(student.applicationId) && text(student.email) && String(ledger.studentId ?? "") === text(student.studentId) && text(ledger.applicationId) === text(student.applicationId) && text(ledger.email).toLowerCase() === text(student.email).toLowerCase(), "ORDER_OWNERSHIP_MISMATCH", "Payment order does not belong to this student.", 403);
-  ensure(!ledger.checkoutClosure && !ledger.checkoutClosedAt, "CLOSED_CHECKOUT_RECONCILIATION_REQUIRED", "This checkout was closed. If debited, do not pay again. Contact support.", 409);
+  if (confirmed) ensure(!ledger.checkoutClosure && !ledger.checkoutClosedAt, "CLOSED_CHECKOUT_RECONCILIATION_REQUIRED", "This checkout was closed. If debited, do not pay again. Contact support.", 409);
   ensure(text(student.razorpayOrderId) === input.razorpayOrderId && text(ledger.orderId) === input.razorpayOrderId, "ORDER_MISMATCH", "Payment order requires reconciliation. Do not pay again.", 409);
   ensure(normalizePlan(student.internshipPlanCode) === input.planCode && normalizePlan(ledger.planCode) === input.planCode && ledger.amount === plan.amount && ledger.planDurationDays === plan.durationDays && ledger.currency === "INR" && student.paymentAmount === plan.amount && student.paymentCurrency === "INR", "PLAN_MISMATCH", "Payment plan requires reconciliation. Do not pay again.", 409);
   ensure(!ledger.archivedAt && statusOf(ledger.status) !== "refunded" && statusOf(student.paymentStatus) !== "refunded", "PAYMENT_REVIEW_REQUIRED", "Payment requires administrative review.", 409);
@@ -634,21 +635,24 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const ledger = await loadLedger(input.razorpayOrderId);
     assertAccount(student);
     assertBinding(student, ledger, input);
-    const domain = await assertSelectionEvidence(student, input);
+    const domain = resolveStudentDomain(student);
+    if (!ledger.checkoutClosure && !ledger.checkoutClosedAt) await assertSelectionEvidence(student, input);
     const result = await verifyPayment({ internshipId: input.internshipId, studentId: text(student.studentId), razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, razorpaySignature: input.razorpaySignature });
     if (!result.success) {
       const processing = ["PAYMENT_NOT_CAPTURED", "RAZORPAY_ORDER_SETTLEMENT_PENDING"].includes(result.code);
       const reconciliationRequired = !processing && /RECONCILIATION|COMMIT_CONFIRMATION|REFUND|MISMATCH|CONFLICT|REVIEW_REQUIRED|SYNC_REQUIRED|INTERNAL_ERROR/.test(result.code);
       const status = processing ? 202 : Number.isInteger(result.status) && result.status >= 400 && result.status <= 599 ? result.status : 503;
-      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired, retryable: processing || (status >= 500 && !reconciliationRequired), canCreateAnotherOrder: false }, status);
+      return json(requestId, { success: false, verified: false, code: result.code, message: result.message, processing, reconciliationRequired, retryable: processing || (status >= 500 && !reconciliationRequired), retryVerificationOnly: true, canCreateAnotherOrder: false }, status);
     }
     const [current, confirmed] = await Promise.all([loadStudent(auth.userId), loadLedger(input.razorpayOrderId)]);
-    assertBinding(current, confirmed, input);
+    assertBinding(current, confirmed, input, true);
+    ensure(statusOf(current.adminApprovalStatus) === "approved" && statusOf(current.applicationStatus) === "approved", "APPLICATION_REVIEW_REQUIRED", "Payment recorded. Main Admin approval requires reconciliation. Do not pay again.", 409);
     ensure(await assertSelectionEvidence(current, input) === domain, "DOMAIN_MISMATCH", "Applicant domain changed. Contact support.", 409);
     ensure(current.paymentReconciliationRequired !== true && confirmed.reconciliationRequired !== true, "PAYMENT_CONFIRMATION_PENDING", "Payment requires reconciliation. Do not pay again.", 409);
     ensure(result.data.internshipId === input.internshipId && result.data.studentId === text(current.studentId) && result.data.razorpayOrderId === input.razorpayOrderId && result.data.razorpayPaymentId === input.razorpayPaymentId && result.data.amount === PAYMENT_PLAN_CONFIG[input.planCode].amount && result.data.currency === "INR" && result.data.reconciliationRequired === false, "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
     ensure(hasVerifiedPaymentEvidence(confirmed as unknown as IPayment) && hasStudentVerifiedPayment(current as Parameters<typeof hasStudentVerifiedPayment>[0]) && statusOf(current.paymentStatus) === "paid" && current.razorpayPaymentId === input.razorpayPaymentId && confirmed.paymentId === input.razorpayPaymentId && validDate(current.paymentVerifiedAt), "PAYMENT_CONFIRMATION_PENDING", "Payment requires administrative reconciliation. Do not pay again.", 409);
     const approval = statusOf(current.studentOpsApprovalStatus) || "pending";
+    const dashboardAuthorized = approval === "approved" && current.dashboardLoginEnabled === true && current.dashboardCredentialsGenerated === true && statusOf(current.dashboardStatus) === "active";
     let reviewReady = approval === "pending" && statusOf(current.studentOpsStatus) === "pending-review" && statusOf(current.operationsSyncStatus) === "synced";
     if (current.flowVersion === 2 && approval === "pending") {
       try {
@@ -678,7 +682,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
     const reviewStatus = reviewReady ? "pending" : approval === "approved" ? "approved" : approval === "rejected" ? "rejected" : ["hold", "on-hold"].includes(approval) ? "on-hold" : "synchronization-pending";
     const plan = PAYMENT_PLAN_CONFIG[input.planCode];
-    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: reviewReady ? "Payment verified. Your profile has been forwarded to Student Admin for review. Separate internship credentials will be emailed after admission approval." : reviewStatus === "synchronization-pending" ? "Payment verified. Enrollment review synchronization is pending. Do not pay again." : result.message, data: { paymentVerifiedAt: validDate(current.paymentVerifiedAt)?.toISOString(), expectedReviewHours: null, reviewReady, razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, receiptEmailSent: result.data.receiptEmailSent, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: objectId(current.internshipId), planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, flowVersion: current.flowVersion === 2 ? 2 : 1, applicantId: text(current.applicantId), applicationDomain: text(current.applicationDomain) || text(current.selectionAssessmentDomain) || text(current.internshipTrack), domain: text(current.applicationDomain) || text(current.selectionAssessmentDomain) || text(current.internshipTrack), enrollmentReviewStatus: reviewStatus, enrollmentReviewPending: reviewReady, enrollmentSynchronizationPending: reviewStatus === "synchronization-pending", dashboardStatus: approval === "approved" ? statusOf(current.dashboardStatus) || "locked" : "locked", dashboardLoginEnabled: approval === "approved" && current.dashboardLoginEnabled === true, dashboardCredentialsGenerated: approval === "approved" && current.dashboardCredentialsGenerated === true, checkoutLifecycleStatus: "verified", canCreateAnotherOrder: false, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, nextStep: reviewReady ? "OPERATIONS_REVIEW" : approval === "approved" ? "ENROLLMENT_APPROVED" : approval === "rejected" ? "ENROLLMENT_REJECTED" : reviewStatus === "on-hold" ? "ENROLLMENT_ON_HOLD" : "ENROLLMENT_SYNC_PENDING" } });
+    return json(requestId, { success: true, verified: true, reconciliationRequired: false, code: result.code, message: reviewReady ? "Payment verified. Your profile has been forwarded to Student Admin for review. Separate internship credentials will be emailed after admission approval." : reviewStatus === "synchronization-pending" ? "Payment verified. Enrollment review synchronization is pending. Do not pay again." : result.message, data: { paymentVerifiedAt: validDate(current.paymentVerifiedAt)?.toISOString(), expectedReviewHours: null, reviewReady, razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId, receiptEmailSent: result.data.receiptEmailSent, verified: true, studentId: text(current.studentId), applicationId: text(current.applicationId), internshipId: objectId(current.internshipId), planCode: input.planCode, title: text(confirmed.internship), duration: plan.name, durationDays: plan.durationDays, durationMonths: plan.durationDays / 30, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: "INR", studentOpsApprovalStatus: approval, flowVersion: current.flowVersion === 2 ? 2 : 1, applicantId: text(current.applicantId), applicationDomain: text(current.applicationDomain) || text(current.selectionAssessmentDomain) || text(current.internshipTrack), domain: text(current.applicationDomain) || text(current.selectionAssessmentDomain) || text(current.internshipTrack), enrollmentReviewStatus: reviewStatus, enrollmentReviewPending: reviewReady, enrollmentSynchronizationPending: reviewStatus === "synchronization-pending", dashboardStatus: approval === "approved" ? statusOf(current.dashboardStatus) || "locked" : "locked", dashboardLoginEnabled: dashboardAuthorized, dashboardCredentialsGenerated: approval === "approved" && current.dashboardCredentialsGenerated === true, checkoutLifecycleStatus: "verified", canCreateAnotherOrder: false, receiptEmailPending: !result.data.receiptEmailSent, manualReconciliationRequired: false, canRetryPayment: false, nextStep: reviewReady ? "OPERATIONS_REVIEW" : approval === "approved" ? "ENROLLMENT_APPROVED" : approval === "rejected" ? "ENROLLMENT_REJECTED" : reviewStatus === "on-hold" ? "ENROLLMENT_ON_HOLD" : "ENROLLMENT_SYNC_PENDING" } });
   } catch (error) {
     return handleError(error, requestId);
   }

@@ -36,6 +36,7 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+export const fetchCache = "force-no-store";
 export const maxDuration = 60;
 
 type UnknownRecord = Record<string, unknown>;
@@ -81,6 +82,7 @@ type InvitationBatch = {
   planPolicyVersion: number;
   status: InvitationBatchStatus;
   recipientCount: number;
+  finalized?: boolean;
   queuedCount: number;
   skippedCount: number;
   createdAt: Date;
@@ -102,6 +104,7 @@ const COLLECTIONS = Object.freeze({
 });
 
 const LIMITS = Object.freeze({
+  maxRecipients: readIntegerEnvironment("INVITATION_MAX_RECIPIENTS", 100, 1, 200),
   maxBodyBytes: readIntegerEnvironment(
     "INVITATION_MAX_REQUEST_BYTES",
     2 * 1024 * 1024,
@@ -122,6 +125,8 @@ const SECURITY_HEADERS = Object.freeze({
   Expires: "0",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
+  "X-Robots-Tag": "noindex, nofollow, noarchive",
+  "Vary": "Cookie, Origin",
   "Referrer-Policy": "no-referrer",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 });
@@ -409,6 +414,9 @@ async function parseInvitationRequest(
     );
   }
 
+  if (request.nextUrl.search || request.headers.has("content-encoding") && request.headers.get("content-encoding") !== "identity") {
+    throw new InvitationError("INVALID_REQUEST", "Invalid invitation request.", 400);
+  }
   const raw = await readLimitedBody(request, LIMITS.maxBodyBytes);
 
   let payload: unknown;
@@ -464,10 +472,10 @@ async function parseInvitationRequest(
     );
   }
 
-  if (!Array.isArray(payload.emails) || payload.emails.length < 1) {
+  if (!Array.isArray(payload.emails) || payload.emails.length < 1 || payload.emails.length > LIMITS.maxRecipients) {
     throw new InvitationError(
       "INVALID_RECIPIENT_COUNT",
-      "Enter at least one recipient email address.",
+      `Enter between 1 and ${LIMITS.maxRecipients} recipient email addresses.`,
       422,
     );
   }
@@ -628,7 +636,7 @@ async function authenticate(
   }
 
   const rawSessionVersion =
-    claims.sessionVersion ?? claims.tokenVersion ?? 0;
+    claims.sessionVersion ?? claims.tokenVersion;
 
   if (!isNonNegativeInteger(rawSessionVersion)) {
     throw new InvitationError(
@@ -892,7 +900,7 @@ async function readExistingBatch(
   }
 
   const { results, counts, truncated } = await getBatchResults(batchId);
-  const status = deriveBatchStatus(counts);
+  const status = existing.status === "review-required" || existing.finalized === false || existing.queuedCount + existing.skippedCount !== existing.recipientCount ? "review-required" : deriveBatchStatus(counts);
 
   if (status !== existing.status) {
     await collections.batches.updateOne(
@@ -930,12 +938,10 @@ async function handleInvitationRequest(
   let config: ReturnType<typeof getInvitationEmailConfig>;
   try {
     config = getInvitationEmailConfig();
-  } catch (error: unknown) {
+  } catch {
     throw new InvitationError(
       "INVITATION_CONFIGURATION_REQUIRED",
-      error instanceof Error
-        ? error.message
-        : "The internship invitation service is not configured.",
+      "The internship invitation service is not configured.",
       503,
     );
   }
@@ -952,6 +958,12 @@ async function handleInvitationRequest(
   );
   const fingerprint = createFingerprint(input, config.campaignId);
   const now = new Date();
+  const indexes = await Job.collection.indexes();
+  const uniqueIndex = (keys: string[]) => indexes.some(index => index.unique === true && !index.partialFilterExpression && !index.sparse && Object.keys(index.key).length === keys.length && keys.every((key, i) => Object.keys(index.key)[i] === key && index.key[key] === 1));
+  if (!uniqueIndex(["dispatchId"]) || !uniqueIndex(["idempotencyKey"]) || !uniqueIndex(["campaignId", "recipientHash"])) {
+    throw new InvitationError("QUEUE_INDEXES_REQUIRED", "Invitation queue indexes must be installed before sending.", 503);
+  }
+  await verifyAdministratorPermission(administrator, true);
 
   try {
     await collections.batches.insertOne({
@@ -965,11 +977,12 @@ async function handleInvitationRequest(
       planPolicyVersion: INVITATION_PLAN_POLICY_VERSION,
       status: "queued",
       recipientCount: input.emails.length,
+      finalized: false,
       queuedCount: 0,
       skippedCount: 0,
       createdAt: now,
       updatedAt: now,
-    });
+    }, { writeConcern: { w: "majority", j: true } });
   } catch (error: unknown) {
     if (!isDuplicateKey(error)) throw error;
 
@@ -1002,7 +1015,7 @@ async function handleInvitationRequest(
       const dispatchId = createDispatchId(config.campaignId, hash);
 
       const suppressed = await collections.suppressions.findOne(
-        { _id: hash },
+        { $or: [{ _id: hash }, { email }] },
         { projection: { _id: 1 } },
       );
 
@@ -1019,7 +1032,7 @@ async function handleInvitationRequest(
 
       const existing = await Job.findOne({
         campaignId: config.campaignId,
-        recipientHash: hash,
+        $or: [{ recipientHash: hash }, { recipientEmail: email }],
       })
         .select("status suppressionReason failure.message")
         .lean();
@@ -1092,6 +1105,7 @@ async function handleInvitationRequest(
       }
     }
 
+    await verifyAdministratorPermission(administrator, true);
     if (createdJobIds.length > 0) {
       const activated = await Job.updateMany(
         {
@@ -1122,7 +1136,7 @@ async function handleInvitationRequest(
 
     const updatedAt = new Date();
 
-    await collections.batches.updateOne(
+    const finalized = await collections.batches.updateOne(
       {
         _id: batchId,
         requestId,
@@ -1131,6 +1145,7 @@ async function handleInvitationRequest(
       {
         $set: {
           status: queuedCount > 0 ? "queued" : "completed",
+          finalized: true,
           queuedCount,
           skippedCount,
           updatedAt,
@@ -1138,6 +1153,7 @@ async function handleInvitationRequest(
       },
     );
 
+    if (finalized.matchedCount !== 1) throw new InvitationError("BATCH_FINALIZATION_FAILED", "Batch requires reconciliation.", 503);
     return jsonResponse(
       {
         success: true,
@@ -1165,12 +1181,12 @@ async function handleInvitationRequest(
   } catch (error: unknown) {
     if (createdJobIds.length > 0) {
       try {
-        await Job.deleteMany({
+        await Job.updateMany({
           _id: { $in: createdJobIds },
           batchId,
           status: "queued",
           active: false,
-        });
+        }, { $set: { status: "failed", active: false, completedAt: new Date(), "failure.code": "BATCH_PREPARATION_FAILED", "failure.message": "Batch preparation requires administrator review.", "failure.failedAt": new Date(), "failure.retryable": false } });
       } catch {
         console.error("[InternshipInvitations]", {
           requestId,
@@ -1188,6 +1204,7 @@ async function handleInvitationRequest(
       {
         $set: {
           status: "review-required",
+          finalized: false,
           queuedCount,
           skippedCount,
           updatedAt: new Date(),
@@ -1288,24 +1305,16 @@ function unsubscribeHtmlResponse(
 async function handleUnsubscribeGet(request: NextRequest) {
   try {
     const parameters = getUnsubscribeParameters(request);
-    const config = getInvitationEmailConfig();
-
-    if (parameters.campaignId !== config.campaignId) {
-      throw new InvitationError(
-        "INVALID_UNSUBSCRIBE_TOKEN",
-        "The unsubscribe link is invalid.",
-        400,
-      );
-    }
+    const signingSecret = process.env.INVITATION_SIGNING_SECRET ?? "";
 
     const collections = await getCollections();
     const hash = recipientHash(
       parameters.email,
-      config.signingSecret,
+      signingSecret,
     );
 
     const existing = await collections.suppressions.findOne(
-      { _id: hash },
+      { $or: [{ _id: hash }, { email: parameters.email }] },
       { projection: { _id: 1 } },
     );
 
@@ -1336,15 +1345,7 @@ async function handleUnsubscribeGet(request: NextRequest) {
 async function handleUnsubscribePost(request: NextRequest) {
   try {
     const parameters = getUnsubscribeParameters(request);
-    const config = getInvitationEmailConfig();
-
-    if (parameters.campaignId !== config.campaignId) {
-      throw new InvitationError(
-        "INVALID_UNSUBSCRIBE_TOKEN",
-        "The unsubscribe link is invalid.",
-        400,
-      );
-    }
+    const signingSecret = process.env.INVITATION_SIGNING_SECRET ?? "";
 
     const contentType =
       request.headers
@@ -1383,7 +1384,7 @@ async function handleUnsubscribePost(request: NextRequest) {
     const Job = await getInvitationEmailJobModel();
     const hash = recipientHash(
       parameters.email,
-      config.signingSecret,
+      signingSecret,
     );
     const now = new Date();
 
@@ -1405,7 +1406,7 @@ async function handleUnsubscribePost(request: NextRequest) {
 
     await Job.updateMany(
       {
-        recipientHash: hash,
+        $or: [{ recipientHash: hash }, { recipientEmail: parameters.email }],
         status: "queued",
       },
       {
@@ -1475,7 +1476,7 @@ async function handleBatchStatus(
 
   const { results, counts, truncated } =
     await getBatchResults(batch._id);
-  const status = deriveBatchStatus(counts);
+  const status = batch.status === "review-required" || batch.finalized === false || batch.queuedCount + batch.skippedCount !== batch.recipientCount ? "review-required" : deriveBatchStatus(counts);
 
   if (status !== batch.status) {
     await collections.batches.updateOne(
@@ -1520,6 +1521,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    if (request.headers.get("sec-fetch-site") === "cross-site") throw new InvitationError("INVALID_REQUEST_ORIGIN", "Cross-site requests are not permitted.", 403);
     const administrator = await authenticate(request, false);
     const batchRequestId =
       request.nextUrl.searchParams.get("requestId");
@@ -1553,8 +1555,8 @@ export async function GET(request: NextRequest) {
         planPolicyVersion: INVITATION_PLAN_POLICY_VERSION,
         mainAdminApprovalRequired: true,
         limits: {
-          unlimited: true,
-          maxRecipients: null,
+          unlimited: false,
+          maxRecipients: LIMITS.maxRecipients,
           dailyAdministratorRecipients: null,
           maxRequestBytes: LIMITS.maxBodyBytes,
         },

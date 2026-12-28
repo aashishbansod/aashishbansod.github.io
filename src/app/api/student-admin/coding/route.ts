@@ -661,9 +661,9 @@ async function getQuestionModel() {
   if (model.db.readyState !== 1) throw new CodingApiError(503, "DATABASE_UNAVAILABLE", "Coding database unavailable.");
   return model;
 }
-async function authorize(request: NextRequest, publication = false) {
+async function authorize(request: NextRequest, publication = false, evaluation = false) {
   const administrator = await requireStudentAdminPermissions(request, REQUIRED_PERMISSIONS);
-  if (administrator.mainAdminApproved !== true || (publication && administrator.effectivePermissions.settings !== true)) throw new CodingApiError(403, "APPROVAL_REQUIRED", "Main Admin approval and required permissions are necessary.");
+  if (administrator.mainAdminApproved !== true || (publication && administrator.effectivePermissions.settings !== true) || (evaluation && administrator.effectivePermissions.evaluateInternshipCoding !== true)) throw new CodingApiError(403, "APPROVAL_REQUIRED", "Main Admin approval and required permissions are necessary.");
   return administrator;
 }
 function attemptPolicy(input: JsonRecord) {
@@ -1044,9 +1044,10 @@ function parseFilters(
         1,
       )
     : null;
+  if (durationDays !== null && !getPlanByDays(durationDays)) throw new CodingApiError(400, "INVALID_DURATION", "Duration must be 30, 90 or 180 days.");
   const maximumDay = planCode
     ? PLAN_CONFIG[planCode].durationDays
-    : durationDays ?? 365;
+    : durationDays ?? 180;
   if (
     dayNumber !== null &&
     dayNumber > maximumDay
@@ -1236,10 +1237,10 @@ async function loadCatalogDomains(): Promise<
         row.track,
       180,
     );
-    const plan = getPlan(row.planCode ?? row.internshipPlanCode) ?? getPlanByDays(integerValue(row.durationDays));
+    const plan = getPlan(row.planCode);
     if (
       !name ||
-      !plan ||
+      !plan || row.durationDays !== plan.durationDays || row.durationMonths !== plan.durationMonths || row.price !== plan.amount || row.priceInPaise !== plan.amountInPaise || row.currency !== "INR" ||
       safeText(row.status, 30).toLowerCase() !== "active"
     ) {
       continue;
@@ -1678,7 +1679,7 @@ function getCapabilities() {
     questionEditing: true,
     questionArchiving: true,
     hiddenTestCases: false,
-    manualReview: true,
+    manualReview: false,
     automaticEvaluation: false,
     secureCodeExecution: false,
     studentAnalyticsAvailable: false,
@@ -1707,7 +1708,7 @@ function getUnavailableData() {
     studentDashboard: {
       available: false,
       reason:
-        "Question creation does not automatically publish assignments to student dashboards.",
+        "Published challenges require the student coding endpoint to enforce enrollment and daily unlock rules.",
     },
   };
 }
@@ -1952,6 +1953,11 @@ function validateLanguageForDomain(domain: CatalogDomain, language: string): voi
     : [];
   if (!allowed.includes(language)) throw new CodingApiError(422, "DOMAIN_LANGUAGE_NOT_ALLOWED", "Language is not configured for this internship domain.");
 }
+function assertManualPolicy(input: JsonRecord): void {
+  if ((input.scheduleScope !== undefined && input.scheduleScope !== "shared") || (input.points !== undefined && input.points !== 0) || (input.testCases !== undefined && (!Array.isArray(input.testCases) || input.testCases.length !== 0)) || (input.allowResubmission !== undefined && input.allowResubmission !== true) || (input.maxAttempts !== undefined && input.maxAttempts !== 0)) throw new CodingApiError(422, "MANUAL_POLICY_REQUIRED", "Shared daily coding challenges require manual review, zero points and unlimited resubmissions.");
+  const plan = input.planCode === undefined ? null : getPlan(input.planCode);
+  if ((input.planCode !== undefined && !plan) || (input.durationDays !== undefined && !getPlanByDays(input.durationDays)) || (plan && input.durationDays !== undefined && plan.durationDays !== input.durationDays)) throw new CodingApiError(422, "INVALID_PLAN", "Invalid plan or duration.");
+}
 function executionPolicy(input: JsonRecord) {
   return {
     timeLimitMs: validateInteger(input.timeLimitMs ?? 2000, "Time limit", 100, 10000),
@@ -1959,7 +1965,7 @@ function executionPolicy(input: JsonRecord) {
   };
 }
 async function assertQuestionSlotAvailable(Question: Model<CodingQuestionRecord>, domain: CatalogDomain, question: ValidatedQuestion): Promise<void> {
-  const existing = await Question.exists({ scheduleScope: "shared", domainKey: domain.key, dayNumber: question.dayNumber, status: { $in: ["draft", "published"] } }).maxTimeMS(QUERY_TIMEOUT);
+  const existing = await Question.exists({ $or: [{ domainKey: domain.key }, { track: exactRegex(domain.name) }], dayNumber: question.dayNumber, status: { $in: ["draft", "published"] } }).maxTimeMS(QUERY_TIMEOUT);
   if (existing) throw new CodingApiError(409, "DUPLICATE_QUESTION", "A shared challenge already exists for this domain and day.");
 }
 export async function GET(
@@ -1993,7 +1999,7 @@ export async function GET(
         data = { submissions: records, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } };
       }
       const current = await authorize(request);
-      if (current.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+      if (current.id !== administrator.id || current.permissionsVersion !== administrator.permissionsVersion || current.sessionVersion !== administrator.sessionVersion) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
       return jsonResponse({ success: true, data, requestId }, 200, requestId);
     }
     const filters = parseFilters(request);
@@ -2027,7 +2033,7 @@ export async function GET(
     ]);
     const domains = await loadCatalogDomains();
     const currentAdministrator = await authorize(request);
-    if (currentAdministrator.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+    if (currentAdministrator.id !== administrator.id || currentAdministrator.permissionsVersion !== administrator.permissionsVersion || currentAdministrator.sessionVersion !== administrator.sessionVersion) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
     const questions = records.map(
       serializeQuestion,
     );
@@ -2042,6 +2048,8 @@ export async function GET(
       manageInternshipCoding:
         currentAdministrator.effectivePermissions
           .manageInternshipCoding === true,
+      evaluateInternshipCoding: currentAdministrator.effectivePermissions.evaluateInternshipCoding === true,
+      settings: currentAdministrator.effectivePermissions.settings === true,
       reports:
         currentAdministrator.effectivePermissions
           .reports === true,
@@ -2049,7 +2057,7 @@ export async function GET(
         currentAdministrator.effectivePermissions
           .viewAuditHistory === true,
     };
-    const capabilities = { ...getCapabilities(), questionPublication: currentAdministrator.effectivePermissions.settings === true, questionArchiving: currentAdministrator.effectivePermissions.settings === true };
+    const capabilities = { ...getCapabilities(), manualReview: currentAdministrator.effectivePermissions.evaluateInternshipCoding === true, questionPublication: currentAdministrator.effectivePermissions.settings === true, questionArchiving: currentAdministrator.effectivePermissions.settings === true };
     const generatedAt =
       new Date().toISOString();
     return jsonResponse(
@@ -2149,6 +2157,9 @@ export async function GET(
             maximumPoints: 0,
             minimumPoints: 0,
             reviewMode: "manual",
+            scheduleScope: "shared",
+            requiredDailyChallenges: { ONE_MONTH: 30, THREE_MONTHS: 90, SIX_MONTHS: 180 },
+            automaticProgressSynchronization: false,
             requiresMainAdminApproval:
               true,
             requiresVerifiedPaymentForStudent:
@@ -2184,6 +2195,7 @@ export async function POST(
   const requestId = randomUUID();
   try {
     assertRequestOrigin(request);
+    if (request.nextUrl.searchParams.size) throw new CodingApiError(400, "INVALID_QUERY", "Mutation requests do not accept query parameters.");
     const administrator =
       await authorize(request);
     const body = await readJson(request);
@@ -2210,6 +2222,7 @@ export async function POST(
         "A valid question object is required.",
       );
     }
+    assertManualPolicy(body.question);
     const question = validateQuestion(
       { ...body.question, durationDays: 180, planCode: "SIX_MONTHS" },
     );
@@ -2230,7 +2243,7 @@ export async function POST(
     await validateCatalogEligibility(domain.name);
     validateLanguageForDomain(domain, question.language);
     const currentAdministrator = await authorize(request);
-    if (currentAdministrator.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+    if (currentAdministrator.id !== administrator.id || currentAdministrator.permissionsVersion !== administrator.permissionsVersion || currentAdministrator.sessionVersion !== administrator.sessionVersion) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
     const administratorId = validateText(
       administrator.adminId ||
         administrator.id,
@@ -2366,9 +2379,11 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
   const requestId = randomUUID();
   try {
     assertRequestOrigin(request);
+    if (request.nextUrl.searchParams.size) throw new CodingApiError(400, "INVALID_QUERY", "Mutation requests do not accept query parameters.");
     const administrator = await authorize(request);
     const body = await readJson(request);
     if (body.action === "review-submission") {
+      await authorize(request, false, true);
       assertAllowedFields(body, new Set(["action", "id", "decision", "reason"]));
       if (typeof body.id !== "string" || !/^[a-f0-9]{24}$/i.test(body.id)) throw new CodingApiError(422, "INVALID_ID", "Invalid submission ID.");
       if (body.decision !== "approved" && body.decision !== "rejected") throw new CodingApiError(422, "INVALID_DECISION", "Invalid review decision.");
@@ -2382,8 +2397,9 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
         : ["completed", "failed"].includes(doc.evaluationStatus);
       if (!doc.isLatestAttempt || doc.reviewStatus !== "not-reviewed" || !eligible) throw new CodingApiError(409, "REVIEW_UNAVAILABLE", "Only current eligible submissions awaiting review can be reviewed.");
       if (!manual && body.decision === "approved" && doc.status !== "accepted") throw new CodingApiError(422, "TESTS_NOT_PASSED", "Historical evaluated submissions must satisfy their original approval policy.");
-      const current = await authorize(request);
-      if (current.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+      const current = await authorize(request, false, true);
+      if (current.id !== administrator.id || current.permissionsVersion !== administrator.permissionsVersion || current.sessionVersion !== administrator.sessionVersion) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+      doc.$where = { isLatestAttempt: true, reviewStatus: "not-reviewed", status: doc.status, evaluationStatus: doc.evaluationStatus };
       doc.reviewStatus = body.decision;
       doc.reviewNotes = reason;
       doc.reviewedBy = validateText(current.adminId || current.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
@@ -2403,6 +2419,7 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
     const actor = validateText(administrator.adminId || administrator.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
     if (body.action === "update-question") {
       if (!isRecord(body.question)) throw new CodingApiError(422, "INVALID_QUESTION", "Question object required.");
+      if (doc.scheduleScope === "shared") assertManualPolicy(body.question);
       const updated = validateQuestion(doc.scheduleScope === "shared" ? { ...body.question, durationDays: 180, planCode: "SIX_MONTHS" } : body.question);
       if (normalizeKey(updated.track) !== normalizeKey(doc.track) || updated.durationDays !== doc.durationDays || updated.dayNumber !== doc.dayNumber) throw new CodingApiError(409, "IMMUTABLE_SLOT", "Question schedule cannot be changed.");
       const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : updated.planCode);
@@ -2421,6 +2438,8 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
         const plan = getPlanByDays(doc.durationDays);
         if (!plan || doc.planCode !== plan.code) throw new CodingApiError(422, "INVALID_PLAN", "Canonical plan required.");
         const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : plan.code);
+        if (doc.scheduleScope !== "shared") throw new CodingApiError(409, "LEGACY_QUESTION", "Create a shared daily challenge for the new curriculum.");
+        if (doc.domainKey !== domain.key || !Number.isSafeInteger(doc.dayNumber) || doc.dayNumber < 1 || doc.dayNumber > 180) throw new CodingApiError(422, "INVALID_SLOT", "Invalid shared curriculum slot.");
         validateLanguageForDomain(domain, doc.language);
         if (doc.scheduleScope === "shared") doc.set({ points: 0, testCases: [], allowResubmission: true, maxAttempts: 0 });
         doc.status = "published";
@@ -2431,15 +2450,16 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
         doc.archivedAt = new Date();
       }
     }
+    doc.$where = { version: expectedVersion, status: "draft" };
     doc.updatedBy = actor;
     doc.version = expectedVersion + 1;
     await doc.validate();
     const current = await authorize(request, body.action !== "update-question");
-    if (current.id !== administrator.id) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
+    if (current.id !== administrator.id || current.permissionsVersion !== administrator.permissionsVersion || current.sessionVersion !== administrator.sessionVersion) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
     await doc.save();
     return jsonResponse({ success: true, message: "Question updated successfully.", data: { question: serializeQuestion(doc.toObject()) }, requestId }, 200, requestId);
   } catch (error) {
-    if (error instanceof Error && error.name === "VersionError") return fail(requestId, 409, "VERSION_CONFLICT", "Question changed. Reload and retry.");
+    if (error instanceof Error && ["VersionError", "DocumentNotFoundError"].includes(error.name)) return fail(requestId, 409, "VERSION_CONFLICT", "Question changed. Reload and retry.");
     return handleError(error, requestId, "PATCH");
   }
 }

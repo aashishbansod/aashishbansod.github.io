@@ -1,5 +1,4 @@
 import "server-only";
-
 import mongoose, {
   Schema,
   type Connection,
@@ -7,11 +6,8 @@ import mongoose, {
   type HydratedDocument,
   type InferSchemaType,
 } from "mongoose";
-
 import { randomUUID } from "node:crypto";
-
 const authorizedTaskSaves = new WeakSet<object>();
-
 export const STUDENT_TASK_PLAN_CONFIG = {
   ONE_MONTH: {
     code: "ONE_MONTH",
@@ -41,22 +37,18 @@ export const STUDENT_TASK_PLAN_CONFIG = {
     currency: "INR",
   },
 } as const;
-
 export type StudentTaskPlanCode =
   keyof typeof STUDENT_TASK_PLAN_CONFIG;
-
 export const STUDENT_TASK_PLAN_CODES = [
   "ONE_MONTH",
   "THREE_MONTHS",
   "SIX_MONTHS",
 ] as const;
-
 export const STUDENT_TASK_STATUSES = [
   "draft",
   "published",
   "archived",
 ] as const;
-
 export const STUDENT_TASK_TYPES = [
   "learning",
   "assignment",
@@ -65,13 +57,11 @@ export const STUDENT_TASK_TYPES = [
   "quiz",
   "documentation",
 ] as const;
-
 export const STUDENT_TASK_DIFFICULTIES = [
   "beginner",
   "intermediate",
   "advanced",
 ] as const;
-
 export const STUDENT_TASK_RESOURCE_TYPES = [
   "article",
   "video",
@@ -80,7 +70,6 @@ export const STUDENT_TASK_RESOURCE_TYPES = [
   "pdf",
   "repository",
 ] as const;
-
 export const STUDENT_TASK_SUBMISSION_TYPES = [
   "none",
   "text",
@@ -90,12 +79,10 @@ export const STUDENT_TASK_SUBMISSION_TYPES = [
   "mixed",
   "frontend",
 ] as const;
-
 export const STUDENT_TASK_ACTOR_ROLES = [
   "Main Admin",
   "Student Operations Admin",
 ] as const;
-
 export const STUDENT_TASK_AUDIT_ACTIONS = [
   "created",
   "updated",
@@ -103,60 +90,42 @@ export const STUDENT_TASK_AUDIT_ACTIONS = [
   "unpublished",
   "archived",
 ] as const;
-
 export const STUDENT_TASK_TIME_ZONE =
   "Asia/Kolkata";
-
 export const STUDENT_TASK_COLLECTION =
   "student_tasks";
-
 export const STUDENT_TASK_MODEL_NAME =
   "StudentTask";
-
 export const STUDENT_TASK_MAX_RESOURCES = 20;
-
 export const STUDENT_TASK_MAX_OBJECTIVES = 20;
-
 export const STUDENT_TASK_MAX_AUDIT_RECORDS = 100;
-
 export const STUDENT_TASK_MAX_POINTS = 1000;
-
 export const STUDENT_TASK_MAX_ESTIMATED_MINUTES =
   1440;
-
 export type StudentTaskStatus =
   (typeof STUDENT_TASK_STATUSES)[number];
-
 export type StudentTaskType =
   (typeof STUDENT_TASK_TYPES)[number];
-
 export type StudentTaskDifficulty =
   (typeof STUDENT_TASK_DIFFICULTIES)[number];
-
 export type StudentTaskActorRole =
   (typeof STUDENT_TASK_ACTOR_ROLES)[number];
-
 export type StudentTaskAuditAction =
   (typeof STUDENT_TASK_AUDIT_ACTIONS)[number];
-
 export class StudentTaskModelError extends Error {
   readonly code: string;
-
   readonly statusCode: number;
-
   constructor(
     code: string,
     message: string,
     statusCode = 400,
   ) {
     super(message);
-
     this.name = "StudentTaskModelError";
     this.code = code;
     this.statusCode = statusCode;
   }
 }
-
 function cleanString(
   value: unknown,
   maximumLength = 250,
@@ -164,7 +133,6 @@ function cleanString(
   if (typeof value !== "string") {
     return "";
   }
-
   return value
     .normalize("NFKC")
     .replace(
@@ -174,33 +142,28 @@ function cleanString(
     .trim()
     .slice(0, maximumLength);
 }
-
 function normalizeDomain(
   value: unknown,
 ): string {
   return cleanString(value, 160)
     .replace(/\s+/g, " ");
 }
-
 export function normalizeStudentTaskDomain(
   value: unknown,
 ): string {
   return normalizeDomain(value)
     .toLowerCase();
 }
-
 export function normalizeStudentTaskPlanCode(
   value: unknown,
 ): StudentTaskPlanCode | null {
   if (typeof value !== "string") {
     return null;
   }
-
   const normalized = value
     .trim()
     .toUpperCase()
     .replace(/[\s-]+/g, "_");
-
   const aliases: Record<
     string,
     StudentTaskPlanCode
@@ -220,7 +183,6 @@ export function normalizeStudentTaskPlanCode(
     "6_MONTHS": "SIX_MONTHS",
     "180_DAYS": "SIX_MONTHS",
   };
-
   return Object.prototype.hasOwnProperty.call(
     aliases,
     normalized,
@@ -228,18 +190,15 @@ export function normalizeStudentTaskPlanCode(
     ? aliases[normalized]
     : null;
 }
-
 export function getStudentTaskPlan(
   value: unknown,
 ) {
   const code =
     normalizeStudentTaskPlanCode(value);
-
   return code
     ? STUDENT_TASK_PLAN_CONFIG[code]
     : null;
 }
-
 export function getStudentTaskPlans() {
   return STUDENT_TASK_PLAN_CODES.map(
     (code) => ({
@@ -247,7 +206,6 @@ export function getStudentTaskPlans() {
     }),
   );
 }
-
 function validInteger(
   value: unknown,
   minimum: number,
@@ -260,7 +218,6 @@ function validInteger(
     value <= maximum
   );
 }
-
 function validDate(
   value: unknown,
 ): value is Date {
@@ -269,7 +226,6 @@ function validDate(
     Number.isFinite(value.getTime())
   );
 }
-
 function validHttpsUrl(
   value: unknown,
 ): boolean {
@@ -279,10 +235,8 @@ function validHttpsUrl(
   ) {
     return false;
   }
-
   try {
     const url = new URL(value);
-
     return (
       url.protocol === "https:" &&
       url.hostname.length > 0 &&
@@ -293,11 +247,9 @@ function validHttpsUrl(
     return false;
   }
 }
-
 function createTaskId(): string {
   return `CN-TASK-${randomUUID().toUpperCase()}`;
 }
-
 const studentTaskResourceSchema =
   new Schema(
     {
@@ -307,13 +259,11 @@ const studentTaskResourceSchema =
         trim: true,
         maxlength: 200,
       },
-
       type: {
         type: String,
         enum: STUDENT_TASK_RESOURCE_TYPES,
         required: true,
       },
-
       url: {
         type: String,
         required: true,
@@ -325,14 +275,12 @@ const studentTaskResourceSchema =
             "Resource URL must use HTTPS.",
         },
       },
-
       description: {
         type: String,
         trim: true,
         maxlength: 1000,
         default: "",
       },
-
       order: {
         type: Number,
         default: 1,
@@ -346,7 +294,6 @@ const studentTaskResourceSchema =
       strict: "throw",
     },
   );
-
 const studentTaskRubricSchema =
   new Schema(
     {
@@ -356,14 +303,12 @@ const studentTaskRubricSchema =
         trim: true,
         maxlength: 200,
       },
-
       description: {
         type: String,
         required: true,
         trim: true,
         maxlength: 2000,
       },
-
       maximumPoints: {
         type: Number,
         required: true,
@@ -377,7 +322,6 @@ const studentTaskRubricSchema =
       strict: "throw",
     },
   );
-
 const studentTaskAuditSchema =
   new Schema(
     {
@@ -386,27 +330,23 @@ const studentTaskAuditSchema =
         enum: STUDENT_TASK_AUDIT_ACTIONS,
         required: true,
       },
-
       actorId: {
         type: String,
         required: true,
         trim: true,
         maxlength: 128,
       },
-
       actorRole: {
         type: String,
         enum: STUDENT_TASK_ACTOR_ROLES,
         required: true,
       },
-
       reason: {
         type: String,
         trim: true,
         maxlength: 1000,
         default: "",
       },
-
       previousStatus: {
         type: String,
         enum: [
@@ -415,13 +355,11 @@ const studentTaskAuditSchema =
         ],
         default: "",
       },
-
       nextStatus: {
         type: String,
         enum: STUDENT_TASK_STATUSES,
         required: true,
       },
-
       occurredAt: {
         type: Date,
         required: true,
@@ -433,7 +371,6 @@ const studentTaskAuditSchema =
       strict: "throw",
     },
   );
-
 export const studentTaskSchema =
   new Schema(
     {
@@ -443,18 +380,16 @@ export const studentTaskSchema =
         default: "legacy",
         immutable: true,
       },
-
       instructionPdf: {
         type: new Schema({
           storageKey: { type: String, required: true, match: /^tasks\/[a-zA-Z0-9_-]{16,128}\.pdf$/ },
-          fileName: { type: String, required: true, maxlength: 200, match: /^[^/\\\\\u0000-\u001f]+\.pdf$/i },
+          fileName: { type: String, required: true, maxlength: 200, match: /^[^/\\\u0000-\u001f\u007f]+\.pdf$/i },
           sizeBytes: { type: Number, required: true, min: 1, max: 10485760, validate: Number.isSafeInteger },
           sha256: { type: String, required: true, match: /^[a-f0-9]{64}$/ },
         }, { _id: false, strict: "throw" }),
         default: null,
         select: false,
       },
-
       taskId: {
         type: String,
         required: true,
@@ -463,7 +398,6 @@ export const studentTaskSchema =
         default: createTaskId,
         maxlength: 100,
       },
-
       title: {
         type: String,
         required: true,
@@ -471,7 +405,6 @@ export const studentTaskSchema =
         minlength: 3,
         maxlength: 250,
       },
-
       description: {
         type: String,
         required: true,
@@ -479,7 +412,6 @@ export const studentTaskSchema =
         minlength: 10,
         maxlength: 20000,
       },
-
       instructions: {
         type: String,
         required: true,
@@ -487,7 +419,6 @@ export const studentTaskSchema =
         minlength: 10,
         maxlength: 30000,
       },
-
       domain: {
         type: String,
         required: true,
@@ -495,7 +426,6 @@ export const studentTaskSchema =
         trim: true,
         maxlength: 160,
       },
-
       domainKey: {
         type: String,
         required: true,
@@ -503,21 +433,18 @@ export const studentTaskSchema =
         trim: true,
         maxlength: 160,
       },
-
       planCode: {
         type: String,
         enum: STUDENT_TASK_PLAN_CODES,
         required: true,
         immutable: true,
       },
-
       durationDays: {
         type: Number,
         enum: [30, 90, 180],
         required: true,
         immutable: true,
       },
-
       dayNumber: {
         type: Number,
         required: true,
@@ -526,7 +453,6 @@ export const studentTaskSchema =
         max: 180,
         validate: Number.isSafeInteger,
       },
-
       sequence: {
         type: Number,
         required: true,
@@ -536,28 +462,24 @@ export const studentTaskSchema =
         max: 20,
         validate: Number.isSafeInteger,
       },
-
       taskType: {
         type: String,
         enum: STUDENT_TASK_TYPES,
         default: "assignment",
         required: true,
       },
-
       difficulty: {
         type: String,
         enum: STUDENT_TASK_DIFFICULTIES,
         default: "beginner",
         required: true,
       },
-
       topic: {
         type: String,
         required: true,
         trim: true,
         maxlength: 200,
       },
-
       learningObjectives: {
         type: [String],
         default: [],
@@ -575,7 +497,6 @@ export const studentTaskSchema =
             "Invalid learning objectives.",
         },
       },
-
       resources: {
         type: [studentTaskResourceSchema],
         default: [],
@@ -587,14 +508,12 @@ export const studentTaskSchema =
             "Resource limit exceeded.",
         },
       },
-
       expectedOutcome: {
         type: String,
         trim: true,
         maxlength: 5000,
         default: "",
       },
-
       estimatedMinutes: {
         type: Number,
         required: true,
@@ -603,7 +522,6 @@ export const studentTaskSchema =
         max: STUDENT_TASK_MAX_ESTIMATED_MINUTES,
         validate: Number.isSafeInteger,
       },
-
       maximumPoints: {
         type: Number,
         required: true,
@@ -612,7 +530,6 @@ export const studentTaskSchema =
         max: STUDENT_TASK_MAX_POINTS,
         validate: Number.isSafeInteger,
       },
-
       passingPoints: {
         type: Number,
         required: true,
@@ -621,7 +538,6 @@ export const studentTaskSchema =
         max: STUDENT_TASK_MAX_POINTS,
         validate: Number.isSafeInteger,
       },
-
       evaluationRubric: {
         type: [studentTaskRubricSchema],
         default: [],
@@ -632,37 +548,31 @@ export const studentTaskSchema =
             "Evaluation rubric limit exceeded.",
         },
       },
-
       submissionType: {
         type: String,
         enum: STUDENT_TASK_SUBMISSION_TYPES,
         default: "text",
         required: true,
       },
-
       submissionRequired: {
         type: Boolean,
         default: true,
         required: true,
       },
-
       reviewRequired: {
         type: Boolean,
         default: true,
         required: true,
       },
-
       requiredForCompletion: {
         type: Boolean,
         default: true,
         required: true,
       },
-
       allowResubmission: {
         type: Boolean,
         default: true,
       },
-
       maximumAttempts: {
         type: Number,
         default: 3,
@@ -670,12 +580,10 @@ export const studentTaskSchema =
         max: 10,
         validate: Number.isSafeInteger,
       },
-
       allowLateSubmission: {
         type: Boolean,
         default: false,
       },
-
       submissionWindowDays: {
         type: Number,
         required: true,
@@ -684,14 +592,12 @@ export const studentTaskSchema =
         max: 180,
         validate: Number.isSafeInteger,
       },
-
       status: {
         type: String,
         enum: STUDENT_TASK_STATUSES,
         default: "draft",
         required: true,
       },
-
       createdBy: {
         type: String,
         required: true,
@@ -699,34 +605,29 @@ export const studentTaskSchema =
         trim: true,
         maxlength: 128,
       },
-
       createdByRole: {
         type: String,
         enum: STUDENT_TASK_ACTOR_ROLES,
         required: true,
         immutable: true,
       },
-
       updatedBy: {
         type: String,
         required: true,
         trim: true,
         maxlength: 128,
       },
-
       updatedByRole: {
         type: String,
         enum: STUDENT_TASK_ACTOR_ROLES,
         required: true,
       },
-
       publishedBy: {
         type: String,
         trim: true,
         maxlength: 128,
         default: "",
       },
-
       publishedByRole: {
         type: String,
         enum: [
@@ -735,31 +636,26 @@ export const studentTaskSchema =
         ],
         default: "",
       },
-
       publishedAt: {
         type: Date,
         default: null,
       },
-
       archivedBy: {
         type: String,
         trim: true,
         maxlength: 128,
         default: "",
       },
-
       archivedAt: {
         type: Date,
         default: null,
       },
-
       archiveReason: {
         type: String,
         trim: true,
         maxlength: 1000,
         default: "",
       },
-
       schemaVersion: {
         type: Number,
         default: 1,
@@ -767,7 +663,6 @@ export const studentTaskSchema =
         min: 1,
         validate: Number.isSafeInteger,
       },
-
       auditHistory: {
         type: [studentTaskAuditSchema],
         default: [],
@@ -793,14 +688,11 @@ export const studentTaskSchema =
       minimize: false,
     },
   );
-
 studentTaskSchema.set("toJSON", { transform(_document, value) { delete (value as Record<string, unknown>).auditHistory; delete (value as Record<string, unknown>).instructionPdf; return value; } });
-
 studentTaskSchema.index(
   { domainKey: 1, dayNumber: 1 },
   { unique: true, name: "unique_shared_frontend_day", partialFilterExpression: { workspaceMode: "frontend" } },
 );
-
 studentTaskSchema.index(
   {
     domainKey: 1,
@@ -813,7 +705,6 @@ studentTaskSchema.index(
     name: "unique_domain_plan_day_sequence",
   },
 );
-
 studentTaskSchema.index(
   {
     domainKey: 1,
@@ -826,7 +717,6 @@ studentTaskSchema.index(
     name: "student_daily_task_lookup",
   },
 );
-
 studentTaskSchema.index(
   {
     status: 1,
@@ -837,7 +727,6 @@ studentTaskSchema.index(
     name: "admin_task_directory",
   },
 );
-
 studentTaskSchema.index(
   {
     createdBy: 1,
@@ -847,7 +736,6 @@ studentTaskSchema.index(
     name: "task_creator_history",
   },
 );
-
 studentTaskSchema.index(
   {
     title: "text",
@@ -863,34 +751,28 @@ studentTaskSchema.index(
     },
   },
 );
-
 studentTaskSchema.pre(
   "validate",
   function () {
     const plan = getStudentTaskPlan(
       this.planCode,
     );
-
     if (!plan) {
       this.invalidate(
         "planCode",
         "Invalid internship plan.",
       );
-
       return;
     }
-
     if (this.isNew) {
       this.domain = normalizeDomain(
         this.domain,
       );
-
       this.domainKey =
         normalizeStudentTaskDomain(
           this.domain,
         );
     }
-
     if (
       !this.domain ||
       this.domainKey !==
@@ -903,7 +785,6 @@ studentTaskSchema.pre(
         "Invalid internship domain.",
       );
     }
-
     if (
       this.durationDays !==
       plan.durationDays
@@ -913,7 +794,6 @@ studentTaskSchema.pre(
         "Duration must match the selected plan.",
       );
     }
-
     if (
       !validInteger(
         this.dayNumber,
@@ -926,7 +806,6 @@ studentTaskSchema.pre(
         "Task day exceeds internship duration.",
       );
     }
-
     if (
       this.passingPoints >
       this.maximumPoints
@@ -936,7 +815,6 @@ studentTaskSchema.pre(
         "Passing points cannot exceed maximum points.",
       );
     }
-
     if (
       this.dayNumber +
         this.submissionWindowDays -
@@ -948,7 +826,6 @@ studentTaskSchema.pre(
         "Submission window exceeds internship duration.",
       );
     }
-
     if (
       this.submissionRequired &&
       this.submissionType === "none"
@@ -958,7 +835,6 @@ studentTaskSchema.pre(
         "A submission method is required.",
       );
     }
-
     if (
       !this.submissionRequired &&
       this.submissionType !== "none"
@@ -968,7 +844,6 @@ studentTaskSchema.pre(
         "Submission type must be none.",
       );
     }
-
     if (
       !this.submissionRequired &&
       this.reviewRequired
@@ -978,7 +853,6 @@ studentTaskSchema.pre(
         "Review requires a submission.",
       );
     }
-
     if (
       this.requiredForCompletion &&
       (
@@ -991,7 +865,6 @@ studentTaskSchema.pre(
         "Required tasks must have reviewed submissions.",
       );
     }
-
     if (
       !this.allowResubmission &&
       this.maximumAttempts !== 1
@@ -1001,7 +874,6 @@ studentTaskSchema.pre(
         "Resubmission-disabled tasks allow one attempt.",
       );
     }
-
     if (
       (this.evaluationRubric ?? []).length > 0
     ) {
@@ -1011,7 +883,6 @@ studentTaskSchema.pre(
             sum + (criterion?.maximumPoints ?? 0),
           0,
         );
-
       if (
         total !== this.maximumPoints
       ) {
@@ -1021,12 +892,11 @@ studentTaskSchema.pre(
         );
       }
     }
-
     const objectives = (this.learningObjectives ?? []).map(value => typeof value === "string" ? value.normalize("NFKC").trim().toLowerCase() : "");
     if (new Set(objectives).size !== objectives.length) {
       this.invalidate("learningObjectives", "Duplicate learning objectives are not allowed.");
     }
-    const resourceUrls = (this.resources ?? []).map(resource => resource?.url);
+    const resourceUrls = (this.resources ?? []).map(resource => { try { return new URL(resource.url).href; } catch { return resource?.url; } });
     if (new Set(resourceUrls).size !== resourceUrls.length) {
       this.invalidate("resources", "Duplicate resource URLs are not allowed.");
     }
@@ -1043,7 +913,9 @@ studentTaskSchema.pre(
     if (this.status !== "published" && (this.publishedAt || this.publishedBy || this.publishedByRole)) {
       this.invalidate("status", "Publication evidence requires published status.");
     }
-
+    if (this.workspaceMode !== "frontend" && this.submissionType === "frontend") {
+      this.invalidate("submissionType", "Frontend submissions require the frontend workspace.");
+    }
     if (this.workspaceMode === "frontend") {
       if (this.planCode !== "SIX_MONTHS" || this.sequence !== 1 ||
           this.submissionType !== "frontend" || !this.submissionRequired ||
@@ -1055,7 +927,6 @@ studentTaskSchema.pre(
         this.invalidate("instructionPdf", "A verified task PDF is required.");
       }
     }
-
     if (this.status === "published") {
       if (!this.topic?.trim()) this.invalidate("topic", "Published tasks require a topic.");
       if (this.submissionType === "file") {
@@ -1073,7 +944,6 @@ studentTaskSchema.pre(
           "Publication evidence is required.",
         );
       }
-
       if (
         this.workspaceMode !== "frontend" && (this.learningObjectives ?? []).length === 0
       ) {
@@ -1082,7 +952,6 @@ studentTaskSchema.pre(
           "Published tasks require learning objectives.",
         );
       }
-
       if (
         this.workspaceMode !== "frontend" && !this.expectedOutcome?.trim()
       ) {
@@ -1091,7 +960,6 @@ studentTaskSchema.pre(
           "Published tasks require an expected outcome.",
         );
       }
-
       if (
         this.workspaceMode !== "frontend" && this.reviewRequired &&
         (this.evaluationRubric ?? []).length === 0
@@ -1102,7 +970,6 @@ studentTaskSchema.pre(
         );
       }
     }
-
     if (this.status === "archived") {
       if (
         !this.archivedBy ||
@@ -1117,7 +984,6 @@ studentTaskSchema.pre(
     }
   },
 );
-
 studentTaskSchema.pre(
   "save",
   function () {
@@ -1134,7 +1000,6 @@ studentTaskSchema.pre(
         409,
       );
     }
-
     if (
       !this.isNew &&
       !this.isSelected("auditHistory")
@@ -1147,7 +1012,6 @@ studentTaskSchema.pre(
     }
   },
 );
-
 function rejectDirectMutation(): never {
   throw new StudentTaskModelError(
     "DIRECT_TASK_MUTATION_FORBIDDEN",
@@ -1155,32 +1019,26 @@ function rejectDirectMutation(): never {
     405,
   );
 }
-
 studentTaskSchema.pre(
   "updateOne",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "updateMany",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "findOneAndUpdate",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "replaceOne",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "findOneAndReplace",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "deleteOne",
   {
@@ -1189,118 +1047,75 @@ studentTaskSchema.pre(
   },
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "deleteMany",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "findOneAndDelete",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "insertMany",
   rejectDirectMutation,
 );
-
 studentTaskSchema.pre(
   "bulkWrite",
   rejectDirectMutation,
 );
-
 export type IStudentTask =
   InferSchemaType<
     typeof studentTaskSchema
   >;
-
 export type StudentTaskDocument =
   HydratedDocument<IStudentTask>;
-
 export type StudentTaskModel =
   Model<IStudentTask>;
-
 export interface StudentTaskActor {
   id: string;
-
   role: StudentTaskActorRole;
-
   authenticated: boolean;
-
   active: boolean;
-
   mainAdminApproved: boolean;
-
   permissions: {
     internships?: boolean;
     manageInternshipTasks?: boolean;
     settings?: boolean;
   };
 }
-
 export interface StudentTaskEnrollment {
   studentId: string;
-
   internId: string;
-
   domain: string;
-
   planCode: StudentTaskPlanCode;
-
   durationDays: number;
-
   internshipStartedAt: Date;
-
   internshipEndsAt: Date;
-
   internshipStatus: string;
-
   dashboardStatus: string;
-
   dashboardLoginEnabled: boolean;
-
   dashboardAccountLocked: boolean;
-
   mainAdminApproved: boolean;
-
   assessmentPassed: boolean;
-
   paymentVerified: boolean;
-
   paymentReconciliationRequired: boolean;
-
   paymentRefundAmount: number;
-
   studentOperationsApproved: boolean;
 }
-
 export interface CreateStudentTaskInput {
   workspaceMode?: "legacy" | "frontend";
   instructionPdf?: { storageKey: string; fileName: string; sizeBytes: number; sha256: string };
-
   title: string;
-
   description: string;
-
   instructions: string;
-
   domain: string;
-
   planCode: StudentTaskPlanCode;
-
   dayNumber: number;
-
   sequence?: number;
-
   topic: string;
-
   taskType?: StudentTaskType;
-
   difficulty?: StudentTaskDifficulty;
-
   learningObjectives?: string[];
-
   resources?: Array<{
     title: string;
     type:
@@ -1309,39 +1124,25 @@ export interface CreateStudentTaskInput {
     description?: string;
     order?: number;
   }>;
-
   expectedOutcome?: string;
-
   estimatedMinutes?: number;
-
   maximumPoints?: number;
-
   passingPoints?: number;
-
   evaluationRubric?: Array<{
     criterion: string;
     description: string;
     maximumPoints: number;
   }>;
-
   submissionType?:
     (typeof STUDENT_TASK_SUBMISSION_TYPES)[number];
-
   submissionRequired?: boolean;
-
   reviewRequired?: boolean;
-
   requiredForCompletion?: boolean;
-
   allowResubmission?: boolean;
-
   maximumAttempts?: number;
-
   allowLateSubmission?: boolean;
-
   submissionWindowDays?: number;
 }
-
 export type UpdateStudentTaskInput =
   Partial<
     Omit<
@@ -1353,28 +1154,18 @@ export type UpdateStudentTaskInput =
       | "workspaceMode"
     >
   >;
-
 export type StudentTaskAccessResult = {
   allowed: boolean;
-
   reason: string | null;
-
   currentDay: number | null;
-
   unlocked: boolean;
-
   canSubmit: boolean;
-
   unlockAt: string | null;
-
   dueAt: string | null;
-
   overdue: boolean;
 };
-
 export const STUDENT_TASK_ADMIN_SELECT =
   "+auditHistory +instructionPdf";
-
 export const STUDENT_TASK_STUDENT_SELECT =
   [
     "workspaceMode",
@@ -1410,7 +1201,6 @@ export const STUDENT_TASK_STUDENT_SELECT =
     "publishedAt",
     "updatedAt",
   ].join(" ");
-
 export function assertStudentTaskActor(
   actor: StudentTaskActor,
   publication = false,
@@ -1421,7 +1211,7 @@ export function assertStudentTaskActor(
     actor.active !== true ||
     typeof actor.id !== "string" ||
     actor.id !== cleanString(actor.id, 128) ||
-    !actor.id
+    !actor.id || !/^[a-f0-9]{24}$/i.test(actor.id)
   ) {
     throw new StudentTaskModelError(
       "ADMIN_AUTHENTICATION_REQUIRED",
@@ -1429,13 +1219,11 @@ export function assertStudentTaskActor(
       401,
     );
   }
-
   if (
     actor.role === "Main Admin"
   ) {
     return;
   }
-
   if (
     actor.role !==
       "Student Operations Admin" ||
@@ -1447,7 +1235,6 @@ export function assertStudentTaskActor(
       403,
     );
   }
-
   if (
     actor.permissions?.internships !== true ||
     actor.permissions
@@ -1459,7 +1246,6 @@ export function assertStudentTaskActor(
       403,
     );
   }
-
   if (
     publication &&
     actor.permissions?.settings !== true
@@ -1471,7 +1257,6 @@ export function assertStudentTaskActor(
     );
   }
 }
-
 function appendTaskAudit(
   task: StudentTaskDocument,
   actor: StudentTaskActor,
@@ -1488,7 +1273,6 @@ function appendTaskAudit(
     nextStatus: task.status,
     occurredAt: new Date(),
   });
-
   if (
     task.auditHistory.length >
     STUDENT_TASK_MAX_AUDIT_RECORDS
@@ -1500,7 +1284,6 @@ function appendTaskAudit(
     );
   }
 }
-
 const EDITABLE_TASK_FIELDS = [
   "instructionPdf",
   "title",
@@ -1525,7 +1308,6 @@ const EDITABLE_TASK_FIELDS = [
   "allowLateSubmission",
   "submissionWindowDays",
 ] as const;
-
 function assertAllowedFields(
   input: object,
   allowedFields: readonly string[],
@@ -1540,13 +1322,11 @@ function assertAllowedFields(
       "Task input must be an object.",
     );
   }
-
   const prototype = Object.getPrototypeOf(input);
   if (prototype !== Object.prototype && prototype !== null) {
     throw new StudentTaskModelError("INVALID_TASK_INPUT", "Task input must be a plain object.");
   }
   const allowed = new Set(allowedFields);
-
   for (const field of Reflect.ownKeys(input)) {
     const descriptor = Object.getOwnPropertyDescriptor(input, field);
     if (typeof field !== "string" || !descriptor || !("value" in descriptor) || !descriptor.enumerable || descriptor.value === undefined || !allowed.has(field)) {
@@ -1557,7 +1337,6 @@ function assertAllowedFields(
     }
   }
 }
-
 function assertTaskVersion(
   task: StudentTaskDocument,
   expectedVersion: number,
@@ -1577,7 +1356,6 @@ function assertTaskVersion(
     );
   }
 }
-
 export function getStudentTaskModel(
   connection: Connection =
     mongoose.connection,
@@ -1586,7 +1364,6 @@ export function getStudentTaskModel(
     connection.models[
       STUDENT_TASK_MODEL_NAME
     ] as StudentTaskModel | undefined;
-
   return (
     existing ??
     connection.model<IStudentTask>(
@@ -1596,13 +1373,11 @@ export function getStudentTaskModel(
     )
   );
 }
-
 const taskIndexPromises =
   new WeakMap<
     Connection,
     Promise<void>
   >();
-
 export async function ensureStudentTaskIndexes(
   connection: Connection,
 ): Promise<void> {
@@ -1613,17 +1388,13 @@ export async function ensureStudentTaskIndexes(
       503,
     );
   }
-
   const existing =
     taskIndexPromises.get(connection);
-
   if (existing) {
     return existing;
   }
-
   const model =
     getStudentTaskModel(connection);
-
   const promise = model
     .createIndexes()
     .then(() => undefined)
@@ -1631,22 +1402,18 @@ export async function ensureStudentTaskIndexes(
       taskIndexPromises.delete(
         connection,
       );
-
       throw new StudentTaskModelError(
         "TASK_INDEX_INITIALIZATION_FAILED",
         "Task indexes require verification.",
         503,
       );
     });
-
   taskIndexPromises.set(
     connection,
     promise,
   );
-
   return promise;
 }
-
 async function saveStudentTask(
   task: StudentTaskDocument,
 ): Promise<StudentTaskDocument> {
@@ -1664,7 +1431,6 @@ async function saveStudentTask(
         409,
       );
     }
-
     if (
       error &&
       typeof error === "object" &&
@@ -1677,20 +1443,17 @@ async function saveStudentTask(
         409,
       );
     }
-
     throw error;
   } finally {
     authorizedTaskSaves.delete(task);
   }
 }
-
 export async function createStudentTask(
   connection: Connection,
   actor: StudentTaskActor,
   input: CreateStudentTaskInput,
 ): Promise<StudentTaskDocument> {
   assertStudentTaskActor(actor);
-
   assertAllowedFields(input, [
     ...EDITABLE_TASK_FIELDS,
     "domain",
@@ -1699,18 +1462,18 @@ export async function createStudentTask(
     "sequence",
     "workspaceMode",
   ]);
-
+  if (input.workspaceMode !== undefined && input.workspaceMode !== "legacy" && input.workspaceMode !== "frontend") {
+    throw new StudentTaskModelError("INVALID_WORKSPACE_MODE", "Invalid task workspace.");
+  }
   const plan = getStudentTaskPlan(
     input.workspaceMode === "frontend" ? "SIX_MONTHS" : input.planCode,
   );
-
   if (!plan) {
     throw new StudentTaskModelError(
       "INVALID_TASK_PLAN",
       "Select a valid internship plan.",
     );
   }
-
   if (
     !validInteger(
       input.dayNumber,
@@ -1723,25 +1486,20 @@ export async function createStudentTask(
       "Task day must be within the selected internship plan.",
     );
   }
-
   const domain = normalizeDomain(
     input.domain,
   );
-
   if (!domain || typeof input.domain !== "string" || input.domain.normalize("NFKC").trim().length > 160) {
     throw new StudentTaskModelError(
       "TASK_DOMAIN_REQUIRED",
       "Internship domain is required.",
     );
   }
-
   await ensureStudentTaskIndexes(
     connection,
   );
-
   const model =
     getStudentTaskModel(connection);
-
   const task = new model({
     ...input,
     ...(input.workspaceMode === "frontend" ? {
@@ -1754,43 +1512,28 @@ export async function createStudentTask(
       allowLateSubmission: true,
       submissionWindowDays: 1,
     } : {}),
-
     taskId: createTaskId(),
-
     domain,
-
     domainKey:
       normalizeStudentTaskDomain(domain),
-
     planCode: plan.code,
-
     durationDays: plan.durationDays,
-
     sequence: input.workspaceMode === "frontend" ? 1 : input.sequence ?? 1,
-
     status: "draft",
-
     createdBy: actor.id,
-
     createdByRole: actor.role,
-
     updatedBy: actor.id,
-
     updatedByRole: actor.role,
-
     auditHistory: [],
   });
-
   appendTaskAudit(
     task,
     actor,
     "created",
     "",
   );
-
   return saveStudentTask(task);
 }
-
 async function loadTaskForMutation(
   connection: Connection,
   taskId: string,
@@ -1799,19 +1542,16 @@ async function loadTaskForMutation(
     taskId,
     100,
   );
-
   if (!identifier || identifier !== taskId) {
     throw new StudentTaskModelError(
       "INVALID_TASK_ID",
       "A valid task identifier is required.",
     );
   }
-
   if (connection.readyState !== 1) {
     throw new StudentTaskModelError("TASK_DATABASE_UNAVAILABLE", "Task database is unavailable.", 503);
   }
   const model = getStudentTaskModel(connection);
-
   const task = await model
     .findOne({
       taskId: identifier,
@@ -1819,7 +1559,6 @@ async function loadTaskForMutation(
     .select(STUDENT_TASK_ADMIN_SELECT)
     .maxTimeMS(8000)
     .exec();
-
   if (!task) {
     throw new StudentTaskModelError(
       "TASK_NOT_FOUND",
@@ -1827,10 +1566,8 @@ async function loadTaskForMutation(
       404,
     );
   }
-
   return task;
 }
-
 export async function updateStudentTask(
   connection: Connection,
   actor: StudentTaskActor,
@@ -1839,12 +1576,10 @@ export async function updateStudentTask(
   input: UpdateStudentTaskInput,
 ): Promise<StudentTaskDocument> {
   assertStudentTaskActor(actor);
-
   assertAllowedFields(
     input,
     EDITABLE_TASK_FIELDS,
   );
-
   if (
     Object.keys(input).length === 0
   ) {
@@ -1853,18 +1588,15 @@ export async function updateStudentTask(
       "At least one editable field is required.",
     );
   }
-
   const task =
     await loadTaskForMutation(
       connection,
       taskId,
     );
-
   assertTaskVersion(
     task,
     expectedVersion,
   );
-
   if (task.status !== "draft") {
     throw new StudentTaskModelError(
       "TASK_EDIT_RESTRICTED",
@@ -1872,7 +1604,6 @@ export async function updateStudentTask(
       409,
     );
   }
-
   for (
     const field of EDITABLE_TASK_FIELDS
   ) {
@@ -1885,21 +1616,16 @@ export async function updateStudentTask(
       task.set(field, input[field]);
     }
   }
-
   task.updatedBy = actor.id;
-
   task.updatedByRole = actor.role;
-
   appendTaskAudit(
     task,
     actor,
     "updated",
     "draft",
   );
-
   return saveStudentTask(task);
 }
-
 export async function publishStudentTask(
   connection: Connection,
   actor: StudentTaskActor,
@@ -1910,22 +1636,18 @@ export async function publishStudentTask(
     actor,
     true,
   );
-
   await ensureStudentTaskIndexes(
     connection,
   );
-
   const task =
     await loadTaskForMutation(
       connection,
       taskId,
     );
-
   assertTaskVersion(
     task,
     expectedVersion,
   );
-
   if (task.status !== "draft") {
     throw new StudentTaskModelError(
       "TASK_PUBLICATION_CONFLICT",
@@ -1933,29 +1655,20 @@ export async function publishStudentTask(
       409,
     );
   }
-
   task.status = "published";
-
   task.publishedBy = actor.id;
-
   task.publishedByRole = actor.role;
-
   task.publishedAt = new Date();
-
   task.updatedBy = actor.id;
-
   task.updatedByRole = actor.role;
-
   appendTaskAudit(
     task,
     actor,
     "published",
     "draft",
   );
-
   return saveStudentTask(task);
 }
-
 export async function archiveStudentTask(
   connection: Connection,
   actor: StudentTaskActor,
@@ -1967,32 +1680,27 @@ export async function archiveStudentTask(
     actor,
     true,
   );
-
   const archiveReason = cleanString(
     reason,
     1000,
   );
-
   if (
-    archiveReason.length < 5
+    archiveReason.length < 5 || typeof reason !== "string" || reason.normalize("NFKC").trim().length > 1000
   ) {
     throw new StudentTaskModelError(
       "ARCHIVE_REASON_REQUIRED",
       "A valid archive reason is required.",
     );
   }
-
   const task =
     await loadTaskForMutation(
       connection,
       taskId,
     );
-
   assertTaskVersion(
     task,
     expectedVersion,
   );
-
   if (task.status !== "draft") {
     throw new StudentTaskModelError(
       "TASK_ARCHIVE_RESTRICTED",
@@ -2000,19 +1708,12 @@ export async function archiveStudentTask(
       409,
     );
   }
-
   task.status = "archived";
-
   task.archivedBy = actor.id;
-
   task.archivedAt = new Date();
-
   task.archiveReason = archiveReason;
-
   task.updatedBy = actor.id;
-
   task.updatedByRole = actor.role;
-
   appendTaskAudit(
     task,
     actor,
@@ -2020,12 +1721,9 @@ export async function archiveStudentTask(
     "draft",
     archiveReason,
   );
-
   return saveStudentTask(task);
 }
-
 const DAY_MS = 86_400_000;
-
 export function getStudentTaskCurrentDay(
   enrollment: StudentTaskEnrollment,
   now = new Date(),
@@ -2034,7 +1732,6 @@ export function getStudentTaskCurrentDay(
   const plan = getStudentTaskPlan(
     enrollment.planCode,
   );
-
   if (
     !plan ||
     enrollment.planCode !== plan.code ||
@@ -2050,24 +1747,19 @@ export function getStudentTaskCurrentDay(
   ) {
     return null;
   }
-
   const start =
     enrollment.internshipStartedAt.getTime();
-
   const end =
     enrollment.internshipEndsAt.getTime();
-
   if (
     end - start !==
     plan.durationDays * DAY_MS
   ) {
     return null;
   }
-
   if (now.getTime() < start) {
     return null;
   }
-
   return Math.min(
     plan.durationDays,
     Math.floor(
@@ -2076,7 +1768,6 @@ export function getStudentTaskCurrentDay(
     ) + 1,
   );
 }
-
 export function assertStudentTaskEnrollment(
   enrollment: StudentTaskEnrollment,
   now = new Date(),
@@ -2086,7 +1777,7 @@ export function assertStudentTaskEnrollment(
     typeof enrollment.studentId !== "string" ||
     !/^[a-fA-F0-9]{24}$/.test(enrollment.studentId) ||
     typeof enrollment.internId !== "string" ||
-    !/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(enrollment.internId) ||
+    !/^CNT-[A-Z0-9]{2,12}-[0-9]{4}-[0-9]{4,12}$/.test(enrollment.internId) ||
     typeof enrollment.domain !== "string" ||
     enrollment.domain.normalize("NFKC").trim().length > 160 ||
     !normalizeStudentTaskDomain(enrollment.domain)
@@ -2097,7 +1788,6 @@ export function assertStudentTaskEnrollment(
       403,
     );
   }
-
   if (
     enrollment.mainAdminApproved !== true ||
     enrollment.assessmentPassed !== true ||
@@ -2111,7 +1801,6 @@ export function assertStudentTaskEnrollment(
       403,
     );
   }
-
   if (
     enrollment.paymentReconciliationRequired !==
       false ||
@@ -2123,7 +1812,6 @@ export function assertStudentTaskEnrollment(
       403,
     );
   }
-
   if (
     enrollment.dashboardStatus !== enrollment.internshipStatus ||
     enrollment.dashboardLoginEnabled !== true ||
@@ -2142,7 +1830,6 @@ export function assertStudentTaskEnrollment(
       403,
     );
   }
-
   if (
     getStudentTaskCurrentDay(
       enrollment,
@@ -2155,7 +1842,6 @@ export function assertStudentTaskEnrollment(
       409,
     );
   }
-
   if (
     enrollment.internshipStatus ===
       "active" &&
@@ -2169,7 +1855,6 @@ export function assertStudentTaskEnrollment(
     );
   }
 }
-
 export function evaluateStudentTaskAccess(
   task: IStudentTask,
   enrollment: StudentTaskEnrollment,
@@ -2187,7 +1872,6 @@ export function evaluateStudentTaskAccess(
     dueAt: null,
     overdue: false,
   });
-
   try {
     assertStudentTaskEnrollment(
       enrollment,
@@ -2200,9 +1884,9 @@ export function evaluateStudentTaskAccess(
         : "ENROLLMENT_RESTRICTED",
     );
   }
-
   if (
     !task ||
+    (task.workspaceMode != null && task.workspaceMode !== "legacy" && task.workspaceMode !== "frontend") ||
     task.status !== "published" ||
     !validDate(task.publishedAt) ||
     task.publishedAt.getTime() >
@@ -2212,7 +1896,6 @@ export function evaluateStudentTaskAccess(
       "TASK_NOT_PUBLISHED",
     );
   }
-
   if (
     task.domainKey !== normalizeStudentTaskDomain(task.domain) ||
     task.domainKey !==
@@ -2225,7 +1908,6 @@ export function evaluateStudentTaskAccess(
       "TASK_ENROLLMENT_MISMATCH",
     );
   }
-
   if (
     !validInteger(
       task.dayNumber,
@@ -2244,52 +1926,44 @@ export function evaluateStudentTaskAccess(
       "INVALID_TASK_SCHEDULE",
     );
   }
-
   const currentDay =
     getStudentTaskCurrentDay(
       enrollment,
       now,
     );
-
   const start =
     enrollment.internshipStartedAt.getTime();
-
   const end =
     enrollment.internshipEndsAt.getTime();
-
+  if (task.workspaceMode === "frontend" && (task.planCode !== "SIX_MONTHS" || task.durationDays !== 180 || task.sequence !== 1 || task.submissionType !== "frontend" || task.submissionRequired !== true || task.reviewRequired !== true || task.requiredForCompletion !== true)) {
+    return denied("INVALID_SHARED_TASK_CONFIGURATION");
+  }
   const scheduledUnlock =
     start +
     (task.dayNumber - 1) * DAY_MS;
-
   const unlockTime = Math.max(
     scheduledUnlock,
     task.publishedAt.getTime(),
   );
-
   if (unlockTime >= end) {
     return denied("TASK_OUTSIDE_ENROLLMENT");
   }
-
   const dueTime = task.workspaceMode === "frontend" ? end : Math.min(
     end,
     unlockTime +
       task.submissionWindowDays *
         DAY_MS,
   );
-
   const unlocked =
     now.getTime() >= unlockTime;
-
   const overdue =
     now.getTime() >= dueTime;
-
   const active =
     enrollment.internshipStatus ===
       "active" &&
     enrollment.dashboardStatus ===
       "active" &&
     now.getTime() < end;
-
   const canSubmit =
     active &&
     unlocked &&
@@ -2301,30 +1975,21 @@ export function evaluateStudentTaskAccess(
       !overdue ||
       task.allowLateSubmission === true
     );
-
   return {
     allowed: unlocked,
-
     reason: unlocked
       ? null
       : "TASK_NOT_UNLOCKED",
-
     currentDay,
-
     unlocked,
-
     canSubmit,
-
     unlockAt:
       new Date(unlockTime).toISOString(),
-
     dueAt:
       new Date(dueTime).toISOString(),
-
     overdue,
   };
 }
-
 export function serializeStudentTask(
   task: IStudentTask,
   enrollment: StudentTaskEnrollment,
@@ -2336,43 +2001,27 @@ export function serializeStudentTask(
       enrollment,
       now,
     );
-
   if (!access.allowed) {
     return null;
   }
-
   return {
     id: task.taskId,
-
     taskId: task.taskId,
-
     title: task.title,
-
     description: task.description,
-
     instructions: task.instructions,
-
     domain: task.domain,
-
     workspaceMode: task.workspaceMode ?? "legacy",
     planCode: task.workspaceMode === "frontend" ? enrollment.planCode : task.planCode,
-
     durationDays: task.workspaceMode === "frontend" ? enrollment.durationDays : task.durationDays,
-
     dayNumber: task.dayNumber,
-
     sequence: task.sequence,
-
     taskType: task.taskType,
-
     difficulty: task.difficulty,
-
     topic: task.topic,
-
     learningObjectives:
       task.learningObjectives,
-
-    resources: task.resources.map(
+    resources: (task.resources ?? []).map(
       (resource) => ({
         title: resource.title,
         type: resource.type,
@@ -2382,79 +2031,55 @@ export function serializeStudentTask(
         order: resource.order,
       }),
     ),
-
     expectedOutcome:
       task.expectedOutcome,
-
     estimatedMinutes:
       task.estimatedMinutes,
-
     maximumPoints:
       task.maximumPoints,
-
     passingPoints:
       task.passingPoints,
-
     evaluationRubric:
-      task.evaluationRubric.map(
+      (task.evaluationRubric ?? []).map(
         (criterion) => ({
           criterion:
             criterion.criterion,
-
           description:
             criterion.description,
-
           maximumPoints:
             criterion.maximumPoints,
         }),
       ),
-
     submissionType:
       task.submissionType,
-
     submissionWindowDays: task.submissionWindowDays,
-
     submissionRequired:
       task.submissionRequired,
-
     reviewRequired:
       task.reviewRequired,
-
     requiredForCompletion:
       task.requiredForCompletion,
-
     allowResubmission:
       task.allowResubmission,
-
     maximumAttempts:
       task.maximumAttempts,
-
     allowLateSubmission:
       task.allowLateSubmission,
-
     publicationStatus:
       task.status,
-
     status: "available",
-
     publishedAt:
       task.publishedAt,
-
     access,
-
     timeZone:
       STUDENT_TASK_TIME_ZONE,
   };
 }
-
 export interface StudentTaskListOptions {
   page?: number;
-
   limit?: number;
-
   dayNumber?: number;
 }
-
 export async function listAvailableStudentTasks(
   connection: Connection,
   enrollment: StudentTaskEnrollment,
@@ -2465,11 +2090,8 @@ export async function listAvailableStudentTasks(
     enrollment,
     now,
   );
-
   const page = options.page ?? 1;
-
   const limit = options.limit ?? 20;
-
   if (
     !validInteger(page, 1, 10000) ||
     !validInteger(limit, 1, 100)
@@ -2479,13 +2101,11 @@ export async function listAvailableStudentTasks(
       "Invalid task pagination.",
     );
   }
-
   const currentDay =
     getStudentTaskCurrentDay(
       enrollment,
       now,
     );
-
   if (currentDay === null) {
     throw new StudentTaskModelError(
       "INVALID_INTERNSHIP_DAY",
@@ -2493,7 +2113,6 @@ export async function listAvailableStudentTasks(
       409,
     );
   }
-
   if (
     options.dayNumber !== undefined &&
     !validInteger(
@@ -2507,7 +2126,6 @@ export async function listAvailableStudentTasks(
       "Invalid internship day.",
     );
   }
-
   if (
     options.dayNumber !== undefined &&
     options.dayNumber > currentDay
@@ -2525,30 +2143,24 @@ export async function listAvailableStudentTasks(
       timeZone: STUDENT_TASK_TIME_ZONE,
     };
   }
-
   if (connection.readyState !== 1) {
     throw new StudentTaskModelError("TASK_DATABASE_UNAVAILABLE", "Task database is unavailable.", 503);
   }
-
   const filter = {
     domainKey:
       normalizeStudentTaskDomain(
         enrollment.domain,
       ),
-
     $or: [
       { workspaceMode: "frontend" as const },
       { workspaceMode: { $ne: "frontend" as const }, planCode: enrollment.planCode, durationDays: enrollment.durationDays },
     ],
-
     status: "published" as const,
-
     publishedAt: {
       $ne: null,
       $lte: now,
       $lt: enrollment.internshipEndsAt,
     },
-
     dayNumber:
       options.dayNumber ??
       {
@@ -2556,10 +2168,8 @@ export async function listAvailableStudentTasks(
         $lte: currentDay,
       },
   };
-
   const model =
     getStudentTaskModel(connection);
-
   const [records, total] =
     await Promise.all([
       model
@@ -2577,13 +2187,11 @@ export async function listAvailableStudentTasks(
         .lean()
         .maxTimeMS(8000)
         .exec(),
-
       model
         .countDocuments(filter)
         .maxTimeMS(8000)
         .exec(),
     ]);
-
   const tasks = records
     .map((record) =>
       serializeStudentTask(
@@ -2599,36 +2207,24 @@ export async function listAvailableStudentTasks(
         typeof record
       > => record !== null,
     );
-
   return {
     tasks,
-
     total,
-
     page,
-
     limit,
-
     totalPages:
       Math.ceil(total / limit),
-
     currentDay,
-
     durationDays:
       enrollment.durationDays,
-
     planCode:
       enrollment.planCode,
-
     generatedAt:
       now.toISOString(),
-
     timeZone:
       STUDENT_TASK_TIME_ZONE,
   };
 }
-
 const StudentTask =
   getStudentTaskModel();
-
 export default StudentTask;

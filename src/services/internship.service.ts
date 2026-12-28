@@ -381,7 +381,12 @@ const STUDENT_PROJECTION = [
   "journeyExpiresAt",
   "fullName",
   "email",
-  "isEmailVerified",
+  "emailVerified",
+  "lockedUntil",
+  "initialCredentialsRevokedAt",
+  "internshipPlanRevision",
+  "paymentRefundAmount",
+  "paymentGatewayOrderStatus",
   "isActive",
   "accountLocked",
   "loginEnabled",
@@ -1164,7 +1169,9 @@ function isApplicationApproved(
   return (
     record.isActive !== false &&
     record.accountLocked !== true &&
-    record.loginEnabled === true &&
+    !(safeDate(record.lockedUntil) && safeDate(record.lockedUntil)!.getTime() > Date.now()) &&
+    (record.flowVersion !== 2 || record.emailVerified === true) &&
+    (record.loginEnabled === true || (record.flowVersion === 2 && record.studentOpsApprovalStatus === "approved" && Boolean(record.initialCredentialsRevokedAt))) &&
     Boolean(record.applicationId) &&
     Boolean(adminReference(record.adminApprovedBy)) &&
     Boolean(validPastDate(record.adminApprovedAt, new Date())) &&
@@ -1243,7 +1250,7 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
       (v2 && boundedEligibility?.selectionDeadline != null &&
         deadline?.getTime() === boundedEligibility.selectionDeadline.getTime())) &&
     (!started || started.getTime() === officialDeclared.getTime()));
-  const payments = await Payment.find({ $or: [{ studentId: String(record._id) }, { studentId: String(record.studentId) }] }).limit(101).maxTimeMS(8000).exec();
+  const payments = await Payment.find({ $or: [{ studentId: String(record._id) }, { studentId: String(record.studentId) }, { applicationId: String(record.applicationId) }] }).limit(101).maxTimeMS(8000).exec();
   const order = cleanString(record.razorpayOrderId, 200);
   const paymentId = cleanString(record.razorpayPaymentId, 200);
   const plan = resolveSelectedPlan(record);
@@ -1260,7 +1267,7 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
     if (hasClosedUnpaidCheckoutEvidence(payment, now) && row.orderId !== order) continue;
     if (String(row.internshipId) !== String(record.internshipId) || !/^[a-f0-9]{24}$/.test(String(record.internshipId || ""))) { blocked = true; continue; }
     if (plan && order && paymentId && row.orderId === order && row.paymentId === paymentId && state === "success" && !row.archivedAt && (!row.applicationId || String(row.applicationId) === String(record.applicationId)) && normalizeEmail(row.email) === normalizeEmail(record.email) && normalizeEmail(record.email) && normalizeInternshipPlanCode(row.planCode) === plan.planCode && numberValue(row.planDurationDays, -1) === plan.durationDays && numberValue(row.amount, -1) === plan.amount && numberValue(row.amountInPaise, -1) === plan.amountInPaise && row.currency === plan.currency && numberValue(row.totalRefundedAmount, 0) === 0 && numberValue(row.totalRefundedAmountInPaise, 0) === 0 && validPastDate(row.verifiedAt, now) && hasVerifiedPaymentEvidence(payment)) { verifiedCount++; continue; }
-    if (order && row.orderId === order && state === "pending" && !row.paymentId && !row.archivedAt) { pendingCount++; continue; }
+    if (order && row.orderId === order && state === "pending" && !row.paymentId && !row.archivedAt && !row.checkoutClosedAt && !row.checkoutClosure && !row.gatewayPaymentCapturedAt && !["authorized", "captured", "refunded"].includes(normalizeStatus(row.gatewayPaymentStatus)) && normalizeStatus(row.gatewayOrderStatus) !== "paid" && Array.isArray(row.attempts) && row.attempts.every(value => !["authorized", "captured", "refunded"].includes(normalizeStatus(asRecord(value).status)))) { pendingCount++; continue; }
     blocked = true;
   }
   record[blockedLedger] = blocked || pendingCount > 1 || verifiedCount > 1 || (Boolean(order) && verifiedCount + pendingCount !== 1);
@@ -1546,7 +1553,7 @@ export function calculateInitialCredentialsExpiry(
 function getOriginalApplicantDeadline(record: StudentRecord): Date | null {
   const issued = safeDate(record.credentialsGeneratedAt);
   const expires = safeDate(record.credentialsExpiresAt);
-  if (!issued || !expires || expires.getTime() !== issued.getTime() + INTERNSHIP_FLOW_LIMITS.INITIAL_CREDENTIALS_DAYS * 86400000) return null;
+  if (!issued || !expires || issued.getTime() > Date.now() || expires.getTime() !== issued.getTime() + INTERNSHIP_FLOW_LIMITS.INITIAL_CREDENTIALS_DAYS * 86400000) return null;
   return expires;
 }
 
@@ -1618,7 +1625,7 @@ export function getInternshipSelectionWindow(
   const accessExpired = record.flowVersion === 2 && normalizeStatus(record.paymentStatus) !== "paid" && (!accessDeadline || accessDeadline <= now || (record.journeyExpiresAt != null && (!journeyDeadline || journeyDeadline <= now)));
   const effectiveDeadline = new Date(Math.min(deadlineAt.getTime(), accessDeadline?.getTime() ?? Infinity, journeyDeadline?.getTime() ?? Infinity));
   const expired =
-    !valid || accessExpired ||
+    !valid || accessExpired || effectiveDeadline.getTime() <= now.getTime() ||
     record.journeyExpired === true ||
     record.internshipSelectionWindowExpired ===
       true ||
@@ -1627,7 +1634,7 @@ export function getInternshipSelectionWindow(
 
   return {
     startedAt,
-    deadlineAt,
+    deadlineAt: effectiveDeadline,
     expired,
     remainingSeconds: expired
       ? 0
@@ -1723,6 +1730,8 @@ export function getInternshipCheckoutWindow(
   const expired =
     !valid ||
     selection.expired ||
+    Boolean(record.checkoutClosedAt) ||
+    ["cancelled", "expired", "failed", "superseded", "verified", "reconciliation-required"].includes(normalizeStatus(record.checkoutLifecycleStatus)) ||
     normalizeStatus(
       record.paymentStatus,
     ) === "expired" ||
@@ -1855,8 +1864,7 @@ function getDashboardCredentialsState(
       ? new Date(
           Math.min(
             storedExpiry.getTime(),
-            generatedAt.getTime() +
-              CREDENTIALS_WINDOW_MS,
+            record.flowVersion === 2 ? (getInternshipPeriod(record, now).endsAt?.getTime() ?? 0) : generatedAt.getTime() + CREDENTIALS_WINDOW_MS,
           ),
         )
       : null;
@@ -2558,7 +2566,7 @@ function assertApplicantSelectionReadiness(student: StudentRecord, now = new Dat
   if (student.flowVersion !== 2) return;
   const credentials = getOriginalApplicantDeadline(student);
   const journey = safeDate(student.journeyExpiresAt);
-  if (!credentials || credentials <= now || (student.journeyExpiresAt != null && (!journey || journey <= now)) || student.journeyExpired === true || student.loginEnabled !== true || student.accountLocked === true || student.isActive !== true) {
+  if (!credentials || credentials <= now || (student.journeyExpiresAt != null && (!journey || journey <= now)) || student.journeyExpired === true || student.loginEnabled !== true || student.accountLocked === true || student.isActive !== true || student.emailVerified !== true || Boolean(student.initialCredentialsRevokedAt) || (safeDate(student.lockedUntil)?.getTime() ?? 0) > now.getTime()) {
     throw new InternshipServiceError("APPLICANT_ACCESS_EXPIRED", "Applicant access is unavailable or expired.", 409);
   }
   const dob = safeDate(student.dateOfBirth);
@@ -2970,14 +2978,17 @@ export async function selectInternship(
       filter.credentialsGeneratedAt = safeDate(student.credentialsGeneratedAt);
       filter.credentialsExpiresAt = { $eq: getOriginalApplicantDeadline(student), $gt: new Date() };
       filter.dateOfBirth = safeDate(student.dateOfBirth);
+      filter.emailVerified = true;
+      filter.initialCredentialsRevokedAt = null;
       filter.loginEnabled = true;
       filter.isActive = true;
       filter.accountLocked = { $ne: true };
     }
+    filter.internshipPlanRevision = student.internshipPlanRevision == null ? { $in: [null, 0] } : student.internshipPlanRevision;
     filter.paymentAttemptGroupId = { $in: [null, ""] };
     filter.paymentVerifiedAt = null;
     filter.checkoutRevision = student.checkoutRevision == null ? { $in: [null, 0] } : student.checkoutRevision;
-    filter.internshipSelectionDeadlineAt = { $eq: selection.deadlineAt, $gt: new Date() };
+    filter.internshipSelectionDeadlineAt = { $eq: safeDate(student.internshipSelectionDeadlineAt), $gt: new Date() };
 
     if (
       selection.deadlineAt.getTime() <=
@@ -2992,7 +3003,11 @@ export async function selectInternship(
     const updateSelection = (session?: ClientSession) => StudentModel.findOneAndUpdate(
         filter,
         {
+          $inc: { internshipPlanRevision: 1 },
           $set: {
+            internshipPlanChangedAt: now,
+            checkoutRetryAuthorizedAt: null,
+            checkoutRetryAuthorizedRevision: null,
             internshipId,
             internshipTrack:
               track,
@@ -3548,8 +3563,7 @@ function buildPaymentReadiness(
   }
 
   if (
-    status.paymentStatus !==
-    "pending"
+    !["pending", "unpaid"].includes(status.paymentStatus)
   ) {
     return {
       ...base,

@@ -599,6 +599,9 @@ codingSubmissionSchema.pre(
         this.sourceCodeHash = createHash("sha256").update(this.sourceCode, "utf8").digest("hex");
       }
     }
+    if (this.isNew && (this.isPractice || !/^[0-9a-f]{24}$/i.test(this.mainStudentId) || !/^[0-9a-f]{24}$/i.test(this.studentOperationsId) || !/^CN-CODE-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/.test(this.questionCode))) {
+      this.invalidate("questionCode", "Official enrollment and question identity are required.");
+    }
     if (this.isNew && (!this.idempotencyKey || !/^[A-Za-z0-9_-]{16,128}$/.test(this.idempotencyKey))) {
       this.invalidate("idempotencyKey", "A valid idempotency key is required.");
     }
@@ -747,13 +750,36 @@ codingSubmissionSchema.pre(
   },
 );
 codingSubmissionSchema.pre("save", async function () {
-  if (this.isNew) return;
+  if (this.isNew) {
+    const model = this.constructor as Model<CodingSubmissionDocument>;
+    const query = model.findOne({ studentOperationsId: this.studentOperationsId, questionId: this.questionId }).sort({ attemptNumber: -1 }).select("attemptNumber reviewStatus mainStudentId dashboardStudentId planCode durationDays questionVersion questionCode track dayNumber language submittedAt").maxTimeMS(8000);
+    const session = this.$session();
+    if (session) query.session(session);
+    const previous = await query.lean().exec();
+    if (!previous) {
+      if (this.attemptNumber !== 1) throw new Error("First submission must start at attempt one.");
+    } else if (this.attemptNumber !== previous.attemptNumber + 1 || !["rejected", "rework"].includes(previous.reviewStatus) || previous.mainStudentId !== this.mainStudentId || previous.dashboardStudentId !== this.dashboardStudentId || previous.planCode !== this.planCode || previous.durationDays !== this.durationDays || previous.questionVersion !== this.questionVersion || previous.questionCode !== this.questionCode || previous.track !== this.track || previous.dayNumber !== this.dayNumber || previous.language !== this.language || previous.submittedAt > this.submittedAt) {
+      throw new Error("Previous attempt is not eligible for resubmission.");
+    }
+    return;
+  }
   const model = this.constructor as Model<CodingSubmissionDocument>;
+  const session = this.$session();
   const previous = await model.findById(this._id)
     .select("status evaluationStatus reviewStatus isLatestAttempt totalTestCases maxScore __v")
-    .lean().maxTimeMS(8000).exec();
+    .session(session).lean().maxTimeMS(8000).exec();
   if (!previous || Reflect.get(previous, "__v") !== this.get("__v")) {
     throw new Error("Submission changed; reload before updating.");
+  }
+  if (this.isModified("isLatestAttempt") && !this.isLatestAttempt) {
+    if (!["rejected", "rework"].includes(previous.reviewStatus)) throw new Error("Only rejected attempts may be superseded.");
+    const successor = await model.exists({ studentOperationsId: this.studentOperationsId, questionId: this.questionId, attemptNumber: this.attemptNumber + 1, mainStudentId: this.mainStudentId, questionVersion: this.questionVersion }).session(session).maxTimeMS(8000);
+    if (!successor) throw new Error("A replacement attempt must exist before superseding history.");
+  }
+  if (this.isModified("reviewStatus")) {
+    if (previous.reviewStatus !== "not-reviewed" || !previous.isLatestAttempt || this.isPractice || !["approved", "rejected", "rework"].includes(this.reviewStatus)) throw new Error("Invalid review transition.");
+    const newer = await model.exists({ studentOperationsId: this.studentOperationsId, questionId: this.questionId, attemptNumber: { $gt: this.attemptNumber } }).session(session).maxTimeMS(8000);
+    if (newer) throw new Error("Historical attempts cannot be reviewed.");
   }
   if (previous.totalTestCases === 0 && previous.maxScore === 0) {
     const allowed = new Set(["reviewStatus", "reviewNotes", "reviewedAt", "reviewedBy", "isLatestAttempt", "updatedAt"]);
@@ -796,6 +822,7 @@ export const CODING_SUBMISSION_PLAN_CONFIG = Object.freeze({
   THREE_MONTHS: Object.freeze({ durationDays: 90, amount: 999 }),
   SIX_MONTHS: Object.freeze({ durationDays: 180, amount: 1699 }),
 });
+codingSubmissionSchema.index({ isLatestAttempt: 1, reviewStatus: 1, submittedAt: -1 }, { name: "coding_current_review_queue" });
 codingSubmissionSchema.set("toJSON", {
   transform(_doc, ret) {
     for (const key of ["testResults", "sourceCode", "sourceCodeHash", "idempotencyKey", "metadata", "evaluationRunId", "compileOutput", "runtimeOutput", "errorMessage"]) Reflect.deleteProperty(ret, key);

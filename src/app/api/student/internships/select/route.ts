@@ -7,7 +7,7 @@ import connectDB from "@/lib/db";
 import Application from "@/models/Application";
 import { normalizeAssessmentDomain } from "@/models/Assessment";
 import StudentModel from "@/models/Student";
-import InternshipModel from "@/models/Internship";
+import InternshipModel, { catalogDurationDays } from "@/models/Internship";
 import Payment, { hasClosedUnpaidCheckoutEvidence, hasPaymentSelectionIdentity } from "@/models/Payment";
 import { ASSESSMENT_CONSTANTS, getAssessmentAttemptModel, getVerifiedAssessmentPlanEligibility } from "@/models/AssessmentAttempt";
 
@@ -196,6 +196,8 @@ const INTERNSHIP_PROJECTION = [
   "priceInPaise",
   "currency",
   "status",
+  "isActive",
+  "paymentRequired",
   "isPublic",
   "isSelectable",
   "assessmentRequired",
@@ -1451,6 +1453,7 @@ async function findInternship(
 
   return {
     ...internship,
+    durationDays: catalogDurationDays(internship),
     _id: internship._id,
   };
 }
@@ -1463,6 +1466,7 @@ function assertInternshipAvailable(
     normalizeStatus(
       internship.status,
     ) !== "active" ||
+    internship.isActive === false || internship.paymentRequired === false ||
     internship.isPublic !== true ||
     internship.isSelectable !== true ||
     internship.assessmentRequired !== true ||

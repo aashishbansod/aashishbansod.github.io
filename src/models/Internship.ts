@@ -707,6 +707,17 @@ const InternshipModel: Model<InternshipDocument> =
     InternshipSchema,
   );
 
+// Older catalog rows may omit the redundant day count. Never repair a conflicting value.
+export function catalogDurationDays(row: Record<string, unknown>) {
+  if (row.durationDays !== undefined) return row.durationDays;
+  const code = row.planCode as InternshipPlanCode;
+  if (!Object.prototype.hasOwnProperty.call(INTERNSHIP_PLAN_CONFIG, code)) return undefined;
+  const plan = INTERNSHIP_PLAN_CONFIG[code];
+  return row.durationMonths === plan.durationMonths && row.duration === plan.duration &&
+    row.price === plan.price && row.priceInPaise === plan.priceInPaise && row.currency === "INR"
+    ? plan.durationDays : undefined;
+}
+
 export function isInternshipAvailableForSelection(record: Partial<InternshipDocument>, now = new Date()): boolean {
   const code = record.planCode as InternshipPlanCode;
   if (!Object.prototype.hasOwnProperty.call(INTERNSHIP_PLAN_CONFIG, code)) return false;

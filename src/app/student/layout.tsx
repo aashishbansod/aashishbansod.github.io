@@ -1,4 +1,5 @@
 "use client";
+import { EnrollmentHeader, EnrollmentSkeleton } from "./Enrollment";
 import {
   useCallback,
   useEffect,
@@ -1189,7 +1190,7 @@ function WorkspaceAccess({ children, pathname }: { children: ReactNode; pathname
     const refresh = () => { if (document.visibilityState === "visible") void check(); };
     void check();
     const interval = window.setInterval(refresh, 30000);
-    window.addEventListener("focus", refresh);
+    if (pathname !== "/student/payment") window.addEventListener("focus", refresh);
     window.addEventListener("online", refresh);
     window.addEventListener("pageshow", refresh);
     document.addEventListener("visibilitychange", refresh);
@@ -1261,7 +1262,7 @@ function ApplicantLayout({ children, pathname }: { children: ReactNode; pathname
       } finally { window.clearTimeout(timeout); controller = null; }
     }
     void refresh();
-    const interval = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 30000);
+    const interval = pathname === "/student/profile" ? window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 30000) : undefined;
     const clock = window.setInterval(() => setNow(Date.now()), 1000);
     window.addEventListener("focus", refresh);
     window.addEventListener("online", refresh);
@@ -1273,9 +1274,13 @@ function ApplicantLayout({ children, pathname }: { children: ReactNode; pathname
     if (access && !expired && !permitted && access.stage !== "intern") router.replace(access.nextPath);
   }, [access, expired, permitted, router]);
   if (access?.stage === "intern") return <>{children}</>;
-  if (!access || expired || !permitted) return <main className="cn-student-access"><div role="status"><Icon name="shield" size={36}/><h1>{expired ? "Applicant credentials expired" : error ? "Access verification required" : "Checking applicant access"}</h1><p>{expired ? "Your original 72-hour window has ended. Contact Main Admin. If payment was already made, do not pay again." : error || "Synchronizing your current application stage."}</p><button type="button" onClick={() => { setAccess(null); setError(""); setRevision(value => value + 1); }}>Check again</button><Link href="/login" prefetch={false}>Sign in</Link><Link href="/contact" prefetch={false}>Support</Link></div><style>{STUDENT_LAYOUT_STYLES}</style></main>;
+  if (!expired && !error && (!access || !permitted)) return <EnrollmentSkeleton/>;
+  if (!access || expired || !permitted) return <main className="cn-student-access"><div role="status"><Icon name="shield" size={36}/><h1>{expired ? "Applicant credentials expired" : "Access verification required"}</h1><p>{expired ? "Your original 72-hour window has ended. Contact Main Admin. If payment was already made, do not pay again." : error || "Please sign in again."}</p><button type="button" onClick={() => { setAccess(null); setError(""); setRevision(value => value + 1); }}>Check again</button><Link href="/login" prefetch={false}>Sign in</Link><Link href="/contact" prefetch={false}>Support</Link></div><style>{STUDENT_LAYOUT_STYLES}</style></main>;
   const seconds = Math.max(0, Math.ceil((access.deadline - now) / 1000));
   const countdown = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(value => String(value).padStart(2, "0")).join(":");
+  if (pathname === "/student/internships" || pathname === "/student/payment") {
+    return <div className="min-h-dvh bg-slate-50"><EnrollmentHeader time={countdown}/>{children}</div>;
+  }
   return <div className="cn-student-applicant"><header className="cn-student-applicant-header"><strong>CyberNet Technology · Applicant Portal</strong><nav aria-label="Applicant navigation"><Link href={access.nextPath} prefetch={false}>Continue application</Link><Link href="/student/profile" prefetch={false}>Profile</Link>{access.canChangePlan && !access.statusOnly && <Link href="/student/internships" prefetch={false}>Internship plans</Link>}<Link href="/contact" prefetch={false}>Support</Link></nav></header><section className="cn-student-applicant-status"><Icon name="shield" size={22}/><div><strong>{access.recovery ? "Payment reconciliation required" : access.verified ? "Payment verified · Student Admin review" : "Main Admin approved · Applicant access"}</strong><p>{access.statusOnly ? "Do not repeat payment. Dashboard access requires separate Intern credentials after approval." : "Original credential validity: " + countdown + " remaining. Login, checkout cancellation and plan changes do not reset this deadline."}</p></div></section>{children}<style>{STUDENT_LAYOUT_STYLES}</style></div>;
 }
 export default function StudentLayout({ children }: { children: ReactNode }) {

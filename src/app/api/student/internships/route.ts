@@ -3,6 +3,7 @@ import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 
+import Internship, { catalogDurationDays, isInternshipAvailableForSelection } from "@/models/Internship";
 import connectDB from "@/lib/db";
 import { normalizeAssessmentDomain } from "@/models/Assessment";
 import StudentModel, { hasStudentVerifiedPayment, isStudentEnrollmentExpired } from "@/models/Student";
@@ -1756,7 +1757,7 @@ export async function GET(
 
   try {
     assertTrustedReadOrigin(request);
-    if (new URL(request.url).search) throw new InternshipStatusApiError("INVALID_QUERY", "Query parameters are not supported.", 400);
+    if (!["", "?include=plans"].includes(new URL(request.url).search)) throw new InternshipStatusApiError("INVALID_QUERY", "Query parameters are not supported.", 400);
 
     await connectDB();
 
@@ -2269,6 +2270,21 @@ export async function GET(
       throw new InternshipStatusApiError("SNAPSHOT_CHANGED", "Your account state changed. Refresh or log in again.", 409);
     }
 
+    // Only the selection page needs catalog rows. Never use public display defaults for checkout.
+    const requestedPlans = request.nextUrl.searchParams.get("include") === "plans";
+    const availablePlans: { internshipId: string; planCode: string; days: number; price: number }[] = [];
+    if (requestedPlans && canSelectInternship && !reconciliationRequired && !snapshotChanged) {
+      const rows = await Internship.find({
+        status: "active", isPublic: true, isSelectable: true, assessmentRequired: true, applicationRequired: true,
+      }).select("domain assessmentDomain status isPublic isSelectable assessmentRequired applicationRequired isActive paymentRequired planCode duration durationMonths durationDays price priceInPaise currency startDate endDate maxStudents enrolledStudents")
+        .sort({ sortOrder: 1, _id: 1 }).maxTimeMS(5000).lean().exec();
+      for (const row of rows) {
+        if (normalizeDomain(row.domain) !== assignedDomain || ("isActive" in row && row.isActive === false) || ("paymentRequired" in row && row.paymentRequired === false)) continue;
+        const days = catalogDurationDays(row);
+        if (typeof days !== "number" || !isInternshipAvailableForSelection({ ...row, durationDays: days }, now)) continue;
+        availablePlans.push({ internshipId: String(row._id), planCode: row.planCode, days, price: row.price });
+      }
+    }
     const publicStatus = snapshotChanged ? {} : getPublicInternshipStatus(result.data.status);
 
     return json(
@@ -2415,6 +2431,7 @@ export async function GET(
             reconciliationRequired,
             requiresRefresh: snapshotChanged,
           },
+          ...(requestedPlans ? { availablePlans } : {}),
           plans: publicPricing,
           pricing: publicPricing,
           selectedPlan: planState.plan,

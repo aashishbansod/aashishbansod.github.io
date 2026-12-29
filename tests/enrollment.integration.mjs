@@ -117,14 +117,18 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   assert.ok(session.success, session.code);
   assert.equal(session.user.applicantNextPath, "/assessment");
   const origin = "http://localhost:3000";
+  const fixtures = new Map();
+  let verificationCookie;
   async function request(handler, path, body, expected) {
     const response = await handler(new NextRequest(origin + "/api/" + path, {
       method: body ? "POST" : "GET", body: JSON.stringify(body),
       headers: { origin, "content-type": "application/json", "sec-fetch-site": "same-origin",
         cookie: STUDENT_AUTH_COOKIE_NAME + "=" + session.token },
     }));
+    if (path === "payment/verify" && response.ok) verificationCookie = response.cookies.get("cn_payment_confirmation");
     const json = await response.json();
     assert.equal(response.status, expected ?? 200, path + " " + JSON.stringify(json).slice(0, 300));
+    if (process.env.TEST_BROWSER && response.ok) fixtures.set("/api/" + path, json);
     return json.data;
   }
   const { getStudentAdminModel } = load("../src/models/StudentAdmin.ts");
@@ -229,13 +233,73 @@ test("approval, login, assessment, simulated capture, review and dashboard login
     maxStudents: 100, enrolledStudents: 0, isActive: true, paymentRequired: true,
   } });
   const select = load("../src/app/api/student/internships/select/route.ts").POST;
-  await request(select, "student/internships/select", { internshipId, planCode, dateOfBirth: "2002-01-01" });
+  const catalogRoute = load("../src/app/api/student/internships/route.ts").GET;
+  const plans = () => request(catalogRoute, "student/internships?include=plans");
+  const choice = { internshipId, planCode, dateOfBirth: "2002-01-01" };
+  await t.test("catalog rejects inconsistent, full and disabled plans without changing selection", async () => {
+    for (const [field, bad, good] of [["durationDays", 31, 30], ["price", 1, 499], ["enrolledStudents", 100, 0], ["isSelectable", false, true]]) {
+      await Internship.collection.updateOne({ _id: catalog._id }, { $set: { [field]: bad } });
+      assert.deepEqual((await plans()).availablePlans, []);
+      await request(select, "student/internships/select", choice, 409);
+      assert.ok(!(await Student.findById(student._id)).internshipId);
+      await Internship.collection.updateOne({ _id: catalog._id }, { $set: { [field]: good } });
+    }
+  });
+  await Internship.collection.updateOne({ _id: catalog._id }, { $unset: { durationDays: 1 } });
+  const planIds = new Map([[planCode, internshipId]]);
+  for (const [code, months, price] of [["THREE_MONTHS", 3, 999], ["SIX_MONTHS", 6, 1699]]) {
+    const { insertedId } = await Internship.collection.insertOne({
+      title: domain, domain, assessmentDomain: domain, status: "active", isPublic: true, isSelectable: true,
+      applicationRequired: true, assessmentRequired: true, maxStudents: 100, enrolledStudents: 0,
+      isActive: true, paymentRequired: true, planCode: code, duration: months + " Months",
+      durationMonths: months, durationDays: months * 30, price, priceInPaise: price * 100, currency: "INR",
+    });
+    planIds.set(code, String(insertedId));
+  }
+  await t.test("legacy duration label and canonical monetary evidence resolve to one real catalog ID", async () => {
+    if (process.env.PROFILE_CATALOG === "1") {
+      const publicRoute = load("../src/app/api/internships/route.ts").GET;
+      const before = [], after = [];
+      for (let round = 0; round < 7; round++) {
+        const start = performance.now();
+        await request(result, "assessment/result");
+        await Promise.all([request(profile, "student/profile"), request(catalogRoute, "student/internships"),
+          request(publicRoute, "internships")]);
+        const middle = performance.now();
+        await plans();
+        before.push(middle - start);
+        after.push(performance.now() - middle);
+      }
+      t.diagnostic("Page API median ms " + [before, after].map(values => values.sort((a,b) => a-b)[3].toFixed(1)).join(" -> "));
+    }
+    const startTime = performance.now();
+    const summary = await plans();
+    t.diagnostic("Authenticated catalog ms " + (performance.now() - startTime).toFixed(1));
+    assert.equal(summary.availablePlans.length, 3);
+    for (const item of summary.availablePlans) {
+      assert.equal(item.internshipId, planIds.get(item.planCode));
+      assert.equal(item.price * 100, PAYMENT_PLAN_CONFIG[item.planCode].amountInPaise);
+      assert.equal(item.days, PAYMENT_PLAN_CONFIG[item.planCode].durationDays);
+    }
+    if (process.env.TEST_BROWSER === "1") fixtures.set("before", fixtures.get("/api/student/internships?include=plans"));
+    await request(select, "student/internships/select", choice);
+    const saved = await plans();
+    assert.equal(saved.student.dateOfBirthRecorded, true);
+    assert.equal(saved.eligibility.canContinuePayment, true);
+    assert.equal(saved.internship.internshipId, internshipId);
+    assert.equal((await Student.findById(student._id)).dateOfBirth.toISOString().slice(0, 10), choice.dateOfBirth);
+    assert.equal((await Internship.findById(catalog._id).lean()).durationDays, undefined);
+  });
   const selected = await request(profile, "student/profile");
   assert.equal((selected.student ?? selected.profile ?? selected).internshipPlanCode, planCode);
   const internships = load("../src/app/api/student/internships/route.ts").GET;
   const paymentStatus = load("../src/app/api/payment/status/route.ts").GET;
   const availability = await request(internships, "student/internships");
   assert.equal(availability.payment.canCreateOrder, true);
+  const { canStudentStartCheckout } = load("../src/models/Student.ts");
+  const selectable = await Student.findById(student._id).lean();
+  assert.equal(canStudentStartCheckout(selectable), true);
+  assert.equal(canStudentStartCheckout(selectable, new Date(+selectable.credentialsExpiresAt + 1)), false);
   assert.equal((await request(result, "assessment/result")).planFlow.retryPaymentAllowed, true);
   assert.equal((selected.student ?? selected.profile ?? selected).flow.checkoutAllowed, true);
   const status = await request(paymentStatus, "payment/status");
@@ -276,6 +340,10 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   await new Promise(resolve => setTimeout(resolve, 1010));
   const orderData = await request(createOrder, "payment/create-order", { internshipId, planCode });
   assert.equal(orderData.amountInPaise, 49900);
+  if (process.env.TEST_BROWSER === "1") {
+    const { checkEnrollmentPages } = await import("./enrollment.browser.mjs");
+    await t.test("mobile and desktop enrollment with simulated checkout", () => checkEnrollmentPages(fixtures));
+  }
   assert.equal((await request(paymentStatus, "payment/status")).canResumeCheckout, true);
   assert.equal((await request(internships, "student/internships")).payment.canResumeCheckout, true);
   const reused = await request(createOrder, "payment/create-order", { internshipId, planCode });
@@ -310,17 +378,8 @@ test("approval, login, assessment, simulated capture, review and dashboard login
     assert.equal(release.selectionReleased, true);
     previous.set(currentOrder.orderId, gatewayOrder);
     payment.razorpayOrderId = capture.razorpayOrderId = "order_ChangePlan" + months;
-    let id = internshipId;
-    if (months !== 1) {
-      const { insertedId } = await Internship.collection.insertOne({
-        title: domain, domain, assessmentDomain: domain, status: "active", isPublic: true, isSelectable: true,
-        applicationRequired: true, assessmentRequired: true, maxStudents: 100, enrolledStudents: 0,
-        isActive: true, paymentRequired: true, planCode: code, duration: months + " Months",
-        durationMonths: months, durationDays: months * 30, price, priceInPaise: price * 100, currency: "INR",
-      });
-      id = String(insertedId);
-    }
-    await request(select, "student/internships/select", { internshipId: id, planCode: code, dateOfBirth: "2002-01-01" });
+    const id = planIds.get(code);
+    await request(select, "student/internships/select", { internshipId: id, planCode: code });
     await new Promise(resolve => setTimeout(resolve, 1010));
     currentOrder = await request(createOrder, "payment/create-order", { internshipId: id, planCode: code });
     assert.equal(currentOrder.amountInPaise, price * 100);
@@ -350,6 +409,9 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const recorded = await request(verifyPayment, "payment/verify", callback);
   assert.equal(recorded.paymentStatus, "paid");
   assert.equal(recorded.reviewReady, true);
+  assert.equal(verificationCookie?.httpOnly, true);
+  assert.equal(verificationCookie.path, "/payment-confirmation");
+  assert.equal((await readConfirmation(verificationCookie.value))?.reviewReady, true);
   assert.ok(hasVerifiedPaymentEvidence(await Payment.findOne({ orderId: payment.razorpayOrderId }).lean()));
   process.env.RAZORPAY_WEBHOOK_SECRET = randomBytes(32).toString("hex");
   process.env.RAZORPAY_ACCOUNT_ID = "test_account";
@@ -367,8 +429,14 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   }
   await notify("0".repeat(64), 401);
   const signed = createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET).update(event).digest("hex");
-  await notify(signed, 200);
-  await notify(signed, 200);
+  await t.test("duplicate capture recovers an incomplete review sync without restoring applicant access", async () => {
+    await Student.collection.updateOne({ _id: student._id }, { $set: { operationsSyncStatus: "failed" } });
+    assert.equal((await readConfirmation(token))?.reviewReady, false);
+    await checkPortal(STUDENT_AUTH_COOKIE_NAME, session.token, "/api/payment/status", 401);
+    await notify(signed, 200);
+    assert.equal((await readConfirmation(token))?.reviewReady, true);
+    await notify(signed, 200);
+  });
   const paid = await Student.findById(student._id);
   assert.equal(paid.loginEnabled, false);
   assert.equal((await readConfirmation(token))?.reviewReady, true);
@@ -462,8 +530,10 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   assert.equal(failed.planFlow.selectionAllowed, false);
   assert.equal(failed.planFlow.checkoutAllowed, false);
   await request(start, "assessment/start", {}, 409);
+  await checkPortal(STUDENT_AUTH_COOKIE_NAME, session.token, "/api/student/internships?include=plans", 403);
   assert.equal(await readConfirmation(token), null);
   t.mock.timers.tick(72 * 3600000);
   assert.equal((await login(timeoutLogin)).success, false);
+  await checkPortal(STUDENT_AUTH_COOKIE_NAME, session.token, "/api/payment/create-order", 401);
   await request(result, "assessment/result", undefined, 401);
 });

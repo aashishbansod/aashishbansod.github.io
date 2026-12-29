@@ -19,8 +19,8 @@ export default async function PaymentConfirmationPage() {
             <p className="font-semibold">{receipt.domain} · {receipt.plan}</p>
             <p className="break-all">Payment reference: {receipt.paymentId}</p>
             <p role="status">{receipt.reviewReady
-              ? "Your payment has been verified successfully. Your profile has been forwarded to our Student Admin team for review. We aim to complete your profile verification within 48 hours. Once approved, your permanent Intern ID and dashboard login credentials will be sent to your registered email address."
-              : "Your payment is verified. Check your registered email for updates about enrollment and profile review."}</p>
+              ? "Your payment has been verified and your profile has been submitted to our Student Operations team for review. We aim to complete your profile review within 48 hours. Once approved, your permanent Intern ID and Student Dashboard login credentials will be sent to your registered email address."
+              : "Your payment is verified. We cannot confirm the review queue status yet. Please check your registered email for updates and do not pay again."}</p>
             <p>Your applicant credentials are no longer valid.</p>
           </> : <p role="status">Verification may still be processing, or this private confirmation has expired. If you were debited, please check your email or contact support before paying again.</p>}
           <Link href="/" className="block rounded-xl bg-blue-700 p-3 text-center font-bold text-white">Return to Home</Link>

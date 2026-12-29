@@ -1938,6 +1938,15 @@ StudentSchema.pre(
   }
   },
 );
+// The first assignment must win even when two approvals read the same empty ID.
+StudentSchema.pre("save", function (this: mongoose.HydratedDocument<StudentDocument>) {
+  if (this.isNew || !this.isModified("dashboardStudentId")) return;
+  if (!this.dashboardStudentId || this.studentOpsApprovalStatus !== "approved") {
+    throw new Error("Permanent Intern ID cannot be removed or assigned before approval.");
+  }
+  this.$where = { ...this.$where, dashboardStudentId: { $in: [null, "", this.dashboardStudentId] } };
+});
+
 StudentSchema.pre("save", async function (this: mongoose.HydratedDocument<StudentDocument>) {
   if (this.isNew || this.flowVersion !== 2 || !["credentialsGeneratedAt", "credentialsExpiresAt", "applicantId", "applicationId"].some(path => this.isModified(path))) return;
   const previous = await StudentModel.findById(this._id).select("credentialsGeneratedAt credentialsExpiresAt applicantId applicationId").session(this.$session() ?? null).lean().exec();
@@ -1959,6 +1968,13 @@ StudentSchema.pre(
       context: "query",
     });
     const update = this.getUpdate();
+    for (const [op, changes] of Object.entries(update ?? {})) {
+      const paths = op.startsWith("$") ? Object.keys(changes ?? {}) : [op];
+      if (op === "$rename") paths.push(...Object.values(changes ?? {}).map(String));
+      if (paths.some(path => path.split(".")[0] === "dashboardStudentId")) {
+        throw new Error("Permanent Intern ID can only be issued during enrollment.");
+      }
+    }
     if (Array.isArray(update)) {
       throw new Error(
         "Aggregation pipeline updates are not permitted for student records.",

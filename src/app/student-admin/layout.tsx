@@ -1338,8 +1338,10 @@ export default function StudentAdminLayout({
           }, SESSION_TIMEOUT_MS);
 
         try {
+          const viewerEndpoint = /^\/student-admin\/(dashboard|applications|students)\/?$/.test(window.location.pathname)
+            ? "/api/student-admin/dashboard?view=viewer" : VIEWER_ENDPOINT;
           const response =
-            await fetch(VIEWER_ENDPOINT, {
+            await fetch(viewerEndpoint, {
               method: "GET",
               credentials: "same-origin",
               cache: "no-store",

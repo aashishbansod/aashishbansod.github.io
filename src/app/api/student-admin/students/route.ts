@@ -3142,6 +3142,15 @@ function buildMongoStudentFilter(
     : {};
 }
 
+// Keep expired and completed interns in the directory. An approval without
+// an independent issued identity stays in Applications for recovery.
+const enrolledIntern = {
+  studentOpsApprovalStatus: "approved",
+  paymentStatus: { $nin: ["unpaid", "pending", "failed"] },
+  dashboardStudentId: /^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/,
+  $expr: { $and: [{ $ne: ["$dashboardStudentId", "$applicantId"] }, { $ne: ["$dashboardStudentId", "$studentId"] }] },
+};
+
 function countPipeline(
   filter: JsonObject = {},
 ): PipelineStage.FacetPipelineStage[] {
@@ -3288,7 +3297,7 @@ async function loadStatistics(
   };
 
   const result = await StudentModel.aggregate([
-    { $match: { studentOpsApprovalStatus: "approved" } },
+    { $match: enrolledIntern },
     {
       $project: STUDENT_PROJECTION,
     },
@@ -3404,7 +3413,7 @@ async function loadDomainStatistics(now: Date) {
   };
 
   const result = await StudentModel.aggregate([
-    { $match: { studentOpsApprovalStatus: "approved" } },
+    { $match: enrolledIntern },
     {
       $project: STUDENT_PROJECTION,
     },
@@ -3685,7 +3694,7 @@ async function loadStudentPage(
   const skip = (page - 1) * limit;
 
   const pipeline: PipelineStage[] = [
-    { $match: { studentOpsApprovalStatus: "approved" } },
+    { $match: enrolledIntern },
     {
       $project: STUDENT_PROJECTION,
     },

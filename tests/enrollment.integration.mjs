@@ -31,7 +31,12 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const mailPath = load.resolve("../src/services/email.service.ts");
   const mail = load(mailPath);
   const sent = [];
+  let failDelivery = process.env.TEST_FAILED_DELIVERY === "1";
   async function deliver(input) {
+    if (failDelivery && input.dashboardStudentId) {
+      failDelivery = false;
+      return {success:false, errorCode:"EMAIL_NOT_ACCEPTED"};
+    }
     sent.push(input);
     return { success: true, messageId: "local-test" };
   }
@@ -147,11 +152,11 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const adminToken = createAccessToken({ id: review.actor.id, identifier: "REVIEWER", role: "admin",
     adminRole: role, sessionType: "student-admin", sessionVersion: 1, permissionsVersion: 1 });
   const reviewRoute = load("../src/app/api/student-admin/applications/route.ts");
-  async function reviewRequest(method, token) {
+  async function reviewRequest(method, token, action = "approve") {
     const response = await reviewRoute[method](new NextRequest(origin + "/api/student-admin/applications", {
       method, headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/json",
         cookie: STUDENT_ADMIN_AUTH_COOKIE_NAME + "=" + token },
-      body: method === "POST" ? JSON.stringify({ action: "approve", studentId: String(student._id) }) : undefined,
+      body: method === "POST" ? JSON.stringify({ action, ...(action === "regenerate-credentials" && {reason:"Retry undelivered welcome email"}), studentId: String(student._id) }) : undefined,
     }));
     return { status: response.status, body: await response.json() };
   }
@@ -464,11 +469,59 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const decision = { studentId: student.studentId, actor: { id: String(student.adminApprovedBy), role: "admin" }, approved: true };
   assert.equal((await approveStudentOperations(decision)).success, false);
   assert.ok((await reviewRequest("POST", session.token)).status >= 400);
+  const { enrollmentOverview, listAdmissions } = load("../src/services/admissions.service.ts");
+  assert.equal((await listAdmissions({page:1,limit:10})).total, 1);
+  assert.equal((await enrollmentOverview()).reviews[0].count, 1);
+  async function adminRead(section, params="") {
+    const path = "/api/student-admin/" + section;
+    const response = await load("../src/app" + path + "/route.ts").GET(new NextRequest(origin + path + params, {
+      headers: {origin, cookie: STUDENT_ADMIN_AUTH_COOKIE_NAME + "=" + adminToken},
+    }));
+    const payload = await response.json();
+    assert.equal(response.status, 200, section + " " + payload.code);
+    if (process.env.TEST_BROWSER === "1") fixtures.set(path,payload);
+    return payload.data;
+  }
+  await t.test("viewer returns permissions only and admissions require matching ledger evidence", async () => {
+    const viewer = await adminRead("dashboard", "?view=viewer");
+    assert.deepEqual(Object.keys(viewer), ["viewer"]);
+    assert.equal(viewer.viewer.sessionType, "student-admin");
+    const unpaid = await Student.collection.insertOne({
+      applicationStatus:"approved",adminApprovalStatus:"approved",studentOpsApprovalStatus:"pending",
+      paymentStatus:"paid",paymentAmount:499,paymentCurrency:"INR",paymentVerifiedAt:issued,paymentCompletedAt:issued,
+      razorpayOrderId:"order_NoLedger123456",razorpayPaymentId:"pay_NoLedger123456",internshipPlanCode:planCode
+    });
+    assert.ok(unpaid.insertedId);
+    const overview = await adminRead("dashboard", "?view=enrollment");
+    assert.deepEqual(overview.reviews,[{_id:"pending",count:1}]);
+    assert.equal(overview.payments.length,1);
+    assert.equal((await adminRead("applications","?limit=1")).total,1);
+  });
+  for (const q of ["domain=Unknown", "internshipPlanCode=SIX_MONTHS"]) assert.equal((await adminRead("applications","?"+q)).total,0);
+  assert.equal((await adminRead("applications", "?search="+student.applicantId)).total,1);
   const queue = await reviewRequest("GET", adminToken);
   assert.equal(queue.status, 200, queue.body.code);
   assert.equal(queue.body.data.students[0]?.reviewEligibility.canApprove, true);
-  const accepted = await reviewRequest("POST", adminToken);
-  assert.equal(accepted.status, 200, accepted.body.code + " " + accepted.body.message);
+  const noInterns = await adminRead("students","?view=students");
+  assert.equal(noInterns.students.length, 0);
+  const approved = await Promise.all([reviewRequest("POST",adminToken), reviewRequest("POST",adminToken)]);
+  const accepted = approved.find(item => [200,202].includes(item.status));
+  assert.equal(approved.filter(item => [200,202].includes(item.status)).length,1,JSON.stringify(approved.map(item => [item.status,item.body.code])));
+  assert.ok(approved.some(item => [409,422].includes(item.status)), JSON.stringify(approved.map(item=>item.body.code)));
+  if (process.env.TEST_FAILED_DELIVERY === "1") {
+    await t.test("undelivered credentials stay locked and retry preserves ID and term", async () => {
+      const locked = await Student.findById(student._id);
+      assert.equal(accepted.status,202);
+      assert.equal(locked.dashboardLoginEnabled,false);
+      assert.ok(locked.dashboardStudentId);
+      const recovered = await reviewRequest("POST",adminToken,"regenerate-credentials");
+      assert.equal(recovered.status,200,recovered.body.code);
+      const restored = await Student.findById(student._id);
+      assert.equal(restored.dashboardStudentId,locked.dashboardStudentId);
+      assert.equal(String(restored.enrollmentId),String(locked.enrollmentId));
+      assert.equal(+restored.internshipEndsAt,+locked.internshipEndsAt);
+    });
+  } else assert.equal(accepted.status,200,accepted.body.code);
   const intern = await Student.findById(student._id);
   assert.ok(intern.enrollmentId);
   assert.notEqual(intern.dashboardStudentId, student.applicantId);
@@ -476,6 +529,27 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   assert.equal(intern.loginEnabled, false);
   assert.equal(+intern.internshipEndsAt - +intern.internshipStartedAt, 30 * 86400000);
   assert.equal((await Application.findById(app._id)).finalAccountStatus, "active");
+  const directory = await adminRead("students","?view=students");
+  assert.equal(directory.students.length,1);
+  await t.test("permanent domain ID, enrollment totals and directory filters", async () => {
+    assert.match(intern.dashboardStudentId,/^CNT-WD-[0-9]{4}-[0-9]{4}$/);
+    assert.equal(directory.students[0].dashboardStudentId,intern.dashboardStudentId);
+    assert.equal((await adminRead("students","?domain=Unknown")).students.length,0);
+    const stats = await adminRead("dashboard","?view=enrollment");
+    assert.equal(stats.reviews[0]._id,"approved");
+    assert.equal(stats.lifecycle[0]._id,"active");
+    assert.equal(stats.domains[0]._id,domain);
+    assert.equal(stats.plans[0]._id,planCode);
+    assert.equal(stats.approvals[0].dashboardStudentId,intern.dashboardStudentId);
+    await assert.rejects(Student.updateOne({_id:student._id},{$unset:{dashboardStudentId:1}}).exec(),/Permanent Intern ID/);
+    await assert.rejects(Student.updateOne({_id:student._id},{$set:{dashboardStudentId:"CNT-WD-2026-8888"}}).exec(),/Permanent Intern ID/);
+  });
+  if (process.env.TEST_BROWSER === "1") {
+    fixtures.set("/api/student-admin/applications",queue.body);
+    await adminRead("students","?view=students");
+    const {checkEnrollmentPages} = await import("./enrollment.browser.mjs");
+    await t.test("Student Admin enrollment screens on mobile and desktop", () => checkEnrollmentPages(fixtures, intern.dashboardStudentId));
+  }
   const credentials = sent.find(message => message.dashboardStudentId);
   const access = await login({ mode: "student-dashboard", identifier: credentials.dashboardStudentId, password: credentials.password });
   assert.ok(access.success, access.code);

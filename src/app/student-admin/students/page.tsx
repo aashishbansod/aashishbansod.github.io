@@ -1,5 +1,6 @@
 "use client";
 
+import { EnrollmentFilters } from "../EnrollmentControls";
 import Link from "next/link";
 import {
   useCallback,
@@ -16,11 +17,9 @@ import {
   ArrowRight,
   ArrowUpRight,
   BadgeCheck,
-  BriefcaseBusiness,
   CalendarDays,
   CheckCircle2,
   CircleAlert,
-  Clock3,
   CreditCard,
   Download,
   Eye,
@@ -225,6 +224,7 @@ type RequestFailure = {
 };
 
 type FilterKey =
+  | "lifecycle"
   | "studentOpsStatus"
   | "studentOpsApprovalStatus"
   | "applicationStatus"
@@ -278,7 +278,7 @@ const MAX_PAGE = 10000;
 
 const SEARCH_LIMIT = 120;
 
-const REFRESH_INTERVAL = 30000;
+const REFRESH_INTERVAL = 60000;
 
 const REQUEST_TIMEOUT = 25000;
 
@@ -320,6 +320,7 @@ const PLAN_CODES: PlanCode[] = [
 ];
 
 const EMPTY_FILTERS: Filters = {
+  lifecycle: "",
   studentOpsStatus: "",
   studentOpsApprovalStatus: "",
   applicationStatus: "",
@@ -335,6 +336,10 @@ const FILTERS: {
   label: string;
   options: string[];
 }[] = [
+  {
+    key: "lifecycle", label: "Internship lifecycle",
+    options: ["active", "upcoming", "completed", "expired", "suspended", "pending", "review"],
+  },
   {
     key: "studentOpsStatus",
     label: "Operations status",
@@ -2353,12 +2358,10 @@ function StudentIdentity({
           {safeText(student.email)}
         </p>
 
-        <p className="mt-2 break-all text-[11px] font-medium text-slate-500">
-          Applicant: {safeText(student.applicantId, safeText(student.studentId))}
-        </p>
+
 
         <p className="mt-1 break-all text-[11px] font-semibold text-blue-700">
-          Intern:{" "}
+          Permanent Intern ID ·{" "}
           {safeText(
             student.dashboardStudentId,
             "Not assigned",
@@ -2503,6 +2506,7 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose, onRe
           <Section title="Internship plan" icon={<CalendarDays size={18} />}>
             <dl className="grid grid-cols-2 gap-3">
               <Detail label="Application domain">{safeText(student.applicationDomain, safeText(student.selectionAssessmentDomain, safeText(student.internshipTrack)))}</Detail><Detail label="Applicant ID">{safeText(student.applicantId, safeText(student.studentId))}</Detail><Detail label="Track">{safeText(student.internshipTrack)}</Detail><Detail label="Selected plan">{plan ? `${plan.label} · ${plan.days} days` : "Not confirmed"}</Detail>
+              <Detail label="Enrollment approval">{dateOnly(student.studentOpsApprovedAt)}</Detail>
               <Detail label="Expected fee">{plan ? money(plan.amount) : "—"}</Detail><Detail label="Plan validation"><Status value={hasValidPlan(student) ? "Complete" : "Review required"} /></Detail>
               <Detail label="Start date">{dateOnly(student.internshipStartedAt)}</Detail><Detail label="End date">{dateOnly(student.internshipEndsAt)}</Detail>
               <Detail label="Remaining days">{formatCount(period.remainingDays)}</Detail><Detail label="Internship status"><Status value={student.internshipStatus} /></Detail>
@@ -2619,6 +2623,7 @@ function StudentTable({
                     <StudentIdentity
                       student={student}
                     />
+                    <p className="mt-2 text-xs text-slate-500">Approved {dateOnly(student.studentOpsApprovedAt)}</p>
                   </td>
 
                   <td className="max-w-[230px] px-4 py-4 align-top">
@@ -2726,13 +2731,8 @@ function StudentTable({
                     />
 
                     <p className="mt-2 text-[11px] text-slate-500">
-                      {student.dashboardCredentialsGenerated ===
-                      true
-                        ? "Credentials generated"
-                        : student.dashboardCredentialsGenerated ===
-                            false
-                          ? "Credentials pending"
-                          : "Credentials unconfirmed"}
+                      {student.dashboardCredentialsEmailSent === true ? "Credentials sent" :
+                        student.dashboardCredentialsGenerated ? "Delivery pending" : "Credentials pending"}
                     </p>
                   </td>
 
@@ -2821,6 +2821,8 @@ function StudentTable({
                   )}
                 </Detail>
 
+                <Detail label="Enrollment approval">{dateOnly(student.studentOpsApprovedAt)}</Detail>
+                <Detail label="Credential delivery">{student.dashboardCredentialsEmailSent ? "Sent" : "Pending"}</Detail>
                 <Detail label="Internship start">
                   {dateOnly(
                     student.internshipStartedAt,
@@ -2871,7 +2873,7 @@ export default function StudentAdminStudentsPage() {
   useEffect(() => {
     const update = () => { setFreshnessClock(Date.now()); setOnline(navigator.onLine); };
     update();
-    const timer = window.setInterval(update, 5000);
+    const timer = window.setInterval(update, 60000);
     window.addEventListener("online", update);
     window.addEventListener("offline", update);
     return () => { window.clearInterval(timer); window.removeEventListener("online", update); window.removeEventListener("offline", update); };
@@ -2923,6 +2925,8 @@ export default function StudentAdminStudentsPage() {
   const retryAfterRef =
     useRef(0);
 
+  const [domain, setDomain] = useState("");
+  const [planFilter, setPlanFilter] = useState("");
   const query = useMemo(() => {
     const params = new URLSearchParams({
       page: String(page),
@@ -2933,6 +2937,8 @@ export default function StudentAdminStudentsPage() {
       params.set("search", search);
     }
 
+    if (domain) params.set("domain", domain);
+    if (planFilter) params.set("internshipPlanCode", planFilter);
     for (const filter of FILTERS) {
       const value = filters[filter.key];
 
@@ -2948,7 +2954,7 @@ export default function StudentAdminStudentsPage() {
     }
 
     return params.toString();
-  }, [page, search, filters]);
+  }, [page, search, filters, domain, planFilter]);
 
   const activeFilterCount = useMemo(
     () =>
@@ -3506,6 +3512,7 @@ export default function StudentAdminStudentsPage() {
   }
 
   function clearFilters() {
+    setDomain(""); setPlanFilter("");
     setFilters(EMPTY_FILTERS);
     setSearch("");
     setSearchInput("");
@@ -3594,18 +3601,18 @@ export default function StudentAdminStudentsPage() {
   return (
     <main
       aria-busy={loading}
-      className="mx-auto w-full max-w-[1800px] space-y-6 pb-8 text-slate-800"
+      className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:p-7 text-slate-800"
     >
-      <header className="flex flex-col justify-between gap-4 xl:flex-row xl:items-center">
+      <header className="flex flex-col justify-between gap-4 rounded-2xl border border-blue-100 bg-gradient-to-r from-white to-blue-50 p-6 shadow-sm xl:flex-row xl:items-center">
         <div>
           <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-blue-600">
             <ShieldCheck size={15} />
 
-            CyberNet Technology / Student Operations
+            Student Operations
           </div>
 
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
-            Students Management
+            Enrolled interns
           </h1>
 
           <p className="mt-2 text-sm leading-6 text-slate-500">
@@ -3722,116 +3729,6 @@ export default function StudentAdminStudentsPage() {
         </section>
       )}
 
-      <section className="relative overflow-hidden rounded-2xl bg-slate-950 p-6 text-white shadow-sm sm:p-8">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -right-28 -top-32 h-96 w-96 rounded-full bg-blue-600/20 blur-3xl"
-        />
-
-        <div className="relative grid gap-6 xl:grid-cols-[1fr_340px] xl:items-center">
-          <div>
-            <span className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-blue-200">
-              <Users size={15} />
-
-              Student lifecycle workspace
-            </span>
-
-            <h2 className="mt-4 text-2xl font-bold tracking-tight sm:text-3xl">
-              Student Enrollment & Access
-            </h2>
-
-            <p className="mt-3 max-w-2xl text-sm leading-7 text-slate-400">
-              Review student identities,
-              Main Admin decisions,
-              assessment qualification,
-              payment records and internship
-              progress. Enrollment authorization
-              remains controlled by the
-              server and authorized
-              administrators.
-            </p>
-
-            <div className="mt-5 flex flex-wrap gap-2">
-              {permissions.applications ===
-                true && (
-                <Link
-                  href="/student-admin/applications"
-                  className={PRIMARY_BUTTON}
-                >
-                  <BadgeCheck size={16} />
-
-                  Review applications
-
-                  <ArrowRight size={15} />
-                </Link>
-              )}
-
-              {permissions.internships ===
-                true && (
-                <Link
-                  href="/student-admin/internships"
-                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/10"
-                >
-                  <BriefcaseBusiness
-                    size={16}
-                  />
-
-                  Manage internships
-                </Link>
-              )}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-            <div className="flex items-center justify-between gap-3">
-              <p className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">
-                Current page review
-              </p>
-
-              <Clock3
-                size={18}
-                className="text-blue-300"
-              />
-            </div>
-
-            <div className="mt-4 grid grid-cols-2 gap-3">
-              <div className="rounded-xl border border-white/10 bg-white/5 p-3">
-                <p className="text-xs text-slate-400">
-                  Awaiting review
-                </p>
-
-                <p className="mt-2 text-3xl font-bold tabular-nums">
-                  {data
-                    ? pageMetrics.review
-                    : "—"}
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-white/10 bg-white/5 p-3">
-                <p className="text-xs text-slate-400">
-                  Review issues
-                </p>
-
-                <p className="mt-2 text-3xl font-bold tabular-nums">
-                  {data
-                    ? pageMetrics.reconciliation
-                    : "—"}
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-4 border-t border-white/10 pt-4">
-              <p className="text-[11px] text-slate-400">
-                Last synchronized
-              </p>
-
-              <p className="mt-1 text-xs font-medium text-slate-200">
-                {dateTime(lastUpdated)}
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
 
       <section
         aria-label="Enrollment statistics"
@@ -3912,140 +3809,6 @@ export default function StudentAdminStudentsPage() {
         />
       </section>
 
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-lg font-bold tracking-tight text-slate-950">
-              Internship plan distribution
-            </h2>
-
-            <p className="mt-1 text-xs text-slate-500">
-              Expected plan pricing and
-              recorded student enrollment.
-            </p>
-          </div>
-
-          <PermissionLink
-            href="/student-admin/internships"
-            permission="internships"
-            permissions={permissions}
-          >
-            Internship programs
-          </PermissionLink>
-        </div>
-
-        <div className="grid gap-3 md:grid-cols-3">
-          {PLAN_CODES.map((code) => {
-            const plan =
-              PLAN_DETAILS[code];
-
-            const aggregate = count(
-              statistics?.planCounts?.[
-                code
-              ],
-            );
-
-            const value =
-              aggregate ??
-              (
-                data
-                  ? students.filter(
-                      (student) =>
-                        resolvePlanCode(
-                          student,
-                        ) === code,
-                    ).length
-                  : undefined
-              );
-
-            return (
-              <article
-                key={code}
-                className={`${PANEL} p-5`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <span className="grid h-11 w-11 place-items-center rounded-xl bg-indigo-50 text-indigo-700">
-                    <CalendarDays
-                      size={21}
-                    />
-                  </span>
-
-                  <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-[10px] font-semibold text-slate-600">
-                    {aggregate !==
-                    undefined
-                      ? "Server aggregate"
-                      : "Current page"}
-                  </span>
-                </div>
-
-                <div className="mt-4 flex items-end justify-between gap-3">
-                  <div>
-                    <p className="text-sm font-bold text-slate-950">
-                      {plan.label} Internship
-                    </p>
-
-                    <p className="mt-2 text-xl font-bold text-blue-700">
-                      {money(plan.amount)}
-                    </p>
-
-                    <p className="mt-1 text-xs text-slate-500">
-                      {plan.days} calendar days
-                    </p>
-                  </div>
-
-                  <div className="text-right">
-                    <p className="text-3xl font-bold tabular-nums text-slate-950">
-                      {formatCount(value)}
-                    </p>
-
-                    <p className="mt-1 text-[11px] text-slate-500">
-                      Students
-                    </p>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-
-      <section className="grid gap-3 sm:grid-cols-3">
-        <article className={`${PANEL} p-4`}>
-          <p className="text-xs font-medium text-slate-500">
-            Expired internships on page
-          </p>
-
-          <p className="mt-2 text-2xl font-bold text-slate-950">
-            {data
-              ? pageMetrics.expired
-              : "—"}
-          </p>
-        </article>
-
-        <article className={`${PANEL} p-4`}>
-          <p className="text-xs font-medium text-slate-500">
-            Reconciliation or access review
-          </p>
-
-          <p className="mt-2 text-2xl font-bold text-slate-950">
-            {data
-              ? pageMetrics.reconciliation
-              : "—"}
-          </p>
-        </article>
-
-        <article className={`${PANEL} p-4`}>
-          <p className="text-xs font-medium text-slate-500">
-            Incomplete directory evidence
-          </p>
-
-          <p className="mt-2 text-2xl font-bold text-slate-950">
-            {data
-              ? pageMetrics.unconfirmed
-              : "—"}
-          </p>
-        </article>
-      </section>
 
       <section className={`${PANEL} overflow-hidden`}>
         <div className="border-b border-slate-200 p-4 sm:p-5">
@@ -4171,10 +3934,13 @@ export default function StudentAdminStudentsPage() {
             <span className="inline-flex items-center gap-2 text-[11px] text-slate-500">
               <RefreshCw size={13} />
 
-              Auto refresh · 30 seconds
+              Updated {dateTime(lastUpdated)}
             </span>
           </div>
 
+          <div className="mt-4"><EnrollmentFilters domain={domain} plan={planFilter} onFilter={(next, code) => {
+            setDomain(next); setPlanFilter(code); setPage(1); setSelectedId(null);
+          }}/></div>
           {filtersOpen && (
             <div
               id="student-filters"

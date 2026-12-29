@@ -1,4 +1,5 @@
 import "server-only";
+import { enrollmentOverview } from "@/services/admissions.service";
 import { getWeeklyAssessmentModel, getWeeklyAssessmentPlanConfig } from "@/models/WeeklyAssessment";
 import { getVerifiedStudentProgress, StudentProgressServiceError } from "@/services/student-progress.service";
 
@@ -2069,6 +2070,14 @@ export async function GET(
     const admin =
       await authenticateStudentAdmin(request);
 
+    if (request.nextUrl.search === "?view=viewer") {
+      return reply(requestId, 200, { success: true, data: { viewer: getViewer(admin) } });
+    }
+    if (request.nextUrl.search === "?view=enrollment") {
+      const overview = await enrollmentOverview();
+      await revalidateViewer(request, admin);
+      return reply(requestId, 200, { success: true, data: { ...overview, viewer: getViewer(admin) } });
+    }
     validateQueryParameters(request);
 
     const viewer = getViewer(admin);

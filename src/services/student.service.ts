@@ -1,3 +1,4 @@
+import { awaitingCredentialDelivery } from "@/lib/enrollment-delivery";
 import "server-only";
 import { normalizeAssessmentDomain } from "@/models/Assessment";
 import Payment, { hasVerifiedPaymentEvidence, hasClosedUnpaidCheckoutEvidence } from "@/models/Payment";
@@ -3701,6 +3702,10 @@ export async function approveStudentOperations(
 
 
     if (student.flowVersion === 2) {
+      if (![student.fullName, student.email, student.phone, student.collegeName || student.university,
+        student.course, student.branchStream].every(value => cleanString(value)) || !dateOrNull(student.dateOfBirth)) {
+        throw new StudentServiceError("INCOMPLETE_PROFILE", "Complete the applicant profile before approval.", 422);
+      }
       if (student.enrollmentId || student.dashboardStudentId || student.enrolledDomain) {
         throw new StudentServiceError("ENROLLMENT_CONFLICT", "An enrollment identity already exists.", 409);
       }
@@ -4138,7 +4143,7 @@ export async function generateDashboardCredentials(
       const start = dateOrNull(student.internshipStartedAt);
       const end = dateOrNull(student.internshipEndsAt);
       const count = student.dashboardCredentialsRegenerationCount ?? 0;
-      if (!/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(existingId) || !start || !end || end <= new Date() || student.operationsSyncStatus !== "synced" || student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true || student.internshipStatus !== "active" || start > new Date() || end.getTime() - start.getTime() !== officialPlan.durationDays * 86400000) {
+      if (!/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,12}-[0-9]{4}-[0-9]{4,12}$/.test(existingId) || !start || !end || end <= new Date() || student.operationsSyncStatus !== "synced" || (!awaitingCredentialDelivery(student) && (student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true || student.internshipStatus !== "active")) || start > new Date() || end.getTime() - start.getTime() !== officialPlan.durationDays * 86400000) {
         throw new StudentServiceError("CREDENTIAL_RECOVERY_NOT_ALLOWED", "Enrollment requires administrator review.", 409);
       }
       if (reason.length < 10 || reason.length > 500) throw new StudentServiceError("INVALID_REGENERATION_REASON", "Provide a regeneration reason of 10 to 500 characters.", 400);
@@ -5559,6 +5564,9 @@ function handleServiceError<T = never>(
     };
   }
 
+  if (error instanceof mongoose.Error.DocumentNotFoundError || error instanceof mongoose.Error.VersionError) {
+    return { success: false, code: "OPERATIONS_STATE_CONFLICT", message: "The record changed. Refresh before retrying." };
+  }
   if (error instanceof mongoose.Error.ValidationError) {
     console.error(context, { name: error.name, fields: Object.entries(error.errors).map(([path, issue]) => ({ path, kind: issue.kind, name: issue.name })) });
     return { success: false, code: "INVALID_STUDENT_DATA", message: "Student data failed validation. Review the application details." };
@@ -5569,10 +5577,7 @@ function handleServiceError<T = never>(
       error,
     )
   ) {
-    console.error(
-      context,
-      error,
-    );
+    console.error(context, { code: "DUPLICATE_RECORD" });
 
     return {
       success: false,

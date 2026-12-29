@@ -1,3 +1,4 @@
+import { awaitingCredentialDelivery } from "@/lib/enrollment-delivery";
 import "server-only";
 import StudentModel from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
@@ -1815,7 +1816,7 @@ export async function generateStudentDashboardCredentials(actor: StudentOperatio
   }
   if (recovery) {
     if (snapshot.dashboardCredentialsGenerated !== true || snapshot.dashboardMustChangePassword !== record.dashboardMustChangePassword ||
-      snapshot.dashboardStudentId !== record.dashboardStudentId || (isValidDate(snapshot.dashboardCredentialsGeneratedAt) ? snapshot.dashboardCredentialsGeneratedAt.getTime() : null) !== (isValidDate(record.dashboardCredentialsGeneratedAt) ? record.dashboardCredentialsGeneratedAt.getTime() : null) || (isValidDate(snapshot.dashboardCredentialsExpiresAt) ? snapshot.dashboardCredentialsExpiresAt.getTime() : null) !== (isValidDate(record.dashboardCredentialsExpiresAt) ? record.dashboardCredentialsExpiresAt.getTime() : null) || enrollment.student.operationsSyncStatus !== "synced" || enrollment.student.studentOpsStatus !== "active" || enrollment.student.internshipStatus !== "active" || snapshot.dashboardAccountLocked === true ||
+      snapshot.dashboardStudentId !== record.dashboardStudentId || (isValidDate(snapshot.dashboardCredentialsGeneratedAt) ? snapshot.dashboardCredentialsGeneratedAt.getTime() : null) !== (isValidDate(record.dashboardCredentialsGeneratedAt) ? record.dashboardCredentialsGeneratedAt.getTime() : null) || (isValidDate(snapshot.dashboardCredentialsExpiresAt) ? snapshot.dashboardCredentialsExpiresAt.getTime() : null) !== (isValidDate(record.dashboardCredentialsExpiresAt) ? record.dashboardCredentialsExpiresAt.getTime() : null) || enrollment.student.operationsSyncStatus !== "synced" || enrollment.student.studentOpsStatus !== "active" || (!awaitingCredentialDelivery(enrollment.student) && enrollment.student.internshipStatus !== "active") || snapshot.dashboardAccountLocked === true ||
       snapshot.dashboardDeactivatedAt != null || enrollment.student.dashboardStatus === "suspended" || enrollment.student.dashboardStatus !== record.dashboardStatus ||
       enrollment.student.dashboardLoginEnabled !== record.dashboardLoginEnabled || enrollment.student.dashboardSessionVersion !== record.dashboardSessionVersion ||
       typeof record.dashboardSessionVersion !== "number" || !Number.isSafeInteger(record.dashboardSessionVersion) || record.dashboardSessionVersion < 0 ||

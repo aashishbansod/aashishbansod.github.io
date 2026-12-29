@@ -1,7 +1,9 @@
+import { awaitingCredentialDelivery } from "@/lib/enrollment-delivery";
 import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { requireStudentAdminAuth, StudentAdminAuthError } from "@/lib/student-admin-auth";
+import { listAdmissions } from "@/services/admissions.service";
 import connectDB from "@/lib/db";
 import StudentModel, { STUDENT_INTERNSHIP_PLANS } from "@/models/Student";
 import { getStudentOperationsModel, getStudentOperationsDashboardAccessBlockers, hasStudentOperationsApproval, canStudentOperationsRegenerateCredentials, canStudentOperationsApprove } from "@/models/StudentOperations";
@@ -10,7 +12,6 @@ import Application from "@/models/Application";
 import Payment, { hasVerifiedPaymentEvidence, hasPaymentSelectionIdentity } from "@/models/Payment";
 import { getAssessmentAttemptModel, hasOfficialAssessmentEvidence } from "@/models/AssessmentAttempt";
 import {
-  listStudents,
   reconcileStudentEnrollment,
 } from "@/services/student.service";
 import { approveStudentInternship, rejectStudentInternship, generateStudentDashboardCredentials, synchronizeStudentEnrollment, StudentOperationsServiceError, type StudentOperationsActor } from "@/services/student-operations.service";
@@ -85,6 +86,8 @@ type ListQuery = {
   page: number;
   limit: number;
   paymentStatus: string;
+  domain?: string;
+  internshipPlanCode?: string;
   studentOpsApprovalStatus?: ApprovalStatus;
   search?: string;
 };
@@ -459,9 +462,13 @@ function parseListQuery(
       `Search cannot exceed ${LIMITS.MAX_SEARCH_LENGTH} characters.`
     );
   }
+  const domain = queryValue(request, "domain").normalize("NFKC").trim();
+  const internshipPlanCode = queryValue(request, "internshipPlanCode");
+  if (domain.length > 180 || (internshipPlanCode && !Object.hasOwn(INTERNSHIP_PLANS, internshipPlanCode))) {
+    throw new RouteError("INVALID_FILTER", "Choose a valid domain and plan.");
+  }
   return {
-    page,
-    limit,
+    page, limit, domain, internshipPlanCode,
     paymentStatus: "paid",
     ...(
       status === "pending" ||
@@ -671,6 +678,10 @@ const PUBLIC_STUDENT_FIELDS = [
   "dateOfBirth",
   "email",
   "phone",
+  "collegeName",
+  "university",
+  "course",
+  "branchStream",
   "emailVerified",
   "isEmailVerified",
   "emailVerifiedAt",
@@ -837,6 +848,10 @@ function getReviewEligibility(
   allowMissingGatewaySnapshot = false
 ): JsonObject {
   const reasons: string[] = [];
+  if (student.flowVersion === 2 && ![student.fullName, student.email, student.phone,
+      student.collegeName || student.university, student.course, student.branchStream].every(value => cleanString(value))) {
+    reasons.push("INCOMPLETE_PROFILE");
+  }
   const birth = timestamp(student.dateOfBirth);
   const today = new Date();
   const dob = birth === null ? null : new Date(birth);
@@ -1074,7 +1089,7 @@ async function credentialRecoveryEligibility(student: JsonObject, reviewer: Revi
   if (timestamp(student.dashboardCredentialsExpiresAt) !== timestamp(student.internshipEndsAt)) reasons.push("ENROLLMENT_SYNC_REQUIRED");
   if (mirror && !canStudentOperationsRegenerateCredentials(mirror)) reasons.push("ENROLLMENT_REVIEW_REQUIRED");
   if (!/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/.test(cleanString(student.dashboardStudentId)) || cleanString(student.dashboardStudentId).toUpperCase() === cleanString(student.applicantId).toUpperCase()) reasons.push("PERMANENT_ID_REQUIRED");
-  if (student.dashboardStatus === "suspended" || student.dashboardDeactivatedAt || student.emailVerified !== true || student.dashboardAccountLocked === true || student.operationsSyncStatus !== "synced" || student.studentOpsStatus !== "active" || student.internshipStatus !== "active" || (timestamp(student.internshipEndsAt) ?? 0) <= now) reasons.push("ENROLLMENT_REVIEW_REQUIRED");
+  if (student.dashboardStatus === "suspended" || student.dashboardDeactivatedAt || student.emailVerified !== true || student.dashboardAccountLocked === true || student.operationsSyncStatus !== "synced" || student.studentOpsStatus !== "active" || (!awaitingCredentialDelivery(student) && student.internshipStatus !== "active") || (timestamp(student.internshipEndsAt) ?? 0) <= now) reasons.push("ENROLLMENT_REVIEW_REQUIRED");
   if (!reviewer.permissions.generateDashboardCredentials) reasons.push("INSUFFICIENT_PERMISSIONS");
   return { eligible: reasons.length === 0, canRegenerate: reasons.length === 0, credentialReissueRequired: student.dashboardCredentialsEmailSent !== true, validityPolicy: "internship-end", validUntil: publicScalar(student.internshipEndsAt), reasons: [...new Set(reasons)], preservesInternId: true, requiresReason: true };
 }
@@ -1439,35 +1454,8 @@ export async function GET(
       request
     );
     const query = parseListQuery(request);
-    const result = await listStudents({
-      page: query.page,
-      limit: query.limit,
-      paymentStatus: query.paymentStatus,
-      ...(
-        query.studentOpsApprovalStatus
-          ? {
-              studentOpsApprovalStatus:
-                query.studentOpsApprovalStatus,
-            }
-          : {}
-      ),
-      ...(
-        query.search
-          ? { search: query.search }
-          : {}
-      ),
-    });
-    if (!result.success) {
-      return serviceFailure(
-        requestId,
-        result.code,
-        result.message,
-        "APPLICATIONS_LOAD_FAILED",
-        "Unable to load student applications."
-      );
-    }
     const data = await publicListData(
-      result.data,
+      await listAdmissions(query),
       query,
       administrator.reviewer
     );

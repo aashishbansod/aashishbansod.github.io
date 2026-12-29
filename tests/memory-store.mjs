@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { aggregate } from "mingo";
 import sift from "sift";
 
 // Driver double for route tests on hosts without mongod. No transaction or index guarantees.
@@ -6,10 +7,22 @@ export function installMemoryStore() {
   const collections = new Map();
   const { serialize, deserialize } = mongoose.mongo.BSON;
   const clone = value => deserialize(serialize(value));
+  // mingo has no BSON ObjectId conversion for $toString.
+  function plain(value) {
+    if (value instanceof mongoose.Types.ObjectId) return String(value);
+    if (Array.isArray(value)) return value.map(plain);
+    if (value && Object.getPrototypeOf(value) === Object.prototype)
+      return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, plain(v)]));
+    return value;
+  }
   function collection(name) {
     if (collections.has(name)) return collections.get(name);
     const rows = [];
     const api = {
+      rows,
+      aggregate(pipeline) {
+        return { toArray: async () => aggregate(rows.map(plain), pipeline, { collectionResolver: key => collection(key).rows.map(plain) }) };
+      },
       async insertOne(value) {
         const row = clone(value);
         row._id ??= new mongoose.Types.ObjectId();

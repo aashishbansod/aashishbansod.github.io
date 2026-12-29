@@ -1,5 +1,6 @@
 "use client";
 
+import { EnrollmentFilters } from "../EnrollmentControls";
 import {
   useCallback,
   useEffect,
@@ -100,6 +101,7 @@ interface Student {
   name?: string;
   email?: string;
   phone?: string;
+  collegeName?: string; university?: string; course?: string; branchStream?: string;
   dateOfBirth?: string;
   applicationStatus?: string;
   adminApprovalStatus?: string;
@@ -331,6 +333,7 @@ function blockerMessage(code: string): string {
     PERMANENT_ID_REQUIRED: "A verified permanent Intern ID is required.",
     INSUFFICIENT_PERMISSIONS: "Your account lacks the required Main Admin delegated permissions.",
     APPLICATION_ALREADY_REVIEWED: "This application has already been reviewed.",
+    INCOMPLETE_PROFILE: "Required contact or education details are missing.",
     DASHBOARD_ALREADY_PROVISIONED: "Dashboard credentials have already been provisioned.",
   };
   return messages[code] ?? code.replace(/_/g, " ");
@@ -467,6 +470,8 @@ function csvCell(value: unknown): string {
 export default function StudentAdminApplicationsPage() {
   const [students, setStudents] = useState<Student[]>([]);
   const [reviewer, setReviewer] = useState<Reviewer | null>(null);
+  const [domain, setDomain] = useState("");
+  const [planFilter, setPlanFilter] = useState("");
   const [filter, setFilter] = useState<Filter>("pending");
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
@@ -532,6 +537,8 @@ export default function StudentAdminApplicationsPage() {
         });
 
         if (query) params.set("search", query);
+        if (domain) params.set("domain", domain);
+        if (planFilter) params.set("internshipPlanCode", planFilter);
 
         if (filter !== "all") {
           params.set("studentOpsApprovalStatus", filter);
@@ -614,7 +621,7 @@ export default function StudentAdminApplicationsPage() {
         }
       }
     },
-    [filter, page, query],
+    [filter, page, query, domain, planFilter],
   );
 
   useEffect(() => {
@@ -645,7 +652,7 @@ export default function StudentAdminApplicationsPage() {
       if (document.visibilityState === "visible" && !submissionRef.current) {
         void load(true);
       }
-    }, 30000);
+    }, 60000);
 
     return () => window.clearInterval(timer);
   }, [load, selected, submitting]);
@@ -882,17 +889,17 @@ export default function StudentAdminApplicationsPage() {
 
   return (
     <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
-      <div className="mx-auto max-w-[1600px] space-y-5">
-        <header className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+      <div className="mx-auto max-w-7xl space-y-5">
+        <header className="flex flex-col gap-4 rounded-2xl border border-blue-100 bg-gradient-to-r from-white to-blue-50 p-6 shadow-sm lg:flex-row lg:items-center lg:justify-between">
           <div>
             <p className="text-xs font-bold uppercase tracking-widest text-blue-600">
-              CyberNet Technology
+              Student Operations
             </p>
             <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-              Internship Applications
+              Paid applications
             </h1>
             <p className="mt-2 text-sm text-slate-500">
-              Student Operations · Verified-payment admission and enrollment control
+              Review verified payments and approve eligible interns.
             </p>
           </div>
 
@@ -916,55 +923,6 @@ export default function StudentAdminApplicationsPage() {
           </div>
         </header>
 
-        <section
-          aria-label="Internship plans"
-          className="grid gap-4 sm:grid-cols-3"
-        >
-          {Object.entries(PLANS).map(([code, plan]) => (
-            <div
-              key={code}
-              className="rounded-2xl border border-slate-200 border-l-4 border-l-blue-600 bg-white p-5 shadow-sm"
-            >
-              <p className="text-sm font-medium text-slate-500">
-                {plan.name} Internship
-              </p>
-              <p className="mt-2 text-2xl font-bold">
-                {money.format(plan.amount)}
-              </p>
-              <p className="mt-1 text-xs text-slate-500">
-                {plan.days} calendar days
-              </p>
-            </div>
-          ))}
-        </section>
-
-        <section className="rounded-xl border border-slate-200 bg-white p-5">
-          <h2 className="text-sm font-bold">Internship workflow</h2>
-
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {[
-              ["01", "Main Admin approval"],
-              ["02", "Domain-wise selection assessment"],
-              ["03", "Same-domain plan and verified payment"],
-              ["04", "Student Admin admission and new Intern ID"],
-            ].map(([number, label]) => (
-              <div
-                key={number}
-                className="flex items-center gap-3 rounded-lg bg-slate-50 p-3"
-              >
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-100 text-xs font-bold text-blue-700">
-                  {number}
-                </span>
-                <span className="text-sm font-medium">{label}</span>
-              </div>
-            ))}
-          </div>
-
-          <p className="mt-4 text-xs leading-6 text-slate-500">
-            Applicant access: 72 hours from initial credential issuance · Verified payments remain eligible for server-side admission review ·
-            Official assessment and verified payment · Admission subject to authorized review · Separate internship credentials
-          </p>
-        </section>
 
         {notice && (
           <div
@@ -1040,10 +998,6 @@ export default function StudentAdminApplicationsPage() {
             </div>
           ))}
         </section>
-        <section className="rounded-xl border border-blue-100 bg-blue-50 p-4 text-sm text-blue-900">
-          <p className="font-semibold">Payment received but application missing?</p>
-          <p className="mt-1">This queue contains records marked paid by the server. Reconcile the existing Razorpay transaction through the payment verification workflow before admission. Do not ask the applicant to pay again while reconciliation is pending.</p>
-        </section>
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <div className="space-y-4 border-b border-slate-200 p-4 sm:p-5">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -1061,12 +1015,15 @@ export default function StudentAdminApplicationsPage() {
                 maxLength={120}
                 disabled={submitting}
                 onChange={(event) => { setSearch(event.target.value); setSelected(null); setAction(null); setConfirmed(false); }}
-                placeholder="Search name, email or ID"
+                placeholder="Name, email, application or applicant ID"
                 className="w-full rounded-lg border border-slate-200 px-4 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 lg:max-w-sm"
               />
             </div>
 
             <div className="flex flex-wrap gap-2">
+              <EnrollmentFilters domain={domain} plan={planFilter} disabled={submitting} onFilter={(next, code) => {
+                setDomain(next); setPlanFilter(code); setPage(1); setSelected(null); setAction(null); setConfirmed(false);
+              }}/>
               {(["pending", "approved", "rejected", "all"] as const).map(
                 (item) => (
                   <button
@@ -1116,7 +1073,20 @@ export default function StudentAdminApplicationsPage() {
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+            <div className="grid gap-3 bg-slate-50 p-3 md:grid-cols-2 xl:hidden">
+              {students.map(student => <article key={student.id} className="min-w-0 space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="break-words">{studentName(student)}</strong>
+                  <Status value={reviewStatus(student)}/>
+                </div>
+                <p className="break-all text-sm text-slate-600">{student.email}</p>
+                <p className="text-sm font-medium">{domainName(student)} · {getPlan(student)?.name}</p>
+                <p className="text-xs text-slate-500">{student.dashboardStudentId || student.applicantId}</p>
+                <button className={buttonClass} disabled={busy || Boolean(error)} onClick={() => openStudent(student)}>View details</button>
+              </article>)}
+            </div>
+            <div className="hidden overflow-x-auto xl:block">
               <table className="w-full min-w-[1100px] text-left text-sm" aria-label="Paid internship applications">
                 <thead className="bg-blue-50/70 text-xs uppercase tracking-wide text-slate-600">
                   <tr>
@@ -1211,6 +1181,7 @@ export default function StudentAdminApplicationsPage() {
                 </tbody>
               </table>
             </div>
+            </>
           )}
 
           <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 p-4">
@@ -1288,9 +1259,11 @@ export default function StudentAdminApplicationsPage() {
                   <Field label="Email" value={selected.email} />
                   <Field label="Phone" value={selected.phone} />
                    <Field label="Date of birth" value={formatBirthDate(selected.dateOfBirth)} />
-                  <Field label="Source student record ID" value={selected.studentId} />
+                  <Field label="College or university" value={selected.collegeName || selected.university} />
+                  <Field label="Course" value={selected.course} />
+                  <Field label="Branch" value={selected.branchStream} />
                   <Field label="Application ID" value={selected.applicationId} />
-                  <Field label="Applicant ID (technical assessment only)" value={selected.applicantId} />
+                  <Field label="Applicant ID" value={selected.applicantId} />
                   <Field label="Approved application domain" value={selected.applicationDomain || selected.selectionAssessmentDomain || "Not verified"} />
                   <Field
                     label="Permanent Intern ID"
@@ -1319,8 +1292,8 @@ export default function StudentAdminApplicationsPage() {
                   <Field label="Assessment result" value={selected.resultStatus} />
                   <Field label="Assessment score" value={typeof selected.assessmentScore === "number" ? String(selected.assessmentScore) : null} />
                   <Field label="Assessment domain" value={selected.selectionAssessmentDomain} />
-                  <Field label="Official assessment ID" value={selected.selectionAssessmentId} />
-                  <Field label="Official attempt ID" value={selected.selectionAttemptId} />
+
+
                   <Field
                     label="Passing score"
                     value={selected.assessmentPassingScore}

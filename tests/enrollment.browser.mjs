@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 const load = createRequire(import.meta.url);
 
-export async function checkEnrollmentPages(fixtures) {
+export async function checkEnrollmentPages(fixtures, internId) {
   const { chromium } = load("playwright-core");
   const source = "src/app/globals.css";
   const css = await load("postcss")([load("@tailwindcss/postcss")()]).process(fs.readFileSync(source), { from: source });
@@ -14,8 +14,12 @@ export async function checkEnrollmentPages(fixtures) {
       import Selection from "./src/app/student/internships/page";
       import Payment from "./src/app/student/payment/page";
       import {EnrollmentHeader} from "./src/app/student/Enrollment";
+      import Overview from "./src/app/student-admin/dashboard/page";
+      import Applications from "./src/app/student-admin/applications/page";
+      import Directory from "./src/app/student-admin/students/page";
+      const AdminPage = {dashboard: Overview, applications: Applications, students: Directory}[location.pathname.split("/").pop()];
       const Page = location.pathname.endsWith("payment") ? Payment : Selection;
-      createRoot(document.getElementById("root")).render(<><EnrollmentHeader time="71:59:59"/><Page/></>);
+      createRoot(document.getElementById("root")).render(AdminPage ? <AdminPage/> : <><EnrollmentHeader time="71:59:59"/><Page/></>);
     ` },
     jsx: "automatic", bundle: true, write: false, define: { "process.env.NODE_ENV": '"production"' },
     plugins: [{name: "test-navigation", setup(build) {
@@ -40,7 +44,8 @@ export async function checkEnrollmentPages(fixtures) {
         if (url.hostname === "checkout.razorpay.com") return route.fulfill({contentType:"application/javascript",
           body:"window.Razorpay = class { open(){window.opened=true} }"});
         if (url.origin !== "http://localhost:3000") return route.abort();
-        if (url.pathname.startsWith("/student/")) return route.fulfill({contentType:"text/html",
+        if (url.pathname.startsWith("/api/student-admin/")) return route.fulfill({json:fixtures.get(url.pathname)});
+        if (url.pathname.startsWith("/student/") || url.pathname.startsWith("/student-admin/")) return route.fulfill({contentType:"text/html",
           body: '<meta name="viewport" content="width=device-width"><style>' + css.css + '</style><div id="root"></div><script src="/bundle.js"></script>'});
         if (url.pathname === "/bundle.js") return route.fulfill({contentType:"application/javascript",body:script.outputFiles[0].text});
         if (url.pathname === "/api/payment/create-order") orders++;
@@ -53,6 +58,23 @@ export async function checkEnrollmentPages(fixtures) {
           ? fixtures.get("before") : fixtures.get(url.pathname + url.search);
         return json ? route.fulfill({json}) : route.abort();
       });
+      if (internId) {
+        for (const section of ["dashboard","applications","students"]) {
+          await page.goto("http://localhost:3000/student-admin/" + section);
+          try {
+            if (section === "applications") {
+              await page.getByRole("button",{name:"View details"}).click();
+              await page.getByText("College or university",{exact:true}).waitFor();
+              assert.ok(await page.getByRole("button",{name:"Approve internship"}).isEnabled());
+            } else await page.getByText(internId,{exact:false}).filter({visible:true}).first().waitFor();
+            assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+          } catch (e) {
+            throw new Error(section + " " + width + " " + (await page.locator("body").innerText()).slice(0,300),{cause:e});
+          }
+        }
+        await page.close();
+        continue;
+      }
       await page.goto("http://localhost:3000/student/internships");
       assert.equal(await page.getByRole("radio").count(), 3);
       await page.getByRole("radio").first().check();

@@ -522,7 +522,14 @@ const StudentSchema = new Schema(
     internshipPlanChangedAt: nullableDate,
     checkoutGatewayCheckedAt: nullableDate,
     checkoutRetryAuthorizedAt: nullableDate,
-    checkoutRetryAuthorizedRevision: { ...integerField(), default: null },
+    checkoutRetryAuthorizedRevision: {
+      ...integerField(),
+      default: null,
+      validate: {
+        validator: (value: number | null) => value === null || Number.isSafeInteger(value),
+        message: "Value must be a non-negative whole number.",
+      },
+    },
     paymentReviewQueuedAt: nullableDate,
     paymentReconciliationReason: textField(500),
     checkoutClosedAt: nullableDate,

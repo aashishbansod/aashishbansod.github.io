@@ -116,6 +116,8 @@ const PERMISSION_KEYS = [
   "activateStudentDashboard",
   "suspendStudentDashboard",
   "manageInternshipTasks",
+  "manageInternshipCoding",
+  "manageInternshipAssessments",
   "manageInternshipProjects",
   "reviewCertificates",
   "viewAuditHistory",
@@ -209,6 +211,7 @@ const TEXT_FIELDS = [
   "studentOpsRejectedBy",
   "studentOpsRejectionReason",
   "operationsSyncStatus",
+  "dashboardCredentialDispatch",
   "dashboardStatus",
   "learningStatus",
   "weeklyAssessmentStatus",
@@ -3184,6 +3187,7 @@ async function loadStatistics(
     totalStudents: [
       { $count: "count" },
     ],
+    enabledFlag: countPipeline({ dashboardLoginEnabled: true }),
     activeLogin: countPipeline(
       buildActiveLoginFilter(now),
     ),
@@ -3213,6 +3217,7 @@ async function loadStatistics(
     mainAdminApproved: countPipeline({
       adminApprovalStatus: "approved",
     }),
+    pendingDispatch: countPipeline({ dashboardCredentialsEmailSent: { $ne: true } }),
     activeInternships: countPipeline({
       _monitoringLifecycle: "active",
     }),
@@ -3325,6 +3330,7 @@ async function loadStatistics(
   const verifiedPayments = count("verifiedPayments");
 
   return {
+    enabledFlag: count("enabledFlag"),
     scope: "approved_interns",
     paymentVerificationScope: "student_record_evidence",
     totalStudents,
@@ -3345,6 +3351,7 @@ async function loadStatistics(
     refundedPayments: count("refundedPayments"),
     pendingOperationsApprovals: count("pendingOperations"),
     mainAdminApproved: count("mainAdminApproved"),
+    pendingDispatch: count("pendingDispatch"),
     activeInternships: count("activeInternships"),
     upcomingInternships: count("upcomingInternships"),
     completedInternships: count("completedInternships"),

@@ -2074,9 +2074,9 @@ export async function GET(
       return reply(requestId, 200, { success: true, data: { viewer: getViewer(admin) } });
     }
     if (request.nextUrl.search === "?view=enrollment") {
-      const overview = await enrollmentOverview();
+      const [overview, moduleStatistics] = await Promise.all([enrollmentOverview(), loadModuleStatistics(admin)]);
       await revalidateViewer(request, admin);
-      return reply(requestId, 200, { success: true, data: { ...overview, viewer: getViewer(admin) } });
+      return reply(requestId, 200, { success: true, data: { ...overview, moduleStatistics, viewer: getViewer(admin) } });
     }
     validateQueryParameters(request);
 

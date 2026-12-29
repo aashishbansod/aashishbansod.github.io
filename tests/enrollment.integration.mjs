@@ -35,6 +35,7 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   async function deliver(input) {
     if (failDelivery && input.dashboardStudentId) {
       failDelivery = false;
+      if (process.env.TEST_UNCERTAIN === "1") return {success:true};
       return {success:false, errorCode:"EMAIL_NOT_ACCEPTED"};
     }
     sent.push(input);
@@ -495,6 +496,11 @@ test("approval, login, assessment, simulated capture, review and dashboard login
     const overview = await adminRead("dashboard", "?view=enrollment");
     assert.deepEqual(overview.reviews,[{_id:"pending",count:1}]);
     assert.equal(overview.payments.length,1);
+    assert.ok(overview.moduleStatistics.restricted.includes("tasksPendingReview"));
+    assert.equal(overview.moduleStatistics.values.tasksPendingReview, null);
+    const ordered = await adminRead("applications","?sort=oldest");
+    assert.equal(ordered.students[0].applicantId, student.applicantId);
+    assert.ok(Date.parse(ordered.students[0].applicationDate));
     assert.equal((await adminRead("applications","?limit=1")).total,1);
   });
   for (const q of ["domain=Unknown", "internshipPlanCode=SIX_MONTHS"]) assert.equal((await adminRead("applications","?"+q)).total,0);
@@ -514,6 +520,9 @@ test("approval, login, assessment, simulated capture, review and dashboard login
       assert.equal(accepted.status,202);
       assert.equal(locked.dashboardLoginEnabled,false);
       assert.ok(locked.dashboardStudentId);
+      const uncertain = process.env.TEST_UNCERTAIN === "1";
+      assert.equal(locked.dashboardCredentialDispatch, uncertain ? "uncertain" : "failed");
+      assert.equal((await adminRead("dashboard","?view=enrollment")).failures[0]?.count ?? 0,uncertain ? 0 : 1);
       const recovered = await reviewRequest("POST",adminToken,"regenerate-credentials");
       assert.equal(recovered.status,200,recovered.body.code);
       const restored = await Student.findById(student._id);
@@ -534,10 +543,23 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   await t.test("permanent domain ID, enrollment totals and directory filters", async () => {
     assert.match(intern.dashboardStudentId,/^CNT-WD-[0-9]{4}-[0-9]{4}$/);
     assert.equal(directory.students[0].dashboardStudentId,intern.dashboardStudentId);
+    assert.equal(directory.permissions.manageInternshipCoding, false);
+    assert.equal(directory.permissions.manageInternshipAssessments, false);
     assert.equal((await adminRead("students","?domain=Unknown")).students.length,0);
     const stats = await adminRead("dashboard","?view=enrollment");
     assert.equal(stats.reviews[0]._id,"approved");
     assert.equal(stats.lifecycle[0]._id,"active");
+    assert.equal(stats.paymentHistory[0].count,1);
+    assert.equal(stats.enrollmentHistory[0].count,1);
+    assert.equal(stats.enabled[0].count,1);
+    assert.equal(stats.dispatched[0].count,1);
+    assert.equal(stats.failures[0]?.count ?? 0,0);
+    assert.equal(intern.dashboardCredentialDispatch,"accepted");
+    assert.equal(directory.statistics.pendingDispatch,0);
+    assert.equal(directory.statistics.enabledFlag,stats.enabled[0].count);
+    const welcome = sent.find(message => message.dashboardStudentId === intern.dashboardStudentId);
+    assert.equal(welcome.durationDays,30);
+    assert.equal(+welcome.endsAt,+intern.internshipEndsAt);
     assert.equal(stats.domains[0]._id,domain);
     assert.equal(stats.plans[0]._id,planCode);
     assert.equal(stats.approvals[0].dashboardStudentId,intern.dashboardStudentId);
@@ -545,6 +567,8 @@ test("approval, login, assessment, simulated capture, review and dashboard login
     await assert.rejects(Student.updateOne({_id:student._id},{$set:{dashboardStudentId:"CNT-WD-2026-8888"}}).exec(),/Permanent Intern ID/);
   });
   if (process.env.TEST_BROWSER === "1") {
+    await adminRead("applications","?studentOpsApprovalStatus=approved");
+    fixtures.set("approved", fixtures.get("/api/student-admin/applications"));
     fixtures.set("/api/student-admin/applications",queue.body);
     await adminRead("students","?view=students");
     const {checkEnrollmentPages} = await import("./enrollment.browser.mjs");

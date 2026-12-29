@@ -43,6 +43,9 @@ export type StudentCredentialsEmailInput = {
   idempotencyKey?: string;
 };
 export type DashboardCredentialsEmailInput = {
+  durationDays?: number;
+  startedAt?: Date;
+  endsAt?: Date;
   email: string;
   name: string;
   dashboardStudentId: string;
@@ -651,9 +654,14 @@ export async function sendDashboardCredentialsEmail(params: DashboardCredentials
   if (!isInternId(studentId) || typeof password !== "string" || !password || password.length > 128 || /[\u0000-\u001f\u007f]/.test(password)) throw new EmailServiceError("CREDENTIALS_MISSING", "Valid internship credentials are required.", 400);
   const internship = cleanString(params.internship, 200) || "CyberNet Careers Internship";
   const loginUrl = commonLoginUrl(params.loginUrl);
-  const notice = "Your Intern ID is separate from your applicant ID and remains unchanged. Dashboard access is available until your internship ends, subject to account authorization. Change your password after signing in when the portal permits. If credentials were regenerated, use only the latest password.";
-  const content = heading("Welcome to your internship", name, "Use your Intern ID and current password to sign in to your internship workspace.") + detailCard([["Internship domain", internship], ["Permanent Intern ID", studentId], ["Initial password", password]]) + actionButton("Open Internship Dashboard", loginUrl) + `<p style="font-size:13px;color:#475467;">${escapeHtml(notice)}</p>`;
-  return sendEmail({to:{email,name},subject:"CyberNet Careers | Internship login credentials",html:renderLayout({title:"Internship login",content}),text:textLines(`Hello ${name},`,`Domain: ${internship}`,`Intern ID: ${studentId}`,`Initial password: ${password}`,`Login: ${loginUrl}`,notice),tags:[{name:"category",value:"dashboard-credentials"}],idempotencyKey:params.idempotencyKey});
+  const details: [string,string][] = [];
+  if (params.durationDays && [30,90,180].includes(params.durationDays)) {
+    details.push(["Internship plan", (params.durationDays / 30) + (params.durationDays === 30 ? " month" : " months") + " · " + params.durationDays + " days"]);
+  }
+  if (params.startedAt && params.endsAt) details.push(["Starts (IST)",formatDate(params.startedAt)],["Ends (IST)",formatDate(params.endsAt)]);
+  const notice = "Your Intern ID is separate from your applicant ID and remains unchanged. Dashboard access is available until your internship ends, subject to account authorization. Change your temporary password at first sign-in. If credentials were regenerated, use only the latest password.";
+  const content = heading("Welcome to your internship", name, "Use your Intern ID and current password to sign in to your internship workspace.") + detailCard([["Internship domain", internship], ...details, ["Permanent Intern ID", studentId], ["Initial password", password]]) + actionButton("Open Internship Dashboard", loginUrl) + `<p style="font-size:13px;color:#475467;">${escapeHtml(notice)}</p>`;
+  return sendEmail({to:{email,name},subject:"CyberNet Careers | Internship login credentials",html:renderLayout({title:"Internship login",content}),text:textLines(`Hello ${name},`,`Domain: ${internship}`,...details.map(([label,value]) => label + ": " + value), "Support: " + getSupportEmail(),`Intern ID: ${studentId}`,`Initial password: ${password}`,`Login: ${loginUrl}`,notice),tags:[{name:"category",value:"dashboard-credentials"}],idempotencyKey:params.idempotencyKey});
 }
 export async function sendApplicationApprovalEmail(
   params: ApplicationApprovalEmailInput,

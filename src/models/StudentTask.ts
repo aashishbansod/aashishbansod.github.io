@@ -377,8 +377,15 @@ export const studentTaskSchema =
       workspaceMode: {
         type: String,
         enum: ["legacy", "frontend"],
-        default: "legacy",
         immutable: true,
+      },
+      starterCode: {
+        type: new Schema({
+          html: { type: String, default: "", maxlength: 65536 },
+          css: { type: String, default: "", maxlength: 65536 },
+          javascript: { type: String, default: "", maxlength: 65536 },
+        }, { _id: false, strict: "throw" }),
+        default: undefined, select: false,
       },
       instructionPdf: {
         type: new Schema({
@@ -457,7 +464,6 @@ export const studentTaskSchema =
         type: Number,
         required: true,
         immutable: true,
-        default: 1,
         min: 1,
         max: 20,
         validate: Number.isSafeInteger,
@@ -1104,6 +1110,7 @@ export interface StudentTaskEnrollment {
 }
 export interface CreateStudentTaskInput {
   workspaceMode?: "legacy" | "frontend";
+  starterCode?: { html: string; css: string; javascript: string };
   instructionPdf?: { storageKey: string; fileName: string; sizeBytes: number; sha256: string };
   title: string;
   description: string;
@@ -1165,7 +1172,7 @@ export type StudentTaskAccessResult = {
   overdue: boolean;
 };
 export const STUDENT_TASK_ADMIN_SELECT =
-  "+auditHistory +instructionPdf";
+  "+auditHistory +instructionPdf +starterCode";
 export const STUDENT_TASK_STUDENT_SELECT =
   [
     "workspaceMode",
@@ -1285,6 +1292,7 @@ function appendTaskAudit(
   }
 }
 const EDITABLE_TASK_FIELDS = [
+  "starterCode",
   "instructionPdf",
   "title",
   "description",
@@ -1502,6 +1510,7 @@ export async function createStudentTask(
     getStudentTaskModel(connection);
   const task = new model({
     ...input,
+    workspaceMode: input.workspaceMode ?? "legacy",
     ...(input.workspaceMode === "frontend" ? {
       sequence: 1,
       submissionType: "frontend",

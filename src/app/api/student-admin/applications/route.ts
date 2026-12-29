@@ -88,6 +88,7 @@ type ListQuery = {
   paymentStatus: string;
   domain?: string;
   internshipPlanCode?: string;
+  sort?: string;
   studentOpsApprovalStatus?: ApprovalStatus;
   search?: string;
 };
@@ -463,12 +464,14 @@ function parseListQuery(
     );
   }
   const domain = queryValue(request, "domain").normalize("NFKC").trim();
+  const sort = queryValue(request, "sort") || "newest";
+  if (!["newest","oldest","name"].includes(sort)) throw new RouteError("INVALID_SORT", "Unsupported application order.", 400);
   const internshipPlanCode = queryValue(request, "internshipPlanCode");
   if (domain.length > 180 || (internshipPlanCode && !Object.hasOwn(INTERNSHIP_PLANS, internshipPlanCode))) {
     throw new RouteError("INVALID_FILTER", "Choose a valid domain and plan.");
   }
   return {
-    page, limit, domain, internshipPlanCode,
+    page, limit, domain, internshipPlanCode, sort,
     paymentStatus: "paid",
     ...(
       status === "pending" ||
@@ -759,6 +762,7 @@ const PUBLIC_STUDENT_FIELDS = [
   "dashboardCredentialsRegeneratedAt",
   "dashboardCredentialsRegenerationCount",
   "dashboardCredentialsRegeneratedBy",
+  "dashboardCredentialDispatch",
   "dashboardCredentialsEmailSent",
   "dashboardCredentialsEmailSentAt",
   "dashboardActivatedAt",
@@ -1042,7 +1046,7 @@ function getReviewEligibility(
     plan,
   };
 }
-async function enrollmentSyncEligibility(student: JsonObject, reviewer: Reviewer, eligibility = getReviewEligibility(student, reviewer)) {
+async function enrollmentSyncEligibility(student: JsonObject, reviewer: Reviewer, eligibility = getReviewEligibility(student, reviewer), snapshot?: PageEvidence) {
   const reasons = (eligibility.reasons as string[]).filter(reason => !["APPLICATION_ALREADY_REVIEWED", "DASHBOARD_ALREADY_PROVISIONED"].includes(reason));
   const id = String(student._id ?? "");
   if (student.flowVersion === 2 && student.studentOpsApprovalStatus === "pending") {
@@ -1051,10 +1055,10 @@ async function enrollmentSyncEligibility(student: JsonObject, reviewer: Reviewer
     const freshEligibility = getReviewEligibility(student, reviewer, recoverableSnapshot);
     const blockers = (freshEligibility.reasons as string[]).filter(reason => reason !== "ENROLLMENT_SYNC_REQUIRED" && reason !== "APPLICATION_ENROLLMENT_MISMATCH");
     if (!reviewer.permissions.syncEnrollment) blockers.push("INSUFFICIENT_PERMISSIONS");
-    try { await validateAssessment(student); await validateLedger(student, false); }
+    try { await validateAssessment(student, snapshot); await validateLedger(student, false, snapshot); }
     catch (error) { if (!(error instanceof RouteError)) throw error; blockers.push(error.code); }
     let required = student.operationsSyncStatus !== "synced" || recoverableSnapshot;
-    try { await validateApplication(student); await validateLedger(student); }
+    try { await validateApplication(student, snapshot); await validateLedger(student, true, snapshot); }
     catch (error) { if (!(error instanceof RouteError)) throw error; required = true; }
     return { eligible: blockers.length === 0 && required, canSync: blockers.length === 0 && required, required, synchronized: !required, reasons: [...new Set(blockers)], blockers: [], requiresReason: true };
   }
@@ -1065,7 +1069,7 @@ async function enrollmentSyncEligibility(student: JsonObject, reviewer: Reviewer
   if (!/^[a-f0-9]{24}$/i.test(id) || student.emailVerified !== true || student.studentOpsApprovalStatus !== "approved" || !/^[a-f0-9]{24}$/i.test(String(student.studentOpsApprovedBy ?? "")) || !historicalDate(student.studentOpsApprovedAt) || (student.operationsApprovalStatus != null && student.operationsApprovalStatus !== "approved") || student.studentOpsStatus !== "active" || student.internshipStatus !== "active" || student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true || student.dashboardCredentialsGenerated !== true || student.dashboardAccountLocked === true || student.dashboardDeactivatedAt || !/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/.test(cleanString(student.dashboardStudentId)) || !plan || start === null || end === null || start > Date.now() || end <= Date.now() || end - start !== INTERNSHIP_PLANS[plan].durationDays * 86400000 || typeof version !== "number" || !Number.isSafeInteger(version) || version < 0) reasons.push("ENROLLMENT_REVIEW_REQUIRED");
   if (!reviewer.permissions.syncEnrollment) reasons.push("INSUFFICIENT_PERMISSIONS");
   const Model = await getStudentOperationsModel();
-  const mirrors = await Model.find({ mainStudentId: id }).limit(2).maxTimeMS(8000).lean().exec();
+  const mirrors = snapshot ? snapshot.mirrors.filter(row => String(row.mainStudentId) === String(student._id)) : await Model.find({ mainStudentId: id }).limit(2).maxTimeMS(8000).lean().exec();
   const mirror = mirrors[0];
   if (mirrors.length > 1 || (mirror && (mirror.studentId !== student.studentId || mirror.applicationId !== student.applicationId || (mirror.dashboardStudentId && mirror.dashboardStudentId !== student.dashboardStudentId) || (typeof version === "number" && typeof mirror.dashboardSessionVersion === "number" && mirror.dashboardSessionVersion > version) || mirror.dashboardAccountLocked === true || mirror.dashboardDeactivatedAt))) reasons.push("OPERATIONS_STATE_CONFLICT");
   const blockers = mirror ? getStudentOperationsDashboardAccessBlockers(mirror) : ["OPERATIONS_RECORD_MISSING"];
@@ -1073,14 +1077,14 @@ async function enrollmentSyncEligibility(student: JsonObject, reviewer: Reviewer
   const required = mismatch || blockers.length > 0 || student.operationsSyncStatus !== "synced" || timestamp(student.dashboardCredentialsExpiresAt) !== end;
   return { eligible: reasons.length === 0 && required, canSync: reasons.length === 0 && required, required, synchronized: !required, reasons: [...new Set(reasons)], blockers, requiresReason: true };
 }
-async function credentialRecoveryEligibility(student: JsonObject, reviewer: Reviewer, eligibility = getReviewEligibility(student, reviewer)): Promise<JsonObject> {
+async function credentialRecoveryEligibility(student: JsonObject, reviewer: Reviewer, eligibility = getReviewEligibility(student, reviewer), snapshot?: PageEvidence): Promise<JsonObject> {
   const now = Date.now();
   const generated = timestamp(student.dashboardCredentialsGeneratedAt);
   const expires = timestamp(student.dashboardCredentialsExpiresAt);
   const reasons = (eligibility.reasons as string[]).filter(reason => !["APPLICATION_ALREADY_REVIEWED", "DASHBOARD_ALREADY_PROVISIONED"].includes(reason));
   if (student.studentOpsApprovalStatus !== "approved" || student.dashboardCredentialsGenerated !== true) return { eligible: false, canRegenerate: false, credentialReissueRequired: false, reasons: ["CREDENTIAL_RECOVERY_NOT_REQUIRED"], preservesInternId: true, requiresReason: true };
   const Model = await getStudentOperationsModel();
-  const mirrors = await Model.find({ mainStudentId: String(student._id ?? "") }).limit(2).maxTimeMS(8000).lean().exec();
+  const mirrors = snapshot ? snapshot.mirrors.filter(row => String(row.mainStudentId) === String(student._id)) : await Model.find({ mainStudentId: String(student._id ?? "") }).limit(2).maxTimeMS(8000).lean().exec();
   const mirror = mirrors[0];
   const approvedBy = String(student.studentOpsApprovedBy ?? "");
   const approvalDate = timestamp(student.studentOpsApprovedAt);
@@ -1105,6 +1109,31 @@ function nonNegativeInteger(
     ? value
     : fallback;
 }
+// Only list reads share a page snapshot. Mutations always reload independent evidence.
+async function loadPageEvidence(ids: string[]) {
+  const upper = ids.map(id => id.toUpperCase());
+  const rows = await StudentModel.find({ $or: [
+    { _id: { $in: ids } }, { studentId: { $in: upper } }, { applicantId: { $in: upper } },
+  ] }).select(PUBLIC_STUDENT_FIELDS.filter(field => field !== "id").join(" ")).maxTimeMS(8000).lean().exec();
+  const students: JsonObject[] = ids.map(id => {
+    const matches = rows.filter(row => String(row._id) === id || row.studentId === id.toUpperCase() || row.applicantId === id.toUpperCase());
+    if (matches.length !== 1) throw new RouteError("INVALID_STUDENT_RECORD", "Student identity requires verification.", 409);
+    return matches[0];
+  });
+  const keys = (field: string) => students.map(row => cleanString(row[field])).filter(Boolean);
+  const [Operations, Attempt] = await Promise.all([getStudentOperationsModel(), getAssessmentAttemptModel()]);
+  const [applications, payments, mirrors, attempts] = await Promise.all([
+    Application.find({applicationId: {$in: keys("applicationId")}}).maxTimeMS(8000).lean().exec(),
+    Payment.find({$or: [{orderId: {$in: keys("razorpayOrderId")}}, {paymentId: {$in: keys("razorpayPaymentId")}}]}).maxTimeMS(8000).lean().exec(),
+    Operations.find({mainStudentId: {$in: ids}}).maxTimeMS(8000).lean().exec(),
+    Attempt.find({studentId: {$in: ids}, _id: {$in: students.filter(row => row.flowVersion === 2)
+      .map(row => String(row.selectionAttemptId)).filter(id => /^[a-f0-9]{24}$/i.test(id))}})
+      .select("+answerKey").maxTimeMS(8000).exec(),
+  ]);
+  return {students, applications, payments, mirrors, attempts};
+}
+type PageEvidence = Awaited<ReturnType<typeof loadPageEvidence>>;
+
 async function publicListData(
   value: unknown,
   query: ListQuery,
@@ -1122,18 +1151,20 @@ async function publicListData(
   }
   await connectDB();
   const students: JsonObject[] = [];
+  const snapshot = value.students.length ? await loadPageEvidence(value.students.map((entry: unknown) => cleanString(publicStudent(entry)?.id))) : undefined;
   for (let offset = 0; offset < value.students.length; offset += 8) {
     const batch = await Promise.all(value.students.slice(offset, offset + 8).map(async (entry: unknown) => {
       const listed = publicStudent(entry);
       if (!listed) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
-      const raw = await loadReviewStudent(cleanString(listed.id));
+      const raw = snapshot?.students.find(row => String(row._id) === listed.id);
+      if (!raw) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
       const record = publicStudent({ ...raw, id: listed.id });
       if (!record) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
       const eligibility = getReviewEligibility(raw, reviewer);
       const reasons = eligibility.reasons as string[];
       if (eligibility.validPlan === true && normalizeStatus(raw.paymentStatus) === "paid") {
         try {
-          await validateLedger(raw, false);
+          await validateLedger(raw, false, snapshot);
           if (eligibility.paymentEvidencePresent !== true) reasons.push("PAYMENT_EVIDENCE_REVIEW_REQUIRED");
         } catch (error) {
           if (!(error instanceof RouteError)) throw error;
@@ -1141,13 +1172,13 @@ async function publicListData(
           eligibility.paymentEvidencePresent = false;
         }
         if (raw.flowVersion === 2) {
-          try { await validateApplication(raw); }
+          try { await validateApplication(raw, snapshot); }
           catch (error) {
             if (!(error instanceof RouteError)) throw error;
             reasons.push(error.code);
           }
           if (raw.studentOpsApprovalStatus === "pending" && eligibility.paymentEvidencePresent === true) {
-            try { await validateLedger(raw); }
+            try { await validateLedger(raw, true, snapshot); }
             catch (error) {
               if (!(error instanceof RouteError)) throw error;
               reasons.push(error.code);
@@ -1157,7 +1188,7 @@ async function publicListData(
         }
       }
       if (eligibility.assessmentPassed === true && eligibility.validPlan === true && (eligibility.pendingReview === true || raw.studentOpsApprovalStatus === "approved")) {
-        try { await validateAssessment(raw); }
+        try { await validateAssessment(raw, snapshot); }
         catch (error) {
           if (!(error instanceof RouteError)) throw error;
           reasons.push(error.code);
@@ -1169,9 +1200,13 @@ async function publicListData(
       eligibility.eligible = reasons.length === 0;
       eligibility.canApprove = eligibility.eligible && reviewer.permissions.approveInternships;
       eligibility.canReject = eligibility.eligible && reviewer.permissions.rejectInternships;
-      return { ...record, reviewEligibility: eligibility, enrollmentSync: (raw.studentOpsApprovalStatus === "approved" || (raw.flowVersion === 2 && raw.studentOpsApprovalStatus === "pending")) ? await enrollmentSyncEligibility(raw, reviewer, eligibility) : null, credentialRecovery: await credentialRecoveryEligibility(raw, reviewer, eligibility) };
+      return { ...record, reviewEligibility: eligibility, enrollmentSync: (raw.studentOpsApprovalStatus === "approved" || (raw.flowVersion === 2 && raw.studentOpsApprovalStatus === "pending")) ? await enrollmentSyncEligibility(raw, reviewer, eligibility, snapshot) : null, credentialRecovery: await credentialRecoveryEligibility(raw, reviewer, eligibility, snapshot) };
     }));
     students.push(...batch);
+  }
+  if (snapshot) {
+    const dates = new Map(snapshot.applications.map(row => [row.applicationId, row.createdAt]));
+    for (const student of students) student.applicationDate = dates.get(cleanString(student.applicationId));
   }
   const total = nonNegativeInteger(
     value.total,
@@ -1241,6 +1276,7 @@ const PUBLIC_REVIEW_FIELDS = [
   "dashboardCredentialsRegeneratedAt",
   "dashboardCredentialsRegenerationCount",
   "dashboardCredentialsRegeneratedBy",
+  "dashboardCredentialDispatch",
   "dashboardCredentialsEmailSent",
   "dashboardCredentialsEmailSentAt",
   "credentialsGenerated",
@@ -1518,7 +1554,7 @@ async function validateReviewEvidence(body: ReviewBody, reviewer: Reviewer): Pro
 function normalizedDomain(value: unknown): string {
   return cleanString(value).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/(?:\s+(?:developer|development|engineer|engineering))+$/g, "").trim();
 }
-async function validateAssessment(student: JsonObject): Promise<void> {
+async function validateAssessment(student: JsonObject, snapshot?: PageEvidence): Promise<void> {
   const declared = timestamp(student.resultDeclaredAt);
   const started = timestamp(student.internshipSelectionWindowStartedAt);
   const deadline = timestamp(student.internshipSelectionDeadlineAt);
@@ -1534,7 +1570,9 @@ async function validateAssessment(student: JsonObject): Promise<void> {
     throw new RouteError("ASSESSMENT_RECORD_CONFLICT", "Official assessment selection dates require reconciliation.", 409);
   }
   const Attempt = await getAssessmentAttemptModel();
-  const attempt = await Attempt.findOne({ studentId: String(student._id ?? ""), ...(student.flowVersion === 2 ? { _id: String(student.selectionAttemptId ?? "") } : {}) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
+  const attempt = snapshot && student.flowVersion === 2
+    ? snapshot.attempts.find(row => String(row.studentId) === String(student._id) && String(row._id) === String(student.selectionAttemptId))
+    : await Attempt.findOne({ studentId: String(student._id ?? ""), ...(student.flowVersion === 2 ? { _id: String(student.selectionAttemptId ?? "") } : {}) }).sort({ createdAt: -1, _id: -1 }).select("+answerKey").maxTimeMS(8000).exec();
   if (!attempt || !hasOfficialAssessmentEvidence(attempt) || attempt.status !== "passed" || attempt.passed !== true || attempt.totalScore !== student.assessmentScore || attempt.passingMarks !== (student.assessmentPassingScore ?? 36) || timestamp(attempt.resultDeclaredAt) !== declared || !normalizedDomain(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain) || normalizedDomain(attempt.domain) !== normalizedDomain(student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain)) {
     throw new RouteError("ASSESSMENT_EVIDENCE_INVALID", "Official assessment evidence does not match the enrollment.", 409);
   }
@@ -1542,23 +1580,24 @@ async function validateAssessment(student: JsonObject): Promise<void> {
     throw new RouteError("ASSESSMENT_IDENTITY_MISMATCH", "The official selection assessment does not belong to this applicant and domain.", 409);
   }
 }
-async function validateApplication(student: JsonObject): Promise<void> {
+async function validateApplication(student: JsonObject, snapshot?: PageEvidence): Promise<void> {
   const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
-  const rows = await Application.find({ applicationId: cleanString(student.applicationId) }).limit(2).maxTimeMS(8000).lean().exec();
+  const rows = snapshot ? snapshot.applications.filter(row => row.applicationId === cleanString(student.applicationId)) : await Application.find({ applicationId: cleanString(student.applicationId) }).limit(2).maxTimeMS(8000).lean().exec();
   const application = rows[0];
   if (rows.length !== 1 || !application || application.flowVersion !== 2 || application.status !== "approved" || application.emailVerified !== true || application.applicantId !== student.applicantId || application.studentId !== student.studentId || String(application.approvedBy ?? "") !== String(student.adminApprovedBy ?? "") || !historicalDate(application.approvedAt) || timestamp(application.approvedAt) !== timestamp(student.adminApprovedAt) || timestamp(application.selectionCompletedAt) !== timestamp(student.resultDeclaredAt) || timestamp(application.paymentPaidAt) !== timestamp(student.paymentCompletedAt) || cleanString(application.email).toLowerCase() !== cleanString(student.email).toLowerCase() || !domain || normalizeAssessmentDomain(application.internshipDomain || application.internshipTrack || "") !== domain || normalizeAssessmentDomain(application.selectionAssessmentDomain || "") !== domain || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || application.assessmentStatus !== "passed" || application.paymentStatus !== "paid" || application.paymentId !== student.razorpayPaymentId || String(application.internshipId) !== String(student.internshipId) || application.planCode !== normalizePlanCode(student.internshipPlanCode || student.internshipPlan) || application.enrollmentReviewStatus !== student.studentOpsApprovalStatus) {
     throw new RouteError("APPLICATION_ENROLLMENT_MISMATCH", "The approved application and enrollment require reconciliation.", 409);
   }
 }
 
-async function validateLedger(student: JsonObject, requireMirror = true): Promise<void> {
+async function validateLedger(student: JsonObject, requireMirror = true, snapshot?: PageEvidence): Promise<void> {
   const planCode = normalizePlanCode(student.internshipPlanCode || student.internshipPlan);
   if (student.internshipPlanCode && student.internshipPlan && normalizePlanCode(student.internshipPlanCode) !== normalizePlanCode(student.internshipPlan)) throw new RouteError("INVALID_INTERNSHIP_PLAN", "Conflicting internship plan evidence.", 422);
   if (!planCode) {
     throw new RouteError("INVALID_INTERNSHIP_PLAN", "Invalid internship plan.", 422);
   }
   const plan = INTERNSHIP_PLANS[planCode];
-  const records = await Payment.find({
+  const records = snapshot ? snapshot.payments.filter(row => row.orderId === cleanString(student.razorpayOrderId) ||
+    row.paymentId === cleanString(student.razorpayPaymentId)) : await Payment.find({
     $or: [
       { orderId: cleanString(student.razorpayOrderId) },
       { paymentId: cleanString(student.razorpayPaymentId) },
@@ -1612,7 +1651,7 @@ async function validateLedger(student: JsonObject, requireMirror = true): Promis
     if (student.flowVersion === 2 && requireMirror && student.studentOpsApprovalStatus === "pending") {
       const domain = normalizeAssessmentDomain(cleanString(student.applicationDomain) || cleanString(student.selectionAssessmentDomain));
       const Model = await getStudentOperationsModel();
-      const mirrors = await Model.find({ mainStudentId: String(student._id) }).limit(2).maxTimeMS(8000).lean().exec();
+      const mirrors = snapshot ? snapshot.mirrors.filter(row => String(row.mainStudentId) === String(student._id)) : await Model.find({ mainStudentId: String(student._id) }).limit(2).maxTimeMS(8000).lean().exec();
       const mirror = mirrors[0];
       if (mirrors.length !== 1 || !mirror || !canStudentOperationsApprove(mirror) || mirror.flowVersion !== 2 || mirror.applicantId !== student.applicantId || mirror.applicationId !== student.applicationId || mirror.studentId !== student.studentId || String(mirror.paymentRecordId) !== String(payment._id) || mirror.razorpayOrderId !== payment.orderId || mirror.razorpayPaymentId !== payment.paymentId || String(mirror.selectionAttemptId) !== String(student.selectionAttemptId) || String(mirror.selectionAssessmentId) !== String(student.selectionAssessmentId) || normalizeAssessmentDomain(cleanString(mirror.applicationDomain)) !== domain || String(mirror.internshipId) !== String(student.internshipId) || mirror.internshipPlanCode !== planCode || mirror.assessmentScore !== student.assessmentScore || mirror.assessmentPassingScore !== student.assessmentPassingScore || cleanString(mirror.email).toLowerCase() !== cleanString(student.email).toLowerCase()) throw new RouteError("ENROLLMENT_SYNC_REQUIRED", "The verified enrollment has not synchronized to Student Operations.", 409);
     }

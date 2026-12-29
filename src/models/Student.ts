@@ -639,6 +639,7 @@ const StudentSchema = new Schema(
     dashboardActivatedAt: nullableDate,
     dashboardDeactivatedAt: nullableDate,
     dashboardDeactivationReason: textField(1000),
+    dashboardCredentialDispatch: { type: String, enum: ["pending", "accepted", "failed", "uncertain"] },
     dashboardCredentialsEmailSent: booleanField,
     dashboardCredentialsEmailSentAt: nullableDate,
     learningStatus: {

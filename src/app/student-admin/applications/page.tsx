@@ -1,7 +1,9 @@
 "use client";
 
-import { EnrollmentFilters } from "../EnrollmentControls";
+import { useSearchParams } from "next/navigation";
+import { OperationsHeader, EnrollmentFilters } from "../EnrollmentControls";
 import {
+  Suspense,
   useCallback,
   useEffect,
   useRef,
@@ -97,6 +99,7 @@ interface Student {
   id: string;
   studentId?: string;
   applicationId?: string;
+  applicationDate?: string;
   fullName?: string;
   name?: string;
   email?: string;
@@ -150,6 +153,8 @@ interface Student {
   dashboardStatus?: string;
   dashboardCredentialsGenerated?: boolean;
   dashboardCredentialsEmailSent?: boolean;
+  dashboardCredentialDispatch?: string;
+  dashboardCredentialsEmailSentAt?: string;
   dashboardLoginEnabled?: boolean;
   dashboardActivatedAt?: string;
 }
@@ -361,7 +366,7 @@ function CredentialValidity({ student }: { student: Student }) {
         <p className="text-sm font-semibold">Dashboard credential lifecycle</p>
         <Status value={!Number.isFinite(end) || now === null ? "unverified" : !active ? "expired" : !consistent ? "sync_required" : student.dashboardLoginEnabled === true && student.dashboardAccountLocked !== true && student.dashboardCredentialsGenerated === true && student.dashboardCredentialsEmailSent === true && student.dashboardStatus === "active" && student.operationsSyncStatus === "synced" && student.enrollmentSync?.synchronized === true ? "active" : "restricted"} />
       </div>
-      <p className="mt-2 text-sm text-slate-600">Access ends with the internship on {formatDate(student.internshipEndsAt)} IST. There is no separate three-day dashboard password timer.</p>
+      <p className="mt-2 text-sm text-slate-600">Access ends with the internship on {formatDate(student.internshipEndsAt)} IST.</p>
       <p className="mt-2 text-xs text-slate-500">{student.dashboardMustChangePassword === true ? "Password change required on next sign-in." : student.dashboardMustChangePassword === false ? "Initial password change completed." : "Password change status not confirmed."}</p>
       {Number.isFinite(end) && !consistent && <p className="mt-2 text-xs font-medium text-amber-800">Stored credential validity differs from the internship end. Request authorized enrollment synchronization before relying on access.</p>}
     </div>
@@ -468,11 +473,18 @@ function csvCell(value: unknown): string {
 }
 
 export default function StudentAdminApplicationsPage() {
+  return <Suspense fallback={<div className="m-4 h-36 animate-pulse rounded-xl bg-slate-100"/>}><Applications/></Suspense>;
+}
+
+function Applications() {
+  const status = useSearchParams().get("status");
+  const confirmation = useRef<HTMLFormElement>(null);
   const [students, setStudents] = useState<Student[]>([]);
   const [reviewer, setReviewer] = useState<Reviewer | null>(null);
   const [domain, setDomain] = useState("");
+  const [sort, setSort] = useState("newest");
   const [planFilter, setPlanFilter] = useState("");
-  const [filter, setFilter] = useState<Filter>("pending");
+  const [filter, setFilter] = useState<Filter>(status === "approved" || status === "rejected" || status === "all" ? status : "pending");
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
@@ -538,6 +550,7 @@ export default function StudentAdminApplicationsPage() {
 
         if (query) params.set("search", query);
         if (domain) params.set("domain", domain);
+        params.set("sort", sort);
         if (planFilter) params.set("internshipPlanCode", planFilter);
 
         if (filter !== "all") {
@@ -621,7 +634,7 @@ export default function StudentAdminApplicationsPage() {
         }
       }
     },
-    [filter, page, query, domain, planFilter],
+    [filter, page, query, domain, planFilter, sort],
   );
 
   useEffect(() => {
@@ -671,9 +684,29 @@ export default function StudentAdminApplicationsPage() {
     if (action) dialogRef.current?.querySelector("form")?.scrollIntoView({ block: "nearest" });
   }, [action]);
 
-  function openStudent(student: Student) {
+  useEffect(() => {
+    if (action) confirmation.current?.scrollIntoView({block:"start"});
+  }, [action]);
+
+  function rowActions(student: Student) {
+    const pending = reviewStatus(student) === "pending";
+    const approved = reviewStatus(student) === "approved";
+    return <div className="flex flex-wrap gap-2">
+      <button type="button" className={buttonClass} disabled={busy || Boolean(error)} onClick={() => openStudent(student)}>View details</button>
+      {pending && canApprove && <button type="button"
+        className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-40"
+        disabled={busy || Boolean(error) || !canReview(student, "approve") || !getChecks(student).every(check => check.passed)}
+        onClick={() => openStudent(student, "approve")}>Approve</button>}
+      {approved && canRegenerate && <button type="button"
+        className="rounded-lg bg-blue-700 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-40"
+        disabled={busy || Boolean(error) || !canRecover(student)}
+        onClick={() => openStudent(student, "regenerate-credentials")}>Resend credentials</button>}
+    </div>;
+  }
+
+  function openStudent(student: Student, next: Action | null = null) {
     setSelected(student);
-    setAction(null);
+    setAction(next);
     setReason("");
     setConfirmed(false);
     setActionError("");
@@ -794,7 +827,7 @@ export default function StudentAdminApplicationsPage() {
       setNoticeWarning(attention);
       const assignedId = provisioning?.dashboardStudentId || provisioning?.internId;
       setNotice(
-        action === "regenerate-credentials" ? (attention ? "Credential recovery is not fully confirmed. Refresh the saved record before retrying." : `New dashboard credentials sent to the registered email. Permanent Intern ID unchanged: ${selected.dashboardStudentId}.`) : attention ? `${result.message || "Review saved."} ${result.warning || "Refresh the saved record before taking further action. Do not repeat approval to regenerate credentials."}` : assignedId ? `Internship approved. Permanent Intern ID: ${assignedId}. Credential email confirmed.` : result.message ||
+        action === "regenerate-credentials" ? (attention ? "Credential recovery is not fully confirmed. Refresh the saved record before retrying." : `Provider accepted the new credential email. Permanent Intern ID unchanged: ${selected.dashboardStudentId}.`) : attention ? `${result.message || "Review saved."} ${result.warning || "Refresh the saved record before taking further action. Do not repeat approval to regenerate credentials."}` : assignedId ? `Internship approved. Permanent Intern ID: ${assignedId}. Email accepted by provider.` : result.message ||
           (action === "approve"
             ? "Internship application approved successfully."
             : "Internship application rejected successfully."),
@@ -888,20 +921,9 @@ export default function StudentAdminApplicationsPage() {
   const busy = loading || refreshing || submitting || search.normalize("NFKC").trim().slice(0, 120) !== query;
 
   return (
-    <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6 lg:p-8">
-      <div className="mx-auto max-w-7xl space-y-5">
-        <header className="flex flex-col gap-4 rounded-2xl border border-blue-100 bg-gradient-to-r from-white to-blue-50 p-6 shadow-sm lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <p className="text-xs font-bold uppercase tracking-widest text-blue-600">
-              Student Operations
-            </p>
-            <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-              Paid applications
-            </h1>
-            <p className="mt-2 text-sm text-slate-500">
-              Review verified payments and approve eligible interns.
-            </p>
-          </div>
+    <main className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6">
+      <div className="w-full space-y-5">
+        <OperationsHeader title="Applications" subtitle="Review paid applications and approve enrollment.">
 
           <div className="flex flex-wrap gap-2">
             <button
@@ -918,11 +940,10 @@ export default function StudentAdminApplicationsPage() {
               disabled={busy || !students.length || Boolean(error) || reviewer?.mainAdminApproved !== true || permissions?.applications !== true}
               onClick={exportCsv}
             >
-              Export current page
+              Export page
             </button>
           </div>
-        </header>
-
+        </OperationsHeader>
 
         {notice && (
           <div
@@ -951,38 +972,6 @@ export default function StudentAdminApplicationsPage() {
               Try again
             </button>
           </div>
-        )}
-
-        {!loading && !error && (
-          <section className="rounded-xl border border-slate-200 bg-white p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-semibold">
-                  {reviewer?.fullName || "Student Operations Admin"}
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  {reviewer?.adminId || "Authenticated review session"}
-                </p>
-              </div>
-              <div className="flex flex-wrap gap-2 text-xs">
-                <span className="rounded-lg bg-slate-100 px-3 py-2">
-                  Approval: {canApprove ? "Enabled" : "Restricted"}
-                </span>
-                <span className="rounded-lg bg-slate-100 px-3 py-2">
-                  Rejection: {canReject ? "Enabled" : "Restricted"}
-                </span>
-                <span className="rounded-lg bg-slate-100 px-3 py-2">Enrollment sync: {canSync ? "Enabled" : "Restricted"}</span>
-                <span className="rounded-lg bg-slate-100 px-3 py-2">Credential recovery: {canRegenerate ? "Enabled" : "Restricted"}</span>
-              </div>
-            </div>
-
-            {!permissions && (
-              <p className="mt-3 text-xs text-amber-700">
-                Review permissions were not included in the server response.
-                Approval and rejection remain disabled.
-              </p>
-            )}
-          </section>
         )}
 
         <section aria-label="Current page overview" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -1021,6 +1010,16 @@ export default function StudentAdminApplicationsPage() {
             </div>
 
             <div className="flex flex-wrap gap-2">
+              <select aria-label="Sort applications" disabled={submitting} value={sort}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                onChange={event => {
+                  setLoading(true); setSort(event.target.value); setPage(1);
+                  setSelected(null); setAction(null); setConfirmed(false);
+                }}>
+                <option value="newest">Latest payment</option>
+                <option value="oldest">Earliest payment</option>
+                <option value="name">Name A–Z</option>
+              </select>
               <EnrollmentFilters domain={domain} plan={planFilter} disabled={submitting} onFilter={(next, code) => {
                 setDomain(next); setPlanFilter(code); setPage(1); setSelected(null); setAction(null); setConfirmed(false);
               }}/>
@@ -1078,12 +1077,13 @@ export default function StudentAdminApplicationsPage() {
               {students.map(student => <article key={student.id} className="min-w-0 space-y-3 rounded-xl border border-slate-200 bg-white p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <strong className="break-words">{studentName(student)}</strong>
+                  <p className="text-xs text-slate-500">{student.applicantId} · {formatDate(student.applicationDate)}</p>
                   <Status value={reviewStatus(student)}/>
                 </div>
                 <p className="break-all text-sm text-slate-600">{student.email}</p>
                 <p className="text-sm font-medium">{domainName(student)} · {getPlan(student)?.name}</p>
-                <p className="text-xs text-slate-500">{student.dashboardStudentId || student.applicantId}</p>
-                <button className={buttonClass} disabled={busy || Boolean(error)} onClick={() => openStudent(student)}>View details</button>
+                <p className="text-xs text-slate-500">{verifiedPayment(student) ? 'Verified' : 'Check payment'} {formatDate(student.paymentVerifiedAt)} {student.dashboardStudentId}</p>
+                {rowActions(student)}
               </article>)}
             </div>
             <div className="hidden overflow-x-auto xl:block">
@@ -1095,7 +1095,7 @@ export default function StudentAdminApplicationsPage() {
                       "Application",
                       "Internship plan",
                       "Payment",
-                      "Operations",
+                      "Review",
                       "Intern ID",
                       "Dashboard",
                       "Action",
@@ -1123,9 +1123,10 @@ export default function StudentAdminApplicationsPage() {
                         <td className="px-4 py-4">
                           <p className="font-medium">
                             {student.applicationId || "Not assigned"}
+                            <span className="block text-xs font-normal text-slate-500">{formatDate(student.applicationDate)}</span>
                           </p>
                           <p className="mt-1 text-xs text-slate-500">
-                            {student.studentId || "Not assigned"}
+                            {student.applicantId || "Not assigned"}
                           </p>
                         </td>
 
@@ -1141,6 +1142,7 @@ export default function StudentAdminApplicationsPage() {
                         </td>
 
                         <td className="px-4 py-4">
+                          <p className="mb-1 text-xs text-slate-500">{formatDate(student.paymentVerifiedAt)}</p>
                           <Status value={verifiedPayment(student) ? "verified" : student.paymentReconciliationRequired === true ? "reconciliation_required" : "unverified"} />
                           <p className="mt-1 text-xs font-medium">
                             {typeof student.paymentAmount === "number" &&
@@ -1166,14 +1168,7 @@ export default function StudentAdminApplicationsPage() {
                         </td>
 
                         <td className="px-4 py-4">
-                          <button
-                            type="button"
-                            className={buttonClass}
-                            disabled={busy || Boolean(error)}
-                            onClick={() => openStudent(student)}
-                          >
-                            View details
-                          </button>
+                          {rowActions(student)}
                         </td>
                       </tr>
                     );
@@ -1262,6 +1257,7 @@ export default function StudentAdminApplicationsPage() {
                   <Field label="College or university" value={selected.collegeName || selected.university} />
                   <Field label="Course" value={selected.course} />
                   <Field label="Branch" value={selected.branchStream} />
+                  <Field label="Applied on" value={formatDate(selected.applicationDate)} />
                   <Field label="Application ID" value={selected.applicationId} />
                   <Field label="Applicant ID" value={selected.applicantId} />
                   <Field label="Approved application domain" value={selected.applicationDomain || selected.selectionAssessmentDomain || "Not verified"} />
@@ -1292,7 +1288,6 @@ export default function StudentAdminApplicationsPage() {
                   <Field label="Assessment result" value={selected.resultStatus} />
                   <Field label="Assessment score" value={typeof selected.assessmentScore === "number" ? String(selected.assessmentScore) : null} />
                   <Field label="Assessment domain" value={selected.selectionAssessmentDomain} />
-
 
                   <Field
                     label="Passing score"
@@ -1440,7 +1435,7 @@ export default function StudentAdminApplicationsPage() {
                   />
                   <Field
                     label="Credentials email"
-                    value={selected.dashboardCredentialsEmailSent === true ? "Confirmed sent" : "Not confirmed"}
+                    value={selected.dashboardCredentialsEmailSent === true ? "Provider accepted · " + formatDate(selected.dashboardCredentialsEmailSentAt) : selected.dashboardCredentialDispatch || "Not confirmed"}
                   />
                   <Field
                     label="Dashboard status"
@@ -1469,7 +1464,7 @@ export default function StudentAdminApplicationsPage() {
                   <h3 className="font-bold">{reviewStatus(selected) === "approved" ? "Enrollment and credential actions" : "Record review decision"}</h3>
 
                   <p className="mt-2 text-sm text-slate-500">
-                    Approval requests a separate domain-wise permanent Intern ID and internship password, delivered to the registered email. Applicant credentials are not internship credentials. Expired applicant access alone does not invalidate verified payment evidence. Never repeat approval solely to resend credentials. Rejection does not confirm a refund.
+                    {reviewStatus(selected) === "pending" ? "Approval issues a permanent Intern ID and emails login instructions. Rejection does not issue a refund." : "Resend issues a new temporary password for the same Intern ID."}
                   </p>
 
                   <div className="mt-4 flex flex-wrap gap-3">
@@ -1494,7 +1489,7 @@ export default function StudentAdminApplicationsPage() {
                     <button type="button" className={buttonClass} disabled={!canSync || !canSyncStudent(selected) || busy || Boolean(error)} onClick={() => chooseAction("sync-enrollment")}>Synchronize verified enrollment</button>
                      </> : <>
                       <button type="button" className="rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40" disabled={!canSync || !canSyncStudent(selected) || busy || Boolean(error)} onClick={() => chooseAction("sync-enrollment")}>Synchronize enrollment</button>
-                      <button type="button" className={buttonClass} disabled={!canRegenerate || !canRecover(selected) || busy || Boolean(error)} onClick={() => chooseAction("regenerate-credentials")}>Regenerate credentials</button>
+                      <button type="button" className={buttonClass} disabled={!canRegenerate || !canRecover(selected) || busy || Boolean(error)} onClick={() => chooseAction("regenerate-credentials")}>Resend credentials</button>
                     </>}
                   </div>
 
@@ -1514,13 +1509,15 @@ export default function StudentAdminApplicationsPage() {
                   </div>}
                   {action && (
                     <form
+                      ref={confirmation}
                       onSubmit={submitReview}
                       className="mt-5 space-y-4 border-t border-slate-200 pt-5"
                     >
                       <h4 className="font-semibold capitalize">
-                        Confirm {action === "approve" ? "approval" : action === "reject" ? "rejection" : action === "sync-enrollment" ? "enrollment synchronization" : "credential regeneration"}
+                        Confirm {action === "approve" ? "approval" : action === "reject" ? "rejection" : action === "sync-enrollment" ? "enrollment synchronization" : "credential resend"}
                       </h4>
 
+                      {action === "regenerate-credentials" && <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">Send a new temporary password to {selected.email}. This invalidates the previous password and sessions. The permanent Intern ID and internship dates stay unchanged.</p>}
                       {action !== "approve" && (
                         <div>
                           <label
@@ -1590,7 +1587,7 @@ export default function StudentAdminApplicationsPage() {
                             ? "Submitting decision…"
                             : action === "approve"
                               ? "Confirm approval"
-                              : action === "reject" ? "Confirm rejection" : action === "sync-enrollment" ? "Confirm synchronization" : "Confirm regeneration"}
+                              : action === "reject" ? "Confirm rejection" : action === "sync-enrollment" ? "Confirm synchronization" : "Confirm resend"}
                         </button>
 
                         <button

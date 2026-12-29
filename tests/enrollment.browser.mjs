@@ -34,7 +34,7 @@ export async function checkEnrollmentPages(fixtures, internId) {
   });
   const browser = await chromium.launch({channel: "msedge", headless: true});
   try {
-    for (const width of [390, 1280]) {
+    for (const width of (internId ? [390, 820, 1280] : [390, 1280])) {
       const page = await browser.newPage({viewport:{width, height: 900}});
       page.setDefaultTimeout(5000);
       let orders = 0;
@@ -44,7 +44,7 @@ export async function checkEnrollmentPages(fixtures, internId) {
         if (url.hostname === "checkout.razorpay.com") return route.fulfill({contentType:"application/javascript",
           body:"window.Razorpay = class { open(){window.opened=true} }"});
         if (url.origin !== "http://localhost:3000") return route.abort();
-        if (url.pathname.startsWith("/api/student-admin/")) return route.fulfill({json:fixtures.get(url.pathname)});
+        if (url.pathname.startsWith("/api/student-admin/")) return route.fulfill({json:fixtures.get(url.searchParams.get("studentOpsApprovalStatus")==="approved" ? "approved" : url.pathname)});
         if (url.pathname.startsWith("/student/") || url.pathname.startsWith("/student-admin/")) return route.fulfill({contentType:"text/html",
           body: '<meta name="viewport" content="width=device-width"><style>' + css.css + '</style><div id="root"></div><script src="/bundle.js"></script>'});
         if (url.pathname === "/bundle.js") return route.fulfill({contentType:"application/javascript",body:script.outputFiles[0].text});
@@ -62,12 +62,34 @@ export async function checkEnrollmentPages(fixtures, internId) {
         for (const section of ["dashboard","applications","students"]) {
           await page.goto("http://localhost:3000/student-admin/" + section);
           try {
+            await page.getByRole("heading",{level:1,name:section,exact:false}).waitFor();
             if (section === "applications") {
-              await page.getByRole("button",{name:"View details"}).click();
+              await Promise.all([page.waitForResponse(response => response.url().includes("sort=oldest")), page.getByLabel("Sort applications").selectOption("oldest")]);
+              await page.getByRole("button",{name:"Approve",exact:true}).waitFor();
+              await page.waitForFunction(() => Array.from(document.querySelectorAll("button")).some(button => button.textContent === "Approve" && !button.disabled));
+              if (process.env.ENROLLMENT_SCREENSHOTS) await page.screenshot({path:process.env.ENROLLMENT_SCREENSHOTS+"/queue"+width+".png",fullPage:true});
+              await page.getByRole("button",{name:"Approve",exact:true}).click();
+              await page.getByRole("button",{name:"Confirm approval"}).waitFor();
               await page.getByText("College or university",{exact:true}).waitFor();
               assert.ok(await page.getByRole("button",{name:"Approve internship"}).isEnabled());
             } else await page.getByText(internId,{exact:false}).filter({visible:true}).first().waitFor();
+            if (section === "dashboard") {
+              for (const name of ["Weekly","Monthly","Daily"]) {
+                const period = page.getByRole("button",{name,exact:true});
+                await period.click();
+                assert.equal(await period.getAttribute("aria-pressed"), "true");
+              }
+            }
+            if (section === "dashboard") assert.equal(await page.getByText(/0 admission records need/).count(), 0);
+            if (process.env.ENROLLMENT_SCREENSHOTS) await page.screenshot({path:process.env.ENROLLMENT_SCREENSHOTS+"/"+section+width+".png",fullPage:true});
             assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            if (section === "applications") {
+              await page.goto("http://localhost:3000/student-admin/applications?status=approved");
+              const resend = page.getByRole("button",{name:"Resend credentials",exact:true});
+              await resend.click();
+              if (process.env.ENROLLMENT_SCREENSHOTS) await page.screenshot({path:process.env.ENROLLMENT_SCREENSHOTS+"/resend"+width+".png",fullPage:true});
+              assert.ok(await page.getByRole("button",{name:"Confirm resend"}).isDisabled());
+            }
           } catch (e) {
             throw new Error(section + " " + width + " " + (await page.locator("body").innerText()).slice(0,300),{cause:e});
           }

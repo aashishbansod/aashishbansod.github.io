@@ -1,8 +1,10 @@
 "use client";
 
-import { EnrollmentFilters } from "../EnrollmentControls";
+import { useSearchParams } from "next/navigation";
+import { OperationsHeader, EnrollmentFilters } from "../EnrollmentControls";
 import Link from "next/link";
 import {
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -105,6 +107,7 @@ const TEXT_FIELDS = [
   "studentOpsReviewedAt",
   "studentOpsRejectionReason",
   "operationsSyncStatus",
+  "dashboardCredentialDispatch",
   "operationsLastSyncedAt",
   "dashboardStatus",
   "dashboardLoginEnabledAt",
@@ -190,6 +193,7 @@ type Student = {
   & Partial<Record<BooleanField, boolean>>;
 
 type Statistics = {
+  activeInternships?: number; completedInternships?: number; expiredInternships?: number; pendingDispatch?: number;
   totalStudents?: number;
   dashboardLoginEnabled?: number;
   dashboardLoginDisabled?: number;
@@ -202,6 +206,7 @@ type Statistics = {
 };
 
 type StudentData = {
+  domains: string[];
   students: Student[];
   total: number;
   page: number;
@@ -875,13 +880,12 @@ function normalizeStatistics(
   }
 
   return {
+    activeInternships: count(source.activeInternships), completedInternships: count(source.completedInternships),
+    expiredInternships: count(source.expiredInternships), pendingDispatch: count(source.pendingDispatch),
     totalStudents: count(source.totalStudents),
-    dashboardLoginEnabled: count(
-      source.dashboardLoginEnabled,
-    ),
-    dashboardLoginDisabled: count(
-      source.dashboardLoginDisabled,
-    ),
+    dashboardLoginEnabled: count(source.enabledFlag ?? source.dashboardLoginEnabled),
+    dashboardLoginDisabled: typeof source.enabledFlag === "number" && typeof source.totalStudents === "number"
+      ? source.totalStudents - source.enabledFlag : count(source.dashboardLoginDisabled),
     activeDashboardLogins: count(
       source.activeDashboardLogins,
     ),
@@ -918,6 +922,8 @@ function normalizePermissions(
     "activateStudentDashboard",
     "suspendStudentDashboard",
     "manageInternshipTasks",
+    "manageInternshipCoding",
+    "manageInternshipAssessments",
     "manageInternshipProjects",
     "reviewCertificates",
   ];
@@ -1037,6 +1043,7 @@ function parseResponse(
     page,
     limit,
     totalPages,
+    domains: Array.isArray(source.domains) ? source.domains.map(item => safeText(asRecord(item).name, "")).filter(Boolean) : [],
     statistics: normalizeStatistics(
       source.statistics,
     ),
@@ -1976,9 +1983,7 @@ function Metric({
         </span>
       </div>
 
-      <p className="mt-4 text-[11px] leading-5 text-slate-500">
-        {note}
-      </p>
+      {note && <p className="mt-3 text-[11px] text-slate-500">{note}</p>}
     </article>
   );
 }
@@ -2358,8 +2363,6 @@ function StudentIdentity({
           {safeText(student.email)}
         </p>
 
-
-
         <p className="mt-1 break-all text-[11px] font-semibold text-blue-700">
           Permanent Intern ID ·{" "}
           {safeText(
@@ -2410,6 +2413,40 @@ function AccessBadge({
       tone={statusTone(state)}
     />
   );
+}
+
+function VerifiedTraining({ internId }: { internId: string }) {
+  const [summary, setSummary] = useState<{coding: string; certificate?: string}>();
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const response = await fetch("/api/student-admin/dashboard?id=" + encodeURIComponent(internId), {
+          credentials: "same-origin", cache: "no-store", redirect: "error",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+        });
+        if (!response.ok) throw new Error();
+        const {success, data} = await response.json();
+        if (success !== true || data?.student?.dashboardStudentId !== internId ||
+            data.liveProgress?.status !== "verified") throw new Error();
+        const coding = data.liveProgress.data?.coding;
+        const eligible = data.certificateSummary?.data?.eligible;
+        if (!controller.signal.aborted) setSummary({
+          coding: Number.isSafeInteger(coding?.solved) && Number.isSafeInteger(coding?.required)
+            ? coding.solved + " / " + coding.required + " solved" : "Unavailable",
+          certificate: typeof eligible === "boolean" ? (eligible ? "Eligible for review" : "Not yet eligible") : undefined,
+        });
+      } catch {
+        if (!controller.signal.aborted) setSummary({coding: "Unavailable"});
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [internId]);
+  return <>
+    <Detail label="Verified coding">{summary?.coding ?? "Checking…"}</Detail>
+    {summary?.certificate && <Detail label="Certificate eligibility">{summary.certificate}</Detail>}
+  </>;
 }
 
 function StudentProfile({ student, permissions, receivedAt, stale, onClose, onRefresh }: {
@@ -2520,7 +2557,7 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose, onRe
             <p className="mt-3 text-xs text-slate-500">Payment metadata is not independent gateway verification.</p>
           </Section>
           <Section title="Enrollment and dashboard" icon={<BadgeCheck size={18} />}>
-            <dl className="grid grid-cols-2 gap-3"><Detail label="Operations approval"><Status value={student.studentOpsApprovalStatus} /></Detail><Detail label="Dashboard access"><AccessBadge student={student} now={now} /></Detail><Detail label="Credentials">{student.dashboardCredentialsGenerated === true ? "Generated" : student.dashboardCredentialsGenerated === false ? "Pending" : "Not confirmed"}</Detail><Detail label="Credential email">{student.dashboardCredentialsEmailSent === true ? "Sent" : student.dashboardCredentialsEmailSent === false ? "Not sent" : "Not confirmed"}</Detail></dl>
+            <dl className="grid grid-cols-2 gap-3"><Detail label="Operations approval"><Status value={student.studentOpsApprovalStatus} /></Detail><Detail label="Dashboard access"><AccessBadge student={student} now={now} /></Detail><Detail label="Credentials">{student.dashboardCredentialsGenerated === true ? "Generated" : student.dashboardCredentialsGenerated === false ? "Pending" : "Not confirmed"}</Detail><Detail label="Credential email">{student.dashboardCredentialsEmailSent === true ? "Provider accepted · " + dateTime(student.dashboardCredentialsEmailSentAt) : student.dashboardCredentialDispatch || "Not confirmed"}</Detail></dl>
             <dl className="mt-4 grid grid-cols-2 gap-3"><Detail label="Dashboard access until">{dateTime(student.internshipEndsAt)}</Detail><Detail label="Last credential generation">{dateTime(student.dashboardCredentialsGeneratedAt)}</Detail><Detail label="Last regeneration">{dateTime(student.dashboardCredentialsRegeneratedAt)}</Detail><Detail label="Enrollment synchronization"><Status value={student.operationsSyncStatus} /></Detail></dl>
             <p className="mt-3 text-xs leading-5 text-slate-600">Internship login is subject to account status and the recorded internship end date. The separate Main Admin assessment credentials have a 72-hour validity period. Regeneration preserves the Intern ID and internship dates.</p>
             {student.studentOpsRejectionReason && <p className="mt-3 text-xs text-rose-700">{student.studentOpsRejectionReason}</p>}
@@ -2544,13 +2581,17 @@ function StudentProfile({ student, permissions, receivedAt, stale, onClose, onRe
               <Detail label="Task completion">{percentageValue(student.taskCompletionPercentage) === undefined ? "Not recorded" : `${student.taskCompletionPercentage}%`}</Detail>
               <Detail label="Weekly assessment score">{percentageValue(student.weeklyAssessmentScore) === undefined ? "Not recorded" : `${student.weeklyAssessmentScore}%`}</Detail>
               <Detail label="Project status"><Status value={student.projectStatus} /></Detail>
+              {!stale && student.dashboardStudentId && permissions.dashboard && permissions.internships &&
+                permissions.manageInternshipCoding && permissions.manageInternshipTasks &&
+                permissions.manageInternshipAssessments && permissions.manageInternshipProjects &&
+                <VerifiedTraining internId={student.dashboardStudentId} />}
               <Detail label="Certificate status"><Status value={student.certificateStatus} /></Detail>
             </dl>
-            <p className="mt-3 text-xs leading-5 text-slate-600">Recorded directory metrics are not live completion evidence. Weekly assessments are score-only. Certificate eligibility requires verified completion, approved project and Main Admin authorization. Coding and weekly completion totals are not supplied by this directory endpoint.</p>
+            <p className="mt-3 text-xs leading-5 text-slate-600">Weekly scores are informational. Certificates require Main Admin approval.</p>
           </Section>
           <Section title="Verification checklist" icon={<Activity size={18} />}>
             <Progress label="Reported completed stages" value={workflow.filter((stage) => stage.state === "complete").length / workflow.length * 100} />
-            {issues.length ? <ul className="mt-3 list-disc space-y-1 pl-5 text-xs leading-5 text-amber-800">{issues.map((issue) => <li key={issue}>{issue}</li>)}</ul> : <p className="mt-3 text-xs text-slate-600">No directory inconsistencies detected. Server authorization remains required.</p>}
+            {issues.length ? <ul className="mt-3 list-disc space-y-1 pl-5 text-xs leading-5 text-amber-800">{issues.map((issue) => <li key={issue}>{issue}</li>)}</ul> : <p className="mt-3 text-xs text-slate-600">Checks complete.</p>}
           </Section>
         </div>
         <footer className="flex flex-wrap justify-end gap-2 border-t border-slate-200 bg-white p-4">
@@ -2574,16 +2615,14 @@ function StudentTable({
   return (
     <>
       <div className="hidden overflow-x-auto lg:block">
-        <table className="w-full min-w-[1250px] border-collapse text-left">
+        <table className="w-full min-w-[920px] border-collapse text-left">
           <thead className="border-b border-slate-200 bg-slate-50">
             <tr>
               {[
                 "Student identity",
                 "Internship",
-                "Main Admin",
-                "Assessment",
                 "Payment",
-                "Operations",
+                "Enrollment",
                 "Dashboard",
                 "Profile",
               ].map((heading) => (
@@ -2665,37 +2704,6 @@ function StudentTable({
                     )}
                   </td>
 
-                  <td className="px-4 py-4 align-top">
-                    <Status
-                      value={
-                        student.adminApprovalStatus
-                      }
-                    />
-
-                    <p className="mt-2 text-[11px] text-slate-500">
-                      {dateOnly(
-                        student.adminApprovedAt,
-                      )}
-                    </p>
-                  </td>
-
-                  <td className="px-4 py-4 align-top">
-                    <Status
-                      value={
-                        student.resultStatus ||
-                        student.assessmentStatus
-                      }
-                    />
-
-                    {percentageValue(
-                      student.assessmentScore,
-                    ) !== undefined && (
-                      <p className="mt-2 text-xs font-semibold text-slate-700">
-                        {selectionScoreLabel(student)}
-                      </p>
-                    )}
-                  </td>
-
                   <td className="max-w-[210px] px-4 py-4 align-top">
                     <PaymentBadge
                       student={student}
@@ -2725,14 +2733,15 @@ function StudentTable({
                   </td>
 
                   <td className="px-4 py-4 align-top">
+                    {percentageValue(student.learningProgressPercentage) !== undefined && <p className="mb-2 text-xs text-slate-600">Learning · {student.learningProgressPercentage}%</p>}
                     <AccessBadge
                       student={student}
                       now={now}
                     />
 
                     <p className="mt-2 text-[11px] text-slate-500">
-                      {student.dashboardCredentialsEmailSent === true ? "Credentials sent" :
-                        student.dashboardCredentialsGenerated ? "Delivery pending" : "Credentials pending"}
+                      {student.dashboardCredentialsEmailSent === true ? "Provider accepted" :
+                        student.dashboardCredentialDispatch || "Dispatch unconfirmed"}
                     </p>
                   </td>
 
@@ -2822,7 +2831,7 @@ function StudentTable({
                 </Detail>
 
                 <Detail label="Enrollment approval">{dateOnly(student.studentOpsApprovedAt)}</Detail>
-                <Detail label="Credential delivery">{student.dashboardCredentialsEmailSent ? "Sent" : "Pending"}</Detail>
+                <Detail label="Credential delivery">{student.dashboardCredentialsEmailSent ? "Provider accepted" : student.dashboardCredentialDispatch || "Unconfirmed"}</Detail>
                 <Detail label="Internship start">
                   {dateOnly(
                     student.internshipStartedAt,
@@ -2868,6 +2877,11 @@ function StudentTable({
 }
 
 export default function StudentAdminStudentsPage() {
+  return <Suspense fallback={<div className="m-4 h-36 animate-pulse rounded-xl bg-slate-100"/>}><Directory/></Suspense>;
+}
+
+function Directory() {
+  const login = useSearchParams().get("dashboardLoginEnabled");
   const [freshnessClock, setFreshnessClock] = useState(0);
   const [online, setOnline] = useState(true);
   useEffect(() => {
@@ -2885,7 +2899,7 @@ export default function StudentAdminStudentsPage() {
     useState<RequestFailure | null>(null);
 
   const [filters, setFilters] =
-    useState<Filters>(EMPTY_FILTERS);
+    useState<Filters>(() => login === "true" || login === "false" ? {...EMPTY_FILTERS, dashboardLoginEnabled: login} : EMPTY_FILTERS);
 
   const [searchInput, setSearchInput] =
     useState("");
@@ -3601,26 +3615,9 @@ export default function StudentAdminStudentsPage() {
   return (
     <main
       aria-busy={loading}
-      className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:p-7 text-slate-800"
+      className="w-full space-y-5 p-4 sm:p-6 text-slate-800"
     >
-      <header className="flex flex-col justify-between gap-4 rounded-2xl border border-blue-100 bg-gradient-to-r from-white to-blue-50 p-6 shadow-sm xl:flex-row xl:items-center">
-        <div>
-          <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-blue-600">
-            <ShieldCheck size={15} />
-
-            Student Operations
-          </div>
-
-          <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
-            Enrolled interns
-          </h1>
-
-          <p className="mt-2 text-sm leading-6 text-slate-500">
-            Manage enrollment visibility,
-            permanent Intern IDs, internship
-            periods and student learning access.
-          </p>
-        </div>
+      <OperationsHeader title="Students" subtitle="Manage permanent Intern IDs, internship dates and dashboard access.">
 
         <div className="flex flex-wrap items-center gap-2">
           <Status
@@ -3681,7 +3678,7 @@ export default function StudentAdminStudentsPage() {
             Export page
           </button>
         </div>
-      </header>
+      </OperationsHeader>
 
       {(error || exportError) && (
         <section
@@ -3729,23 +3726,22 @@ export default function StudentAdminStudentsPage() {
         </section>
       )}
 
-
       <section
         aria-label="Enrollment statistics"
         className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"
       >
         <Metric
-          label="Matching students"
-          value={total}
+          label="Enrolled interns"
+          value={statistics?.totalStudents}
           icon={<Users size={21} />}
-          note="Current server search and filters"
+          note=""
         />
 
         <Metric
           label={
             globalActive !== undefined
               ? "Dashboard login enabled"
-              : "Reported active access"
+              : "Active access"
           }
           value={
             globalActive ??
@@ -3761,7 +3757,7 @@ export default function StudentAdminStudentsPage() {
           tone="success"
           note={
             globalActive !== undefined
-              ? "Server-reported aggregate"
+              ? ""
               : "Current page only"
           }
         />
@@ -3784,13 +3780,20 @@ export default function StudentAdminStudentsPage() {
           tone="neutral"
           note={
             globalDisabled !== undefined
-              ? "Server-reported aggregate"
+              ? ""
               : "Current page only"
           }
         />
 
+        {([
+          ["Active internships", statistics?.activeInternships],
+          ["Completed", statistics?.completedInternships],
+          ["Expired", statistics?.expiredInternships],
+          ["Dispatch unconfirmed", statistics?.pendingDispatch],
+        ] as const).map(([label,value]) => <Metric key={label} label={label} value={value}
+          icon={<Activity size={21}/>} note=""/>)}
         <Metric
-          label="Reported paid students"
+          label="Paid students"
           value={
             globalPaid ??
             (
@@ -3803,12 +3806,11 @@ export default function StudentAdminStudentsPage() {
           tone="blue"
           note={
             globalPaid !== undefined
-              ? "Server-reported paid count"
+              ? ""
               : "Current page only"
           }
         />
       </section>
-
 
       <section className={`${PANEL} overflow-hidden`}>
         <div className="border-b border-slate-200 p-4 sm:p-5">
@@ -3860,7 +3862,7 @@ export default function StudentAdminStudentsPage() {
                   maxLength={SEARCH_LIMIT}
                   autoComplete="off"
                   spellCheck={false}
-                  placeholder="Name, email, phone or student ID"
+                  placeholder="Name, email, phone or Intern ID"
                   className="w-full min-w-0 bg-transparent py-2 text-sm text-slate-800 outline-none placeholder:text-slate-400"
                 />
 
@@ -3938,7 +3940,7 @@ export default function StudentAdminStudentsPage() {
             </span>
           </div>
 
-          <div className="mt-4"><EnrollmentFilters domain={domain} plan={planFilter} onFilter={(next, code) => {
+          <div className="mt-4"><EnrollmentFilters domains={data?.domains} domain={domain} plan={planFilter} onFilter={(next, code) => {
             setDomain(next); setPlanFilter(code); setPage(1); setSelectedId(null);
           }}/></div>
           {filtersOpen && (
@@ -4051,13 +4053,7 @@ export default function StudentAdminStudentsPage() {
           )}
         </div>
 
-        <div className="border-b border-slate-100 bg-slate-50 px-5 py-3 text-[11px] leading-5 text-slate-500">
-          Statuses reflect records returned by
-          the student directory. Payment
-          authenticity, internship eligibility
-          and dashboard authorization must be
-          independently enforced on the server.
-        </div>
+
 
         {data &&
           pageMetrics.reconciliation > 0 && (
@@ -4226,64 +4222,6 @@ export default function StudentAdminStudentsPage() {
           </nav>
         </footer>
       </section>
-
-      <section className={`${PANEL} p-5`}>
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-          <div className="flex items-start gap-3">
-            <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-blue-50 text-blue-700">
-              <ShieldCheck size={21} />
-            </span>
-
-            <div>
-              <h3 className="text-sm font-bold text-slate-950">
-                Authorized student operations
-              </h3>
-
-              <p className="mt-1 max-w-xl text-xs leading-6 text-slate-500">
-                Main Admin controls administrative
-                permissions. Internship approval,
-                credential issuance, payments and
-                learning activities are managed
-                through their respective authorized
-                sections.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            <PermissionLink
-              href="/student-admin/applications"
-              permission="applications"
-              permissions={permissions}
-            >
-              Applications
-            </PermissionLink>
-
-            <PermissionLink
-              href="/student-admin/tasks"
-              permission="manageInternshipTasks"
-              permissions={permissions}
-            >
-              Learning tasks
-            </PermissionLink>
-          </div>
-        </div>
-      </section>
-
-      <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 py-5 text-xs text-slate-500">
-        <span>
-          CyberNet Technology · Student Operations
-        </span>
-
-        <span className="inline-flex items-center gap-2">
-          <ShieldCheck
-            size={15}
-            className="text-blue-600"
-          />
-
-          Server-authorized workspace
-        </span>
-      </footer>
 
       {selectedStudent && !forbidden && (
         <StudentProfile

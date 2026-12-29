@@ -56,17 +56,21 @@ function verifiedAdmissions(now: Date, filters: Filters = {}): PipelineStage[] {
       ] },
     } },
     { $project: { _id: 1, fullName: 1, internshipTrack: 1, internshipPlanCode: 1, studentOpsApprovalStatus: 1,
+      dashboardLoginEnabled: 1, dashboardCredentialDispatch: 1, dashboardCredentialsEmailSentAt: 1,
       studentOpsApprovedAt: 1, dashboardStudentId: 1, internshipStatus: 1, paymentVerifiedAt: 1,
       internshipStartedAt: 1, internshipEndsAt: 1, paymentAmount: 1, dashboardCredentialsEmailSent: 1, operationsSyncStatus: 1 } },
   ];
 }
 
-export async function listAdmissions(query: Filters & {page: number; limit: number}) {
+export async function listAdmissions(query: Filters & {page: number; limit: number; sort?: string}) {
+  const order: Record<string, 1 | -1> = query.sort === "name"
+    ? { fullName: 1, _id: 1 }
+    : { paymentVerifiedAt: query.sort === "oldest" ? 1 : -1, _id: 1 };
   await connectDB();
   const [data] = await Student.aggregate([
     ...verifiedAdmissions(new Date(), query),
     { $facet: {
-      students: [{ $sort: { paymentVerifiedAt: -1, _id: 1 } }, { $skip: (query.page - 1) * query.limit },
+      students: [{ $sort: order }, { $skip: (query.page - 1) * query.limit },
         { $limit: query.limit }, { $project: { _id: 0, id: { $toString: "$_id" } } }],
       count: [{ $count: "total" }],
     } },
@@ -77,10 +81,20 @@ export async function listAdmissions(query: Filters & {page: number; limit: numb
 export async function enrollmentOverview() {
   await connectDB();
   const now = new Date();
+  // Bound both historical series and aggregate by IST calendar day before returning data.
+  const history = (field: string): PipelineStage.FacetPipelineStage[] => [
+    { $match: { [field]: { $gte: new Date(now.getTime() - 366 * 86400000), $lte: now } } },
+    { $group: { _id: { $floor: { $divide: [{ $add: [{ $toLong: "$" + field }, 19800000] }, 86400000] } }, count: { $sum: 1 } } },
+  ];
   const enrolled = { studentOpsApprovalStatus: "approved", dashboardStudentId: /^CNT-[A-Z0-9]{2,12}-\d{4}-\d{4,12}$/ };
   const [data] = await Student.aggregate([
     ...verifiedAdmissions(now),
     { $facet: {
+      paymentHistory: history("paymentVerifiedAt"),
+      enrollmentHistory: [{ $match: enrolled }, ...history("studentOpsApprovedAt")],
+      enabled: [{ $match: { ...enrolled, dashboardLoginEnabled: true } }, { $count: "count" }],
+      dispatched: [{ $match: { ...enrolled, dashboardCredentialsEmailSent: true, dashboardCredentialsEmailSentAt: { $gt: new Date(0), $lte: now } } }, { $count: "count" }],
+      failures: [{ $match: { ...enrolled, dashboardCredentialsEmailSent: false, dashboardCredentialDispatch: "failed" } }, { $count: "count" }],
       reviews: [{ $group: { _id: "$studentOpsApprovalStatus", count: { $sum: 1 } } }],
       lifecycle: [{ $match: enrolled }, { $group: { _id: { $switch: { branches: [
         { case: { $eq: ["$internshipStatus", "completed"] }, then: "completed" },
@@ -96,5 +110,5 @@ export async function enrollmentOverview() {
         { $project: { _id: 0, fullName: 1, dashboardStudentId: 1, studentOpsApprovedAt: 1, internshipTrack: 1 } }],
     } },
   ]).option({maxTimeMS: 10000, allowDiskUse: true}).exec();
-  return data;
+  return { ...data, asOf: now.toISOString() };
 }

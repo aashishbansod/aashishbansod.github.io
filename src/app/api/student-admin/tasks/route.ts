@@ -72,6 +72,7 @@ const PUBLICATION_PERMISSIONS = [
   "settings",
 ] as const;
 const EDITABLE_FIELDS = [
+  "starterCode",
   "title",
   "description",
   "instructions",
@@ -515,7 +516,8 @@ function buildActor(
   const permissions =
     administrator.effectivePermissions;
   return {
-    id: String(administrator.adminId),
+    // Task ownership and review history use the verified MongoDB identity.
+    id: administrator.id,
     role: "Student Operations Admin",
     authenticated: true,
     canReview: permissions.evaluateInternshipTasks === true,
@@ -586,6 +588,7 @@ function serializeTask(
     actor.permissions.settings === true;
   return {
     workspaceMode: task.workspaceMode ?? "legacy",
+    starterCode: task.starterCode,
     instructionPdf: task.instructionPdf ? { fileName: task.instructionPdf.fileName, sizeBytes: task.instructionPdf.sizeBytes } : null,
     id: task.taskId,
     taskId: task.taskId,
@@ -725,6 +728,15 @@ function validateTaskFields(
     input,
     creation ? CREATE_FIELDS : EDITABLE_FIELDS,
   );
+  if (input.starterCode !== undefined) {
+    const code = record(input.starterCode);
+    allowedFields(code, ["html", "css", "javascript"]);
+    for (const file of ["html", "css", "javascript"]) {
+      const source = code[file];
+      if (typeof source !== "string" || Buffer.byteLength(source, "utf8") > 65536 || source.includes("\0"))
+        fail("INVALID_STARTER", "Each starter file must be text up to 64 KiB.");
+    }
+  }
   const textFields = {
     title: 250,
     description: 20000,
@@ -1040,7 +1052,7 @@ async function loadEnrollment(
   const permanentId =
     student.dashboardStudentId ??
     student.internId;
-  if (!/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(internId) || permanentId !== internId) {
+  if (!/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,12}-[0-9]{4}-[0-9]{4,12}$/.test(internId) || permanentId !== internId) {
     fail(
       "INTERN_ID_MISMATCH",
       "Permanent Intern ID requires verification.",
@@ -1366,11 +1378,11 @@ export async function GET(
 ) {
   const requestId = randomUUID();
   try {
-    const administrator =
-      await authorize(request);
+    const params = request.nextUrl.searchParams;
+    const requestedView = params.get("view") ?? params.get("section") ?? "overview";
+    const review = params.has("submissionId") || requestedView === "submissions";
+    const administrator = await authorize(request, false, review);
     const actor = buildActor(administrator);
-    const params =
-      request.nextUrl.searchParams;
     const supported = new Set([
       "view",
       "section",
@@ -1405,15 +1417,14 @@ export async function GET(
       if (params.has(first) && params.has(second) && params.get(first) !== params.get(second)) fail("CONFLICTING_QUERY", "Conflicting query parameters.");
     }
     const view = enumValue(
-      params.get("view") ??
-        params.get("section") ??
-        "overview",
+      requestedView,
       [
         "overview",
         "tasks",
         "library",
         "submissions",
         "curriculum",
+        "pdf",
         "domains",
       ] as const,
       "view",
@@ -1477,6 +1488,23 @@ export async function GET(
       planCode = matching.code;
     }
     const connection = await database();
+    if (view === "pdf") {
+      const id = queryString(params,"taskId",100) ?? "";
+      if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) fail("INVALID_TASK_ID","Invalid task identifier.");
+      const task = await getStudentTaskModel(connection).findOne({taskId:id})
+        .select("taskId +instructionPdf").maxTimeMS(8000).exec();
+      const pdf = task?.instructionPdf;
+      if (!pdf) fail("PDF_NOT_FOUND","Instructions unavailable.",404);
+      const stored = await pdfCollection(connection).findOne({
+        _id: pdf.storageKey, sizeBytes: pdf.sizeBytes, sha256: pdf.sha256,
+      }, {maxTimeMS:8000});
+      if (!stored || stored.contentBase64.length > 4194304) fail("PDF_NOT_FOUND","Instructions unavailable.",404);
+      const bytes = Buffer.from(stored.contentBase64,"base64");
+      if (bytes.length !== pdf.sizeBytes || createHash("sha256").update(bytes).digest("hex") !== pdf.sha256 ||
+          bytes.subarray(0,5).toString("ascii") !== "%PDF-") fail("PDF_INVALID","Instructions require verification.",409);
+      await authorize(request);
+      return success(requestId,{pdf:stored.contentBase64,...metadata(actor)});
+    }
     if (view === "domains") {
       return success(requestId, {
         domains: await loadActiveDomains(),
@@ -1499,7 +1527,6 @@ export async function GET(
       100,
     );
     if (submissionId) {
-      await authorize(request, false, true);
       const submission =
         await getAdminStudentSubmissionById(
           connection,
@@ -1511,7 +1538,12 @@ export async function GET(
         ...safeSubmission
       } = submission;
       return success(requestId, {
-        submission: safeSubmission,
+        submission: {
+          ...safeSubmission,
+          instructions: (await getStudentTaskModel(connection).findOne({
+            taskId: submission.taskId, domainKey: normalizeStudentTaskDomain(submission.domain),
+          }).select("instructions").maxTimeMS(8000).lean().exec())?.instructions,
+        },
         ...(
           administrator.effectivePermissions
             .viewAuditHistory === true
@@ -1522,7 +1554,6 @@ export async function GET(
       });
     }
     if (view === "submissions") {
-      await authorize(request, false, true);
       const rawStatus =
         queryString(
           params,
@@ -1703,7 +1734,7 @@ export async function GET(
     ] = await Promise.all([
       model
         .find(filter)
-        .select("+instructionPdf")
+        .select("+instructionPdf +starterCode")
         .sort({
           domain: 1,
           durationDays: 1,
@@ -1845,11 +1876,11 @@ async function createTask(
           1,
           20,
         );
-  const refreshedActor = buildActor(await authorize(request));
   const instructionPdf = pdfUpload === undefined ? undefined : await storeInstructionPdf(connection, pdfUpload);
+  const refreshedActor = buildActor(await authorize(request));
   const task = await createStudentTask(
     connection,
-    buildActor(await authorize(request)),
+    refreshedActor,
     {
       ...input,
       ...(instructionPdf ? { instructionPdf } : {}),
@@ -2174,7 +2205,7 @@ async function mutate(
       getStudentTaskModel(connection);
     const existing = await model
       .findOne({ taskId })
-      .select("+instructionPdf")
+      .select("+instructionPdf +starterCode")
       .maxTimeMS(QUERY_TIMEOUT)
       .exec();
     if (!existing) {

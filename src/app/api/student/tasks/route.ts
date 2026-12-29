@@ -12,7 +12,8 @@ import { StudentTaskServiceError, submitStudentTask as submitVerifiedTask } from
 import Student from "@/models/Student";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import { getStudentTaskModel, getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, listAvailableStudentTasks, serializeStudentTask, StudentTaskModelError, type StudentTaskEnrollment } from "@/models/StudentTask";
-import { normalizeStudentFrontendCode, listStudentSubmissions, getStudentSubmissionById, calculateStudentTaskProgress, StudentSubmissionModelError, STUDENT_SUBMISSION_STATUSES, type CreateStudentSubmissionInput } from "@/models/StudentSubmission";
+import { draftStore, saveRevision } from "./drafts";
+import { getStudentSubmissionModel, normalizeStudentFrontendCode, listStudentSubmissions, getStudentSubmissionById, calculateStudentTaskProgress, StudentSubmissionModelError, STUDENT_SUBMISSION_STATUSES, type CreateStudentSubmissionInput } from "@/models/StudentSubmission";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -483,7 +484,7 @@ async function loadEnrollment(
   if (!Number.isSafeInteger(version) || typeof version !== "number" || version < 0 || version !== student.dashboardSessionVersion || !Number.isSafeInteger(session.iat) || !Number.isSafeInteger(session.exp) || issued > now.getTime() || session.exp * 1000 <= now.getTime() || session.exp * 1000 > endsAt.getTime() || (revoked !== null && issued <= revoked)) fail("SESSION_REVOKED", "Please sign in again.", 401);
   if (startedAt > now || endsAt <= now || student.internshipStatus !== "active" || student.dashboardStatus !== "active" || student.dashboardLoginEnabled !== true) fail("ACCESS_EXPIRED", "Active internship access is required.", 403);
   if (student.dashboardMustChangePassword !== false) fail("PASSWORD_CHANGE_REQUIRED", "Change your initial dashboard password first.", 403);
-  if (!/^CNT-[A-Z0-9]{2}-[0-9]{4}-[0-9]{4}$/.test(permanentId) || session.identifier !== permanentId || student.operationsSyncStatus !== "synced" || student.dashboardCredentialsGenerated !== true || generated === null || generated > now.getTime() || time(student.dashboardCredentialsExpiresAt) !== endsAt.getTime() || student.dashboardCredentialsEmailSent !== true || delivered === null || delivered < generated || delivered > now.getTime() || changed === null || changed < generated || changed > issued + 999) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment requires Student Operations review.", 409);
+  if (!/^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,12}-[0-9]{4}-[0-9]{4,12}$/.test(permanentId) || session.identifier !== permanentId || student.operationsSyncStatus !== "synced" || student.dashboardCredentialsGenerated !== true || generated === null || generated > now.getTime() || time(student.dashboardCredentialsExpiresAt) !== endsAt.getTime() || student.dashboardCredentialsEmailSent !== true || delivered === null || delivered < generated || delivered > now.getTime() || changed === null || changed < generated || changed > issued + 999) fail("ENROLLMENT_SYNC_REQUIRED", "Enrollment requires Student Operations review.", 409);
   for (const [actor, at] of [[student.adminApprovedBy, student.adminApprovedAt], [student.studentOpsApprovedBy, student.studentOpsApprovedAt]]) {
     const approvedAt = time(at);
     if (!/^[a-f0-9]{24}$/i.test(String(actor ?? "")) || approvedAt === null || approvedAt > now.getTime()) fail("ENROLLMENT_APPROVAL_REQUIRED", "Verified administrator approval is required.", 403);
@@ -662,18 +663,12 @@ function enrollmentMetadata(enrollment: StudentTaskEnrollment) {
   return { internId: enrollment.internId, domain: enrollment.domain, plan: getStudentTaskPlan(enrollment.planCode), planCode: enrollment.planCode, durationDays: enrollment.durationDays, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt, internshipStatus: enrollment.internshipStatus, timeZone: "Asia/Kolkata", capabilities: { frontendCodeSubmission: true, persistentDrafts: true, pdfPreview: true, fileSubmission: false, automaticCertificateApproval: false, automaticProgressSynchronization: false, liveTaskProgressCalculation: true } };
 }
 type TaskConnection = Awaited<ReturnType<typeof database>>;
-type DraftCode = ReturnType<typeof normalizeStudentFrontendCode>;
-type TaskDraft = { _id: string; code: DraftCode; revision: number; attemptCount: number; updatedAt: Date };
-function draftCollection(connection: TaskConnection) {
-  if (!connection.db) fail("DATABASE_UNAVAILABLE", "Student database is unavailable.", 503);
-  return connection.db.collection<TaskDraft>("student_task_code_drafts");
-}
 function draftId(enrollment: StudentTaskEnrollment, taskId: string) {
   return createHash("sha256").update(JSON.stringify([enrollment.studentId, taskId])).digest("hex");
 }
 async function loadTask(connection: TaskConnection, enrollment: StudentTaskEnrollment, taskId: string) {
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(taskId)) fail("INVALID_TASK_ID", "Invalid task identifier.");
-  const task = await getStudentTaskModel(connection).findOne({ taskId, status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), dayNumber: { $gte: 1, $lte: enrollment.durationDays }, $or: [{ workspaceMode: "frontend" }, { workspaceMode: { $ne: "frontend" }, planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).select("+instructionPdf").maxTimeMS(QUERY_TIMEOUT).exec();
+  const task = await getStudentTaskModel(connection).findOne({ taskId, status: "published", domainKey: normalizeStudentTaskDomain(enrollment.domain), dayNumber: { $gte: 1, $lte: enrollment.durationDays }, $or: [{ workspaceMode: "frontend" }, { workspaceMode: { $ne: "frontend" }, planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).select("+instructionPdf +starterCode").maxTimeMS(QUERY_TIMEOUT).exec();
   if (!task) fail("TASK_NOT_FOUND", "Task is unavailable.", 404);
   const safe = serializeStudentTask(task, enrollment);
   if (!safe || !safe.access.unlocked) fail("TASK_NOT_FOUND", "Task is unavailable.", 404);
@@ -728,15 +723,47 @@ export async function GET(request: NextRequest) {
       }
       const submissions = await listStudentSubmissions(connection, enrollment, { taskId, page: 1, limit: 1 });
       const submission = submissions.submissions[0] ?? null;
-      const draft = safe.submissionType === "frontend" ? await draftCollection(connection).findOne({ _id: draftId(enrollment, taskId), attemptCount: submission?.attemptCount ?? 0 }, { maxTimeMS: QUERY_TIMEOUT }) : null;
-      return await respond({ ...meta, task: safe, submission, draft: draft && (!submission || submission.canResubmit) ? { code: draft.code, revision: draft.revision, updatedAt: draft.updatedAt } : null, pdfAvailable: Boolean(task.instructionPdf) });
+      const draft = safe.submissionType === "frontend" ? await draftStore(connection).findOne({ _id: draftId(enrollment, taskId), attemptCount: submission?.attemptCount ?? 0 }, { maxTimeMS: QUERY_TIMEOUT }) : null;
+      return await respond({ ...meta, task: { ...safe, starterCode: task.starterCode }, submission, draft: draft && (!submission || submission.canResubmit) ? { code: draft.code, revision: draft.revision, updatedAt: draft.updatedAt } : null, pdfAvailable: Boolean(task.instructionPdf) });
     }
     const dayNumber = params.has("dayNumber") ? queryInteger(params, "dayNumber", 1, enrollment.durationDays) : undefined;
     const [result, progress] = await Promise.all([
       listAvailableStudentTasks(connection, enrollment, { page, limit, dayNumber }),
       view === "overview" ? calculateStudentTaskProgress(connection, enrollment) : Promise.resolve(undefined),
     ]);
-    return await respond({ ...meta, ...result, progress, pagination: { page: result.page, limit: result.limit, total: result.total, totalPages: result.totalPages } });
+    // Fetch only the current enrollment's summaries. Code and attempts stay on the detail route.
+    const taskIds = result.tasks.filter(task => task.submissionRequired && task.access.unlocked).map(task => task.taskId);
+    const submissions = view === "overview" && taskIds.length
+      ? await getStudentSubmissionModel(connection).find({
+          studentId: enrollment.studentId, internId: enrollment.internId,
+          domainKey: normalizeStudentTaskDomain(enrollment.domain),
+          planCode: enrollment.planCode, durationDays: enrollment.durationDays,
+          internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt,
+          taskId: { $in: taskIds },
+        }).select("taskId taskTitle status submissionType feedback awardedPoints maximumPoints maximumAttempts attemptCount allowResubmission dueAt allowLateSubmission -_id")
+          .limit(taskIds.length + 1).maxTimeMS(QUERY_TIMEOUT).lean().exec() : [];
+    if (new Set(submissions.map(row => row.taskId)).size !== submissions.length)
+      fail("DUPLICATE_SUBMISSION", "Task history requires verification.", 409);
+    const summaries = submissions.map(row => ({
+      taskId: row.taskId, taskTitle: row.taskTitle, status: row.status, feedback: row.feedback,
+      awardedPoints: row.submissionType === "frontend" ? null : row.awardedPoints, maximumPoints: row.maximumPoints,
+      remainingAttempts: Math.max(0, row.maximumAttempts - row.attemptCount),
+      canResubmit: ["rejected","revision-required"].includes(row.status) && row.allowResubmission &&
+        row.attemptCount < row.maximumAttempts && (row.allowLateSubmission || row.dueAt.getTime() > Date.now()),
+    }));
+    const editable = result.tasks.filter(task => {
+      const summary = summaries.find(item => item.taskId === task.taskId);
+      return task.submissionType === "frontend" && task.access.canSubmit && (!summary || summary.canResubmit);
+    });
+    const drafts = view === "overview" && editable.length
+      ? await draftStore(connection).find({ _id: { $in: editable.map(task => draftId(enrollment,task.taskId)) } },
+          { projection: { _id: 1, attemptCount: 1 }, maxTimeMS: QUERY_TIMEOUT }).toArray()
+      : [];
+    const savedTaskIds = editable.filter(task => drafts.some(draft =>
+      draft._id === draftId(enrollment,task.taskId) && draft.attemptCount ===
+        (submissions.find(row => row.taskId === task.taskId)?.attemptCount ?? 0)
+    )).map(task => task.taskId);
+    return await respond({ ...meta, ...result, savedTaskIds, submissions: summaries, progress, pagination: { page: result.page, limit: result.limit, total: result.total, totalPages: result.totalPages } });
   } catch (error) { return handleError(error, requestId); }
 }
 export async function POST(request: NextRequest) {
@@ -747,7 +774,7 @@ export async function POST(request: NextRequest) {
     if (request.nextUrl.search) fail("INVALID_QUERY", "Submission query parameters are not supported.");
     const body = await readBody(request);
     if (body.action === "save-draft") {
-      allowedFields(body, ["action", "taskId", "code", "revision"]);
+      allowedFields(body, ["action", "taskId", "code", "revision", "attemptCount"]);
       const taskId = stringValue(body.taskId, "taskId", 100);
       const revision = integer(body.revision, "revision", 0, Number.MAX_SAFE_INTEGER - 1);
       const code = normalizeStudentFrontendCode(body.code);
@@ -761,7 +788,8 @@ export async function POST(request: NextRequest) {
       const submission = submissions.submissions[0] ?? null;
       if (submission && !submission.canResubmit) fail("DRAFT_NOT_ALLOWED", "Task is not editable.", 409);
       const attemptCount = submission?.attemptCount ?? 0;
-      const collection = draftCollection(connection);
+      if (integer(body.attemptCount, "attemptCount", 0, 100) !== attemptCount) fail("DRAFT_CONFLICT", "Submission changed. Reload the task.", 409);
+      const collection = draftStore(connection);
       const _id = draftId(enrollment, taskId);
       await authenticate(request);
       const currentEnrollment = await loadEnrollment(session);
@@ -772,14 +800,8 @@ export async function POST(request: NextRequest) {
       const latestSubmission = latestSubmissions.submissions[0] ?? null;
       if ((latestSubmission?.attemptCount ?? 0) !== attemptCount || (latestSubmission && !latestSubmission.canResubmit)) fail("DRAFT_CONFLICT", "Submission changed. Reload the task.", 409);
       const updatedAt = new Date();
-      const existing = await collection.findOne({ _id }, { maxTimeMS: QUERY_TIMEOUT });
-      if (!existing) {
-        if (revision !== 0) fail("DRAFT_CONFLICT", "Reload the saved draft.", 409);
-        await collection.insertOne({ _id, code, revision: 1, attemptCount, updatedAt });
-      } else {
-        if (existing.attemptCount > attemptCount || (existing.attemptCount === attemptCount ? existing.revision !== revision : revision !== 0)) fail("DRAFT_CONFLICT", "Reload the saved draft.", 409);
-        const result = await collection.updateOne({ _id, revision: existing.revision, attemptCount: existing.attemptCount }, { $set: { code, revision: revision + 1, attemptCount, updatedAt } });
-        if (result.modifiedCount !== 1) fail("DRAFT_CONFLICT", "Reload the saved draft.", 409);
+      if (!await saveRevision(collection, { _id, code, revision, attemptCount, updatedAt })) {
+        fail("DRAFT_CONFLICT", "Another session saved this task. Reload the latest draft.", 409);
       }
       return success(requestId, { draft: { code, revision: revision + 1, updatedAt } });
     }

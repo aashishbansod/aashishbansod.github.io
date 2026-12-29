@@ -975,7 +975,6 @@ export const studentSubmissionSchema =
       schemaVersion: {
         type: Number,
         required: true,
-        default: 1,
         immutable: true,
         min: 1,
         validate:
@@ -2527,6 +2526,7 @@ export async function submitStudentTask(
   }
 
   const submission = new model({
+    schemaVersion: 1,
     submissionId:
       createSubmissionId(),
 

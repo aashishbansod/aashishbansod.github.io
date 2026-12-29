@@ -1184,12 +1184,30 @@ async function sendMainCredentialsEmail(
 }
 
 
+// A late provider error must never overwrite a newer credential generation.
+async function recordDispatchProblem(student: StudentDocument, error: unknown) {
+  const failed = error instanceof Error && "code" in error && [
+    "EMAIL_NOT_ACCEPTED", "EMAIL_API_KEY_REJECTED", "EMAIL_PROVIDER_FORBIDDEN",
+    "EMAIL_RATE_LIMITED", "EMAIL_PROVIDER_VALIDATION",
+  ].includes(String(error.code));
+  try {
+    await StudentModel.updateOne({
+      _id: student._id, dashboardSessionVersion: student.dashboardSessionVersion,
+      dashboardCredentialsGeneratedAt: student.dashboardCredentialsGeneratedAt,
+      dashboardCredentialDispatch: "pending", dashboardCredentialsEmailSent: false,
+    }, { $set: { dashboardCredentialDispatch: failed ? "failed" : "uncertain" } }).exec();
+  } catch {
+    console.error("[StudentService] Could not record credential dispatch state");
+  }
+}
+
 async function sendDashboardCredentialsEmail(
   params: {
     email: string;
     name: string;
     dashboardStudentId: string;
     password: string;
+    term: StudentDocument;
     internship?: string;
   },
 ): Promise<void> {
@@ -1197,11 +1215,14 @@ async function sendDashboardCredentialsEmail(
     email: params.email,
     name: params.name,
     dashboardStudentId: params.dashboardStudentId,
+    durationDays: params.term.internshipDurationDays,
+    startedAt: params.term.internshipStartedAt ?? undefined,
+    endsAt: params.term.internshipEndsAt ?? undefined,
     password: params.password,
     internship: params.internship || "CyberNet Careers Internship",
   });
   if (!result.success || !cleanString(result.messageId)) {
-    throw Object.assign(new Error("Dashboard credential email was not accepted by the provider."), { code: result.errorCode || "EMAIL_NOT_ACCEPTED" });
+    throw Object.assign(new Error("Dashboard credential email was not accepted by the provider."), { code: result.errorCode || "EMAIL_PROVIDER_RESPONSE_INVALID" });
   }
 }
 
@@ -3757,6 +3778,7 @@ export async function approveStudentOperations(
     student.dashboardCredentialsGenerated =
       true;
 
+    student.dashboardCredentialDispatch = "pending";
     student.dashboardCredentialsEmailSent =
       false;
 
@@ -3852,6 +3874,7 @@ export async function approveStudentOperations(
 
     try {
       await sendDashboardCredentialsEmail({
+        term: student,
         email:
           normalizeEmail(
             student.email,
@@ -3873,6 +3896,7 @@ export async function approveStudentOperations(
           ),
       });
 
+      student.dashboardCredentialDispatch = "accepted";
       student.dashboardCredentialsEmailSent =
         true;
 
@@ -3934,6 +3958,7 @@ export async function approveStudentOperations(
         },
       };
     } catch (emailError) {
+      await recordDispatchProblem(student, emailError);
       console.error(
         "[StudentService] Dashboard credential email failed:",
           credentialEmailDiagnostic(emailError),
@@ -4177,6 +4202,7 @@ export async function generateDashboardCredentials(
     student.dashboardCredentialsGenerated =
       true;
 
+    student.dashboardCredentialDispatch = "pending";
     student.dashboardCredentialsEmailSent =
       false;
 
@@ -4260,6 +4286,7 @@ export async function generateDashboardCredentials(
     ) {
       try {
         await sendDashboardCredentialsEmail({
+          term: student,
           email:
             normalizeEmail(
               student.email,
@@ -4282,6 +4309,7 @@ export async function generateDashboardCredentials(
         });
 
         student.$where = { dashboardSessionVersion: version + 1, dashboardLoginEnabled: false, dashboardStatus: "locked" };
+        student.dashboardCredentialDispatch = "accepted";
         student.dashboardCredentialsEmailSent =
           true;
 
@@ -4326,6 +4354,7 @@ export async function generateDashboardCredentials(
       } catch (emailError) {
         if (emailError instanceof StudentServiceError) throw emailError;
         if (emailError instanceof Error && emailError.name === "DocumentNotFoundError") throw new StudentServiceError("ENROLLMENT_CHANGED", "Enrollment changed. Refresh and retry.", 409);
+        await recordDispatchProblem(student, emailError);
         console.error(
           "[StudentService] Dashboard credentials email failed:",
           credentialEmailDiagnostic(emailError),

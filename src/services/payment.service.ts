@@ -1798,6 +1798,7 @@ async function persistPendingPaymentLedger(
   try {
     await Payment.create({
       ...selectionIdentity(student),
+      ...(student.flowVersion === 2 ? { credentialsGeneratedAt: toDate(student.credentialsGeneratedAt) } : {}),
       studentName: getStudentName(student),
       studentId,
       applicationId: cleanString(

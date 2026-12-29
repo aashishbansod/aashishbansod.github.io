@@ -236,6 +236,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           "applicationId",
           "fullName",
           "email",
+          "emailVerifiedAt",
           "loginEnabled",
           "accountLocked",
           "lockedUntil",

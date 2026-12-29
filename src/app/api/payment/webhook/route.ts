@@ -2325,7 +2325,10 @@ async function syncApplicationPayment(
   ) {
     const verifiedAt = validDate(context.ledger.verifiedAt);
     ensure(verifiedAt, "PAYMENT_VERIFICATION_TIMESTAMP_MISSING", 503);
-    updates.paymentPaidAt = verifiedAt;
+    // Review checks use the capture instant. Verification can happen later.
+    const capturedAt = validDate(context.student.paymentCompletedAt);
+    ensure(context.student.flowVersion !== 2 || capturedAt, "PAYMENT_CAPTURE_TIMESTAMP_MISSING", 503);
+    updates.paymentPaidAt = context.student.flowVersion === 2 ? capturedAt : verifiedAt;
   }
 
   const result =

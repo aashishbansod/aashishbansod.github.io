@@ -569,10 +569,37 @@ async function syncPaidApplicantReview(student: DatabaseRecord): Promise<void> {
   if (applications.length !== 1 || !application || application.status !== "approved" || application.emailVerified !== true || application.studentId !== student.studentId || !application.approvedBy || String(application.approvedBy) !== String(student.adminApprovedBy) || !dateOrNull(application.approvedAt) || dateOrNull(application.approvedAt)?.getTime() !== dateOrNull(student.adminApprovedAt)?.getTime() || !dateOrNull(application.selectionCompletedAt) || dateOrNull(application.selectionCompletedAt)?.getTime() !== dateOrNull(student.resultDeclaredAt)?.getTime() || String(application.applicantId) !== String(student.applicantId) || normalizeEmail(application.email) !== normalizeEmail(student.email) || normalizeAssessmentDomain(cleanString(application.internshipDomain || application.internshipTrack)) !== domain || normalizeAssessmentDomain(cleanString(application.selectionAssessmentDomain)) !== domain || String(application.selectionAttemptId) !== String(student.selectionAttemptId) || String(application.selectionAssessmentId) !== String(student.selectionAssessmentId) || application.assessmentStatus !== "passed" || application.selectionAssessmentMarks !== student.assessmentScore || application.selectionPassingMarks !== student.assessmentPassingScore || String(application.internshipId) !== String(student.internshipId) || application.planCode !== getInternshipPlanCode(plan)) throw new StudentServiceError("APPLICATION_SYNC_CONFLICT", "Authoritative application evidence does not match enrollment.", 409);
   if (application.paymentStatus === "paid") {
     if (application.paymentId !== paymentId || dateOrNull(application.paymentPaidAt)?.getTime() !== paidAt.getTime() || !application.enrollmentReviewStatus || application.enrollmentReviewStatus === "not_ready") throw new StudentServiceError("APPLICATION_SYNC_CONFLICT", "Existing application payment requires reconciliation.", 409);
+    const decision = student.studentOpsApprovalStatus;
+    if (decision !== "approved" && decision !== "rejected") return;
+    const approved = decision === "approved";
+    const reviewedAt = dateOrNull(student.studentOpsReviewedAt);
+    const reviewer = objectIdString(student.studentOpsApprovedBy);
+    const enrollmentId = objectIdString(student.enrollmentId);
+    const finalStudentId = normalizeId(student.dashboardStudentId);
+    const conflict = () => new StudentServiceError("APPLICATION_SYNC_CONFLICT", "Enrollment review evidence requires reconciliation.", 409);
+    if (!reviewer || !reviewedAt || reviewedAt < paidAt || reviewedAt > new Date() ||
+        (approved && (!enrollmentId || !finalStudentId || student.loginEnabled !== false || !student.initialCredentialsRevokedAt)) ||
+        (!approved && !cleanString(student.studentOpsRejectionReason))) throw conflict();
+    if (application.enrollmentReviewStatus !== "pending" &&
+        (application.enrollmentReviewStatus !== decision || String(application.enrollmentReviewedBy) !== reviewer ||
+         application.enrollmentReviewedAt?.getTime() !== reviewedAt.getTime())) throw conflict();
+    if ((application.enrollmentId && String(application.enrollmentId) !== enrollmentId) ||
+        (application.finalStudentId && application.finalStudentId !== finalStudentId)) throw conflict();
+    const active = student.dashboardStatus === "active" && student.dashboardLoginEnabled === true && student.dashboardCredentialsEmailSent === true;
+    const review = await ApplicationModel.updateOne({
+      _id: application._id, updatedAt: application.updatedAt, paymentStatus: "paid", paymentId,
+      enrollmentReviewStatus: application.enrollmentReviewStatus,
+    }, { $set: {
+      applicantAccessStatus: "closed", enrollmentReviewStatus: decision,
+      enrollmentReviewedAt: reviewedAt, enrollmentReviewedBy: reviewer,
+      ...(approved ? { enrollmentId, finalStudentId, finalAccountStatus: active ? "active" : "activation_pending" }
+        : { enrollmentReviewReason: cleanString(student.studentOpsRejectionReason) }),
+    } }, { runValidators: true }).maxTimeMS(8000).exec();
+    if (review.matchedCount !== 1) throw conflict();
     return;
   }
   if (!["active", "closed"].includes(application.applicantAccessStatus ?? "") || application.paymentId || application.paymentPaidAt || student.studentOpsApprovalStatus !== "pending" || student.studentOpsStatus !== "pending-review" || student.dashboardStatus !== "locked" || student.dashboardLoginEnabled === true || student.dashboardStudentId || (application.enrollmentReviewStatus && application.enrollmentReviewStatus !== "not_ready")) throw new StudentServiceError("APPLICATION_SYNC_CONFLICT", "Enrollment review state requires reconciliation.", 409);
-  const result = await ApplicationModel.updateOne({ _id: application._id, updatedAt: application.updatedAt, paymentStatus: { $in: ["pending", "failed", "not_required"] }, paymentId: { $in: [null, ""] }, paymentPaidAt: null, $or: [{ enrollmentReviewStatus: "not_ready" }, { enrollmentReviewStatus: { $exists: false } }] }, { $set: { paymentStatus: "paid", paymentId, paymentPaidAt: paidAt, enrollmentReviewStatus: "pending" } }, { runValidators: true }).maxTimeMS(8000).exec();
+  const result = await ApplicationModel.updateOne({ _id: application._id, updatedAt: application.updatedAt, paymentStatus: { $in: ["pending", "failed", "not_required"] }, paymentId: { $in: [null, ""] }, paymentPaidAt: null, $or: [{ enrollmentReviewStatus: "not_ready" }, { enrollmentReviewStatus: { $exists: false } }] }, { $set: { paymentStatus: "paid", paymentId, paymentPaidAt: paidAt, applicantAccessStatus: "closed", enrollmentReviewStatus: "pending" } }, { runValidators: true }).maxTimeMS(8000).exec();
   if (result.matchedCount !== 1) throw new StudentServiceError("APPLICATION_SYNC_CONFLICT", "Application changed during payment synchronization. Retry reconciliation.", 409);
 }
 
@@ -631,7 +658,7 @@ async function syncStudentOperationsRecord(
 
   const fields: Record<string, unknown> = {
     mainStudentId,
-    ...(student.flowVersion === 2 ? { flowVersion: 2, applicantId: normalizeId(student.applicantId), applicationDomain: cleanString(student.applicationDomain || student.selectionAssessmentDomain), selectionAssessmentDomain: cleanString(student.selectionAssessmentDomain), selectionAssessmentId: objectIdString(student.selectionAssessmentId), selectionAttemptId: objectIdString(student.selectionAttemptId), enrollmentId: cleanString(student.enrollmentId), enrolledDomain: cleanString(student.enrolledDomain), paymentRecordId: objectIdString(ledger?._id) } : {}),
+    ...(student.flowVersion === 2 ? { flowVersion: 2, applicantId: normalizeId(student.applicantId), applicationDomain: cleanString(student.applicationDomain || student.selectionAssessmentDomain), selectionAssessmentDomain: cleanString(student.selectionAssessmentDomain), selectionAssessmentId: objectIdString(student.selectionAssessmentId), selectionAttemptId: objectIdString(student.selectionAttemptId), enrollmentId: objectIdString(student.enrollmentId), enrolledDomain: cleanString(student.enrolledDomain), paymentRecordId: objectIdString(ledger?._id) } : {}),
     studentId,
     applicationId,
     dashboardStudentId: normalizeId(student.dashboardStudentId),
@@ -818,6 +845,7 @@ async function syncStudentOperationsRecord(
           operationsSyncStatus: "synced",
           operationsStudentRef: mainStudentId,
           operationsLastSyncedAt: now,
+          ...(student.flowVersion === 2 && student.paymentStatus === "paid" && student.studentOpsApprovalStatus === "pending" && !student.paymentReviewQueuedAt ? { paymentReviewQueuedAt: now } : {}),
           operationsSyncError: "",
         },
       },
@@ -2043,7 +2071,7 @@ export async function approveApplication(
 
         const updated = await ApplicationModel.updateOne(
           { _id: application._id, updatedAt: application.updatedAt, status: { $in: ["pending", "under_review"] }, emailVerified: true, consentTerms: true, consentPrivacy: true, consentDeclaration: true },
-          { $set: { status: "approved", studentId, ...(isNewFlow ? { applicantId, applicantAccessStatus: "active", approvedBy: admin._id, approvedAt: now, internshipDomain: domain, enrollmentReviewStatus: "not_ready", finalAccountStatus: "not_created" } : {}) } },
+          { $set: { status: "approved", studentId, ...(isNewFlow ? { applicantId, applicantAccessStatus: "active", applicantCredentialsIssuedAt: now, applicantCredentialsExpiresAt: credentialExpiry, approvedBy: admin._id, approvedAt: now, internshipDomain: domain, enrollmentReviewStatus: "not_ready", finalAccountStatus: "not_created" } : {}) } },
           { session: session ?? undefined, runValidators: true },
         ).exec();
         if (updated.matchedCount !== 1) {
@@ -2740,7 +2768,7 @@ export async function abandonInternshipSelection(input: { studentId: string }): 
     const atomicFilter: Record<string, unknown> = { _id: student._id, updatedAt: student.updatedAt, internshipSelectionDeadlineAt: { $gt: now }, ...(student.flowVersion === 2 ? { credentialsExpiresAt: { $gt: now }, initialCredentialsRevokedAt: null } : {}), studentOpsApprovalStatus: "pending", dashboardLoginEnabled: { $ne: true }, dashboardCredentialsGenerated: { $ne: true }, paymentStatus: { $in: ["unpaid", "pending", "failed", "expired"] }, paymentReconciliationRequired: { $ne: true }, razorpayPaymentId: { $in: [null, ""] } };
     const updated = await StudentModel.findOneAndUpdate(atomicFilter, { $set: {
       internshipId: "", internshipPlan: "", internshipPlanCode: "", internshipDurationMonths: 0, internshipDurationDays: 0, internshipSelectionAt: null, internshipStatus: "available", paymentStatus: "unpaid", paymentAmount: 0, razorpayOrderId: "", paymentAttemptGroupId: "", razorpayCheckoutCreatedAt: null, razorpayCheckoutExpiresAt: null, paymentExpiredAt: null, checkoutLifecycleStatus: orderId ? "superseded" : "none", checkoutClosedAt: orderId ? now : null, checkoutCloseReason: orderId ? "Verified unpaid checkout released" : "", checkoutRetryAuthorizedAt: null, checkoutRetryAuthorizedRevision: null, internshipPlanChangedAt: now
-    }, $inc: { checkoutRevision: 1, internshipPlanRevision: 1 } }, { new: true, runValidators: true, session }).exec();
+    }, $inc: { checkoutRevision: 1, internshipPlanRevision: 1 } }, { returnDocument: "after", runValidators: true, session }).exec();
     if (!updated) throw new StudentServiceError("SELECTION_CONFLICT", "Selection changed. Refresh and retry.", 409);
     return { success: true, code: "INTERNSHIP_SELECTION_RELEASED", message: "Select another plan within the original deadline.", data: { expired: false, selectionDeadlineAt: deadline, paymentStatus: "unpaid" } };
     });
@@ -2941,7 +2969,7 @@ export async function markPaymentPending(
         },
       },
       {
-        new: true,
+        returnDocument: "after",
         runValidators: true,
         context: "query",
       },
@@ -3210,8 +3238,16 @@ export async function recordVerifiedPayment(
       paymentCompletedAt: capturedAt,
       paymentVerifiedAt: verifiedAt,
       paymentVerificationSource: ledger.verificationSource,
+      ...(student.flowVersion === 2 ? {
+        paymentGatewayOrderStatus: ledger.gatewayOrderStatus,
+        paymentGatewayPaymentStatus: ledger.gatewayPaymentStatus,
+        loginEnabled: false,
+        initialCredentialsRevokedAt: student.initialCredentialsRevokedAt ?? verifiedAt,
+        checkoutRetryAuthorizedAt: null,
+        checkoutRetryAuthorizedRevision: null,
+      } : {}),
       operationsSyncStatus: "pending",
-      razorpayCheckoutExpiresAt: null,
+      razorpayCheckoutExpiresAt: student.flowVersion === 2 ? ledger.checkoutExpiresAt : null,
       paymentExpiredAt: null,
       internshipPlanCode: getInternshipPlanCode(selectedPlan),
       internshipStatus: "approved",
@@ -3247,9 +3283,10 @@ export async function recordVerifiedPayment(
       },
       {
         $set: paymentUpdate,
+        ...(student.flowVersion === 2 ? { $inc: { applicantSessionVersion: 1 } } : {}),
       },
       {
-        new: true,
+        returnDocument: "after",
         runValidators: true,
         context: "query",
       },
@@ -3567,6 +3604,13 @@ export async function approveStudentOperations(
       throw new StudentServiceError("STUDENT_OPS_ALREADY_REVIEWED", "This application has already been reviewed. Refresh before taking another action.", 409);
     }
 
+    // A concurrent reviewer must not replace the first decision or issue a second identity.
+    student.$where = { studentOpsApprovalStatus: "pending", updatedAt: student.updatedAt, paymentStatus: "paid" };
+    if (student.flowVersion === 2 && !student.initialCredentialsRevokedAt) {
+      student.initialCredentialsRevokedAt = new Date();
+      student.loginEnabled = false;
+      student.applicantSessionVersion = (student.applicantSessionVersion ?? 0) + 1;
+    }
     if (student.isActive === false || (student.flowVersion !== 2 && student.accountLocked === true) || student.dashboardAccountLocked === true) throw new StudentServiceError("STUDENT_ACCOUNT_RESTRICTED", "Student account requires administrator review.", 409);
     const now =
       new Date();
@@ -3656,6 +3700,13 @@ export async function approveStudentOperations(
     }
 
 
+    if (student.flowVersion === 2) {
+      if (student.enrollmentId || student.dashboardStudentId || student.enrolledDomain) {
+        throw new StudentServiceError("ENROLLMENT_CONFLICT", "An enrollment identity already exists.", 409);
+      }
+      student.enrollmentId = new mongoose.Types.ObjectId();
+      student.enrolledDomain = student.applicationDomain || student.selectionAssessmentDomain;
+    }
     student.studentOpsApprovalStatus =
       "approved";
 
@@ -3771,6 +3822,7 @@ export async function approveStudentOperations(
       "";
 
     await student.save();
+    student.$where = {};
 
 
     try {

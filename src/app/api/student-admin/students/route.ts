@@ -4743,7 +4743,7 @@ export async function POST(
         );
 
         if (student.operationsSyncStatus !== "synced" || toDate(student.dashboardCredentialsExpiresAt)?.getTime() !== toDate(student.internshipEndsAt)?.getTime()) throw new ApiError(409, "ENROLLMENT_SYNC_REQUIRED", "Synchronize the enrollment before regenerating credentials.");
-        result = await generateStudentDashboardCredentials({ authenticatedAdminId: administrator.id, session: administrator.session }, String(student._id), body.reason);
+        result = await generateStudentDashboardCredentials({ authenticatedAdminId: administrator.adminId, session: administrator.session }, String(student._id), body.reason);
         assertServiceSuccess(result);
         const after = await findStudent(canonicalStudentId);
         const confirmed = after.dashboardStudentId === student.dashboardStudentId && after.dashboardCredentialsEmailSent === true && after.dashboardLoginEnabled === true && after.operationsSyncStatus === "synced" && typeof student.dashboardSessionVersion === "number" && after.dashboardSessionVersion === student.dashboardSessionVersion + 1 && after.dashboardCredentialsRegenerationCount === (Number(student.dashboardCredentialsRegenerationCount ?? 0) + 1) && toDate(after.internshipStartedAt)?.getTime() === toDate(student.internshipStartedAt)?.getTime() && toDate(after.internshipEndsAt)?.getTime() === toDate(student.internshipEndsAt)?.getTime() && toDate(after.dashboardCredentialsExpiresAt)?.getTime() === toDate(after.internshipEndsAt)?.getTime() && after.dashboardMustChangePassword === true;

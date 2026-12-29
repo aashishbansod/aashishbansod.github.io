@@ -246,6 +246,7 @@ const PROFILE_PROJECTION = [
   ...PERCENTAGE_FIELDS,
   ...STATUS_FIELDS,
   ...BOOLEAN_FIELDS,
+  "emailVerifiedAt",
   "studentOpsApprovedBy",
   "adminApprovedBy",
   "dashboardDeactivatedAt",
@@ -317,7 +318,10 @@ function resolveVerifiedSelectionDomain(student: SafeRecord): string {
   const domain = normalizeAssessmentDomain(applicationDomain || assessmentDomain);
   if (!domain) return "";
   if (student.flowVersion === 2) {
-    if (!assessmentDomain) return "";
+    const beforeAttempt = student.assessmentStatus === "not-started" && student.resultStatus === "pending" &&
+      !student.selectionAttemptId && !student.selectionAssessmentId && student.paymentStatus === "unpaid" &&
+      !student.internshipSelectionAt && normalizeAssessmentDomain(stringValue(student.internshipTrack)) === domain;
+    if (!assessmentDomain && !beforeAttempt) return "";
     for (const value of [applicationDomain, assessmentDomain, stringValue(student.internshipTrack)]) {
       if (value && normalizeAssessmentDomain(value) !== domain) return "";
     }
@@ -2249,7 +2253,7 @@ async function createProfileResponse(
     }
     const reviewReady = payment.verified && applicationPaymentMatches && mirrorMatches && ["pending", "on-hold", "approved", "rejected"].includes(approvalStatus) && (student.flowVersion !== 2 || statusValue(app.enrollmentReviewStatus) === approvalStatus);
     profile.receiptEmailSent = payment.receiptEmailSent;
-    profile.expectedReviewHours = null;
+    profile.expectedReviewHours = reviewReady && approvalStatus === "pending" ? 48 : null;
     const reviewStatus = payment.verified ? (reviewReady ? statusValue(student.studentOpsApprovalStatus) || "pending" : "sync-pending") : "not-eligible";
     profile.enrollmentReviewStatus = reviewStatus;
     profile.studentOpsApprovalStatus = reviewReady ? approvalStatus : "pending";
@@ -2261,7 +2265,7 @@ async function createProfileResponse(
     const blocked = statusOnly || planMismatch;
     profile.applicantStatusOnly = statusOnly;
     profile.capabilities = { ...asRecord(profile.capabilities), profileUpdates: !blocked };
-    profile.flow = { ...flow, enrollmentReviewStatus: reviewStatus, reviewReady, expectedReviewHours: null, paymentRecoveryRequired: recoveryRequired, checkoutAllowed: !blocked && flow.checkoutAllowed === true, canResumeCheckout: !blocked && flow.canResumeCheckout === true, resumeCheckoutAllowed: !blocked && flow.resumeCheckoutAllowed === true, retryPaymentAllowed: !blocked && flow.retryPaymentAllowed === true, selectionAllowed: !blocked && flow.selectionAllowed === true, canChangePlan: !blocked && flow.canChangePlan === true, dashboardAccessAllowed: false, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment ? (Number(flow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : plan ? "/student/payment" : "/student/internships") : "/assessment" };
+    profile.flow = { ...flow, enrollmentReviewStatus: reviewStatus, reviewReady, expectedReviewHours: profile.expectedReviewHours, paymentRecoveryRequired: recoveryRequired, checkoutAllowed: !blocked && flow.checkoutAllowed === true, canResumeCheckout: !blocked && flow.canResumeCheckout === true, resumeCheckoutAllowed: !blocked && flow.resumeCheckoutAllowed === true, retryPaymentAllowed: !blocked && flow.retryPaymentAllowed === true, selectionAllowed: !blocked && flow.selectionAllowed === true, canChangePlan: !blocked && flow.canChangePlan === true, dashboardAccessAllowed: false, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment ? (Number(flow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : plan ? "/student/payment" : "/student/internships") : "/assessment" };
     const finalFlow = asRecord(profile.flow);
     const eligibilityBlocker = recoveryRequired ? "PAYMENT_RECONCILIATION_REQUIRED" : planMismatch ? "PLAN_SYNC_REQUIRED" : payment.verified ? "PAYMENT_ALREADY_VERIFIED" : !officialAssessment ? "OFFICIAL_ASSESSMENT_REQUIRED" : Number(finalFlow.selectionRemainingSeconds) <= 0 ? "SELECTION_WINDOW_EXPIRED" : finalFlow.selectionAllowed !== true && finalFlow.checkoutAllowed !== true && finalFlow.canResumeCheckout !== true ? "SELECTION_NOT_AVAILABLE" : null;
     const paymentContinuation = plan !== null && !blocked && (finalFlow.checkoutClosureRequired === true || finalFlow.checkoutAllowed === true || finalFlow.canResumeCheckout === true || (officialAssessment && Number(finalFlow.selectionRemainingSeconds) > 0 && finalFlow.dateOfBirthRequired === true));
@@ -2272,7 +2276,7 @@ async function createProfileResponse(
     profile.applicantNextPath = applicantNextPath;
     profile.flow = { ...finalFlow, applicantStatusOnly: statusOnly, eligibilityBlocker, applicantJourneyStage, applicantNextPath, nextStep: recoveryRequired || planMismatch ? "PAYMENT_RECONCILIATION" : payment.verified ? "STUDENT_ADMIN_REVIEW" : officialAssessment && Number(finalFlow.selectionRemainingSeconds) <= 0 ? "PLAN_SELECTION_EXPIRED" : applicantNextPath };
     profile.internshipApplicationAllowed = asRecord(profile.flow).selectionAllowed === true;
-    profile.adminReview = payment.verified ? { ...asRecord(profile.adminReview), status: reviewStatus, reviewReady, expectedReviewHours: null } : null;
+    profile.adminReview = payment.verified ? { ...asRecord(profile.adminReview), status: reviewStatus, reviewReady, expectedReviewHours: profile.expectedReviewHours } : null;
     profile.sessionType = "student";
     profile.dashboardLoginEnabled = false;
     profile.dashboardStatus = "locked";

@@ -128,6 +128,7 @@ interface Student {
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   paymentVerifiedAt?: string;
+  paymentReviewQueuedAt?: string;
   paymentVerificationSource?: string;
   paymentGatewayOrderStatus?: string;
   paymentGatewayPaymentStatus?: string;
@@ -1437,6 +1438,12 @@ export default function StudentAdminApplicationsPage() {
 
                 <dl className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2">
                   <Field label="Review status" value={reviewStatus(selected)} />
+                  {selected.paymentReviewQueuedAt && Number.isFinite(Date.parse(selected.paymentReviewQueuedAt)) && (
+                    <>
+                      <Field label="Submitted for review" value={formatDate(selected.paymentReviewQueuedAt)} />
+                      <Field label="Review target (48 hours)" value={formatDate(new Date(Date.parse(selected.paymentReviewQueuedAt) + 48 * 3600000).toISOString())} />
+                    </>
+                  )}
                   <Field label="Reviewed by" value={selected.studentOpsApprovedByName || selected.studentOpsApprovedBy || selected.operationsApprovedBy} />
                   <Field
                     label="Approval date"

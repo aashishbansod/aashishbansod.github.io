@@ -768,24 +768,26 @@ export async function POST(
     }
     const applicationId =
       await generateUniqueApplicationId();
-    const claim = await EmailVerification.deleteOne({
-      _id: verification._id,
-      email,
-      otpHash: storedOtpHash,
-      verifiedAt: null,
-      lastSentAt: verification.lastSentAt,
-      "pendingApplication.email": email,
-      expiresAt: { $gt: new Date() },
-      attempts: { $lt: maxAttempts },
-    }).exec();
-    if (claim.deletedCount !== 1) {
-      return errorResponse("OTP session changed or expired. Please request a new OTP.", "OTP_EXPIRED", 409);
-    }
     let application;
     try {
-      application =
-        await Application.create({
+      application = await Application.db.transaction(async session => {
+        const claim = await EmailVerification.deleteOne({
+          _id: verification._id,
+          email,
+          otpHash: storedOtpHash,
+          verifiedAt: null,
+          lastSentAt: verification.lastSentAt,
+          "pendingApplication.email": email,
+          expiresAt: { $gt: new Date() },
+          attempts: { $lt: maxAttempts },
+        }).session(session).exec();
+        if (claim.deletedCount !== 1) return null;
+        return new Application({
           applicationId,
+          flowVersion: 2,
+          applicantAccessStatus: "pending",
+          enrollmentReviewStatus: "not_ready",
+          finalAccountStatus: "not_created",
           fullName:
             pending.fullName,
           email:
@@ -826,7 +828,11 @@ export async function POST(
             "not_required",
           paymentId:
             undefined,
-        });
+        }).save({ session });
+      });
+      if (!application) {
+        return errorResponse("OTP session changed or expired. Please request a new OTP.", "OTP_EXPIRED", 409);
+      }
     } catch (error) {
       if (
         isDuplicateKeyError(
@@ -887,7 +893,7 @@ export async function POST(
             internship.domain,
         },
         nextStep:
-          "Your application will be reviewed by the Main Admin. If approved, your Student ID and login password will be sent to your email.",
+          "Your application will be reviewed by the Main Admin. If approved, your Applicant ID and temporary password will be sent to your email.",
         workflow: {
           emailVerified:
             true,

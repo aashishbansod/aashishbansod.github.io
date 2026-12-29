@@ -1513,7 +1513,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
           razorpayCheckoutExpiresAt: null, paymentExpiredAt: null, paymentStatus: "unpaid",
 
-          internshipStatus: "selected", checkoutLifecycleStatus: "superseded", checkoutClosedAt: now,
+          internshipStatus: "payment-pending", checkoutLifecycleStatus: "superseded", checkoutClosedAt: now,
 
           checkoutCloseReason: "Verified unpaid checkout released for retry", paymentGatewayOrderStatus: "",
 

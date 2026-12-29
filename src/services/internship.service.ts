@@ -1267,7 +1267,7 @@ async function verifyStudentEvidence(record: VerifiedRecord): Promise<void> {
     if (hasClosedUnpaidCheckoutEvidence(payment, now) && row.orderId !== order) continue;
     if (String(row.internshipId) !== String(record.internshipId) || !/^[a-f0-9]{24}$/.test(String(record.internshipId || ""))) { blocked = true; continue; }
     if (plan && order && paymentId && row.orderId === order && row.paymentId === paymentId && state === "success" && !row.archivedAt && (!row.applicationId || String(row.applicationId) === String(record.applicationId)) && normalizeEmail(row.email) === normalizeEmail(record.email) && normalizeEmail(record.email) && normalizeInternshipPlanCode(row.planCode) === plan.planCode && numberValue(row.planDurationDays, -1) === plan.durationDays && numberValue(row.amount, -1) === plan.amount && numberValue(row.amountInPaise, -1) === plan.amountInPaise && row.currency === plan.currency && numberValue(row.totalRefundedAmount, 0) === 0 && numberValue(row.totalRefundedAmountInPaise, 0) === 0 && validPastDate(row.verifiedAt, now) && hasVerifiedPaymentEvidence(payment)) { verifiedCount++; continue; }
-    if (order && row.orderId === order && state === "pending" && !row.paymentId && !row.archivedAt && !row.checkoutClosedAt && !row.checkoutClosure && !row.gatewayPaymentCapturedAt && !["authorized", "captured", "refunded"].includes(normalizeStatus(row.gatewayPaymentStatus)) && normalizeStatus(row.gatewayOrderStatus) !== "paid" && Array.isArray(row.attempts) && row.attempts.every(value => !["authorized", "captured", "refunded"].includes(normalizeStatus(asRecord(value).status)))) { pendingCount++; continue; }
+    if (order && row.orderId === order && state === "pending" && !row.paymentId && !row.archivedAt && !row.checkoutClosedAt && !row.checkoutClosure && !row.gatewayPaymentCapturedAt && !["authorized", "captured", "refunded"].includes(normalizeStatus(row.gatewayPaymentStatus)) && normalizeStatus(row.gatewayOrderStatus) !== "paid" && Array.isArray(row.paymentAttempts) && row.paymentAttempts.every(value => !["authorized", "captured", "refunded"].includes(normalizeStatus(asRecord(value).status)))) { pendingCount++; continue; }
     blocked = true;
   }
   record[blockedLedger] = blocked || pendingCount > 1 || verifiedCount > 1 || (Boolean(order) && verifiedCount + pendingCount !== 1);
@@ -3055,7 +3055,7 @@ export async function selectInternship(
           },
         },
         {
-          new: true,
+          returnDocument: "after",
           runValidators: true,
           context: "query",
           upsert: false,
@@ -3510,7 +3510,7 @@ function buildPaymentReadiness(
   if (
     !VALID_CHECKOUT_PAYMENT_STATUSES.has(
       status.paymentStatus,
-    )
+    ) && !(status.paymentStatus === "unpaid" && !checkout.hasOrder && normalizeStatus(record.checkoutLifecycleStatus) === "superseded" && validPastDate(record.checkoutClosedAt, now))
   ) {
     return {
       ...base,

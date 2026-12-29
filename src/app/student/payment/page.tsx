@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -873,7 +874,7 @@ function PaymentPageContent() {
             <section className="mx-auto max-w-3xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xl">
               <div className="bg-gradient-to-br from-blue-950 to-blue-700 p-8 text-center text-white sm:p-12">
                 <CheckCircle2 className="mx-auto h-16 w-16 text-blue-100"/>
-                <h2 className="mt-5 text-3xl font-black">Payment successful</h2>
+                <h2 className="mt-5 text-3xl font-black">Payment Successful</h2>
                 <p className="mt-2 text-sm text-blue-100">Your payment has been verified by the server.</p>
                 <p className="mt-5 text-4xl font-black">{money(totalAmountPaise, currency)}</p>
               </div>
@@ -898,12 +899,13 @@ function PaymentPageContent() {
                   </div>
                 </div>
                 <div role="status" className="rounded-2xl border border-blue-200 bg-blue-50 p-5">
-                  <h3 className="font-extrabold text-blue-950">{opsStatus === "approved" ? "Admission approved" : opsStatus === "rejected" ? "Admission decision recorded" : reviewReady ? "Application submitted for review" : "Enrollment processing"}</h3>
-                  <p className="mt-2 text-sm leading-6 text-blue-900">{opsStatus === "approved" ? "Sign in using your separate internship credentials once received. Your applicant credentials cannot open the internship dashboard." : opsStatus === "rejected" ? "Contact support for your admission decision and any applicable payment resolution." : reviewReady ? "Your application has been forwarded to Student Administration for admission review. Once approved, your new Internship ID and independent password will be sent to your registered email." : "Your payment is verified. Enrollment synchronization is still pending; forwarding to Student Administration has not yet been confirmed."}</p>
+                  <h3 className="font-extrabold text-blue-950">{opsStatus === "approved" ? "Admission approved" : opsStatus === "rejected" ? "Admission decision recorded" : reviewReady && reviewStatus === "pending" ? "Application submitted for review" : "Enrollment processing"}</h3>
+                  <p className="mt-2 text-sm leading-6 text-blue-900">{opsStatus === "approved" ? "Sign in using your separate internship credentials once received. Your applicant credentials cannot open the internship dashboard." : opsStatus === "rejected" ? "Contact support for your admission decision and any applicable payment resolution." : reviewReady && reviewStatus === "pending" ? "Your payment has been verified successfully. Your profile has been forwarded to our Student Admin team for review. We aim to complete your profile verification within 48 hours. Once approved, your permanent Intern ID and dashboard login credentials will be sent to your registered email address." : "Your payment is verified. Enrollment synchronization is still pending; forwarding to Student Administration has not yet been confirmed."}</p>
                   <p className="mt-3 text-sm font-semibold text-blue-950">Do not make another payment for this enrollment.</p>
                 </div>
-                <button onClick={() => void refreshProfile()} className="w-full rounded-xl border px-4 py-3 text-sm font-bold">Refresh approval status</button>
-                <p className="text-sm text-slate-600">After Student Admin approval, separate internship credentials will be sent to your registered email. Your applicant credentials do not grant internship dashboard access.</p>
+                <p className="text-sm text-slate-600">Your applicant credentials are no longer valid. Keep your transaction ID for future support.</p>
+                <Link href="/payment-confirmation" prefetch={false} className="block text-center font-semibold text-blue-700">View private payment confirmation</Link>
+                <Link href="/" className="block w-full rounded-xl bg-blue-700 px-4 py-3 text-center font-bold text-white hover:bg-blue-800">Return to Home</Link>
               </div>
             </section>
           ) : state === "failed" && paymentUncertain && !canRelease ? (
@@ -912,7 +914,9 @@ function PaymentPageContent() {
               <h2 className="mt-4 text-2xl font-black">Payment status under review</h2>
               <p role="status" className="mt-3 text-sm leading-6 text-slate-700">{error || "Your payment status has not yet been confirmed."}</p>
               <p className="mt-3 font-bold text-amber-900">Do not pay again until the server confirms your eligibility.</p>
-              <button type="button" onClick={retry} className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-3 font-bold text-white">Refresh payment status</button>
+              {orderId
+                ? <Link href="/payment-confirmation" prefetch={false} className="mt-6 block rounded-xl bg-blue-600 px-5 py-3 font-bold text-white">Check payment confirmation</Link>
+                : <button type="button" onClick={retry} className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-3 font-bold text-white">Refresh payment status</button>}
               <a href="mailto:hr@cncareers.me" className="mt-4 inline-block text-sm font-semibold text-blue-700">Contact support</a>
             </section>
           ) : (!internshipId || !planCode) && !paymentUncertain && state === "failed" ? (

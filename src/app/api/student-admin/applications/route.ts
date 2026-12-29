@@ -337,7 +337,7 @@ async function authenticate(request: NextRequest): Promise<AuthenticatedAdmin> {
     rejectInternships: effective.rejectInternships,
     generateDashboardCredentials: effective.generateDashboardCredentials && effective.activateStudentDashboard,
   };
-  return { id: administrator.id, operationsActor: { authenticatedAdminId: administrator.id, session: administrator.session }, role: "Student Operations Admin", reviewer: {
+  return { id: administrator.id, operationsActor: { authenticatedAdminId: administrator.adminId, session: administrator.session }, role: "Student Operations Admin", reviewer: {
     adminId: administrator.adminId, fullName: administrator.fullName, role: "Student Operations Admin",
     mainAdminApprovalStatus: administrator.mainAdminApprovalStatus, mainAdminApproved: administrator.mainAdminApproved,
     readOnly: !permissions.approveInternships && !permissions.rejectInternships && !permissions.generateDashboardCredentials && !permissions.syncEnrollment, permissions,
@@ -712,6 +712,7 @@ const PUBLIC_STUDENT_FIELDS = [
   "razorpayPaymentId",
   "paymentCompletedAt",
   "paymentVerifiedAt",
+  "paymentReviewQueuedAt",
   "paymentVerificationSource",
   "paymentGatewayOrderStatus",
   "paymentGatewayPaymentStatus",
@@ -976,8 +977,9 @@ function getReviewEligibility(
   const reviewStatus = normalizeStatus(
     student.studentOpsApprovalStatus
   );
+  // Student stores studentOpsApprovalStatus. The Operations mirror is checked separately in validateLedger.
   const operationsStatus = normalizeStatus(
-    student.operationsApprovalStatus
+    student.operationsApprovalStatus ?? student.studentOpsApprovalStatus
   );
   const pendingReview =
     reviewStatus === "pending" &&

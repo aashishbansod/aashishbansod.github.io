@@ -1107,6 +1107,12 @@ export function getStudentApplicantDeadline(student: StudentFlowRecord): Date | 
 export function canStudentRetryPayment(student: StudentFlowRecord, now = new Date()): boolean {
   if (!canStudentSelectInternshipPlan(student, now)) return false;
   if (!student.razorpayOrderId && !student.paymentAttemptGroupId) {
+    // Plan selection sets pending before the first gateway order exists.
+    if (student.flowVersion === 2 && student.paymentStatus === "pending") {
+      return student.internshipStatus === "payment-pending" && student.checkoutLifecycleStatus === "none" &&
+        !student.razorpayCheckoutCreatedAt && !student.razorpayCheckoutExpiresAt && !student.checkoutClosedAt &&
+        !student.paymentGatewayOrderStatus && !student.paymentGatewayPaymentStatus && canStudentStartCheckout(student, now);
+    }
     return ["unpaid", "failed"].includes(student.paymentStatus ?? "") && ["none", "cancelled", "failed", "expired", "superseded"].includes(student.checkoutLifecycleStatus ?? "none");
   }
   return ["cancelled", "failed", "expired", "superseded"].includes(student.checkoutLifecycleStatus ?? "") &&

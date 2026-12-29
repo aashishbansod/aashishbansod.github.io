@@ -62,10 +62,20 @@ const INVITATION_API_PATH =
 const LEARNING_PATHS = [
   "/student/dashboard",
   "/student/tasks",
+  "/student/coding",
+  "/student/projects",
+  "/student/placement",
   "/student/progress",
-  "/student/assessment/result",
+  "/student/assessment",
+  "/api/student/assessment/start",
+  "/api/student/assessment/submit",
+  "/api/student/assessment/answer",
+  "/api/student/assessment/result",
   "/api/student/dashboard",
   "/api/student/tasks",
+  "/api/student/coding",
+  "/api/student/projects",
+  "/api/student/placement",
   "/api/student/progress",
 ] as const;
 const SHARED_STUDENT_PATHS = [
@@ -258,8 +268,7 @@ function getPolicy(
   if (within(pathname, "/assessment") || within(pathname, "/api/assessment")) return ["student"];
   if (within(pathname, "/student/assessments") || within(pathname, "/api/student/assessments")) return ["student-dashboard"];
   if (within(pathname, "/student/certificates") || within(pathname, "/api/student/certificates")) return ["student-dashboard"];
-  if (pathname === "/api/student/assessment/answer" || pathname === "/api/student/assessment/result") return ["student-dashboard"];
-  if (pathname === "/api/student/assessment" || pathname === "/api/student/assessment/attempt" || pathname === "/student/assessment") {
+  if (pathname === "/api/student/assessment" || pathname === "/api/student/assessment/attempt") {
     if (scope === "weekly") return ["student-dashboard"];
     if (scope === "selection" || scope === "entry") return ["student"];
     return ["student-dashboard"];

@@ -3,6 +3,7 @@ import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 
 import { randomUUID } from "node:crypto";
+import { confirmationCookie, confirmationLifetime, issueConfirmation } from "@/lib/payment-confirmation";
 
 import mongoose from "mongoose";
 
@@ -2453,7 +2454,7 @@ export async function POST(
 
     const title = getInternshipTitle(context.internship);
 
-    return jsonResponse({ success: true, code: result.code, message: result.message, data: {
+    const response = jsonResponse({ success: true, code: result.code, message: result.message, data: {
 
       ...data, flowVersion: current.flowVersion === 2 ? 2 : 1, applicationDomain: cleanString(current.applicationDomain || current.selectionAssessmentDomain || current.internshipTrack), checkoutExpiresInSeconds: remainingSeconds, amount: context.plan.price, amountInPaise: context.plan.priceInPaise, currency: context.plan.currency,
 
@@ -2490,6 +2491,13 @@ export async function POST(
       dashboardStatus: "locked", dashboardLoginEnabled: false, dashboardAccessAllowed: false, serverTime: new Date().toISOString(),
 
     } }, 200, requestId);
+    if (current.flowVersion === 2) {
+      response.cookies.set(confirmationCookie, issueConfirmation(String(current._id), data.orderId), {
+        httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict",
+        path: "/payment-confirmation", maxAge: confirmationLifetime,
+      });
+    }
+    return response;
 
   } catch (error) {
 

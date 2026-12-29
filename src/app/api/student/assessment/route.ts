@@ -138,7 +138,7 @@ async function getStudentContext(
   await connectDB();
   const student = (await StudentModel.findById(user.id)
     .select(
-      "_id flowVersion enrollmentId initialCredentialsRevokedAt loginEnabled applicationId adminApprovedBy adminApprovedAt studentOpsStatus paymentReconciliationRequired paymentRefundedAt emailVerified dashboardSessionVersion dashboardStudentId dashboardMustChangePassword dashboardAccountLocked dashboardCredentialsExpiresAt internshipStartedAt internshipEndsAt internshipDurationDays studentOpsApprovalStatus operationsSyncStatus resultStatus dashboardLoginEnabled dashboardStatus isActive internshipPlanCode paymentStatus internshipStatus studentId adminApprovalStatus applicationStatus",
+      "_id flowVersion enrollmentId initialCredentialsRevokedAt loginEnabled applicationId adminApprovedBy adminApprovedAt studentOpsStatus paymentReconciliationRequired paymentRefundedAt emailVerified emailVerifiedAt applicantId dashboardSessionVersion dashboardStudentId dashboardMustChangePassword dashboardAccountLocked dashboardCredentialsExpiresAt internshipStartedAt internshipEndsAt internshipDurationDays studentOpsApprovalStatus operationsSyncStatus resultStatus dashboardLoginEnabled dashboardStatus isActive internshipPlanCode paymentStatus internshipStatus studentId adminApprovalStatus applicationStatus",
     )
     .maxTimeMS(8000)
     .lean()

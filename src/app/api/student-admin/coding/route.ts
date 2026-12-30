@@ -1,3 +1,4 @@
+import { codingPdf, prepareCodingPdf, privatePdf } from "@/lib/private-assignment";
 import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
@@ -5,7 +6,7 @@ import { type Connection, type Model } from "mongoose";
 import { getCodingQuestionModel, type CodingQuestionDocument } from "@/models/CodingQuestion";
 import { getCodingSubmissionModel } from "@/models/CodingSubmission";
 import connectDB from "@/lib/db";
-import Internship, { INTERNSHIP_PLAN_PRICES } from "@/models/Internship";
+import Internship, { INTERNSHIP_PLAN_PRICES, catalogDurationDays } from "@/models/Internship";
 import {
   requireStudentAdminPermissions,
   createStudentAdminAuthErrorResponse,
@@ -17,7 +18,7 @@ export const revalidate = 0;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 50;
 const MAX_PAGE = 10000;
-const MAX_BODY_BYTES = 262144;
+const MAX_BODY_BYTES = 4358144;
 const QUERY_TIMEOUT = 15000;
 const MAX_SEARCH_LENGTH = 120;
 const MAX_CATALOG_RECORDS = 10000;
@@ -121,6 +122,7 @@ const ALLOWED_QUESTION_FIELDS = new Set([
 ]);
 const QUESTION_PROJECTION = {
   _id: 1,
+  "document.fileName": 1,
   scheduleScope: 1,
   domainKey: 1,
   timeLimitMs: 1,
@@ -1202,6 +1204,7 @@ async function loadCatalogDomains(): Promise<
         "planCode",
         "internshipPlanCode",
         "durationDays",
+        "duration",
         "durationMonths",
         "price",
         "priceInPaise",
@@ -1240,7 +1243,7 @@ async function loadCatalogDomains(): Promise<
     const plan = getPlan(row.planCode);
     if (
       !name ||
-      !plan || row.durationDays !== plan.durationDays || row.durationMonths !== plan.durationMonths || row.price !== plan.amount || row.priceInPaise !== plan.amountInPaise || row.currency !== "INR" ||
+      !plan || catalogDurationDays(row) !== plan.durationDays || row.durationMonths !== plan.durationMonths || row.price !== plan.amount || row.priceInPaise !== plan.amountInPaise || row.currency !== "INR" ||
       safeText(row.status, 30).toLowerCase() !== "active"
     ) {
       continue;
@@ -1268,6 +1271,7 @@ async function loadCatalogDomains(): Promise<
 async function validateCatalogEligibility(
   track: string,
   planCode?: PlanCode,
+  day = 1,
 ): Promise<CatalogDomain> {
   const domains = await loadCatalogDomains();
   const key = normalizeKey(track);
@@ -1281,7 +1285,7 @@ async function validateCatalogEligibility(
       "The selected internship domain is not available in the active Main Admin catalog.",
     );
   }
-  if (planCode && !domain.plans.has(planCode)) {
+  if (![...domain.plans].some(code => (!planCode || code === planCode) && PLAN_CONFIG[code].durationDays >= day)) {
     throw new CodingApiError(
       422,
       "PLAN_NOT_AVAILABLE",
@@ -1530,6 +1534,7 @@ function serializeQuestion(
     30,
   ).toLowerCase();
   return {
+    pdfName: safeText(asRecord(row.document).fileName, 180),
     scheduleScope: row.scheduleScope === "shared" ? "shared" : "plan",
     domainKey: safeText(row.domainKey, 150),
     timeLimitMs: integerValue(row.timeLimitMs) ?? 2000,
@@ -1953,6 +1958,13 @@ function validateLanguageForDomain(domain: CatalogDomain, language: string): voi
     : [];
   if (!allowed.includes(language)) throw new CodingApiError(422, "DOMAIN_LANGUAGE_NOT_ALLOWED", "Language is not configured for this internship domain.");
 }
+function applyPdfFields(input: JsonRecord, title: string) {
+  if (!input.title) input.title = title;
+  input.topic = "Coding challenge";
+  input.difficulty ??= "easy";
+  input.problemStatement = "Follow the attached coding problem PDF for all requirements.";
+  input.points ??= 0;
+}
 function assertManualPolicy(input: JsonRecord): void {
   if ((input.scheduleScope !== undefined && input.scheduleScope !== "shared") || (input.points !== undefined && input.points !== 0) || (input.testCases !== undefined && (!Array.isArray(input.testCases) || input.testCases.length !== 0)) || (input.allowResubmission !== undefined && input.allowResubmission !== true) || (input.maxAttempts !== undefined && input.maxAttempts !== 0)) throw new CodingApiError(422, "MANUAL_POLICY_REQUIRED", "Shared daily coding challenges require manual review, zero points and unlimited resubmissions.");
   const plan = input.planCode === undefined ? null : getPlan(input.planCode);
@@ -1976,20 +1988,37 @@ export async function GET(
     const administrator =
       await authorize(request);
     if (["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "")) throw new CodingApiError(403, "INVALID_ORIGIN", "Cross-site requests are not allowed.");
+    if (request.nextUrl.searchParams.get("view") === "pdf") {
+      const id = request.nextUrl.searchParams.get("id");
+      if (!id || !/^[a-f0-9]{24}$/i.test(id)) throw new CodingApiError(400,"INVALID_ID","Invalid problem.");
+      const Question = await getQuestionModel();
+      const row = await Question.findById(id).select("+document").maxTimeMS(QUERY_TIMEOUT).exec();
+      const bytes = await codingPdf(Question.db,row?.document);
+      if (!bytes) throw new CodingApiError(404,"PDF_UNAVAILABLE","Problem PDF unavailable.");
+      return privatePdf(bytes);
+    }
     if (request.nextUrl.searchParams.get("view") === "submissions") {
+      if (!administrator.effectivePermissions.evaluateInternshipCoding) throw new CodingApiError(403,"PERMISSION_DENIED","Coding review permission required.");
       const params = request.nextUrl.searchParams;
       for (const key of params.keys()) if (!["view", "page", "limit", "id"].includes(key) || params.getAll(key).length !== 1) throw new CodingApiError(400, "INVALID_QUERY", "Invalid submission query.");
       const Submission = await getCodingSubmissionModel();
       const id = params.get("id");
       const page = queryInteger(params.get("page"), "Page", 1, MAX_PAGE, 1);
       const limit = queryInteger(params.get("limit"), "Limit", 1, MAX_LIMIT, DEFAULT_LIMIT);
-      const projection = "totalTestCases maxScore submissionId studentName dashboardStudentId questionId questionTitle track language attemptNumber status evaluationStatus reviewStatus reviewNotes reviewedAt submittedAt isLatestAttempt passedTestCases";
+      const projection = "totalTestCases maxScore submissionId studentName dashboardStudentId questionId questionTitle dayNumber track language attemptNumber status evaluationStatus reviewStatus reviewNotes reviewedAt submittedAt isLatestAttempt passedTestCases";
       let data: unknown;
       if (id) {
         if (!/^[a-f0-9]{24}$/i.test(id)) throw new CodingApiError(422, "INVALID_ID", "Invalid submission ID.");
-        const record = await Submission.findById(id).select(projection + " +sourceCode").maxTimeMS(QUERY_TIMEOUT).lean().exec();
+        const record = await Submission.findById(id).select(projection + " studentOperationsId +sourceCode").maxTimeMS(QUERY_TIMEOUT).lean().exec();
         if (!record) throw new CodingApiError(404, "SUBMISSION_NOT_FOUND", "Submission not found.");
-        data = { submission: record };
+        const Question=await getQuestionModel();
+        const [question,history]=await Promise.all([
+          Question.findById(record.questionId).select("+document").maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+          Submission.find({questionId:record.questionId,studentOperationsId:record.studentOperationsId}).select("attemptNumber reviewStatus reviewNotes submittedAt").sort({attemptNumber:-1}).limit(50).maxTimeMS(QUERY_TIMEOUT).lean().exec()
+        ]);
+        const detail:JsonRecord={...record};
+        delete detail.studentOperationsId;
+        data = { submission: {...detail,hasPdf:!!question?.document,history} };
       } else {
         const filter = { isLatestAttempt: true };
         const [records, total] = await Promise.all([
@@ -2203,7 +2232,7 @@ export async function POST(
       body,
       new Set([
         "action",
-        "question",
+        "question", "pdfUpload",
       ]),
     );
     if (
@@ -2222,13 +2251,16 @@ export async function POST(
         "A valid question object is required.",
       );
     }
+    const upload = await prepareCodingPdf(body.pdfUpload);
+    if (!upload) throw new CodingApiError(422,"INVALID_PDF","Select a readable PDF up to 3 MiB.");
+    applyPdfFields(body.question, upload.title);
     assertManualPolicy(body.question);
     const question = validateQuestion(
       { ...body.question, durationDays: 180, planCode: "SIX_MONTHS" },
     );
     const domain =
       await validateCatalogEligibility(
-        question.track,
+        question.track, undefined, question.dayNumber,
       );
     const Question =
       await getQuestionModel();
@@ -2245,8 +2277,7 @@ export async function POST(
     const currentAdministrator = await authorize(request);
     if (currentAdministrator.id !== administrator.id || currentAdministrator.permissionsVersion !== administrator.permissionsVersion || currentAdministrator.sessionVersion !== administrator.sessionVersion) throw new CodingApiError(403, "IDENTITY_CHANGED", "Administrator session changed.");
     const administratorId = validateText(
-      administrator.adminId ||
-        administrator.id,
+      administrator.id,
       "Administrator identifier",
       {
         required: true,
@@ -2254,7 +2285,9 @@ export async function POST(
         singleLine: true,
       },
     );
+    await upload.store(Question.db);
     const created = await Question.create({
+      document: upload.metadata,
       scheduleScope: "shared",
       domainKey: domain.key,
       ...executionPolicy(body.question),
@@ -2402,28 +2435,32 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
       doc.$where = { isLatestAttempt: true, reviewStatus: "not-reviewed", status: doc.status, evaluationStatus: doc.evaluationStatus };
       doc.reviewStatus = body.decision;
       doc.reviewNotes = reason;
-      doc.reviewedBy = validateText(current.adminId || current.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
+      doc.reviewedBy = validateText(current.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
       doc.reviewedAt = new Date();
       await doc.save();
       return jsonResponse({ success: true, data: { id: String(doc._id), reviewStatus: doc.reviewStatus, reviewedAt: doc.reviewedAt }, requestId }, 200, requestId);
     }
-    assertAllowedFields(body, new Set(["action", "id", "expectedVersion", "question"]));
+    assertAllowedFields(body, new Set(["action", "id", "expectedVersion", "question", "pdfUpload"]));
     if (typeof body.id !== "string" || !/^[a-f0-9]{24}$/i.test(body.id)) throw new CodingApiError(422, "INVALID_ID", "Invalid question ID.");
     const expectedVersion = validateInteger(body.expectedVersion, "Version", 1, 999999);
     if (body.action !== "update-question" && body.action !== "publish-question" && body.action !== "archive-question") throw new CodingApiError(400, "INVALID_ACTION", "Unsupported action.");
     const Question = await getQuestionModel();
     await ensureUniqueSlotIndex(Question);
-    const doc = await Question.findById(body.id).select("+testCases").maxTimeMS(QUERY_TIMEOUT).exec();
+    const doc = await Question.findById(body.id).select("+testCases +document").maxTimeMS(QUERY_TIMEOUT).exec();
     if (!doc) throw new CodingApiError(404, "QUESTION_NOT_FOUND", "Question not found.");
     if (doc.version !== expectedVersion || doc.status !== "draft") throw new CodingApiError(409, "QUESTION_LOCKED", "Only the current draft can be modified.");
-    const actor = validateText(administrator.adminId || administrator.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
+    const actor = validateText(administrator.id, "Administrator identifier", { required: true, max: 100, singleLine: true });
     if (body.action === "update-question") {
       if (!isRecord(body.question)) throw new CodingApiError(422, "INVALID_QUESTION", "Question object required.");
+      const upload = await prepareCodingPdf(body.pdfUpload);
+      if (body.pdfUpload !== undefined && (!upload || doc.scheduleScope !== "shared")) throw new CodingApiError(422,"INVALID_PDF","Invalid problem PDF.");
+      if (upload || doc.document) applyPdfFields(body.question, upload?.title ?? doc.title);
       if (doc.scheduleScope === "shared") assertManualPolicy(body.question);
       const updated = validateQuestion(doc.scheduleScope === "shared" ? { ...body.question, durationDays: 180, planCode: "SIX_MONTHS" } : body.question);
       if (normalizeKey(updated.track) !== normalizeKey(doc.track) || updated.durationDays !== doc.durationDays || updated.dayNumber !== doc.dayNumber) throw new CodingApiError(409, "IMMUTABLE_SLOT", "Question schedule cannot be changed.");
-      const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : updated.planCode);
+      const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : updated.planCode, doc.dayNumber);
       validateLanguageForDomain(domain, updated.language);
+      if (upload) { await upload.store(Question.db); doc.set("document",upload.metadata); }
       doc.set(executionPolicy({ timeLimitMs: doc.timeLimitMs, memoryLimitMb: doc.memoryLimitMb, ...body.question }));
       doc.set({ ...updated, track: doc.track, ...attemptPolicy({ allowResubmission: doc.allowResubmission, maxAttempts: doc.maxAttempts, estimatedMinutes: doc.estimatedMinutes, ...body.question }) });
       if (doc.scheduleScope === "shared") {
@@ -2433,15 +2470,17 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
       }
       if (body.question.starterCode !== undefined) doc.set("starterCode", validateText(body.question.starterCode, "Starter code", { max: 20000, preserveWhitespace: true }));
     } else {
+      if (body.pdfUpload !== undefined) throw new CodingApiError(400,"INVALID_ACTION","Only drafts accept PDF changes.");
       if (body.question !== undefined) throw new CodingApiError(400, "UNSUPPORTED_FIELDS", "Question content is not allowed for this action.");
       if (body.action === "publish-question") {
         const plan = getPlanByDays(doc.durationDays);
         if (!plan || doc.planCode !== plan.code) throw new CodingApiError(422, "INVALID_PLAN", "Canonical plan required.");
-        const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : plan.code);
+        const domain = await validateCatalogEligibility(doc.track, doc.scheduleScope === "shared" ? undefined : plan.code, doc.dayNumber);
         if (doc.scheduleScope !== "shared") throw new CodingApiError(409, "LEGACY_QUESTION", "Create a shared daily challenge for the new curriculum.");
         if (doc.domainKey !== domain.key || !Number.isSafeInteger(doc.dayNumber) || doc.dayNumber < 1 || doc.dayNumber > 180) throw new CodingApiError(422, "INVALID_SLOT", "Invalid shared curriculum slot.");
         validateLanguageForDomain(domain, doc.language);
         if (doc.scheduleScope === "shared") doc.set({ points: 0, testCases: [], allowResubmission: true, maxAttempts: 0 });
+        if (doc.document && !await codingPdf(Question.db,doc.document)) throw new CodingApiError(409,"PDF_UNAVAILABLE","Replace the unavailable PDF.");
         doc.status = "published";
         doc.publishedBy = actor;
         doc.publishedAt = new Date();

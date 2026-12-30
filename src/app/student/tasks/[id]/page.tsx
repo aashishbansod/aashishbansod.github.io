@@ -1,4 +1,5 @@
 "use client";
+import AssignmentViewer from "@/app/AssignmentViewer";
 
 import TaskEditor from "../TaskEditor";
 import { TaskPreview, type Run } from "../TaskPreview";
@@ -55,6 +56,7 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
   const [tab, setTab] = useState<keyof FrontendCode>("html");
   const [preview, setPreview] = useState<Run | null>(null);
   const [split,setSplit] = useState(50);
+  const [pane,setPane]=useState<"both"|"editor"|"output">("both");
   const [output,setOutput] = useState(false);
   const [instructionsOpen, setInstructionsOpen] = useState(false);
   const initialized = useRef("");
@@ -64,9 +66,6 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
   const [draftBlocked, setDraftBlocked] = useState(false);
   const [draftSaving, setDraftSaving] = useState(false);
   const [savedCodeSnapshot, setSavedCodeSnapshot] = useState("");
-  const [pdfUrl, setPdfUrl] = useState("");
-  const [pdfError, setPdfError] = useState("");
-  const [pdfLoading, setPdfLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [now, setNow] = useState(0);
   const clock = useRef<{ server: number; received: number } | null>(null);
@@ -106,7 +105,7 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
   }, [workspace]);
   function runCode() {
     if (uncertain || !validCode(code) || !workspace || now >= Date.parse(workspace.internshipEndsAt)) return;
-    setPreview({source:code,id:crypto.randomUUID()}); setOutput(true); setInstructionsOpen(false);
+    setPreview({source:code,id:crypto.randomUUID()}); setOutput(true); setPane("both"); setInstructionsOpen(false);
 
 
   }
@@ -144,27 +143,7 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty, frontend]);
-  useEffect(() => {
-    if (!instructionsOpen || !workspace?.pdfAvailable || uncertain) return;
-    const controller = new AbortController();
-    let url = "";
-    void (async () => {
-      setPdfLoading(true);
-      setPdfError("");
-      try {
-        const result = await request(`/api/student/tasks?${new URLSearchParams({ taskId: id, view: "pdf" })}`, { signal: controller.signal });
-        const pdf = result.pdf;
-        if (!object(pdf) || typeof pdf.contentBase64 !== "string" || pdf.contentBase64.length > 4194304 || typeof pdf.sizeBytes !== "number") throw new Error("Invalid PDF response.");
-        const raw = atob(pdf.contentBase64);
-        if (raw.length !== pdf.sizeBytes || !raw.startsWith("%PDF-")) throw new Error("Invalid PDF content.");
-        if (controller.signal.aborted) return;
-        url = URL.createObjectURL(new Blob([Uint8Array.from(raw, c => c.charCodeAt(0))], { type: "application/pdf" }));
-        setPdfUrl(url);
-      } catch (cause) { if (!controller.signal.aborted) setPdfError(cause instanceof Error ? cause.message : "Unable to load PDF."); }
-      finally { if (!controller.signal.aborted) setPdfLoading(false); }
-    })();
-    return () => { controller.abort(); if (url) URL.revokeObjectURL(url); setPdfUrl(""); setPdfLoading(false); };
-  }, [id, instructionsOpen, workspace?.pdfAvailable, workspace?.internshipEndsAt, uncertain]);
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); if (!canSubmit || !task || !workspace || busy.current || draftBlocked) return;
     setError(""); setNotice("");
@@ -188,10 +167,10 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
           if (dirty && !window.confirm("Leave without saving your latest edits?")) e.preventDefault();
         }}>← Back to Tasks</Link>
         <h1 className="mr-auto max-w-full truncate px-2 font-semibold">Day {task.dayNumber} · {task.title}</h1>
-        <button type="button" className={tool} onClick={()=>setInstructionsOpen(!instructionsOpen)}>Instructions{workspace.pdfAvailable && " / PDF"}</button>
+        <button type="button" className={tool} onClick={()=>setInstructionsOpen(!instructionsOpen)}>{workspace.pdfAvailable ? "View Task PDF" : "Instructions"}</button>
         <button type="button" className={tool} disabled={!canSubmit || !dirty || draftSaving || saving || draftBlocked} onClick={()=>void saveDraft()}>Save draft</button>
         <button type="button" className={tool} onClick={runCode}>{preview ? "Run again" : "Run"}</button>
-        <form onSubmit={submit}><button className="rounded-lg bg-blue-500 px-3 py-2 text-xs font-bold disabled:opacity-50" disabled={!canSubmit || saving || draftSaving || draftBlocked || !code.html.trim()}>{submission ? "Resubmit" : "Submit task"}</button></form>
+        <form onSubmit={submit}><button className="rounded-lg bg-blue-500 px-3 py-2 text-xs font-bold disabled:opacity-50" disabled={!canSubmit || saving || draftSaving || draftBlocked || !code.html.trim()}>{submission?.status === "approved" ? "Approved · Locked" : submission?.status === "submitted" || submission?.status === "under-review" ? "Pending review" : submission ? "Resubmit" : "Submit task"}</button></form>
         <button type="button" className={tool} onClick={async e=>{
           try { if(document.fullscreenElement) await document.exitFullscreen();
             else await e.currentTarget.closest("dialog")?.querySelector("section")?.parentElement?.requestFullscreen();
@@ -202,8 +181,9 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
         {draftBlocked && <button className={control} onClick={()=>{ if(window.confirm("Discard local changes and load the server draft?")){ initialized.current=""; setRevision(v=>v+1); } }}>Load saved draft</button>}
         <span role="status">{draftBlocked || draftSaving || draftState.startsWith("Save unconfirmed") ? draftState : dirty ? "Unsaved changes" : draftState}</span>
         <span>{submission ? label(submission.status) + " · " : ""}Due {date(task.access.dueAt)}</span>
+        <div className="hidden gap-2 lg:flex">{(["editor","both","output"] as const).map(p=><button key={p} aria-pressed={pane===p} className="rounded-lg px-3 py-1.5 capitalize aria-pressed:bg-blue-100 aria-pressed:text-blue-800" onClick={()=>setPane(p)}>{p==="both"?"Split":p}</button>)}</div>
         <label className="hidden items-center gap-2 lg:flex">Editor width
-          <input type="range" min="30" max="70" value={split} onChange={e=>setSplit(Number(e.target.value))}/>
+          <input type="range" disabled={pane!=="both"} min="30" max="70" value={split} onChange={e=>setSplit(Number(e.target.value))}/>
         </label>
         <div className="flex gap-3 lg:hidden">
           <button aria-pressed={!instructionsOpen && !output} onClick={()=>{setInstructionsOpen(false);setOutput(false)}}>Editor</button>
@@ -212,18 +192,19 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
       </div>
       {(notice || error || submission?.feedback) && <p role="status" className="max-h-20 overflow-auto break-words bg-amber-50 p-2 text-sm text-amber-900">{error || notice || submission?.feedback}</p>}
       <section className="relative flex min-h-0 flex-1">
-        <div style={{"--editor":split+"%"} as React.CSSProperties} className={(output ? "hidden " : "flex ")+"min-w-0 w-full flex-col bg-slate-950 text-white lg:flex lg:w-(--editor)"}>
+        <div style={{"--editor":split+"%"} as React.CSSProperties} className={(output ? "hidden " : "flex ")+"min-w-0 w-full flex-col bg-slate-950 text-white " + (pane==="output"?"lg:hidden":pane==="both"?"lg:flex lg:w-(--editor)":"lg:flex lg:w-full")}>
           <div className="flex border-b border-slate-700">{(["html","css","javascript"] as const).map(name =>
-            <button key={name} aria-pressed={tab===name} onClick={()=>setTab(name)} className="px-4 py-3 text-xs font-semibold aria-pressed:bg-blue-700">{name.toUpperCase()}</button>)}</div>
+            <button key={name} aria-pressed={tab===name} onClick={()=>setTab(name)} className="px-4 py-3 text-xs font-semibold aria-pressed:bg-blue-700">{name === "javascript" ? "JavaScript" : name.toUpperCase()}</button>)}</div>
           <TaskEditor key={tab} language={tab} value={code[tab]} locked={!canSubmit || saving}
             update={value=>setCode(old=>({...old,[tab]:value}))}/>
         </div>
-        <div className={(output ? "block " : "hidden ")+"min-w-0 flex-1 lg:block"}>
+        <div className={(output ? "block " : "hidden ")+"min-w-0 flex-1 "+(pane==="editor"?"lg:hidden":"lg:block")}>
           {preview ? <TaskPreview key={preview.id} run={preview} stop={()=>setPreview(null)}/> :
             <div className="grid h-full place-items-center text-sm text-slate-600">Select Run to preview your work.</div>}
         </div>
-        {instructionsOpen && <aside className="absolute inset-y-0 right-0 z-10 w-full max-w-2xl overflow-auto bg-white p-5 shadow-xl">
+        {instructionsOpen && <aside className="absolute inset-y-0 left-0 z-10 w-full max-w-full resize-x overflow-auto bg-white p-5 shadow-xl lg:static lg:order-first lg:w-1/3 lg:min-w-72 lg:max-w-1/2">
           <button type="button" className={control} onClick={()=>setInstructionsOpen(false)}>Close instructions</button>
+          {workspace.pdfAvailable && <AssignmentViewer key={id} src={"/api/student/tasks?view=pdf&taskId="+id}/>}
           <h2 className="my-4 text-xl font-bold">{task.title}</h2>
           <p className="whitespace-pre-wrap break-words">{task.description}</p>
           <p className="my-4 whitespace-pre-wrap break-words">{task.instructions}</p>
@@ -232,9 +213,7 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
           {task.evaluationRubric.map(item=><p key={item.criterion}>{item.criterion} · {item.description}</p>)}
           {task.resources.map((r,i)=><a key={i} className="block text-blue-700 underline" href={r.url} target="_blank" rel="noopener noreferrer">{r.title}</a>)}
           {submission?.attempts.map(a=><p className="mt-3" key={a.attemptNumber}>Attempt {a.attemptNumber} · {date(a.submittedAt)} · {a.review?.feedback || "Pending review"}</p>)}
-          {pdfLoading && "Loading PDF…"}{pdfError}
-          {pdfUrl && <><a className="my-3 block text-blue-700 underline" href={pdfUrl} download="instructions.pdf">Download PDF</a>
-            <iframe title="Instructions PDF" sandbox="" referrerPolicy="no-referrer" src={pdfUrl} className="h-[65vh] w-full"/></>}
+
         </aside>}
       </section>
       </div>
@@ -250,7 +229,7 @@ function StudentTaskDetailPageContent({ id }: { id: string }) {
     {!loading && workspace && task && !uncertain && now < end && <>
       <header className="rounded-3xl border border-blue-200 bg-gradient-to-br from-blue-50 via-white to-blue-50 p-6 sm:p-9 shadow-xl"><p className="text-xs font-semibold uppercase tracking-widest text-blue-700">CyberNet Technology · Training & Evaluation</p><h1 className="mt-3 break-words text-3xl font-bold">{task.title}</h1><p className="mt-3 text-slate-700">{task.domain} · {plans[workspace.planCode].name} · ₹{plans[workspace.planCode].price.toLocaleString("en-IN")} · Day {task.dayNumber} of {task.durationDays}</p><p className="mt-2 text-xs text-blue-800">Intern ID: {workspace.internId} · Verified enrollment</p><div className="mt-5 flex flex-wrap gap-3 text-sm"><span className="rounded-lg bg-blue-500/20 px-3 py-2 capitalize">{submission ? label(submission.status) : task.submissionRequired ? canSubmit ? "Available" : "Submission closed" : "Learning activity"}</span><span className="rounded-lg bg-slate-100 px-3 py-2 capitalize">{task.difficulty}</span><span className="rounded-lg bg-slate-100 px-3 py-2">{task.estimatedMinutes} minutes</span>{!frontend && <span className="rounded-lg bg-slate-100 px-3 py-2">{task.maximumPoints} points</span>}</div></header>
       <div className="grid gap-4 sm:grid-cols-3">{[["Submission deadline", date(task.access.dueAt)], ["Internship ends", date(workspace.internshipEndsAt)], [frontend ? "Review" : "Passing score", frontend ? "Student Admin approval" : `${task.passingPoints} / ${task.maximumPoints}`]].map(([name, value]) => <section key={name} className={panel}><p className="text-xs text-slate-600">{name}</p><p className="mt-2 font-semibold">{value}</p></section>)}</div>
-      <section className={panel}><button type="button" className={control} onClick={() => setInstructionsOpen(v => !v)}>{instructionsOpen ? "Hide instructions" : "Show task instructions"}</button>{frontend && <p className="mt-2 text-xs text-slate-500">{workspace.pdfAvailable ? "PDF instructions available" : "No PDF instructions attached"}</p>}{instructionsOpen && workspace.pdfAvailable && <div className="mt-4">{pdfLoading && <p role="status">Loading PDF…</p>}{pdfError && <p role="alert">{pdfError}</p>}{pdfUrl && <><iframe title="Task PDF instructions" sandbox="" referrerPolicy="no-referrer" src={pdfUrl} className="h-[600px] w-full rounded-xl border"/><a href={pdfUrl} download="task-instructions.pdf" className="mt-2 inline-block text-sm text-blue-700">Download instructions</a></>}</div>}{(!frontend || instructionsOpen) && <><h2 className="mt-4 text-xl font-bold">Task description</h2><p className="mt-4 whitespace-pre-wrap break-words leading-7 text-slate-700">{task.description}</p><h2 className="mt-7 text-lg font-bold">Instructions</h2><p className="mt-3 whitespace-pre-wrap break-words leading-7 text-slate-700">{task.instructions}</p>{task.learningObjectives.length > 0 && <><h2 className="mt-7 font-bold">Learning objectives</h2><ul className="mt-3 list-disc space-y-2 pl-5 text-slate-700">{task.learningObjectives.map((item, i) => <li key={i} className="break-words">{item}</li>)}</ul></>}{task.expectedOutcome && <><h2 className="mt-7 font-bold">Expected outcome</h2><p className="mt-3 whitespace-pre-wrap break-words text-slate-700">{task.expectedOutcome}</p></>}</>}</section>
+      <section className={panel}><button type="button" className={control} onClick={() => setInstructionsOpen(v => !v)}>{instructionsOpen ? "Hide instructions" : workspace.pdfAvailable ? "View Task PDF" : "Show task instructions"}</button>{frontend && <p className="mt-2 text-xs text-slate-500">{workspace.pdfAvailable ? "PDF instructions available" : "No PDF instructions attached"}</p>}{instructionsOpen && workspace.pdfAvailable && <div className="mt-4"><AssignmentViewer key={id} src={"/api/student/tasks?view=pdf&taskId="+id}/></div>}{(!frontend || instructionsOpen) && <><h2 className="mt-4 text-xl font-bold">Task description</h2><p className="mt-4 whitespace-pre-wrap break-words leading-7 text-slate-700">{task.description}</p><h2 className="mt-7 text-lg font-bold">Instructions</h2><p className="mt-3 whitespace-pre-wrap break-words leading-7 text-slate-700">{task.instructions}</p>{task.learningObjectives.length > 0 && <><h2 className="mt-7 font-bold">Learning objectives</h2><ul className="mt-3 list-disc space-y-2 pl-5 text-slate-700">{task.learningObjectives.map((item, i) => <li key={i} className="break-words">{item}</li>)}</ul></>}{task.expectedOutcome && <><h2 className="mt-7 font-bold">Expected outcome</h2><p className="mt-3 whitespace-pre-wrap break-words text-slate-700">{task.expectedOutcome}</p></>}</>}</section>
       {task.resources.length > 0 && <section className={panel}><h2 className="text-lg font-bold">Learning resources</h2><div className="mt-4 grid gap-3 sm:grid-cols-2">{task.resources.map((resource, i) => <article key={i} className="rounded-xl border border-slate-300 p-4"><p className="text-xs capitalize text-slate-600">{resource.type}</p>{https(resource.url) ? <a href={resource.url} target="_blank" rel="noopener noreferrer" className="mt-2 block break-words font-semibold text-blue-700">{resource.title} ↗</a> : <p className="mt-2">{resource.title}</p>}<p className="mt-2 break-words text-sm text-slate-600">{resource.description}</p></article>)}</div></section>}
       {task.evaluationRubric.length > 0 && <section className={panel}><h2 className="text-lg font-bold">Evaluation criteria</h2><div className="mt-4 divide-y divide-slate-200">{task.evaluationRubric.map((item, i) => <div key={i} className="flex justify-between gap-4 py-4"><div><h3 className="font-semibold break-words">{item.criterion}</h3><p className="mt-1 text-sm text-slate-600 break-words">{item.description}</p></div>{!frontend && <span className="shrink-0 text-blue-700">{item.maximumPoints} pts</span>}</div>)}</div></section>}
       {submission && <section className={panel}><h2 className="text-xl font-bold">Submission and review</h2><p className="mt-3 capitalize text-blue-700">{label(submission.status)} · Attempt {submission.attemptCount}/{submission.maximumAttempts}</p>{!frontend && submission.awardedPoints !== null && <p className="mt-3 text-2xl font-bold">{submission.awardedPoints}/{submission.maximumPoints} points</p>}{submission.feedback && <p className="mt-4 whitespace-pre-wrap break-words rounded-xl bg-slate-50 p-4 text-slate-700">{submission.feedback}</p>}<p className="mt-3 text-sm text-slate-600">Remaining attempts: {submission.remainingAttempts}. {submission.completionEligible ? "Approved completion evidence recorded." : "Completion approval is not yet recorded."}</p>{submission.content && <div className="mt-5 space-y-2 rounded-xl bg-slate-50 p-4"><h3 className="font-semibold">Latest submitted work</h3><p className="whitespace-pre-wrap break-words text-sm text-slate-700">{submission.content.text}</p>{[...submission.content.links, submission.content.repositoryUrl].filter(Boolean).map((url, i) => https(url) ? <a key={i} href={url} target="_blank" rel="noopener noreferrer" className="block break-all text-sm text-blue-700">{url}</a> : <p key={i} className="break-all text-sm">{url}</p>)}</div>}<h3 className="mt-6 font-bold">Attempt history</h3>{submission.attempts.map(attempt => <details key={attempt.attemptNumber} className="mt-3 rounded-xl border border-slate-300 p-4"><summary className="cursor-pointer text-sm">Attempt {attempt.attemptNumber} · {date(attempt.submittedAt)}{attempt.lateSubmission ? " · Late" : ""}</summary>{attempt.review ? <div className="mt-3 space-y-2 text-sm"><p className="capitalize">{label(attempt.review.decision)} · {!frontend && `${attempt.review.score ?? "—"} points`}</p><p className="whitespace-pre-wrap break-words text-slate-700">{attempt.review.feedback}</p>{attempt.review.rubricScores?.map((score, i) => <div key={i} className="rounded-lg bg-slate-50 p-3"><p>{score.criterion}{!frontend && `: ${score.awardedPoints}/${score.maximumPoints}`}</p><p className="break-words text-slate-600">{score.feedback}</p></div>)}</div> : <p className="mt-3 text-sm text-slate-600">Awaiting review.</p>}</details>)}</section>}

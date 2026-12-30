@@ -1,6 +1,7 @@
+import { codingPdf, privatePdf } from "@/lib/private-assignment";
 import "server-only";
 
-import { prepareBrowserCodingExecution, validateManualCodingSubmission, CodingServiceError } from "@/services/coding.service";
+import { executeCodingSource, hasCodingExecutor, prepareBrowserCodingExecution, validateManualCodingSubmission, CodingServiceError } from "@/services/coding.service";
 
 import { NextRequest, NextResponse } from "next/server";
 
@@ -756,6 +757,11 @@ async function assertCurrentContext(session: Awaited<ReturnType<typeof authentic
   return fresh;
 }
 
+type CodingDraft = {_id:string; sourceCode:string; input:string; revision:number; updatedAt:Date};
+function draftKey(owner:string, questionId:string, version:number, attempt:number){
+  return createHash("sha256").update(JSON.stringify([owner,questionId,version,attempt])).digest("hex");
+}
+
 function handleError(error: unknown, requestId: string) {
 
   if (error instanceof CodingServiceError || error instanceof RouteError || error instanceof StudentTaskModelError || error instanceof StudentOperationsServiceError) return failure(requestId, error.code, error.message, error.statusCode);
@@ -784,7 +790,7 @@ export async function GET(request: NextRequest) {
 
     for (const key of params.keys()) if (!["view", "page", "limit", "questionId", "dayNumber"].includes(key) || params.getAll(key).length !== 1) fail("INVALID_QUERY", "Unsupported query parameter.");
 
-    const view = enumValue(params.get("view") ?? "questions", ["questions", "overview", "submissions"] as const, "view");
+    const view = enumValue(params.get("view") ?? "questions", ["questions", "overview", "submissions", "pdf"] as const, "view");
 
     const page = queryInteger(params, "page", 1, 1000);
 
@@ -798,6 +804,7 @@ export async function GET(request: NextRequest) {
 
     const Submissions = await getCodingSubmissionModel();
 
+    if (view === "pdf" && !id) fail("INVALID_QUERY","Select a problem.");
     if (id) {
       if (view === "submissions" || params.has("dayNumber")) fail("INVALID_QUERY", "Question detail cannot be combined with these filters.");
 
@@ -805,12 +812,24 @@ export async function GET(request: NextRequest) {
 
       if (!question) fail("QUESTION_NOT_FOUND", "Coding question unavailable.", 404);
 
+      if (view === "pdf") {
+        const bytes = await codingPdf(Questions.db,question.document);
+        if (!bytes) fail("PDF_UNAVAILABLE","Problem PDF unavailable.",404);
+        await assertCurrentContext(session,ctx);
+        return privatePdf(bytes);
+      }
       const submissions = await Submissions.find({ ...ctx.owner, questionId: id }).select(SUBMISSION_FIELDS + " +sourceCode").sort({ attemptNumber: -1 }).limit(50).maxTimeMS(QUERY_TIMEOUT).lean().exec();
 
       const { document, testCases, ...publicQuestion } = question;
+      const latest = submissions[0];
+      const draft = !latest || ["rejected","rework"].includes(latest.reviewStatus)
+        ? await Questions.db.db!.collection<CodingDraft>("coding_drafts").findOne({
+            _id:draftKey(ctx.owner.studentOperationsId,id,question.version,latest?.attemptNumber??0)
+          },{maxTimeMS:QUERY_TIMEOUT,projection:{_id:0,sourceCode:1,input:1,revision:1}})
+        : null;
 
       await assertCurrentContext(session, ctx);
-      return success(requestId, { ...ctx.meta, question: { ...publicQuestion, document: document ? { fileName: document.fileName, sizeBytes: document.sizeBytes } : null, sampleTestCases: (testCases ?? []).filter(item => item.isHidden === false).map(item => ({ input: item.input, expectedOutput: item.expectedOutput })) }, submissions });
+      return success(requestId, { ...ctx.meta, draft, question: { ...publicQuestion, remoteExecution:hasCodingExecutor(question.language), document: document ? { fileName: document.fileName, sizeBytes: document.sizeBytes } : null, sampleTestCases: (testCases ?? []).filter(item => item.isHidden === false).map(item => ({ input: item.input, expectedOutput: item.expectedOutput })) }, submissions });
 
     }
 
@@ -830,7 +849,7 @@ export async function GET(request: NextRequest) {
     const [questions, total] = await Promise.all([Questions.find(filter).select(QUESTION_FIELDS).sort({ dayNumber: 1, _id: 1 }).skip((page-1)*limit).limit(limit).maxTimeMS(QUERY_TIMEOUT).lean().exec(), Questions.countDocuments(filter).maxTimeMS(QUERY_TIMEOUT).exec()]);
 
     await assertCurrentContext(session, ctx);
-      return success(requestId, { ...ctx.meta, questions, pagination: { page, limit, total, totalPages: Math.ceil(total/limit) } });
+      return success(requestId, { ...ctx.meta, questions:questions.map(item=>({...item,remoteExecution:hasCodingExecutor(item.language)})), pagination: { page, limit, total, totalPages: Math.ceil(total/limit) } });
 
   } catch (error) { return handleError(error, requestId); }
 
@@ -851,6 +870,30 @@ export async function POST(request: NextRequest) {
 
     const body = await readBody(request);
 
+    if (body.action === "save-draft") {
+      allowedFields(body,["action","questionId","sourceCode","input","revision","attemptNumber","version"]);
+      const id=objectId(body.questionId);
+      const {sourceCode,input,revision}=body;
+      if(typeof sourceCode!=="string" || sourceCode.includes("\0") || Buffer.byteLength(sourceCode)>100000 ||
+        typeof input!=="string" || input.includes("\0") || Buffer.byteLength(input)>20000 ||
+        typeof revision!=="number" || !Number.isSafeInteger(revision) || revision<0) fail("INVALID_DRAFT","Invalid draft.");
+      const ctx=await context(session);
+      const Questions=await getCodingQuestionModel();
+      const Submissions=await getCodingSubmissionModel();
+      const question=await Questions.findOne({...ctx.scope,_id:new mongoose.Types.ObjectId(id)}).select("version").lean().maxTimeMS(QUERY_TIMEOUT).exec();
+      if(!question || body.version!==question.version) fail("QUESTION_UNAVAILABLE","Refresh this problem.",409);
+      const prior=await Submissions.findOne({...ctx.owner,questionId:id}).sort({attemptNumber:-1}).select("attemptNumber reviewStatus isLatestAttempt").lean().maxTimeMS(QUERY_TIMEOUT).exec();
+      if(body.attemptNumber!==(prior?.attemptNumber??0) || (prior && (!prior.isLatestAttempt || !["rejected","rework"].includes(prior.reviewStatus)))) fail("ATTEMPT_RESTRICTED","This attempt is locked.",409);
+      const _id=draftKey(ctx.owner.studentOperationsId,id,question.version,prior?.attemptNumber??0);
+      const drafts=Questions.db.db!.collection<CodingDraft>("coding_drafts");
+      await assertCurrentContext(session,ctx);
+      const changes={sourceCode,input,revision:revision+1,updatedAt:new Date()};
+      if(!revision){
+        try {await drafts.insertOne({_id,...changes});}
+        catch(error){if(error instanceof Error && "code" in error && error.code===11000) fail("DRAFT_CHANGED","A newer draft exists.",409);throw error;}
+      } else if(!(await drafts.updateOne({_id,revision},{$set:changes})).matchedCount) fail("DRAFT_CHANGED","A newer draft exists.",409);
+      return success(requestId,{revision:changes.revision});
+    }
     if (body.action === "run-code") {
 
       allowedFields(body, ["action", "questionId", "language", "sourceCode", "input"]);
@@ -881,6 +924,12 @@ export async function POST(request: NextRequest) {
 
       if (previous && !["rejected", "rework"].includes(previous.reviewStatus)) fail("ATTEMPT_RESTRICTED", "Execution is unavailable while a submission is locked.", 409);
 
+      if (hasCodingExecutor(language)) {
+        await assertCurrentContext(session,ctx);
+        const result=await executeCodingSource({language,sourceCode,input,timeLimitMs:question.timeLimitMs??2000,memoryLimitMb:question.memoryLimitMb??128});
+        await assertCurrentContext(session,ctx);
+        return success(requestId,{executionMode:"isolated",executionPerformed:true,result});
+      }
       const execution = prepareBrowserCodingExecution({ language, sourceCode, input, timeLimitMs: question.timeLimitMs ?? 2000, memoryLimitMb: question.memoryLimitMb ?? 128 });
 
       await assertCurrentContext(session, ctx);

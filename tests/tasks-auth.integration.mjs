@@ -29,7 +29,18 @@ test("Student Admin login cookie through proxy and Tasks handlers",async t=>{
   const {insertedId:_id}=await Admin.collection.insertOne(admin);
   const input={mode:"student-admin",identifier:admin.email,password};
   const domain="Web Development";
-  await load("../src/models/Internship.ts").default.collection.insertOne({domain,status:"active",planCode:"ONE_MONTH",price:499,durationDays:30});
+  const {default:Internship,INTERNSHIP_PLAN_CONFIG}=load("../src/models/Internship.ts");
+  const catalog=Internship.collection;
+  const sample=JSON.parse(process.env.TASK_CATALOG_SAMPLE || "[]");
+  for(const row of sample) await catalog.insertOne({...row,status:"active"});
+  const legacy={domain,status:"active",planCode:"ONE_MONTH",durationMonths:1,duration:"1 Month",price:499,priceInPaise:49900,currency:"INR"};
+  const {insertedId:planId}=await catalog.insertOne({...legacy});
+  await catalog.insertOne({...legacy,domain:"Inactive",status:"inactive"});
+  await catalog.insertOne({...legacy,domain:"Corrupt",priceInPaise:100});
+  for(const [planCode,plan] of Object.entries(INTERNSHIP_PLAN_CONFIG)){
+    const {durationMonths,duration,price,priceInPaise}=plan;
+    await catalog.insertOne({...legacy,domain:"Shared Training",planCode,durationMonths,duration,price,priceInPaise});
+  }
   const db=globalThis.studentMongooseConnection.conn;
   const Task=load("../src/models/StudentTask.ts").getStudentTaskModel(db);
   Task.createIndexes=async()=>[];
@@ -48,7 +59,7 @@ test("Student Admin login cookie through proxy and Tasks handlers",async t=>{
       const request=new NextRequest(url,{method:req.method,headers:req.headers,body:chunks.length?Buffer.concat(chunks):undefined});
       let response=await proxy(request);
       if(response.headers.get("x-middleware-next")==="1" && bundle && ["/login","/student-admin/tasks","/student-admin/dashboard"].includes(url.pathname)){
-        res.setHeader("Content-Type","text/html");res.end('<!doctype html><div id="root"></div><script src="/bundle.js"></script>');return;
+        res.setHeader("Content-Type","text/html");res.end('<!doctype html><div id="root"></div><script type="module" src="/bundle.js"></script>');return;
       }
       if(response.headers.get("x-middleware-next")==="1") response=await routes.get(url.pathname)[req.method](request);
       res.statusCode=response.status;
@@ -84,17 +95,28 @@ test("Student Admin login cookie through proxy and Tasks handlers",async t=>{
     const library=tasks+"?view=library&page=1&limit=12";
     expect(await request(library,cookie));
     assert.ok(data.domains.some(item=>item.domain===domain));
-    const pdfUpload={fileName:"instructions.pdf",contentBase64:Buffer.from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF").toString("base64")};
+    const options=expect(await request(tasks+"?view=domains",cookie)).domains;
+    assert.deepEqual(options.map(o=>o.domain).sort(),[...new Set([domain,"Shared Training",...sample.map(r=>r.domain)])].sort());
+    assert.equal(options.find(o=>o.domain==="Shared Training").planCodes.length,3);
+    const document=await load("pdf-lib").PDFDocument.create();
+    document.addPage().drawText("Daily exercise");
+    const pdfUpload={fileName:"instructions.pdf",contentBase64:await document.saveAsBase64()};
     const task={domain,workspaceMode:"frontend",dayNumber:3,sequence:1,title:"Responsive navigation",
       description:"Build a responsive menu for the internship portal.",instructions:"Create a header with accessible navigation.",
       topic:"Navigation",expectedOutcome:"A responsive menu.",taskType:"practical",difficulty:"beginner",submissionType:"frontend",
       submissionRequired:true,reviewRequired:true,requiredForCompletion:true,allowResubmission:true,maximumAttempts:10,
       allowLateSubmission:true,submissionWindowDays:178,maximumPoints:100,passingPoints:1,learningObjectives:["Accessible navigation"],
       evaluationRubric:[{criterion:"Task requirements",description:"Verify source structure and rendered output.",maximumPoints:100}]};
+    for(const changes of [{domain:"Inactive"},{domain:"Unknown"},{dayNumber:31,submissionWindowDays:150}])
+      expect(await request(tasks,cookie,{action:"create-task",task:{...task,...changes},pdfUpload}),409);
     const draft=expect(await request(tasks,cookie,{action:"create-task",task,pdfUpload}),201).task;
     assert.equal(draft.status,"draft");
     const {taskId,version}=draft;
     assert.equal(expect(await request(tasks+"?view=pdf&taskId="+taskId,cookie)).pdf,pdfUpload.contentBase64);
+    await catalog.updateOne({_id:planId},{$set:{status:"inactive"}});
+    for(const action of ["update-task","publish-task"])
+      expect(await request(tasks,cookie,{action,taskId,expectedVersion:version,...(action==="update-task"?{task:{title:"Updated draft"}}:{})},"PATCH"),409);
+    await catalog.updateOne({_id:planId},{$set:{status:"active"}});
     const published=expect(await request(tasks,cookie,{action:"publish-task",taskId,expectedVersion:version},"PATCH")).task;
     assert.equal(published.status,"published");
     assert.equal(String((await Task.findOne({taskId})).createdBy),String(_id));
@@ -147,7 +169,7 @@ test("Student Admin login cookie through proxy and Tasks handlers",async t=>{
         import Tasks from "./src/app/student-admin/tasks/page";
         createRoot(document.getElementById("root")).render(location.pathname==="/login"?<Login/>:<Tasks/>);
       `},
-      jsx:"automatic",bundle:true,write:false,define:{"process.env.NODE_ENV":'"production"'},
+      format:"esm",jsx:"automatic",bundle:true,write:false,define:{"process.env.NODE_ENV":'"production"'},
       plugins:[{name:"search-params",setup(build){
         build.onResolve({filter:new RegExp("^next/navigation$")},()=>({path:"params",namespace:"test"}));
         build.onLoad({filter:/.*/,namespace:"test"},()=>({contents:"export function useSearchParams(){return new URLSearchParams(location.search)}"}));
@@ -175,6 +197,22 @@ test("Student Admin login cookie through proxy and Tasks handlers",async t=>{
         const response=page.waitForResponse(r=>r.url().startsWith(origin+tasks+"?"));
         await tab.click();
         assert.equal((await response).status(),200);
+        if(name==="Create"){
+          const select=page.locator("form select").first();
+          await select.selectOption(domain);
+          const options=await select.locator("option").allTextContents();
+          const upload=await load("pdf-lib").PDFDocument.create();
+          upload.addPage().drawText("Build an accessible card.");
+          await page.locator('form input[type=file]').setInputFiles({name:"Profile-card.pdf",mimeType:"application/pdf",buffer:Buffer.from(await upload.save())});
+          const creation=page.waitForResponse(r=>r.url()===origin+tasks&&r.request().method()==="POST");
+          await page.getByRole("button",{name:"Save draft",exact:true}).click();
+          const result=await creation;
+          assert.equal(result.status(),201);
+          assert.equal((await result.json()).data.task.title,"Profile card");
+          await page.getByText("Profile card",{exact:true}).first().waitFor();
+          for(const label of new Set(sample.map(row=>row.domain)))
+            assert.equal(options.filter(text=>text===label).length,1);
+        }
       }
       assert.equal(await page.getByText(/session expired/i).count(),0);
     }finally{await browser.close();}

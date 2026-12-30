@@ -64,6 +64,7 @@ const LEARNING_PATHS = [
   "/student/tasks",
   "/student/coding",
   "/student/projects",
+  "/student/mentor",
   "/student/placement",
   "/student/progress",
   "/student/assessment",
@@ -75,6 +76,7 @@ const LEARNING_PATHS = [
   "/api/student/tasks",
   "/api/student/coding",
   "/api/student/projects",
+  "/api/student/mentor",
   "/api/student/placement",
   "/api/student/progress",
 ] as const;

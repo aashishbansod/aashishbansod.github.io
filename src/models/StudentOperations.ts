@@ -3701,7 +3701,7 @@ export async function recordStudentOperationsLoginAttendance(
   );
 }
 
-export const STUDENT_OPERATIONS_TRAINING_MODULES = Object.freeze(["assessments", "tasks", "coding", "projects", "placement", "certificates"] as const);
+export const STUDENT_OPERATIONS_TRAINING_MODULES = Object.freeze(["mentor", "assessments", "tasks", "coding", "projects", "placement", "certificates"] as const);
 export type StudentOperationsTrainingModule = (typeof STUDENT_OPERATIONS_TRAINING_MODULES)[number];
 
 export function canStudentOperationsAccessTrainingModule(

@@ -98,6 +98,7 @@ export async function checkEnrollmentPages(fixtures, internId) {
         continue;
       }
       await page.goto("http://localhost:3000/student/internships");
+      await page.getByRole("radio").nth(2).waitFor({state:"attached"});
       assert.equal(await page.getByRole("radio").count(), 3);
       await page.getByRole("radio").first().check();
       if (process.env.ENROLLMENT_SCREENSHOTS) await page.screenshot({path: process.env.ENROLLMENT_SCREENSHOTS + "/plans" + width + ".png", fullPage: true});

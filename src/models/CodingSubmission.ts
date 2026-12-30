@@ -138,7 +138,7 @@ const codingSubmissionSchema = new Schema(
         128,
         "Idempotency key cannot exceed 128 characters.",
       ],
-      default: "",
+      default: function(this: { isNew?: boolean }) { return this.isNew ? "" : undefined; },
     },
     studentOperationsId: {
       immutable: true,
@@ -218,7 +218,7 @@ const codingSubmissionSchema = new Schema(
         80,
         "Question code cannot exceed 80 characters.",
       ],
-      default: "",
+      default: function(this: { isNew?: boolean }) { return this.isNew ? "" : undefined; },
     },
     questionTitle: {
       immutable: true,
@@ -242,7 +242,7 @@ const codingSubmissionSchema = new Schema(
     },
     planCode: { type: String, enum: ["ONE_MONTH", "THREE_MONTHS", "SIX_MONTHS"], required: true, immutable: true },
     durationDays: { type: Number, enum: [30, 90, 180], required: true, immutable: true },
-    questionVersion: { type: Number, min: 1, validate: Number.isInteger, default: 1, immutable: true },
+    questionVersion: { type: Number, min: 1, validate: Number.isInteger, default: function(this: { isNew?: boolean }) { return this.isNew ? 1 : undefined; }, immutable: true },
     dayNumber: {
       immutable: true,
       type: Number,
@@ -260,7 +260,7 @@ const codingSubmissionSchema = new Schema(
       required: true,
       min: [1, "Attempt number must be at least 1."],
       max: [Number.MAX_SAFE_INTEGER, "Attempt number is too large."],
-      default: 1,
+      default: function(this: { isNew?: boolean }) { return this.isNew ? 1 : undefined; },
       validate: {
         validator: Number.isInteger,
         message: "Attempt number must be a whole number.",
@@ -293,7 +293,7 @@ const codingSubmissionSchema = new Schema(
       type: String,
       trim: true,
       maxlength: [128, "Source code hash is too long."],
-      default: "",
+      default: function(this: { isNew?: boolean }) { return this.isNew ? "" : undefined; },
     },
     status: {
       type: String,
@@ -475,7 +475,7 @@ const codingSubmissionSchema = new Schema(
     isPractice: {
       immutable: true,
       type: Boolean,
-      default: false,
+      default: function(this: { isNew?: boolean }) { return this.isNew ? false : undefined; },
     },
     metadata: {
       select: false,

@@ -57,7 +57,8 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const save = load("../src/app/api/student/assessment/route.ts").POST;
   const submit = load("../src/app/api/assessment/submit/route.ts").POST;
   await connect();
-  const domain = "Web Development";
+  const codingTest = process.env.CODING_TEST==="1";
+  const domain = codingTest ? "Full Stack Development" : "Web Development";
   const domainKey = normalizeAssessmentDomain(domain);
   const admin = await Admin.collection.insertOne({ adminId: "MAIN001", isActive: true, isEmailVerified: true, role: "Admin", permissions: { students: true, applications: true, payments: true, certificates: true } });
   const actor = { id: String(admin.insertedId), role: "Admin" };
@@ -541,7 +542,7 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const directory = await adminRead("students","?view=students");
   assert.equal(directory.students.length,1);
   await t.test("permanent domain ID, enrollment totals and directory filters", async () => {
-    assert.match(intern.dashboardStudentId,/^CNT-WD-[0-9]{4}-[0-9]{4}$/);
+    assert.match(intern.dashboardStudentId,codingTest?/^CNT-FS-[0-9]{4}-[0-9]{4}$/:/^CNT-WD-[0-9]{4}-[0-9]{4}$/);
     assert.equal(directory.students[0].dashboardStudentId,intern.dashboardStudentId);
     assert.equal(directory.permissions.manageInternshipCoding, false);
     assert.equal(directory.permissions.manageInternshipAssessments, false);
@@ -586,6 +587,203 @@ test("approval, login, assessment, simulated capture, review and dashboard login
     await checkPortal(STUDENT_ADMIN_AUTH_COOKIE_NAME, access.token, "/api/student-admin/applications", 401);
     assert.equal((await login({ mode: "student", identifier: credentials.dashboardStudentId, password: credentials.password })).success, false);
     assert.equal((await login(input)).success, false);
+  });
+  await t.test("Daily Tasks transfers the published PDF to an enrolled student and locks approved code",async sub=>{
+    const newPassword=randomBytes(16).toString("hex")+"Aa1!";
+    const changed=await load("../src/services/student.service.ts").changeDashboardPassword({studentId:intern.studentId,newPassword});
+    assert.ok(changed.success,changed.code);
+    const current=await Student.findById(intern._id);
+    const ops=await load("../src/models/StudentOperations.ts").getStudentOperationsModel();
+    await ops.collection.updateOne({mainStudentId:String(intern._id)},{$set:{
+      dashboardPasswordChangedAt:current.dashboardPasswordChangedAt,dashboardSessionVersion:current.dashboardSessionVersion,
+      dashboardMustChangePassword:current.dashboardMustChangePassword}});
+    let signed=createAccessToken({id:String(intern._id),identifier:intern.dashboardStudentId,role:"student",
+      sessionType:"student-dashboard",sessionVersion:current.dashboardSessionVersion});
+    await StudentAdmin.collection.updateOne({_id:reviewer.insertedId},{$set:{
+      permissions:{...(await StudentAdmin.findById(reviewer.insertedId).lean()).permissions,settings:true,manageInternshipAssessments:true,evaluateInternshipAssessments:true,manageInternshipCoding:true,evaluateInternshipCoding:true,manageInternshipTasks:true,evaluateInternshipTasks:true}}});
+    const db=ops.db;
+    if(process.env.TEST_REPLICA_SET!=="1"){
+      load("../src/models/StudentTask.ts").getStudentTaskModel(db).createIndexes=async()=>[];
+      load("../src/models/StudentSubmission.ts").getStudentSubmissionModel(db).createIndexes=async()=>[];
+    }
+    let moduleName="tasks";
+    const invoke=async(admin,query="",body,method=body?"POST":"GET",status=200)=>{
+      const path=(admin?"/api/student-admin/":"/api/student/")+moduleName+(admin&&moduleName==="assessments"?"/curriculum":"");
+      const cookie=admin?STUDENT_ADMIN_AUTH_COOKIE_NAME+"="+adminToken:STUDENT_DASHBOARD_AUTH_COOKIE_NAME+"="+signed;
+      const req=new NextRequest(origin+path+query,{method,headers:{origin,cookie,"content-type":"application/json","sec-fetch-site":"same-origin"},body:body?JSON.stringify(body):undefined});
+      const gate=await proxy(req);
+      assert.equal(gate.headers.get("x-middleware-next"),"1",path+" proxy "+gate.status);
+      const res=await load("../src/app"+path+"/route.ts")[method](req);
+      if(res.headers.get("content-type")==="application/pdf"){assert.equal(res.status,status);return Buffer.from(await res.arrayBuffer()).toString("base64")}
+      const payload=await res.json();
+      assert.equal(res.status,status,path+" "+payload.code+" "+payload.message);
+      return payload.data;
+    };
+    if(process.env.TRAINING_TEST==="1"){
+      moduleName="assessments";
+      await sub.test("Five-day training schedule, recovery, scoring and ownership",async ctx=>{
+        const {limits,windowFor,DAY}=load("../src/models/TrainingAssessment.ts");
+        assert.deepEqual(Object.values(limits),[6,18,36]);
+        for(const days of [30,90,180]){
+          const end=new Date(+intern.internshipStartedAt+days*DAY);
+          const expected=load("../src/models/Certificate.ts").getCertificateExpectedWeeklyAssessments;
+          const plan=Object.keys(limits)[[30,90,180].indexOf(days)];
+          assert.equal(expected(plan,intern.internshipStartedAt,end,"five-day"),days/5);
+          assert.equal(expected(plan,intern.internshipStartedAt,end),Math.floor(days/7));
+          assert.equal(+windowFor(intern.internshipStartedAt,end,days/5).opens,+end-DAY);
+          assert.throws(()=>windowFor(intern.internshipStartedAt,end,days/5+1));
+        }
+        const questions=Array.from({length:30},(_,i)=>({prompt:"Question "+i,options:["red","blue","green","white"],correct:1}));
+        const item={action:"save",domain,number:1,title:"Basics",questions};
+        await invoke(true,"",{...item,questions:questions.slice(1)},"POST",400);
+        await invoke(true,"",item);
+        await invoke(true,"",item,"POST",409);
+        await invoke(true,"",{action:"publish",domain,number:1,version:1});
+        assert.equal((await invoke(true)).published,1);
+        const before=signed;
+        ctx.mock.timers.enable({apis:["Date"],now:Date.now()});
+        const day=n=>{
+          ctx.mock.timers.setTime(+intern.internshipStartedAt+(n-1)*DAY+30000);
+          signed=createAccessToken({id:String(intern._id),identifier:intern.dashboardStudentId,role:"student",sessionType:"student-dashboard",sessionVersion:current.dashboardSessionVersion,expiresIn:3600});
+        };
+        try{
+          day(4);
+          const start={action:"start",number:1};
+          await invoke(false,"",start,"POST",403);
+          day(5);
+          const exam=await invoke(false,"",start);
+          assert.equal(exam.questions.length,30);
+          assert.ok(!JSON.stringify(exam).includes("correct"));
+          const save={action:"save",number:1,answers:Array(30).fill(1),revision:0};
+          await invoke(false,"",save);
+          await invoke(false,"",save,"POST",409);
+          const resumed=await invoke(false,"",start);
+          assert.equal(resumed.expires,exam.expires);
+          assert.deepEqual(resumed.answers,save.answers);
+          ctx.mock.timers.setTime(exam.expires+1);
+          assert.equal((await invoke(false,"",start)).score,30);
+          assert.equal((await invoke(false,"",{...save,action:"submit",answers:Array(30).fill(0)})).score,30);
+          day(9);
+          await invoke(false,"",{...start,number:2},"POST",403);
+          day(10);
+          await invoke(false,"",{...start,number:2},"POST",404);
+          day(30);
+          const result=await invoke(false);
+          assert.equal(result.rows.length,6);
+          assert.equal(result.rows[0].status,"completed");
+        }finally{ctx.mock.timers.reset();signed=before}
+      });
+      moduleName="mentor";
+      await sub.test("Mentor permissions, isolation, delivery and read receipts",async()=>{
+        if(process.env.TEST_REPLICA_SET!=="1"){
+          db.startSession=mongoose.connection.startSession;
+          for(const key of ["mentor_conversations","mentor_messages"])db.db.collection(key).createIndex=async()=>{};
+        }
+        await invoke(true,"",undefined,"GET",403);
+        await StudentAdmin.collection.updateOne({_id:reviewer.insertedId},{$set:{permissions:{...(await StudentAdmin.findById(reviewer.insertedId).lean()).permissions,manageMentorConnect:true}}});
+        const msg={action:"send",text:"Help with coding",clientId:"0123456789abcdef"};
+        await invoke(false,"?id=0123456789abcdef01234567",undefined,"GET",403);
+        await invoke(false,"",{...msg,id:"0123456789abcdef01234567"},"POST",403);
+        await invoke(false,"",msg);
+        await invoke(false,"",msg);
+        const inbox=await invoke(true);
+        assert.equal(inbox.stats.unread,1);
+        const id=inbox.rows[0]._id;
+        assert.equal((await invoke(true,"?id="+id)).messages.length,1);
+        await invoke(true,"",{id,action:"read",seq:1});
+        assert.equal((await invoke(true)).stats.unread,0);
+        await invoke(true,"",{id,...msg,text:"Can you share the error?"});
+        assert.equal((await invoke(false)).thread.studentUnread,1);
+        await invoke(false,"",{action:"read",seq:1},"POST",409);
+        await invoke(false,"",{action:"read",seq:2});
+        assert.equal((await invoke(false)).thread.studentUnread,0);
+        await invoke(true,"",{id,action:"resolve",seq:2});
+        assert.equal((await invoke(true)).stats.resolved,1);
+        await invoke(true,"",{id,action:"reopen",seq:2});
+      });
+      moduleName="placement";
+      await invoke(false,"",undefined,"GET",403);
+      await invoke(false,"?view=detail&id=CN-INT-01234567-1234-5678-9123-012345678901",undefined,"GET",403);
+      moduleName="tasks";
+    }
+    const instructions=await load("pdf-lib").PDFDocument.create();
+    instructions.addPage().drawText("Build a responsive navigation menu.");
+    instructions.addPage().drawText("Second page");
+    const pdfUpload={fileName:"instructions.pdf",contentBase64:await instructions.saveAsBase64()};
+    const invalidPdf={...pdfUpload,contentBase64:Buffer.from("%PDF-1.5\nnot a document\n%%EOF").toString("base64")};
+    const task={domain,workspaceMode:"frontend",dayNumber:1};
+    await invoke(true,"",{action:"create-task",task,pdfUpload:invalidPdf},"POST",400);
+    const draft=(await invoke(true,"",{action:"create-task",task,pdfUpload},"POST",201)).task;
+    const taskId=draft.taskId;
+    const replacement=(await invoke(true,"",{action:"update-task",taskId,expectedVersion:draft.version,task:{title:"New instructions"},pdfUpload},"PATCH")).task;
+    await invoke(true,"",{action:"publish-task",taskId,expectedVersion:replacement.version},"PATCH");
+    assert.equal((await invoke(false,"?view=pdf&taskId="+taskId)).pdf.contentBase64,pdfUpload.contentBase64);
+
+    const code={html:"<nav>Courses</nav>",css:"nav{color:blue}",javascript:"console.log(1)"};
+    const submit=()=>({action:"submit-task",taskId,idempotencyKey:randomBytes(16).toString("hex"),code});
+    const {submissionId}=(await invoke(false,"",submit())).submission;
+    const pending=(await invoke(true,"?submissionId="+submissionId)).submission;
+    assert.equal(pending.status,"submitted");
+    assert.deepEqual(pending.attempts[0].content.code,code);
+    await invoke(true,"",{action:"review-submission",reviewAction:"approve",submissionId,expectedVersion:pending.version,feedback:"Navigation verified."},"PATCH");
+    assert.equal((await invoke(false,"?taskId="+taskId)).submission.status,"approved");
+    await invoke(false,"",submit(),"POST",409);
+    if(!codingTest)return;
+    const alternate="Java Development";
+    await Internship.collection.insertOne({domain:alternate,planCode:"ONE_MONTH",durationMonths:1,duration:"1 Month",price:499,priceInPaise:49900,currency:"INR",status:"active"});
+    await sub.test("Private task PDFs reject a future day and a different domain",async()=>{
+      for(const slot of [{domain,dayNumber:2},{domain:alternate,dayNumber:1}]){
+        const extra=(await invoke(true,"",{action:"create-task",task:{...task,...slot},pdfUpload},"POST",201)).task;
+        await invoke(true,"",{action:"publish-task",taskId:extra.taskId,expectedVersion:extra.version},"PATCH");
+        await invoke(false,"?view=pdf&taskId="+extra.taskId,undefined,"GET",404);
+      }
+    });
+    moduleName="coding";
+    const Questions=await load("../src/models/CodingQuestion.ts").getCodingQuestionModel();
+    const Solutions=await load("../src/models/CodingSubmission.ts").getCodingSubmissionModel();
+    if(process.env.TEST_REPLICA_SET!=="1"){
+      Questions.createIndexes=async()=>[];
+      Questions.collection.createIndex=async()=>"uniq_shared_coding_slot";
+      Solutions.collection.indexes=async()=>Solutions.schema.indexes().map(([key,options])=>({key,...options}));
+      Solutions.db.startSession=mongoose.connection.startSession;
+    }else await Solutions.createIndexes();
+    const catalog=await invoke(true);
+    assert.ok(catalog.domains.some(item=>item.name===domain));
+    const question={track:domain,dayNumber:1,language:"JavaScript"};
+    await invoke(true,"",{action:"create-question",question,pdfUpload:invalidPdf},"POST",422);
+    const challenge=(await invoke(true,"",{action:"create-question",question,pdfUpload},"POST",201)).question;
+    assert.equal(challenge.title,"instructions");
+    const id=challenge.id;
+    assert.equal(await invoke(true,"?view=pdf&id="+id),pdfUpload.contentBase64);
+    await invoke(false,"?view=pdf&questionId="+id,undefined,"GET",404);
+    const edited=(await invoke(true,"",{action:"update-question",id,question,pdfUpload,expectedVersion:challenge.version},"PATCH")).question;
+    await invoke(true,"",{action:"publish-question",id,expectedVersion:edited.version},"PATCH");
+    await invoke(true,"",{action:"create-question",question,pdfUpload},"POST",409);
+    assert.equal(await invoke(false,"?view=pdf&questionId="+id),pdfUpload.contentBase64);
+    const solution={questionId:id,language:question.language,sourceCode:"console.log(42)"};
+    const detail=await invoke(false,"?questionId="+id);
+    const codingDraft={action:"save-draft",questionId:id,sourceCode:solution.sourceCode,input:"42",version:detail.question.version,revision:0,attemptNumber:0};
+    assert.equal((await invoke(false,"",codingDraft)).revision,1);
+    assert.equal((await invoke(false,"?questionId="+id)).draft.sourceCode,solution.sourceCode);
+    if(process.env.CODING_BROWSER==="1") await sub.test("Coding PDF and isolated browser execution",async()=>{
+      await (await import("./coding.browser.mjs")).checkCoding({id,invoke,domain,pdfUpload});
+    });
+    const run=await invoke(false,"",{...solution,action:"run-code",input:""});
+    assert.equal(run.executionPerformed,false);
+    const saved=await invoke(false,"",{...solution,action:"submit-code",idempotencyKey:randomBytes(16).toString("hex")},"POST",201);
+    const answer=(await invoke(true,"?view=submissions&id="+saved.submission._id)).submission;
+    assert.equal(answer.hasPdf,true);
+    assert.equal(answer.sourceCode,solution.sourceCode);
+    await invoke(true,"",{action:"review-submission",decision:"approved",id:answer._id,reason:"Correct output."},"PATCH");
+    await invoke(false,"",codingDraft,"POST",409);
+    await sub.test("Coding PDF visibility respects the plan, day and domain",async()=>{
+      for(const slot of [{...question,dayNumber:2},{track:alternate,dayNumber:1,language:"Java"}]){
+        const other=(await invoke(true,"",{action:"create-question",question:slot,pdfUpload},"POST",201)).question;
+        await invoke(true,"",{action:"publish-question",id:other.id,expectedVersion:other.version},"PATCH");
+        await invoke(false,"?view=pdf&questionId="+other.id,undefined,"GET",404);
+      }
+      await invoke(true,"",{action:"create-question",question:{track:alternate,dayNumber:31,language:"Java"},pdfUpload},"POST",422);
+    });
   });
   const repeat = await approveStudentOperations(review);
   if (repeat.success) assert.equal(repeat.data.dashboardStudentId, intern.dashboardStudentId);

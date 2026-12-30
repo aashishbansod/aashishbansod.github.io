@@ -1,3 +1,4 @@
+import {studentPlacementReleased} from "@/lib/placement-access";
 import "server-only";
 import type { NextRequest } from "next/server";
 import connectDB from "@/lib/db";
@@ -304,6 +305,7 @@ async function authenticate(request: NextRequest) {
   const user = await getVerifiedStudentDashboardFromToken(cookies[0].value);
   if (!token || !user || token.role !== "student" || token.sessionType !== "student-dashboard" || user.id !== token.sub || user.identifier !== token.identifier || user.sessionVersion !== token.sessionVersion || typeof token.sessionVersion !== "number" || !Number.isSafeInteger(token.sessionVersion) || token.sessionVersion < 0) return fail("INVALID_SESSION", "Invalid dashboard session.", 401);
   try {
+    if (!studentPlacementReleased) return fail("PLACEMENT_LOCKED","Placement is coming soon.",403);
     const access = await requireStudentOperationsTrainingAccess({ mainStudentId: token.sub, sessionVersion: token.sessionVersion, issuedAt: new Date(token.iat * 1000) }, "placement");
     return { user, token, access };
   } catch (error) {

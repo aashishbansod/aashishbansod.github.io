@@ -1,3 +1,4 @@
+import { privatePdf } from "@/lib/private-assignment";
 import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID, createHash } from "node:crypto";
@@ -654,7 +655,7 @@ async function authenticate(request: NextRequest) {
   if (cookies.length !== 1 || !cookies[0].value || cookies[0].value.length > 8192) fail("UNAUTHORIZED", "Student dashboard login required.", 401);
   let user: ReturnType<typeof verifyAccessToken>;
   try { user = verifyAccessToken(cookies[0].value); } catch { fail("INVALID_SESSION", "Invalid student session.", 401); }
-  if (!user || !/^[a-f0-9]{24}$/i.test(user.sub) || !isStudentDashboardSession({ id: user.sub, identifier: user.identifier, role: user.role, adminRole: user.adminRole, sessionType: user.sessionType, sessionId: user.jti })) fail("INVALID_SESSION", "Invalid student dashboard session.", 401);
+  if (!user || !/^[a-f0-9]{24}$/i.test(user.sub) || !isStudentDashboardSession({ id: user.sub, identifier: user.identifier, role: user.role, adminRole: user.adminRole, sessionType: user.sessionType, sessionVersion: user.sessionVersion, sessionId: user.jti })) fail("INVALID_SESSION", "Invalid student dashboard session.", 401);
   const verified = await getVerifiedStudentDashboardFromToken(cookies[0].value);
   if (!verified || verified.id !== user.sub || verified.sessionVersion !== user.sessionVersion) fail("INVALID_SESSION", "Please sign in again.", 401);
   return user;
@@ -719,7 +720,13 @@ export async function GET(request: NextRequest) {
       const { task, safe } = await loadTask(connection, enrollment, taskId);
       if (view === "pdf") {
         if (!task.instructionPdf) fail("PDF_NOT_FOUND", "Task instructions are unavailable.", 404);
-        return await respond({ pdf: await readInstructionPdf(connection, task.instructionPdf) });
+        const pdf = await readInstructionPdf(connection, task.instructionPdf);
+        if (request.headers.get("accept") === "application/pdf") {
+          await authenticate(request);
+          if (JSON.stringify(await loadEnrollment(session)) !== JSON.stringify(enrollment)) fail("ENROLLMENT_CHANGED","Refresh your enrollment.",409);
+          return privatePdf(Buffer.from(pdf.contentBase64,"base64"));
+        }
+        return await respond({ pdf });
       }
       const submissions = await listStudentSubmissions(connection, enrollment, { taskId, page: 1, limit: 1 });
       const submission = submissions.submissions[0] ?? null;

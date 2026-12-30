@@ -1,3 +1,4 @@
+import {studentPlacementReleased} from "@/lib/placement-access";
 import "server-only";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
@@ -153,6 +154,7 @@ const STUDENT_PROJECTION = [
   "todayAttendanceStatus",
   "totalCodingProblemsAssigned",
   "totalCodingProblemsApproved",
+  "assessmentCurriculum",
   "totalRequiredWeeklyAssessments",
   "weeklyAssessmentStatus",
   "projectStatus",
@@ -1292,7 +1294,7 @@ function buildPermissions(
       stored.projects !== false &&
       capabilities.projectWorkspace !== false,
     placement:
-      workspace.active &&
+      studentPlacementReleased && workspace.active &&
       stored.placement !== false &&
       capabilities.placementWorkspace !== false,
     certificates:
@@ -1856,7 +1858,7 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
   const feedPromise = profile.permissions.tasks && workspace.active
     ? loadTodayTaskFeed(student, workspace, now).catch(() => null)
     : Promise.resolve(null);
-  const weeklyPromise = profile.permissions.assessments && workspace.active
+  const weeklyPromise = student.assessmentCurriculum !== "five-day" && profile.permissions.assessments && workspace.active
     ? listWeeklyAssessments(String(student._id), 1, 25).catch(() => null)
     : Promise.resolve(null);
   let live: VerifiedStudentProgress | null = null;
@@ -1958,22 +1960,22 @@ async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, n
     totalTasksApproved: tasks?.totalTasksApproved ?? null,
     totalCodingProblemsAssigned: coding?.required ?? null,
     totalCodingProblemsApproved: coding?.solved ?? null,
-    totalRequiredWeeklyAssessments: weekly?.progress.scheduledAssessments ?? null,
-    totalCompletedWeeklyAssessments: weekly?.progress.completedAssessments ?? null,
-    progress: { ...profile.progress, currentLearningDay: workspace.currentDay, completedLearningDays: tasks?.totalCompletedTaskDays ?? null, weeklyAssessmentCompletionPercentage: weekly?.progress.completionPercentage ?? null, overall, learning: overall, learningProgressPercentage: overall, overallProgressPercentage: overall, tasks: taskProgress, taskCompletionPercentage: taskProgress, projects: projectProgress, projectCompletionPercentage: projectProgress, totalTasksAssigned: tasks?.totalTasksAssigned ?? null, totalTasksSubmitted: tasks?.totalTasksSubmitted ?? null, totalTasksApproved: tasks?.totalTasksApproved ?? null, verified, source: verified ? "verified-module-records" : "unavailable", blockers: live?.blockers ?? ["PROGRESS_UNAVAILABLE"], completionEligible: live?.completionEligible === true, certificateEligible: live?.certificateEligible === true },
+    totalRequiredWeeklyAssessments: live?.weeklyAssessments.expectedAssessments ?? weekly?.progress.scheduledAssessments ?? null,
+    totalCompletedWeeklyAssessments: live?.weeklyAssessments.completedAssessments ?? weekly?.progress.completedAssessments ?? null,
+    progress: { ...profile.progress, currentLearningDay: workspace.currentDay, completedLearningDays: tasks?.totalCompletedTaskDays ?? null, weeklyAssessmentCompletionPercentage: live?.weeklyAssessments.completionPercentage ?? weekly?.progress.completionPercentage ?? null, overall, learning: overall, learningProgressPercentage: overall, overallProgressPercentage: overall, tasks: taskProgress, taskCompletionPercentage: taskProgress, projects: projectProgress, projectCompletionPercentage: projectProgress, totalTasksAssigned: tasks?.totalTasksAssigned ?? null, totalTasksSubmitted: tasks?.totalTasksSubmitted ?? null, totalTasksApproved: tasks?.totalTasksApproved ?? null, verified, source: verified ? "verified-module-records" : "unavailable", blockers: live?.blockers ?? ["PROGRESS_UNAVAILABLE"], completionEligible: live?.completionEligible === true, certificateEligible: live?.certificateEligible === true },
     tasks: { ...profile.tasks, assigned: tasks?.totalTasksAssigned ?? null, submitted: tasks?.totalTasksSubmitted ?? null, approved: tasks?.totalTasksApproved ?? null, pendingReview: tasks?.totalTasksPendingReview ?? null, today: feed?.records ?? null, records: feed?.records ?? null, feedAvailable: feed !== null, todayTotal: feed?.total ?? null, feedTruncated: feed !== null && feed.total > feed.records.length },
     todayTasks: feed?.records ?? null,
     coding: { ...profile.coding, assigned: coding?.required ?? null, approved: coding?.solved ?? null },
     weeklyAssessments: {
       ...profile.weeklyAssessments,
-      assigned: weekly?.progress.scheduledAssessments ?? null,
-      expectedAssessments: weekly?.progress.scheduledAssessments ?? null,
-      scheduledAssessments: weekly?.progress.scheduledAssessments ?? null,
+      assigned: live?.weeklyAssessments.expectedAssessments ?? weekly?.progress.scheduledAssessments ?? null,
+      expectedAssessments: live?.weeklyAssessments.expectedAssessments ?? weekly?.progress.scheduledAssessments ?? null,
+      scheduledAssessments: live?.weeklyAssessments.expectedAssessments ?? weekly?.progress.scheduledAssessments ?? null,
       publishedAssessments: weekly?.progress.publishedAssessments ?? null,
-      completedAssessments: weekly?.progress.completedAssessments ?? null,
+      completedAssessments: live?.weeklyAssessments.completedAssessments ?? weekly?.progress.completedAssessments ?? null,
       missedAssessments: weekly?.progress.missedAssessments ?? null,
       unpublishedAssessments: weeklyRecords?.filter(item => item.calendarStatus === "awaiting-publication").length ?? null,
-      completionPercentage: weekly?.progress.completionPercentage ?? null,
+      completionPercentage: live?.weeklyAssessments.completionPercentage ?? weekly?.progress.completionPercentage ?? null,
       pendingReview: weekly?.progress.pendingReview ?? null,
       releasedAnswerKeys: weekly?.progress.releasedAnswerKeys ?? null,
       nextAssessmentDate: upcoming && dateValue(upcoming.startAt) ? istDate(dateValue(upcoming.startAt)!) : null,

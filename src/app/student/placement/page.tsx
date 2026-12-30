@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import PlacementLock from "@/app/student/placement/PlacementLock";
+import {studentPlacementReleased} from "@/lib/placement-access";
 import Link from "next/link";
 
 const categories = [
@@ -61,7 +63,8 @@ function QuestionCard({ item }: { item: Question }) {
     </div>}
   </article>;
 }
-export default function StudentPlacementPage() {
+export default function StudentPlacementPage(){return studentPlacementReleased ? <ReleasedPage/> : <PlacementLock/>}
+function ReleasedPage() {
   const [category, setCategory] = useState("all");
   const [difficulty, setDifficulty] = useState("all");
   const [draft, setDraft] = useState("");

@@ -172,7 +172,7 @@ const codingQuestionSchema = new Schema(
     scheduleScope: {
       type: String,
       enum: ["plan", "shared"] as const,
-      default: "shared",
+      default: function(this: { isNew?: boolean }): "shared" | undefined { return this.isNew ? "shared" : undefined; },
       immutable: true,
     },
     domainKey: {
@@ -568,7 +568,7 @@ codingQuestionSchema.pre(
     if (typeof this.topic === "string") {
       this.topic = this.topic.replace(/\s+/g, " ").trim();
     }
-    if (typeof this.questionCode === "string") {
+    if (this.isNew && typeof this.questionCode === "string") {
       this.questionCode = this.questionCode.trim().toUpperCase();
     }
     if (Array.isArray(this.tags)) {

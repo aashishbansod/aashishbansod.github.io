@@ -1,4 +1,5 @@
 "use client";
+import Curriculum from "@/app/student-admin/assessments/Curriculum";
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -28,7 +29,11 @@ async function request<T>(url: string, signal: AbortSignal, body?: unknown): Pro
 function authorized(data: Directory | null) { return data?.viewer?.mainAdminApproved === true && data.permissions?.internships === true && data.permissions?.manageInternshipAssessments === true; }
 function policyValid(data: Directory | null) { return data?.configuration?.questionCount === 30 && data.configuration.durationMinutes === 15 && data.configuration.maxAttempts === 1 && data.configuration.scheduleMode === "enrollment" && data.configuration.passingRequired === false && data.configuration.totalMarks === 30 && data.configuration.optionsPerQuestion === 4 && data.configuration.timezone === "Asia/Kolkata" && data.configuration.assessmentDay === "Saturday" && data.configuration.negativeMarking === false && PLANS.every(p => data.configuration.plans?.some(v => v.code === p.code && v.maximumWeekNumber === p.weeks && v.durationDays === p.days && v.amount === p.amount)); }
 
-export default function CreateAssessmentPage() {
+export default function CreateAssessmentPage(){
+  const [legacy,setLegacy]=useState(false);
+  return legacy?<><button className="m-3 rounded-lg bg-blue-700 px-4 py-2 text-white" onClick={()=>setLegacy(false)}>Five-day assessments</button><Original/></>:<Curriculum create={true} legacy={()=>setLegacy(true)}/>;
+}
+function Original() {
   const router = useRouter();
   const [data, setData] = useState<Directory | null>(null);
   const [loading, setLoading] = useState(true);

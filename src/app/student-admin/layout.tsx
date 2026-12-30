@@ -1,4 +1,5 @@
 "use client";
+import { MessagesSquare } from "lucide-react";
 
 import {
   useCallback,
@@ -75,6 +76,7 @@ type Permission =
   | "evaluateInternshipCoding"
   | "evaluateInternshipTasks"
   | "evaluateInternshipProjects"
+  | "manageMentorConnect"
   | "manageInternshipPlacement"
   | "issueInternshipCertificates"
   | "revokeInternshipCertificates"
@@ -179,6 +181,7 @@ const PERMISSIONS: readonly Permission[] = [
   "evaluateInternshipCoding",
   "evaluateInternshipTasks",
   "evaluateInternshipProjects",
+  "manageMentorConnect",
   "manageInternshipPlacement",
   "issueInternshipCertificates",
   "revokeInternshipCertificates",
@@ -268,7 +271,7 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Assessments",
         href: "/student-admin/assessments",
         icon: ClipboardCheck,
-        description: "Weekly assessments, manual review and answer key release",
+        description: "Internship assessments, submissions and results",
         keywords:
           "weekly 30 mcq 15 minutes answer key review release",
         permissions: ["internships", "manageInternshipAssessments"],
@@ -305,6 +308,9 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
           "internships",
           "manageInternshipProjects",
         ],
+      },
+      {
+        label: "Mentor Connect", href: "/student-admin/mentor", icon: MessagesSquare, description: "Student conversations", keywords: "messages inbox support", permissions: ["students","internships","manageMentorConnect"],
       },
       {
         label: "Placement",

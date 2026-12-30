@@ -3731,6 +3731,7 @@ export async function approveStudentOperations(
         throw new StudentServiceError("ENROLLMENT_CONFLICT", "An enrollment identity already exists.", 409);
       }
       student.enrollmentId = new mongoose.Types.ObjectId();
+      student.assessmentCurriculum = "five-day";
       student.enrolledDomain = student.applicationDomain || student.selectionAssessmentDomain;
     }
     student.studentOpsApprovalStatus =

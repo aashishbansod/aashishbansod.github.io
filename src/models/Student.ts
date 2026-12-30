@@ -213,6 +213,7 @@ const StudentSchema = new Schema(
     selectionAssessmentId: { type: Schema.Types.ObjectId, ref: "Assessment", default: null },
     selectionAttemptId: { type: Schema.Types.ObjectId, default: null },
     enrollmentId: { type: Schema.Types.ObjectId, default: null },
+    assessmentCurriculum: { type: String, enum: ["five-day"], default: undefined },
     enrolledDomain: textField(150),
     applicantSessionVersion: integerField(),
     applicationId: optionalIdentifier(50),

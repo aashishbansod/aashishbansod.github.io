@@ -90,6 +90,7 @@ const SENSITIVE_PERMISSIONS = [
   "evaluateInternshipCoding",
   "evaluateInternshipTasks",
   "evaluateInternshipProjects",
+  "manageMentorConnect",
   "manageInternshipPlacement",
   "issueInternshipCertificates",
   "revokeInternshipCertificates",
@@ -125,7 +126,7 @@ const PERMISSION_DEPENDENCIES: Partial<
   evaluateInternshipCoding: ["manageInternshipCoding"],
   evaluateInternshipTasks: ["manageInternshipTasks"],
   evaluateInternshipProjects: ["manageInternshipProjects"],
-  manageInternshipPlacement: ["students", "internships"],
+  manageMentorConnect: ["students", "internships"], manageInternshipPlacement: ["students", "internships"],
   issueInternshipCertificates: ["reviewCertificates"],
   revokeInternshipCertificates: ["reviewCertificates"],
 

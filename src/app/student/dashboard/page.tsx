@@ -1328,6 +1328,14 @@ function WeeklyAssessmentPanel({ enabled, active, planWeeks }: { enabled: boolea
       pending = controller;
       const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
       try {
+        const check=await fetch("/api/student/assessments",{signal:controller.signal,cache:"no-store"});
+        if(!check.ok)throw Error();
+        const calendar=await check.json();
+        if(!calendar.data.legacy){
+          const rows=calendar.data.rows.map((row:DataRecord)=>({...row,weekNumber:row.number,startAt:row.opens,dueAt:calendar.data.end,calendarStatus:row.status==="not published"?"awaiting-publication":row.status,attemptStatus:row.status,attemptId:row.status==="completed"?String(row.number):null,canStart:row.status==="available"}));
+          if(!disposed){setSnapshot({rows,received:Date.now(),server:calendar.now});setFailed(false)}
+          return;
+        }
         const response = await fetch("/api/student/assessment?scope=weekly&page=1&limit=100", { credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal, headers: { Accept: "application/json" } });
         const root = asObject(await response.json());
         const data = asObject(root.data);
@@ -1374,14 +1382,14 @@ function WeeklyAssessmentPanel({ enabled, active, planWeeks }: { enabled: boolea
   const remaining = next ? Math.max(0, Math.ceil(((timestamp(text(next.startAt)) ?? serverNow) - serverNow) / 1000)) : 0;
   return (
     <article className={`${PANEL} dashboard-enter p-5 sm:p-6`}>
-      <SectionHeading title="Weekly assessments" description="30 MCQs · 15 minutes · One attempt per week" icon={GraduationCap} />
+      <SectionHeading title="Assessments" description="30 MCQs · 15 minutes · One attempt each" icon={GraduationCap} />
       <div className="mt-5 rounded-2xl border border-blue-100 bg-blue-50 p-4">
-        <p className="text-sm font-bold text-blue-900">{!fresh ? (failed ? "Calendar temporarily unavailable" : "Checking official calendar") : running ? "Assessment in progress" : available ? `${available} assessment(s) available` : awaiting ? "Awaiting Assessment Publication" : next ? `Week ${integer(next.weekNumber)} unlocks next` : "No upcoming unlocks"}</p>
+        <p className="text-sm font-bold text-blue-900">{!fresh ? (failed ? "Calendar temporarily unavailable" : "Checking official calendar") : running ? "Assessment in progress" : available ? `${available} assessment(s) available` : awaiting ? "Awaiting Assessment Publication" : next ? `Assessment ${integer(next.weekNumber)} unlocks next` : "No upcoming unlocks"}</p>
         {fresh && next && <p className="mt-2 text-sm text-blue-800">{formatDate(text(next.startAt))} · {Math.floor(remaining / 86400)}d {Math.floor(remaining % 86400 / 3600)}h {Math.floor(remaining % 3600 / 60)}m</p>}
-        <p className="mt-2 text-xs text-slate-600">Unlocks after every seven completed internship days. The server confirms eligibility.</p>
+        <p className="mt-2 text-xs text-slate-600">Unlock dates follow your enrollment schedule.</p>
       </div>
       <div className="mt-5 grid grid-cols-2 gap-3">
-        {[{ label: "Submitted", value: fresh ? submitted.length : null }, { label: "Scheduled weeks", value: planWeeks }, { label: "Awaiting review", value: fresh ? submitted.length - released : null }, { label: "Answer keys released", value: fresh ? released : null }].map(item => <div key={item.label} className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs text-slate-500">{item.label}</p><p className="mt-2 text-xl font-bold text-slate-900">{displayNumber(item.value)}</p></div>)}
+        {[{ label: "Submitted", value: fresh ? submitted.length : null }, { label: "Required assessments", value: fresh ? rows.length : planWeeks }, { label: "Awaiting review", value: fresh ? submitted.length - released : null }, { label: "Answer keys released", value: fresh ? released : null }].map(item => <div key={item.label} className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs text-slate-500">{item.label}</p><p className="mt-2 text-xl font-bold text-slate-900">{displayNumber(item.value)}</p></div>)}
       </div>
       <div className="mt-5"><ProgressBar label="Assessment completion" value={fresh && planWeeks ? Math.min(100, submitted.length / planWeeks * 100) : null} /></div>
       {fresh && released > 0 && <p className="mt-4 rounded-xl border border-blue-100 bg-blue-50 p-3 text-sm text-blue-800" role="status">Your approved answer keys are available in assessment history.</p>}
@@ -2553,9 +2561,9 @@ export default function StudentDashboardPage() {
           />
 
           <TrainingCard
-            title="Weekly assessments"
+            title="Assessments"
             description="Unlocks every seven completed internship days. 30 MCQs, 15 minutes, one attempt."
-            value="Weekly learning calendar"
+            value="Assessment calendar"
             icon={GraduationCap}
             tone="orange"
             href={assessmentHref}

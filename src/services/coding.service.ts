@@ -344,6 +344,11 @@ export async function evaluateCodingSubmission(
 
 export type CodingBrowserRuntime = "javascript" | "typescript" | "python" | "sqlite";
 
+export function hasCodingExecutor(language:CodingLanguage){
+  if(language==="JavaScript" || language==="TypeScript")return false;
+  try { configuration(language); return true; } catch { return false; }
+}
+
 export function getCodingExecutionPolicy(language: CodingLanguage) {
 
   if (!CODING_LANGUAGES.includes(language)) fail("INVALID_LANGUAGE", "Unsupported language.");
@@ -352,11 +357,7 @@ export function getCodingExecutionPolicy(language: CodingLanguage) {
 
     JavaScript: "javascript",
 
-    TypeScript: "typescript",
-
-    Python: "python",
-
-    SQL: "sqlite"
+    TypeScript: "typescript"
 
   };
 

@@ -1,4 +1,5 @@
 "use client";
+import Curriculum from "@/app/student-admin/assessments/Curriculum";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { BookOpen, CalendarClock, CheckCircle2, ChevronLeft, ChevronRight, ClipboardCheck, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
@@ -44,7 +45,11 @@ function validate(d: Draft, data: Directory) {
   if (new Set(d.questions.map(q => normalize(q.question))).size !== 30) return "Duplicate questions are not allowed.";
   return "";
 }
-export default function StudentAdminAssessmentsPage() {
+export default function StudentAdminAssessmentsPage(){
+  const [legacy,setLegacy]=useState(false);
+  return legacy?<><button className="m-3 rounded-lg bg-blue-700 px-4 py-2 text-white" onClick={()=>setLegacy(false)}>Five-day assessments</button><Original/></>:<Curriculum create={false} legacy={()=>setLegacy(true)}/>;
+}
+function Original() {
   const [data, setData] = useState<Directory | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");

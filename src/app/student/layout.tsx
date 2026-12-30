@@ -1,4 +1,5 @@
 "use client";
+import {studentPlacementReleased} from "@/lib/placement-access";
 import { EnrollmentHeader, EnrollmentSkeleton } from "./Enrollment";
 import {
   useCallback,
@@ -16,6 +17,7 @@ type NavigationIcon =
   | "coding"
   | "assessment"
   | "projects"
+  | "mentor"
   | "placement"
   | "progress"
   | "certificate"
@@ -116,10 +118,10 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         available: true,
       },
       {
-        label: "Weekly Assessments",
+        label: "Assessments",
         href: "/student/assessments",
         icon: "assessment",
-        description: "Saturday internship assessments",
+        description: "Internship assessments and results",
         available: true,
       },
       {
@@ -130,10 +132,13 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         available: true,
       },
       {
-        label: "Placement Preparation",
+        label: "Mentor", href: "/student/mentor", icon: "mentor", description: "Private internship support", available: true,
+      },
+      {
+        label: studentPlacementReleased ? "Placement Preparation" : "Placement · Locked",
         href: "/student/placement",
         icon: "placement",
-        description: "Interview preparation resources",
+        description: studentPlacementReleased ? "Interview preparation resources" : "Coming soon",
         available: true,
       },
     ],
@@ -171,6 +176,7 @@ const WORKSPACE_ROOTS = [
   "/student/coding",
   "/student/assessments",
   "/student/projects",
+  "/student/mentor",
   "/student/placement",
 ] as const;
 const ONBOARDING_ROOTS = [
@@ -217,6 +223,7 @@ const ICON_PATHS: Record<NavigationIcon, ReactNode> = {
       <path d="M8 14h8M12 10v8" />
     </>
   ),
+  mentor: <path d="M4 4h16v12H9l-5 4V4Zm4 5h8m-8 3h5" />,
   placement: (
     <>
       <path d="M3 8h18v13H3zM8 8V4h8v4M3 13h18M10 13v2h4v-2" />
@@ -931,13 +938,16 @@ const MODULE_PERMISSIONS: Record<string, string> = {
   "/student/tasks": "tasks",
   "/student/coding": "coding",
   "/student/assessments": "assessments",
+  "/student/assessment": "assessments",
   "/student/projects": "projects",
+  "/student/mentor": "dashboard",
   "/student/placement": "placement",
   "/student/certificates": "certificates",
 };
 function moduleAllowed(path: string, access: WorkspaceProfile): boolean {
   const root = Object.keys(MODULE_PERMISSIONS).find(value => isWithin(path, value));
   if (!root) return path === "/student/internships" || (path === "/student/profile" && access.permissions.profile === true);
+  if (root === "/student/placement" && !studentPlacementReleased) return true;
   if (root === "/student/certificates") return access.certificatePortalAvailable;
   return access.permissions[MODULE_PERMISSIONS[root]] === true;
 }

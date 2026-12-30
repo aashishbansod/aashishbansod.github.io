@@ -1,5 +1,7 @@
 "use client";
 
+import PlacementLock from "@/app/student/placement/PlacementLock";
+import {studentPlacementReleased} from "@/lib/placement-access";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -34,7 +36,8 @@ function decode(data: Row, id: string): Detail {
 }
 function Facts({ rows }: { rows: [string, string][] }) { return <dl className="grid gap-4 sm:grid-cols-2">{rows.map(([name, value]) => <div key={name} className="min-w-0 rounded-xl bg-slate-50 p-3"><dt className="text-xs text-slate-500">{name}</dt><dd className="mt-1 break-words text-sm font-medium">{value}</dd></div>)}</dl>; }
 function ExternalLink({ value, name }: { value: unknown; name: string }) { const url = https(value); return url ? <a href={url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="break-all text-sm text-blue-700 underline">{name}</a> : null; }
-export default function StudentPlacementDetailPage() { const params = useParams<{ id: string }>(); return <PlacementWorkspace key={params.id} id={params.id} />; }
+export default function StudentPlacementDetailPage(){return studentPlacementReleased ? <ReleasedPage/> : <PlacementLock/>}
+function ReleasedPage() { const params = useParams<{ id: string }>(); return <PlacementWorkspace key={params.id} id={params.id} />; }
 function PlacementWorkspace({ id }: { id: string }) {
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<{ revision: number; detail?: Detail; error?: string } | null>(null);

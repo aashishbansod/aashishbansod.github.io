@@ -267,10 +267,11 @@ export function getCertificatePlans(): CertificatePlan[] {
   return Object.values(CERTIFICATE_PLAN_CONFIG);
 }
 
-export function getCertificateExpectedWeeklyAssessments(planCode: unknown, startedAt: Date, endsAt: Date): number {
+export function getCertificateExpectedWeeklyAssessments(planCode: unknown, startedAt: Date, endsAt: Date, curriculum?: "five-day" | null): number {
   const plan = getCertificatePlan(planCode);
   if (!plan || !isValidDate(startedAt) || !isValidDate(endsAt)) return 0;
   if (endsAt.getTime() - startedAt.getTime() !== plan.durationDays * CERTIFICATE_LIMITS.DAY_MS) return 0;
+  if (curriculum === "five-day") return plan.durationDays / 5;
   for (let week = 1; week <= plan.maximumWeekNumber; week++) {
     if (!getWeeklyAssessmentEnrollmentWindow(startedAt, endsAt, week)) return 0;
   }
@@ -747,7 +748,8 @@ const certificateEligibilitySchema = new Schema(
     totalRequiredWeeklyAssessments: integerField(),
 
     totalPassedWeeklyAssessments: integerField(),
-    totalCompletedWeeklyAssessments: integerField(25),
+    assessmentCurriculum: { type: String, enum: ["five-day"], default: undefined },
+  totalCompletedWeeklyAssessments: integerField(36),
     weeklyAssessmentCompletionPercentage: percentageField(),
     weeklyAssessmentResultMode: { type: String, enum: ["score-only"], default: undefined },
 
@@ -830,6 +832,7 @@ export interface CertificateEligibilityEvidence {
   weeklyAssessmentsCompleted?: boolean;
   totalRequiredWeeklyAssessments?: number;
   totalPassedWeeklyAssessments?: number;
+  assessmentCurriculum?: "five-day" | null;
   totalCompletedWeeklyAssessments?: number;
   weeklyAssessmentCompletionPercentage?: number;
   weeklyAssessmentResultMode?: "score-only" | null;
@@ -1008,7 +1011,7 @@ export function evaluateCertificateEligibility(
       Number(
         evidence.totalRequiredWeeklyAssessments,
       ) <= 0 ||
-      Number(evidence.totalRequiredWeeklyAssessments) > 25 ||
+      (evidence.assessmentCurriculum === "five-day" ? ![6,18,36].includes(Number(evidence.totalRequiredWeeklyAssessments)) : Number(evidence.totalRequiredWeeklyAssessments) > 25) ||
       evidence.weeklyAssessmentResultMode !== "score-only" ||
       evidence.weeklyAssessmentCompletionPercentage !== 100 ||
       evidence.totalRequiredWeeklyAssessments !==
@@ -2389,7 +2392,7 @@ certificateSchema.pre("validate", function () {
     const evidence = this.eligibilityEvidence;
 
     if (plan && evidence && isValidDate(this.internshipStartedAt) && isValidDate(this.internshipEndsAt)) {
-      const expected = getCertificateExpectedWeeklyAssessments(plan.code, this.internshipStartedAt, this.internshipEndsAt);
+      const expected = getCertificateExpectedWeeklyAssessments(plan.code, this.internshipStartedAt, this.internshipEndsAt, evidence.assessmentCurriculum);
       if (expected === 0 || evidence.totalRequiredWeeklyAssessments !== expected || evidence.totalCompletedWeeklyAssessments !== expected) {
         this.invalidate("eligibilityEvidence", "All enrollment-specific required weekly assessments must be completed.");
       }

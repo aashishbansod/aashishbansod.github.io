@@ -1,3 +1,4 @@
+import {fiveDayProgress} from "@/models/TrainingAssessment";
 import "server-only";
 import { createHash } from "node:crypto";
 import mongoose from "mongoose";
@@ -124,7 +125,7 @@ async function loadEnrollment(
         "assessmentScore",
         "assessmentPassingScore",
         "flowVersion",
-        "enrollmentId",
+        "enrollmentId", "assessmentCurriculum",
         "enrolledDomain",
         "initialCredentialsRevokedAt",
         "loginEnabled",
@@ -378,7 +379,7 @@ async function loadEnrollment(
     paymentReconciliationRequired: false,
     paymentRefundAmount: 0,
     studentOperationsApproved: true,
-    evidence: { enrollmentId: String(student.enrollmentId), assessmentScore: Number(student.assessmentScore), assessmentPassingScore: passingScore, flowVersion: Number(student.flowVersion ?? 1), revision: dateValue(student.updatedAt, "updatedAt").getTime(), orderId, paymentId, internshipId: String(student.internshipId), applicationId: String(student.applicationId), email: String(student.email).trim().toLowerCase(), adminApprovedBy: String(student.adminApprovedBy), studentOpsApprovedBy: String(student.studentOpsApprovedBy), sessionVersion: Number(student.dashboardSessionVersion), paymentRevision: dateValue(paymentData.updatedAt, "paymentUpdatedAt").getTime() },
+    evidence: { curriculum: String(student.assessmentCurriculum??"weekly"), enrollmentId: String(student.enrollmentId), assessmentScore: Number(student.assessmentScore), assessmentPassingScore: passingScore, flowVersion: Number(student.flowVersion ?? 1), revision: dateValue(student.updatedAt, "updatedAt").getTime(), orderId, paymentId, internshipId: String(student.internshipId), applicationId: String(student.applicationId), email: String(student.email).trim().toLowerCase(), adminApprovedBy: String(student.adminApprovedBy), studentOpsApprovedBy: String(student.studentOpsApprovedBy), sessionVersion: Number(student.dashboardSessionVersion), paymentRevision: dateValue(paymentData.updatedAt, "paymentUpdatedAt").getTime() },
   } satisfies StudentTaskEnrollment & { evidence: Record<string, string | number> };
 }
 
@@ -442,6 +443,7 @@ function validStoredAssessmentWindow(enrollment: StudentTaskEnrollment, weekNumb
 }
 
 async function weeklyProgress(enrollment: Awaited<ReturnType<typeof loadEnrollment>>, now: Date) {
+  if(enrollment.evidence.curriculum==="five-day")return fiveDayProgress(enrollment,now);
   const plan = getWeeklyAssessmentPlanConfig(enrollment.planCode);
   if (!plan) fail("INVALID_PLAN", "Weekly assessment plan is unavailable.", 409);
   const domainKey = normalizeWeeklyAssessmentDomain(enrollment.domain);

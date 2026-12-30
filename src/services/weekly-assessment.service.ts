@@ -38,6 +38,7 @@ async function studentContext(authenticatedStudentId: string) {
   const student = await StudentModel.findOne({ _id: objectId(session.sub), studentId: authenticatedStudentId }).maxTimeMS(8000).lean().exec();
   if (!student) return fail("ACCESS_DENIED", "Student enrollment does not match the session.", 403);
   const s = student as unknown as Record<string, unknown>;
+  if (s.assessmentCurriculum === "five-day") return fail("CURRICULUM_CHANGED","Use the five-day assessment workspace.",403);
   const start = date(s.internshipStartedAt), end = date(s.internshipEndsAt);
   const plan = getWeeklyAssessmentPlanConfig(s.internshipPlanCode);
   const domain = text(s.enrolledDomain);

@@ -18,11 +18,12 @@ export async function enrollment(req:NextRequest,module:"assessments"|"mentor"){
   ensure(auth?.sessionType==="student-dashboard" && auth.role==="student" && typeof auth.sessionVersion==="number" &&
     await getVerifiedStudentDashboardFromToken(token),"Sign in to your student dashboard.",401);
   const access=await requireStudentOperationsTrainingAccess({mainStudentId:auth.sub,sessionVersion:auth.sessionVersion,issuedAt:new Date(auth.iat*1000)},module);
+  const projection=module==="mentor"?"fullName photoUrl enrollmentId enrolledDomain assessmentCurriculum internshipTrack":"fullName enrollmentId enrolledDomain assessmentCurriculum internshipTrack";
   const student=await Student.findOne({_id:auth.sub,dashboardStudentId:auth.identifier,dashboardSessionVersion:auth.sessionVersion})
-    .select("fullName enrollmentId enrolledDomain assessmentCurriculum internshipTrack").maxTimeMS(8000).lean().exec();
+    .select(projection).maxTimeMS(8000).lean().exec();
   const start=access.internshipStartedAt,end=access.internshipEndsAt;
   ensure(student && start && end && +start<=Date.now() && +end>Date.now() && +end- +start===access.plan.durationDays*86400000,"Active enrollment required.",403);
-  return {studentId:auth.sub,internId:auth.identifier,name:student.fullName,domain:student.enrolledDomain||student.internshipTrack,
+  return {studentId:auth.sub,internId:auth.identifier,name:student.fullName,...(module==="mentor"?{avatar:student.photoUrl}:{}),domain:student.enrolledDomain||student.internshipTrack,
     enrollmentId:String(student.enrollmentId??""),curriculum:student.assessmentCurriculum,plan:access.plan.code,days:access.plan.durationDays,start,end};
 }
 export async function body(req:NextRequest,limit=300000):Promise<Record<string,unknown>>{

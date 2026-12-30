@@ -1,0 +1,25 @@
+services:
+  scanner-api: {}
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      SCANNER_HOSTNAME: ${SCANNER_HOSTNAME:?Set SCANNER_HOSTNAME to the public scanner DNS name}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      scanner-api:
+        condition: service_started
+    networks:
+      - api-edge
+
+volumes:
+  caddy-data:
+  caddy-config:

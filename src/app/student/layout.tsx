@@ -1,4 +1,5 @@
 "use client";
+import MentorUnreadBadge from "@/components/MentorUnreadBadge";
 import {studentPlacementReleased} from "@/lib/placement-access";
 import { EnrollmentHeader, EnrollmentSkeleton } from "./Enrollment";
 import {
@@ -508,6 +509,7 @@ function NavigationEntry({
           <span className="cn-student-nav-label">
             {item.label}
           </span>
+          {item.href === "/student/mentor" && item.available && <MentorUnreadBadge endpoint="/api/student/mentor"/>}
           {!item.available && (
             <span className="cn-student-coming-soon">
               <Icon name="lock" size={13} />

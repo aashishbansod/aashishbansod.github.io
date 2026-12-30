@@ -30,8 +30,8 @@ export async function checkUpgradeBrowser(){
      let data;
      if(url.pathname==="/api/student/assessments")data=req.method()==="GET"?{domain:thread.domain,count:6,rows:Array.from({length:6},(_,i)=>({number:i+1,title:"Assessment "+(i+1),opens:new Date(Date.now()+i*86400000).toISOString(),status:i===0?"available":"locked"}))}:{number:1,title:"Assessment 1",expires:Date.now()+900000,revision:0,questions:Array.from({length:30},(_,i)=>({prompt:"Question "+(i+1),options:["A","B","C","D"]})),answers:Array(30).fill(-1)};
      else if(url.pathname==="/api/student-admin/assessments/curriculum")data={domains:[{name:thread.domain,max:36}],total:1,rows:[],drafts:0,published:1,completed:0,publish:true,review:true};
-     else if(url.pathname==="/api/student-admin/mentor")data=url.searchParams.has("id")?{active:true,thread,messages:[{seq:1,admin:false,author:thread.name,text:"Can you help with the task?",sent:new Date().toISOString()}],more:false}:{stats:{total:1,unread:1,waiting:1,resolved:0},domains:[thread.domain],rows:[thread],count:1};
-     else if(url.pathname==="/api/student/mentor"){if(req.method()==="POST")sent++;data={active:true,mentor:"Mentor Name",thread:null,messages:[],more:false}}
+     else if(url.pathname==="/api/student-admin/mentor")data=url.searchParams.has("id")?{active:true,mentor:"CyberNet Mentor",thread,messages:[{seq:1,admin:false,author:thread.name,text:"Can you help with the task?",sent:new Date().toISOString()}],more:false}:url.searchParams.get("view")==="summary"?{unread:1,conversations:1}:{stats:{total:1,unread:1,unreadConversations:1,active:1,resolved:0},domains:[thread.domain],plans:[thread.plan],rows:[{...thread,avatar:null,lastMessage:"Can you help with the task?",lastMessageAt:new Date().toISOString(),lastMessageAdmin:false}],count:1,page:1,limit:20,totalPages:1};
+     else if(url.pathname==="/api/student/mentor"){if(req.method()==="POST")sent++;data=url.searchParams.get("view")==="summary"?{unread:0}:{active:true,mentor:"CyberNet Mentor",thread:null,messages:[],more:false}}
      else data={};
      return route.fulfill({json:{success:true,data,now:Date.now()}});
     }
@@ -44,9 +44,9 @@ export async function checkUpgradeBrowser(){
    }else if(path==="/student-admin/assessments"){
     await page.getByRole("heading",{name:"Assessments"}).waitFor();await page.getByRole("button",{name:"Library",exact:true}).click();await page.getByText("No records found.").waitFor();await page.getByRole("button",{name:"Create",exact:true}).click();await page.getByLabel("Main Admin domain").selectOption(thread.domain);await page.getByRole("textbox",{name:"Assessment title"}).fill("Browser draft");await page.getByRole("button",{name:"Save draft",exact:true}).click();await page.getByRole("button",{name:"Library",exact:true}).waitFor();
    }else if(path==="/student-admin/mentor"){
-    await page.getByText(thread.internId).waitFor();await page.getByText(thread.name,{exact:true}).first().click();await page.getByText("Can you help with the task?").waitFor();
+    await page.getByText(thread.internId).waitFor();await page.getByText(thread.name,{exact:true}).first().click();await page.getByText("Can you help with the task?",{exact:true}).waitFor();
    }else if(path==="/student/mentor"){
-    await page.getByText("Mentor Name").waitFor();await page.getByRole("textbox",{name:"Message"}).fill("Need help with assessment");await page.getByRole("button",{name:/Send/}).click();await page.waitForTimeout(50);assert.equal(sent,1);
+    await page.getByRole("heading",{name:"CyberNet Mentor"}).waitFor();await page.getByRole("textbox",{name:"Message"}).fill("Need help with assessment");await page.getByRole("button",{name:/Send/}).click();await page.waitForTimeout(50);assert.equal(sent,1);
    }else await page.getByText("Coming Soon",{exact:true}).waitFor();
    const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1);assert.equal(overflow,false,path+" horizontal overflow at "+width);
    await page.close();

@@ -1,0 +1,4 @@
+services:
+  scanner-api:
+    ports:
+      - "127.0.0.1:4319:4319"

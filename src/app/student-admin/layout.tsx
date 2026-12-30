@@ -1,5 +1,6 @@
 "use client";
 import { MessagesSquare } from "lucide-react";
+import MentorUnreadBadge from "@/components/MentorUnreadBadge";
 
 import {
   useCallback,
@@ -2605,6 +2606,7 @@ export default function StudentAdminLayout({
                           >
                             {item.label}
                           </span>
+                          {item.href === "/student-admin/mentor" && allowed && <MentorUnreadBadge endpoint="/api/student-admin/mentor"/>}
 
                           {!allowed ? (
                             <LockKeyhole

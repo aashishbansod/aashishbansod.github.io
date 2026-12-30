@@ -1,20 +1,35 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
+import { catalogDurationDays } from "../src/models/Internship";
 import { createHash } from "node:crypto";
 
 import {
   getStudentProjectFinalUnlockDay,
   normalizeStudentProjectDomain,
+  buildStudentProjectCatalogDomains,
   STUDENT_PROJECT_CURRICULUM,
   STUDENT_PROJECT_DOMAIN_CURRICULUM,
   evaluateStudentProjectAccess,
   studentProjectSchema,
 } from "../src/models/StudentProject";
-import { scanProjectUpload } from "../src/services/project-malware-scanner";
+import { projectMalwareScannerConfigured, quarantineProjectUpload, scanProjectUpload } from "../src/services/project-malware-scanner";
 
 const Project = mongoose.models.ProjectCurriculumRegression
   ?? mongoose.model("ProjectCurriculumRegression", studentProjectSchema);
+
+test("Main Admin domain eligibility resolves legacy duration through the authoritative catalog helper", () => {
+  const rows = [
+    { domain: "Newly Activated Domain", assessmentDomain: "Newly Activated Domain", planCode: "ONE_MONTH", status: "active", duration: "1 Month", durationMonths: 1, price: 499, priceInPaise: 49900, currency: "INR" },
+    { domain: "Newly Activated Domain", assessmentDomain: "Newly Activated Domain", planCode: "SIX_MONTHS", status: "active", duration: "6 Months", durationMonths: 6, price: 1699, priceInPaise: 169900, currency: "INR" },
+    { domain: "Inactive Domain", assessmentDomain: "Inactive Domain", planCode: "THREE_MONTHS", status: "inactive", duration: "3 Months", durationMonths: 3, price: 999, priceInPaise: 99900, currency: "INR" },
+    { domain: "Wrong Price Domain", assessmentDomain: "Wrong Price Domain", planCode: "ONE_MONTH", status: "active", duration: "1 Month", durationMonths: 1, price: 1, priceInPaise: 100, currency: "INR" },
+    { domain: "Mismatched Mirror", assessmentDomain: "Different Domain", planCode: "ONE_MONTH", status: "active", duration: "1 Month", durationMonths: 1, price: 499, priceInPaise: 49900, currency: "INR" },
+  ];
+  assert.equal(catalogDurationDays(rows[0]), 30);
+  const domains = buildStudentProjectCatalogDomains(rows.map(row => ({ ...row, durationDays: catalogDurationDays(row) })));
+  assert.deepEqual(domains, [{ name: "Newly Activated Domain", key: "newly activated domain", eligiblePlanCodes: ["ONE_MONTH", "SIX_MONTHS"] }]);
+});
 
 function project(days: 30 | 90 | 180, overrides: Record<string, unknown> = {}) {
   const planCode = days === 30 ? "ONE_MONTH" : days === 90 ? "THREE_MONTHS" : "SIX_MONTHS";
@@ -171,7 +186,7 @@ test("scanner accepts only a matching exact clean or infected JSON verdict", asy
   const previousUrl = process.env.PROJECT_MALWARE_SCANNER_URL;
   const previousKey = process.env.PROJECT_MALWARE_SCANNER_API_KEY;
   process.env.PROJECT_MALWARE_SCANNER_URL = "https://scanner.example.test/scan";
-  process.env.PROJECT_MALWARE_SCANNER_API_KEY = "test-scanner-token-123456";
+  process.env.PROJECT_MALWARE_SCANNER_API_KEY = "test-scanner-token-1234567890abcdefghijklmnop";
   const bytes = Buffer.from("isolated scanner fixture");
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   let body: Record<string, unknown> = { sha256, verdict: "clean" };
@@ -201,5 +216,42 @@ test("scanner accepts only a matching exact clean or infected JSON verdict", asy
     else process.env.PROJECT_MALWARE_SCANNER_URL = previousUrl;
     if (previousKey === undefined) delete process.env.PROJECT_MALWARE_SCANNER_API_KEY;
     else process.env.PROJECT_MALWARE_SCANNER_API_KEY = previousKey;
+  }
+});
+
+test("local scanner HTTP is restricted to loopback development and quarantine preserves blocked upload evidence", async t => {
+  const previousUrl = process.env.PROJECT_MALWARE_SCANNER_URL;
+  const previousKey = process.env.PROJECT_MALWARE_SCANNER_API_KEY;
+  const previousNodeEnv = process.env.NODE_ENV;
+  const bytes = Buffer.from("scanner fixture");
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  process.env.PROJECT_MALWARE_SCANNER_URL = "http://127.0.0.1:4319/scan";
+  process.env.PROJECT_MALWARE_SCANNER_API_KEY = "test-scanner-token-1234567890abcdefghijklmnop";
+  Reflect.set(process.env, "NODE_ENV", "development");
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ sha256, verdict: "clean" }), { status: 200, headers: { "content-type": "application/json" } }));
+  try {
+    assert.equal(projectMalwareScannerConfigured(), true);
+    assert.equal(await scanProjectUpload("pdf", bytes, sha256), "clean");
+    Reflect.set(process.env, "NODE_ENV", "production");
+    assert.equal(projectMalwareScannerConfigured(), false);
+    assert.equal(await scanProjectUpload("pdf", bytes, sha256), "unavailable");
+
+    let update: Record<string, unknown> | undefined;
+    let filter: Record<string, unknown> | undefined;
+    const collection = { createIndex: async () => "expiresAt_1", updateOne: async (query: Record<string, unknown>, value: Record<string, unknown>) => { filter = query; update = value; return { acknowledged: true, upsertedCount: 1 }; } };
+    const connection = { db: { collection: () => collection } } as never;
+    await quarantineProjectUpload(connection, { key: "browser-upload", kind: "zip", ownerId: "student-1", projectId: "CN-PRJ-11111111-2222-3333-4444-555555555555", fileName: "work.zip", sizeBytes: bytes.length, sha256, reason: "scanner-unavailable" });
+    assert.ok(filter);
+    const stored = (update?.$setOnInsert as Record<string, unknown> | undefined);
+    assert.equal(stored?.status, "quarantined");
+    assert.equal(stored?.reason, "scanner-unavailable");
+    assert.equal(stored?.sha256, sha256);
+  } finally {
+    if (previousUrl === undefined) delete process.env.PROJECT_MALWARE_SCANNER_URL;
+    else process.env.PROJECT_MALWARE_SCANNER_URL = previousUrl;
+    if (previousKey === undefined) delete process.env.PROJECT_MALWARE_SCANNER_API_KEY;
+    else process.env.PROJECT_MALWARE_SCANNER_API_KEY = previousKey;
+    if (previousNodeEnv === undefined) Reflect.deleteProperty(process.env, "NODE_ENV");
+    else Reflect.set(process.env, "NODE_ENV", previousNodeEnv);
   }
 });

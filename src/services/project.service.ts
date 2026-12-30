@@ -16,11 +16,11 @@ import Student from "@/models/Student";
 
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 
-import Internship from "@/models/Internship";
+import Internship, { catalogDurationDays } from "@/models/Internship";
 
 import { getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnrollment, type StudentTaskEnrollment } from "@/models/StudentTask";
 
-import { StudentProjectError, getStudentProjectModel, createStudentProject, updateStudentProject, publishStudentProject, archiveStudentProject, listAvailableStudentProjects, serializeStudentProject, STUDENT_PROJECT_STATUSES, STUDENT_PROJECT_CURRICULUM, STUDENT_PROJECT_DOMAIN_CURRICULUM, type StudentProjectActor, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
+import { StudentProjectError, getStudentProjectModel, createStudentProject, updateStudentProject, publishStudentProject, archiveStudentProject, listAvailableStudentProjects, serializeStudentProject, buildStudentProjectCatalogDomains, STUDENT_PROJECT_STATUSES, STUDENT_PROJECT_CURRICULUM, STUDENT_PROJECT_DOMAIN_CURRICULUM, type StudentProjectActor, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
 
 import { submitStudentProject, reviewStudentProjectSubmission, getStudentProjectSubmissionModel, serializeProjectSubmission, type SubmitProjectInput, type VerifiedProjectArchive } from "@/models/StudentProjectSubmission";
 
@@ -643,13 +643,11 @@ async function assertCatalog(domain: string, planCode: string, shared = false) {
   const key = normalizeStudentTaskDomain(domain);
   const plan = getStudentTaskPlan(planCode);
   if (!key || !plan || plan.code !== planCode || (shared && (plan.code !== "SIX_MONTHS" || plan.durationDays !== 180))) fail("INVALID_PLAN", "Invalid domain or plan.");
-  const rows = await Internship.find({ status: "active" }).select("domain assessmentDomain planCode durationDays durationMonths price priceInPaise currency").limit(2001).maxTimeMS(QUERY_TIMEOUT).lean().exec();
+  const rows = await Internship.find({ status: "active" }).select("domain assessmentDomain planCode duration durationDays durationMonths price priceInPaise currency status").limit(2001).maxTimeMS(QUERY_TIMEOUT).lean().exec();
   if (rows.length > 2000) fail("CATALOG_LIMIT", "Catalog requires administrator review.", 503);
-  if (!rows.some(raw => {
-    const row = raw as unknown as JsonRecord;
-    const p = getStudentTaskPlan(row.planCode);
-    return p && (shared || p.code === planCode) && typeof row.domain === "string" && typeof row.assessmentDomain === "string" && normalizeStudentTaskDomain(row.domain) === key && normalizeStudentTaskDomain(row.assessmentDomain) === key && row.durationDays === p.durationDays && row.durationMonths === p.durationDays / 30 && row.price === p.amount && row.priceInPaise === p.amount * 100 && row.currency === "INR";
-  })) fail("CATALOG_UNAVAILABLE", "An active verified Main Admin internship domain is required.", 409);
+  const normalized = rows.map(row => ({ ...row, durationDays: catalogDurationDays(row as unknown as JsonRecord) }));
+  const domains = buildStudentProjectCatalogDomains(normalized as unknown as Parameters<typeof buildStudentProjectCatalogDomains>[0]);
+  if (!domains.some(domain => domain.key === key && domain.eligiblePlanCodes.some(code => shared || code === planCode))) fail("CATALOG_UNAVAILABLE", "An active verified Main Admin internship domain is required.", 409);
 }
 
 async function verifiedFile(connection: Connection, storageId: string, kind: "pdf" | "zip", ownerId: string, projectId?: string, requireCleanScan = false): Promise<VerifiedProjectArchive> {

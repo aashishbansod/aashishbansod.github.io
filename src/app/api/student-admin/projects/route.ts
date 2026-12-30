@@ -8,11 +8,11 @@ import connectDB from "@/lib/db";
 
 import { StudentTaskModelError } from "@/models/StudentTask";
 
-import Internship, { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_DURATIONS, INTERNSHIP_PLAN_MONTHS } from "@/models/Internship";
+import Internship, { catalogDurationDays } from "@/models/Internship";
 
 import { requireStudentAdminPermissions, isStudentAdminAuthError, createStudentAdminAuthErrorResponse } from "@/lib/student-admin-auth";
 
-import { StudentProjectError, STUDENT_PROJECT_PLAN_CONFIG, STUDENT_PROJECT_STATUSES, normalizeStudentProjectDomain, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
+import { StudentProjectError, STUDENT_PROJECT_PLAN_CONFIG, STUDENT_PROJECT_STATUSES, normalizeStudentProjectDomain, buildStudentProjectCatalogDomains, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
 import { projectMalwareScannerConfigured } from "@/services/project-malware-scanner";
 
 const PROJECT_SUBMISSION_STATUSES = ["submitted", "approved", "rejected"] as const;
@@ -529,20 +529,10 @@ function queryInt(value: string | null, fallback: number, max: number) { if (val
 function publicProject(value: unknown) { const row = recordOf(value); if (!row) fail("Invalid project response.", 500); const { __v, document, ...rest } = row; const pdf = recordOf(document); return { ...rest, ...(pdf ? { document: { fileName: pdf.fileName, sizeBytes: pdf.sizeBytes, contentType: "application/pdf" } } : {}), id: row.projectId, version: __v }; }
 
 async function catalog() {
-  const rows = await Internship.find({ status: "active" }).select("domain assessmentDomain planCode durationDays durationMonths price priceInPaise currency").sort({ _id: 1 }).limit(2001).maxTimeMS(8000).lean().exec();
+  const rows = await Internship.find({ status: "active" }).select("domain assessmentDomain planCode duration durationDays durationMonths price priceInPaise currency status").sort({ _id: 1 }).limit(2001).maxTimeMS(8000).lean().exec();
   if (rows.length > 2000) fail("Catalog requires administrator review.", 503);
-  const domains = new Map<string, { name: string; key: string; eligiblePlanCodes: string[] }>();
-  for (const raw of rows) {
-    const row = raw as unknown as JsonRecord;
-    if (typeof row.domain !== "string" || typeof row.assessmentDomain !== "string" || typeof row.planCode !== "string" || !Object.prototype.hasOwnProperty.call(INTERNSHIP_PLAN_PRICES, row.planCode)) continue;
-    const code = row.planCode as keyof typeof INTERNSHIP_PLAN_PRICES;
-    const key = normalizeStudentProjectDomain(row.domain);
-    if (!key || key !== normalizeStudentProjectDomain(row.assessmentDomain) || row.durationDays !== INTERNSHIP_PLAN_DURATIONS[code] || row.durationMonths !== INTERNSHIP_PLAN_MONTHS[code] || row.price !== INTERNSHIP_PLAN_PRICES[code] || row.priceInPaise !== INTERNSHIP_PLAN_PRICES[code] * 100 || row.currency !== "INR") continue;
-    const entry = domains.get(key) ?? { name: row.domain, key, eligiblePlanCodes: [] };
-    if (!entry.eligiblePlanCodes.includes(code)) entry.eligiblePlanCodes.push(code);
-    domains.set(key, entry);
-  }
-  return [...domains.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const normalized = rows.map(row => ({ ...row, durationDays: catalogDurationDays(row as unknown as Record<string, unknown>) }));
+  return buildStudentProjectCatalogDomains(normalized as unknown as Parameters<typeof buildStudentProjectCatalogDomains>[0]);
 }
 
 async function validateCreation(input: JsonRecord) {

@@ -1,0 +1,6 @@
+{$SCANNER_HOSTNAME} {
+	request_body {
+		max_size 55MB
+	}
+	reverse_proxy scanner-api:4319
+}

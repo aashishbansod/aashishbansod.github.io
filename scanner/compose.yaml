@@ -1,0 +1,44 @@
+services:
+  clamav:
+    image: clamav/clamav:1.5
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_MILTERD: "true"
+      FRESHCLAM_CHECKS: "1"
+    volumes:
+      - clamav-database:/var/lib/clamav
+    networks:
+      - scan-private
+
+  scanner-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      PORT: "4319"
+      CLAMD_HOST: clamav
+      CLAMD_PORT: "3310"
+      SCANNER_API_KEY: ${PROJECT_MALWARE_SCANNER_API_KEY:?Set PROJECT_MALWARE_SCANNER_API_KEY in the deployment environment}
+    depends_on:
+      clamav:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - scan-private
+      - api-edge
+
+volumes:
+  clamav-database:
+
+networks:
+  scan-private:
+  api-edge:
+    internal: true

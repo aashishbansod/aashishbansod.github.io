@@ -30,6 +30,45 @@ export type StudentProjectEnrollment = StudentTaskEnrollment;
 
 export const normalizeStudentProjectDomain = normalizeStudentTaskDomain;
 
+export type StudentProjectCatalogRow = {
+  domain?: unknown;
+  assessmentDomain?: unknown;
+  planCode?: unknown;
+  durationDays?: unknown;
+  durationMonths?: unknown;
+  price?: unknown;
+  priceInPaise?: unknown;
+  currency?: unknown;
+  status?: unknown;
+};
+
+export type StudentProjectCatalogDomain = {
+  name: string;
+  key: string;
+  eligiblePlanCodes: string[];
+};
+
+/** Build the project catalog from active Main Admin internship plan records. */
+export function buildStudentProjectCatalogDomains(rows: readonly StudentProjectCatalogRow[]): StudentProjectCatalogDomain[] {
+  const domains = new Map<string, StudentProjectCatalogDomain>();
+  for (const row of rows) {
+    if (row.status !== "active" || typeof row.domain !== "string" || typeof row.assessmentDomain !== "string" || normalizeStudentProjectDomain(row.domain) !== normalizeStudentProjectDomain(row.assessmentDomain) || typeof row.planCode !== "string" || !Object.prototype.hasOwnProperty.call(STUDENT_PROJECT_PLAN_CONFIG, row.planCode)) continue;
+    const code = row.planCode as keyof typeof STUDENT_PROJECT_PLAN_CONFIG;
+    const plan = STUDENT_PROJECT_PLAN_CONFIG[code];
+    if (row.durationDays !== plan.durationDays || row.durationMonths !== plan.durationMonths || row.price !== plan.amount || row.priceInPaise !== plan.amountInPaise || row.currency !== "INR") continue;
+    const name = row.domain.normalize("NFKC").trim();
+    const key = normalizeStudentProjectDomain(name);
+    if (!key || name.length > 180) continue;
+    const domain = domains.get(key) ?? { name, key, eligiblePlanCodes: [] };
+    if (!domain.eligiblePlanCodes.includes(code)) domain.eligiblePlanCodes.push(code);
+    domains.set(key, domain);
+  }
+  return [...domains.values()].map(domain => ({
+    ...domain,
+    eligiblePlanCodes: Object.keys(STUDENT_PROJECT_PLAN_CONFIG).filter(code => domain.eligiblePlanCodes.includes(code)),
+  })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export const normalizeStudentProjectPlanCode = normalizeStudentTaskPlanCode;
 
 export const getStudentProjectPlan = getStudentTaskPlan;

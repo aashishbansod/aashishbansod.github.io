@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { PDFDocument } from "pdf-lib";
 import { Types } from "mongoose";
 import { connectStudentDB } from "@/lib/student-db";
+import { scanProjectUpload, quarantineProjectUpload } from "@/services/project-malware-scanner";
 import { getProjectGridFSBucket } from "@/lib/gridfs";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -84,21 +85,26 @@ export async function POST(request: NextRequest) {
     if (q.has("index") || request.body) fail(400, "INVALID_COMPLETE_REQUEST");
     const storageId = new Types.ObjectId(hash(`pdf:${key}`).slice(0, 24));
     const files = db.collection("project_uploads.files");
-    const existing = await files.findOne({ _id: storageId, "metadata.kind": "pdf", "metadata.ownerId": ownerId, "metadata.validationStatus": "verified" });
+    const existing = await files.findOne({ _id: storageId, "metadata.kind": "pdf", "metadata.ownerId": ownerId, "metadata.validationStatus": "verified", "metadata.scanStatus": "clean" });
     if (existing) return reply({ success: true, data: { storageId: storageId.toString(), fileName: filename, sizeBytes: total, sha256: existing.metadata.sha256 } });
     const parts = await chunks.find({ key, expiresAt: { $gt: new Date() } }, { promoteBuffers: true }).sort({ index: 1 }).limit(count + 1).toArray();
     if (parts.length !== count || parts.some((part, i) => part.index !== i || !Buffer.isBuffer(part.bytes) || part.bytes.length !== Math.min(CHUNK, total - i * CHUNK) || hash(part.bytes) !== part.sha256)) fail(409, "UPLOAD_INCOMPLETE");
     const bytes = Buffer.concat(parts.map(part => part.bytes as Buffer));
     await validatePdf(bytes);
+    const sha256 = hash(bytes);
+    const scan = await scanProjectUpload("pdf", bytes, sha256);
+    if (scan !== "clean") {
+      await quarantineProjectUpload(connection, { key, kind: "pdf", ownerId, fileName: filename, sizeBytes: total, sha256, reason: scan === "infected" ? "infected" : "scanner-unavailable" });
+      fail(scan === "infected" ? 422 : 503, scan === "infected" ? "MALWARE_DETECTED" : "MALWARE_SCANNER_UNAVAILABLE");
+    }
     const locks = db.collection("project_upload_locks");
     await locks.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
     try { await locks.insertOne({ _id: storageId, expiresAt: new Date(Date.now() + TTL) }); } catch { fail(409, "UPLOAD_FINALIZING"); }
     try {
       if (await authorize(request) !== ownerId) fail(403, "PROJECT_ACCESS_DENIED");
-      const sha256 = hash(bytes);
-      const saved = await files.findOne({ _id: storageId, "metadata.ownerId": ownerId, "metadata.validationStatus": "verified" });
+      const saved = await files.findOne({ _id: storageId, "metadata.ownerId": ownerId, "metadata.validationStatus": "verified", "metadata.scanStatus": "clean" });
       if (saved) return reply({ success: true, data: { storageId: storageId.toString(), fileName: filename, sizeBytes: total, sha256: saved.metadata.sha256 } });
-      const stream = bucket.openUploadStreamWithId(storageId, filename, { metadata: { kind: "pdf", ownerId, contentType: "application/pdf", originalFilename: filename, sha256, validationStatus: "verified", uploadedAt: new Date() } });
+      const stream = bucket.openUploadStreamWithId(storageId, filename, { metadata: { kind: "pdf", ownerId, contentType: "application/pdf", originalFilename: filename, sha256, validationStatus: "verified", scanStatus: "clean", scannedAt: new Date(), uploadedAt: new Date() } });
       try { await pipeline(Readable.from([bytes]), stream); } catch (error) { try { await stream.abort(); } catch {} try { await bucket.delete(storageId); } catch {} throw error; }
       await chunks.deleteMany({ key }).catch(() => undefined);
       return reply({ success: true, data: { storageId: storageId.toString(), fileName: filename, sizeBytes: total, sha256 } }, 201);

@@ -600,8 +600,9 @@ test("approval, login, assessment, simulated capture, review and dashboard login
     let signed=createAccessToken({id:String(intern._id),identifier:intern.dashboardStudentId,role:"student",
       sessionType:"student-dashboard",sessionVersion:current.dashboardSessionVersion});
     await StudentAdmin.collection.updateOne({_id:reviewer.insertedId},{$set:{
-      permissions:{...(await StudentAdmin.findById(reviewer.insertedId).lean()).permissions,settings:true,manageInternshipAssessments:true,evaluateInternshipAssessments:true,manageInternshipCoding:true,evaluateInternshipCoding:true,manageInternshipTasks:true,evaluateInternshipTasks:true}}});
+      permissions:{...(await StudentAdmin.findById(reviewer.insertedId).lean()).permissions,settings:true,manageInternshipAssessments:true,evaluateInternshipAssessments:true,manageInternshipCoding:true,evaluateInternshipCoding:true,manageInternshipTasks:true,evaluateInternshipTasks:true,manageInternshipProjects:true,evaluateInternshipProjects:true}}});
     const db=ops.db;
+    if(process.env.TEST_REPLICA_SET!=="1") db.name=process.env.STUDENT_MONGODB_DATABASE;
     if(process.env.TEST_REPLICA_SET!=="1"){
       load("../src/models/StudentTask.ts").getStudentTaskModel(db).createIndexes=async()=>[];
       load("../src/models/StudentSubmission.ts").getStudentSubmissionModel(db).createIndexes=async()=>[];
@@ -620,6 +621,35 @@ test("approval, login, assessment, simulated capture, review and dashboard login
       return payload.data;
     };
     if(process.env.TRAINING_TEST==="1"){
+      moduleName="projects";
+      await sub.test("Projects API responses match authenticated Admin and Student views",async()=>{
+        const query=value=>({maxTimeMS(){return this},select(){return this},sort(){return this},skip(){return this},limit(){return this},lean(){return this},exec:async()=>value});
+        const Project=await load("../src/models/StudentProject.ts").getStudentProjectModel(ops.db);
+        const ProjectSubmission=await load("../src/models/StudentProjectSubmission.ts").getStudentProjectSubmissionModel(ops.db);
+        const projectId="CN-PRJ-11111111-2222-3333-4444-555555555555";
+        const row={projectId,projectType:"mini",scheduleScope:"shared",curriculumVersion:"domain-curriculum-v2",title:"Fixture project",description:"PDF-first project",instructions:"See the PDF",domain,domainKey:load("../src/models/StudentTask.ts").normalizeStudentTaskDomain(domain),planCode:"SIX_MONTHS",durationDays:180,unlockDay:7,dueDay:30,sequence:1,difficulty:"beginner",learningObjectives:[],deliverables:[],technologies:[],milestones:[],resources:[],evaluationRubric:[],maximumPoints:100,passingPoints:40,repositoryRequired:false,demoRequired:false,requiredForCompletion:true,allowResubmission:true,maximumAttempts:10,zipRequired:true,status:"published",publishedBy:String(reviewer.insertedId),publishedAt:new Date(Date.now()-1000),document:{storageId:"0123456789abcdef01234567",fileName:"project.pdf",sizeBytes:100,sha256:"a".repeat(64)},__v:0,updatedAt:new Date()};
+        Project.find=()=>query([row]);
+        Project.findOne=()=>query(row);
+        Project.countDocuments=filter=>query(filter?.status?Number(filter.status===row.status):1);
+        ProjectSubmission.find=()=>query([]);
+        ProjectSubmission.countDocuments=()=>query(0);
+        const overview=await invoke(true,"?view=overview");
+        assert.equal(overview.projects.length,1);
+        assert.equal(overview.projects[0].projectId,projectId);
+        assert.equal(overview.permissions.manage,true);
+        assert.deepEqual(Object.keys(overview.stats).sort(),["approved","drafts","pendingReviews","published","rejected","total"]);
+        const library=await invoke(true,"?view=library");
+        assert.equal(library.projects.length,1);
+        const reviews=await invoke(true,"?view=submissions");
+        assert.ok(Array.isArray(reviews.submissions));
+        await Student.collection.updateOne({_id:intern._id},{$set:{projectCurriculum:"domain-curriculum-v2"}});
+        const studentLibrary=await invoke(false,"?view=library");
+        assert.equal(studentLibrary.projects.length,1);
+        assert.equal(studentLibrary.projects[0].access.unlocked,false);
+        assert.equal(studentLibrary.projects[0].document,null);
+        await invoke(false,"?view=detail&projectId="+projectId,undefined,"GET",404);
+        await invoke(true,"",{action:"create-project",projectType:"mini"},"POST",400);
+      });
       moduleName="assessments";
       await sub.test("Five-day training schedule, recovery, scoring and ownership",async ctx=>{
         const {limits,windowFor,DAY}=load("../src/models/TrainingAssessment.ts");
@@ -700,6 +730,17 @@ test("approval, login, assessment, simulated capture, review and dashboard login
         await invoke(true,"",{id,action:"resolve",seq:2});
         assert.equal((await invoke(true)).stats.resolved,1);
         await invoke(true,"",{id,action:"reopen",seq:2});
+        const operation=await ops.findOne({mainStudentId:String(intern._id)}).lean();
+        await ops.collection.updateOne({mainStudentId:String(intern._id)},{$set:{internshipEndsAt:new Date(Date.now()-86400000)}});
+        const expiredRequest=new NextRequest(origin+"/api/student/mentor",{headers:{origin,cookie:STUDENT_DASHBOARD_AUTH_COOKIE_NAME+"="+signed,"sec-fetch-site":"same-origin"}});
+        assert.ok([401,403].includes((await load("../src/app/api/student/mentor/route.ts").GET(expiredRequest)).status));
+        await ops.collection.updateOne({mainStudentId:String(intern._id)},{$set:{internshipEndsAt:operation.internshipEndsAt}});
+        await Student.collection.updateOne({_id:intern._id},{$set:{dashboardAccountLocked:true}});
+        await ops.collection.updateOne({mainStudentId:String(intern._id)},{$set:{dashboardAccountLocked:true}});
+        const suspendedRequest=new NextRequest(origin+"/api/student/mentor",{headers:{origin,cookie:STUDENT_DASHBOARD_AUTH_COOKIE_NAME+"="+signed,"sec-fetch-site":"same-origin"}});
+        assert.ok([401,403].includes((await load("../src/app/api/student/mentor/route.ts").GET(suspendedRequest)).status));
+        await Student.collection.updateOne({_id:intern._id},{$set:{dashboardAccountLocked:current.dashboardAccountLocked??false}});
+        await ops.collection.updateOne({mainStudentId:String(intern._id)},{$set:{dashboardAccountLocked:operation.dashboardAccountLocked??false}});
       });
       moduleName="placement";
       await invoke(false,"",undefined,"GET",403);

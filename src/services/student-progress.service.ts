@@ -15,7 +15,7 @@ import { getWeeklyAssessmentAttemptModel } from "@/models/WeeklyAssessmentAttemp
 import { getStudentOperationsModel, getStudentOperationsAttendanceDate, hasStudentOperationsVerifiedCompletion, hasStudentOperationsMainAdminApproval, hasStudentOperationsPassedAssessment, hasStudentOperationsVerifiedPayment, hasStudentOperationsApproval } from "@/models/StudentOperations";
 import { getCodingQuestionModel } from "@/models/CodingQuestion";
 import { getCodingSubmissionModel } from "@/models/CodingSubmission";
-import { getStudentProjectModel } from "@/models/StudentProject";
+import { getStudentProjectModel, STUDENT_PROJECT_CURRICULUM, STUDENT_PROJECT_DOMAIN_CURRICULUM, getStudentProjectFinalUnlockDay } from "@/models/StudentProject";
 import { getStudentProjectSubmissionModel } from "@/models/StudentProjectSubmission";
 const QUERY_TIMEOUT = 8000;
 const DAY_MS = 86400000;
@@ -125,7 +125,7 @@ async function loadEnrollment(
         "assessmentScore",
         "assessmentPassingScore",
         "flowVersion",
-        "enrollmentId", "assessmentCurriculum",
+        "enrollmentId", "assessmentCurriculum", "projectCurriculum",
         "enrolledDomain",
         "initialCredentialsRevokedAt",
         "loginEnabled",
@@ -354,6 +354,7 @@ async function loadEnrollment(
   }
   return {
     studentId,
+    ...(student.projectCurriculum === STUDENT_PROJECT_CURRICULUM || student.projectCurriculum === STUDENT_PROJECT_DOMAIN_CURRICULUM ? { projectCurriculum: student.projectCurriculum } : {}),
     internId: permanentId,
     domain: stringValue(
       student.internshipTrack || student.selectedInternshipDomain || student.internshipDomain,
@@ -578,8 +579,9 @@ async function codingProgress(enrollment: StudentTaskEnrollment, operationsId: s
 async function projectProgress(connection: Awaited<ReturnType<typeof database>>, enrollment: StudentTaskEnrollment, now: Date) {
   const [projects, submissions] = await Promise.all([getStudentProjectModel(connection), getStudentProjectSubmissionModel(connection)]);
   const domainKey = normalizeStudentTaskDomain(enrollment.domain);
+  const curriculumFilter: Record<string, unknown> = enrollment.projectCurriculum === STUDENT_PROJECT_CURRICULUM ? { curriculumVersion: STUDENT_PROJECT_CURRICULUM, projectType: "final", scheduleScope: "plan", sequence: 1, unlockDay: getStudentProjectFinalUnlockDay(enrollment.durationDays), dueDay: enrollment.durationDays } : enrollment.projectCurriculum === STUDENT_PROJECT_DOMAIN_CURRICULUM ? { curriculumVersion: STUDENT_PROJECT_DOMAIN_CURRICULUM } : { $or: [{ curriculumVersion: { $exists: false } }, { curriculumVersion: STUDENT_PROJECT_DOMAIN_CURRICULUM }] };
   const [catalog, attempts] = await Promise.all([
-    projects.find({ domainKey, status: "published", requiredForCompletion: true, $or: [{ scheduleScope: "shared" }, { planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }).select("+document").limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
+    projects.find({ $and: [curriculumFilter, { domainKey, status: "published", requiredForCompletion: true, $or: [{ scheduleScope: "shared" }, { planCode: enrollment.planCode, durationDays: enrollment.durationDays }] }] } as never).select("+document").limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec(),
     submissions.find({ domainKey, planCode: enrollment.planCode, studentId: enrollment.studentId, internId: enrollment.internId, internshipStartedAt: enrollment.internshipStartedAt, internshipEndsAt: enrollment.internshipEndsAt }).select("+attempts").limit(1001).maxTimeMS(QUERY_TIMEOUT).lean().exec()
   ]);
   if (catalog.length > 1000 || attempts.length > 1000) fail("PROJECT_RECORD_LIMIT", "Project records require reconciliation.", 409);

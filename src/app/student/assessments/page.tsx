@@ -4,6 +4,7 @@ import {Clock3,LockKeyhole,ClipboardCheck,RefreshCw} from "lucide-react";
 import Legacy from "../assessment/page";
 
 const api="/api/student/assessments";
+const monotonicNow=()=>performance.now();
 const button="rounded-xl border border-blue-200 bg-white px-4 py-2 text-sm font-semibold text-blue-900 disabled:opacity-45";
 type Entry={number:number;title:string;opens:string;status:string;score?:number};
 type Schedule={legacy?:boolean;domain:string;rows:Entry[];count:number};
@@ -19,20 +20,21 @@ export default function Assessments(){
   const [exam,setExam]=useState<Session>();
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
+  const close=useCallback(()=>{setExam(undefined);setData(undefined)},[]);
   const refresh=useCallback(async()=>{
     try{setData((await call<Schedule>()).data);setError("")}catch(e){setError((e as Error).message)}
   },[]);
-  useEffect(()=>{void refresh();const timer=setInterval(()=>{if(!exam&&document.visibilityState==="visible")void refresh()},60000);return()=>clearInterval(timer)},[refresh,exam]);
+  useEffect(()=>{const initial=setTimeout(()=>void refresh(),0);const timer=setInterval(()=>{if(!exam&&document.visibilityState==="visible")void refresh()},60000);return()=>{clearTimeout(initial);clearInterval(timer)}},[refresh,exam]);
   async function start(number:number){
     setBusy(true);
     try{
       const {data:session,now}=await call<Session>({action:"start",number});
       if(session.completed){await refresh();return}
-      setExam({...session,expires:performance.now()+session.expires-now});
+      setExam({...session,expires:monotonicNow()+session.expires-now});
     }catch(e){setError((e as Error).message)}finally{setBusy(false)}
   }
   if(data?.legacy)return <Legacy/>;
-  if(exam)return <Test session={exam} close={()=>{setExam(undefined);setData(undefined)}}/>;
+  if(exam)return <Test session={exam} close={close}/>;
   const completed=data?.rows.filter(row=>row.status==="completed").length??0;
   return <main className="min-h-screen space-y-5 bg-slate-50 p-4 text-slate-900 sm:p-6">
     <header className="flex flex-wrap items-center justify-between gap-4 rounded-3xl bg-linear-to-br from-slate-950 via-blue-950 to-blue-700 p-6 text-white">

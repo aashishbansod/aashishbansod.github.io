@@ -39,7 +39,7 @@ export function mentor(req:NextRequest,admin:boolean){
        count:[{$match:filter},{$count:"n"}],
        stats:[{$group:{_id:null,total:{$sum:1},unread:{$sum:{$cond:[{$gt:["$adminUnread",0]},1,0]}},waiting:{$sum:{$cond:["$waiting",1,0]}},resolved:{$sum:{$cond:["$resolved",1,0]}}}}]
      }}]).toArray();
-     return {rows:result.rows,domains:result.domains.map((d:{_id:string})=>d._id),count:result.count[0]?.n??0,stats:result.stats[0]??{total:0,unread:0,waiting:0,resolved:0}};
+     return {rows:result.rows.map((row:Thread)=>({...row,currentDay:Math.min(row.days,Math.max(1,1+Math.floor((Date.now()- +row.start)/86400000)))})),domains:result.domains.map((d:{_id:string})=>d._id),count:result.count[0]?.n??0,stats:result.stats[0]??{total:0,unread:0,waiting:0,resolved:0}};
    }
    ensure(/^[a-f\d]{24}$/i.test(id),"Invalid enrollment.",403);
    const thread=await threads.findOne({_id:id});
@@ -63,6 +63,6 @@ export function mentor(req:NextRequest,admin:boolean){
    ensure(Number.isSafeInteger(before)&&before>0,"Invalid cursor.");
    const rows=thread?await messages.aggregate([{$match:{enrollmentId:id,seq:{ $lt:before,$lte:thread.seq}}},{$sort:{seq:-1}},{$limit:31}]).toArray():[];
    const advisor=student?await (await getStudentAdminModel()).findOne({isActive:true,isEmailVerified:true,registrationStatus:"active",mainAdminApprovalStatus:"approved","permissions.students":true,"permissions.internships":true,"permissions.manageMentorConnect":true}).select("fullName").lean():null;
-   return {thread,mentor:advisor?.fullName,active:student?true:await active(thread!),more:rows.length>30,messages:rows.slice(0,30).reverse()};
+   return {thread:thread?{...thread,currentDay:Math.min(thread.days,Math.max(1,1+Math.floor((Date.now()- +thread.start)/86400000)))}:null,mentor:advisor?.fullName,active:student?true:thread?await active(thread):false,more:rows.length>30,messages:rows.slice(0,30).reverse()};
  });
 }

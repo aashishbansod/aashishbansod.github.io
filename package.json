@@ -41,6 +41,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.5.3",
     "mingo": "^7.2.8",
+    "playwright-core": "^1.66.1",
     "tailwindcss": "^4",
     "tsx": "^4.23.15",
     "typescript": "^5"

@@ -214,6 +214,7 @@ const StudentSchema = new Schema(
     selectionAttemptId: { type: Schema.Types.ObjectId, default: null },
     enrollmentId: { type: Schema.Types.ObjectId, default: null },
     assessmentCurriculum: { type: String, enum: ["five-day"], default: undefined },
+    projectCurriculum: { type: String, enum: ["single-final-v1", "domain-curriculum-v2"], default: undefined },
     enrolledDomain: textField(150),
     applicantSessionVersion: integerField(),
     applicationId: optionalIdentifier(50),

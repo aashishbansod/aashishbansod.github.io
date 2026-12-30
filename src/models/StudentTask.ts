@@ -1107,6 +1107,7 @@ export interface StudentTaskEnrollment {
   paymentReconciliationRequired: boolean;
   paymentRefundAmount: number;
   studentOperationsApproved: boolean;
+  projectCurriculum?: "single-final-v1" | "domain-curriculum-v2";
 }
 export interface CreateStudentTaskInput {
   workspaceMode?: "legacy" | "frontend";

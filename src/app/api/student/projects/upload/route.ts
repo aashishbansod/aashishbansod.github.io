@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { Types } from "mongoose";
 import { connectStudentDB } from "@/lib/student-db";
 import { getProjectGridFSBucket } from "@/lib/gridfs";
+import { scanProjectUpload, quarantineProjectUpload } from "@/services/project-malware-scanner";
 import { STUDENT_DASHBOARD_AUTH_COOKIE_NAME, verifyAccessToken } from "@/lib/auth";
 import { getStudentProject } from "@/services/project.service";
 import { assertStudentAdminRequestOrigin } from "@/lib/student-admin-auth";
@@ -124,19 +125,25 @@ export async function POST(request: NextRequest) {
     const bucket = getProjectGridFSBucket(connection);
     const files = db.collection("project_uploads.files");
     const storageId = new Types.ObjectId(digest(`file:${key}`).slice(0, 24));
-    const existing = await files.findOne({ _id: storageId, "metadata.ownerId": session.sub, "metadata.projectId": projectId, "metadata.validationStatus": "verified" });
+    const existing = await files.findOne({ _id: storageId, "metadata.ownerId": session.sub, "metadata.projectId": projectId, "metadata.validationStatus": "verified", "metadata.scanStatus": "clean" });
     if (existing) return reply({ success: true, data: { storageId: storageId.toString(), filename, size: total } });
     const parts = await chunks.find({ key, expiresAt: { $gt: new Date() } }, { promoteBuffers: true }).sort({ index: 1 }).limit(count + 1).toArray();
     if (parts.length !== count || parts.some((part, i) => part.index !== i || !Buffer.isBuffer(part.bytes) || part.bytes.length !== Math.min(CHUNK, total - i * CHUNK) || digest(part.bytes) !== part.hash)) fail(409, "UPLOAD_INCOMPLETE");
     const archive = Buffer.concat(parts.map(part => part.bytes as Buffer));
     try { validateZip(archive); } catch { fail(400, "INVALID_OR_UNSUPPORTED_ZIP"); }
+    const sha256 = digest(archive);
+    const scan = await scanProjectUpload("zip", archive, sha256);
+    if (scan !== "clean") {
+      await quarantineProjectUpload(connection, { key, kind: "zip", ownerId: session.sub, projectId, fileName: filename, sizeBytes: total, sha256, reason: scan === "infected" ? "infected" : "scanner-unavailable" });
+      fail(scan === "infected" ? 422 : 503, scan === "infected" ? "MALWARE_DETECTED" : "MALWARE_SCANNER_UNAVAILABLE");
+    }
     const locks = db.collection("project_upload_locks");
     await locks.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
     try { await locks.insertOne({ _id: storageId, expiresAt: new Date(Date.now() + TTL) }); } catch { fail(409, "UPLOAD_FINALIZING"); }
     try {
       const current = await getStudentProject(request, projectId);
       if (!current.project.access.canSubmit || (current.submission && current.submission.status !== "rejected")) fail(403, "SUBMISSION_NOT_OPEN");
-      const stream = bucket.openUploadStreamWithId(storageId, filename, { metadata: { kind: "zip", ownerId: session.sub, projectId, contentType: "application/zip", originalFilename: filename, sha256: digest(archive), validationStatus: "verified", uploadedAt: new Date() } });
+      const stream = bucket.openUploadStreamWithId(storageId, filename, { metadata: { kind: "zip", ownerId: session.sub, projectId, contentType: "application/zip", originalFilename: filename, sha256, validationStatus: "verified", scanStatus: "clean", scannedAt: new Date(), uploadedAt: new Date() } });
       try { await pipeline(Readable.from([archive]), stream); } catch (error) { try { await stream.abort(); } catch {} try { await bucket.delete(storageId); } catch {} throw error; }
       await chunks.deleteMany({ key }).catch(() => undefined);
       return reply({ success: true, data: { storageId: storageId.toString(), filename, size: total } }, 201);

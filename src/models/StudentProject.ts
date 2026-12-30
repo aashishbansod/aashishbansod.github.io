@@ -85,6 +85,14 @@ const httpsUrl = (value: string) => {
 const unique = (values: string[]) => new Set(values.map(v => v.normalize("NFKC").trim().toLowerCase())).size === values.length;
 
 export const STUDENT_PROJECT_TYPES = ["mini", "final"] as const;
+export const STUDENT_PROJECT_CURRICULUM = "single-final-v1" as const;
+export const STUDENT_PROJECT_DOMAIN_CURRICULUM = "domain-curriculum-v2" as const;
+export function getStudentProjectFinalUnlockDay(days: number): number {
+  if (days === 30) return 25;
+  if (days === 90) return 80;
+  if (days === 180) return 170;
+  throw new StudentProjectError("INVALID_PLAN", "Unsupported project plan.");
+}
 
 export const STUDENT_PROJECT_PDF_MAX_BYTES = 10 * 1024 * 1024;
 
@@ -127,6 +135,8 @@ export const studentProjectSchema = new Schema({
   projectId: { type: String, required: true, immutable: true, match: /^CN-PRJ-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/, default: () => `CN-PRJ-${randomUUID().toUpperCase()}` },
 
   projectType: { type: String, enum: STUDENT_PROJECT_TYPES, default: "final", immutable: true },
+
+  curriculumVersion: { type: String, enum: [STUDENT_PROJECT_CURRICULUM, STUDENT_PROJECT_DOMAIN_CURRICULUM], default: undefined, immutable: true },
 
   scheduleScope: { type: String, enum: ["plan", "shared"], default: "shared", immutable: true },
 
@@ -216,9 +226,13 @@ studentProjectSchema.pre("validate", function () {
 
   if (!plan || plan.code !== this.planCode || plan.durationDays !== this.durationDays || this.unlockDay > this.dueDay || this.dueDay > this.durationDays) this.invalidate("planCode", "Invalid project plan or schedule.");
 
-  if (this.scheduleScope === "shared" && (this.durationDays !== 30 || this.dueDay > 30)) this.invalidate("scheduleScope", "Shared projects must fit the shortest plan.");
+  if (this.scheduleScope === "shared" && this.curriculumVersion !== STUDENT_PROJECT_DOMAIN_CURRICULUM && (this.durationDays !== 30 || this.planCode !== "ONE_MONTH" || this.dueDay > 30)) this.invalidate("scheduleScope", "Legacy shared projects must fit the shortest plan.");
+
+  if (this.curriculumVersion === STUDENT_PROJECT_DOMAIN_CURRICULUM && (this.scheduleScope === "shared" ? this.durationDays !== 180 || this.planCode !== "SIX_MONTHS" : this.durationDays !== plan?.durationDays)) this.invalidate("curriculumVersion", "Project curriculum does not match its shared domain or eligible plan schedule.");
 
   if (this.zipRequired !== true) this.invalidate("zipRequired", "ZIP submission is required.");
+
+  if (this.curriculumVersion === STUDENT_PROJECT_CURRICULUM && (this.projectType !== "final" || this.scheduleScope !== "plan" || this.sequence !== 1 || this.unlockDay !== getStudentProjectFinalUnlockDay(this.durationDays) || this.dueDay !== this.durationDays || this.requiredForCompletion !== true)) this.invalidate("curriculumVersion", "The original final-project curriculum has a fixed schedule.");
 
   if (!this.domainKey || this.domainKey !== normalizeStudentProjectDomain(this.domain)) this.invalidate("domainKey", "Invalid domain identity.");
 
@@ -287,7 +301,7 @@ export interface CreateStudentProjectInput {
 
   learningObjectives?: string[]; deliverables?: string[]; technologies?: string[]; milestones?: { title: string; description: string; dueDay: number }[]; resources?: { title: string; url: string }[]; evaluationRubric?: { criterion: string; description: string; maximumPoints: number }[];
 
-  projectType?: typeof STUDENT_PROJECT_TYPES[number]; scheduleScope?: "plan" | "shared"; document?: StudentProjectDocumentInput; maximumPoints?: number; passingPoints?: number; repositoryRequired?: boolean; demoRequired?: boolean; requiredForCompletion?: boolean; allowResubmission?: boolean; maximumAttempts?: number;
+  projectType?: typeof STUDENT_PROJECT_TYPES[number]; scheduleScope?: "plan" | "shared"; curriculumVersion?: typeof STUDENT_PROJECT_CURRICULUM | typeof STUDENT_PROJECT_DOMAIN_CURRICULUM; document?: StudentProjectDocumentInput; maximumPoints?: number; passingPoints?: number; repositoryRequired?: boolean; demoRequired?: boolean; requiredForCompletion?: boolean; allowResubmission?: boolean; maximumAttempts?: number;
 
 }
 
@@ -309,13 +323,13 @@ export async function createStudentProject(connection: Connection, actor: Studen
 
   assertStudentProjectActor(actor);
 
-  validateInput(input, [...editable, "domain", "planCode", "unlockDay", "sequence", "projectType", "scheduleScope"]);
+  validateInput(input, [...editable, "domain", "planCode", "unlockDay", "sequence", "projectType", "scheduleScope", "curriculumVersion"]);
 
   const plan = getStudentProjectPlan(input.planCode);
 
   if (!plan || plan.code !== input.planCode || typeof input.domain !== "string" || !normalizeStudentProjectDomain(input.domain)) throw new StudentProjectError("INVALID_PLAN", "Valid domain and plan required.");
 
-  if ((input.scheduleScope ?? "shared") === "shared" && plan.durationDays !== 30) throw new StudentProjectError("INVALID_PLAN", "Shared projects use the 30-day plan as their schedule anchor.");
+  if ((input.scheduleScope ?? "shared") === "shared" && (plan.code !== "SIX_MONTHS" || plan.durationDays !== 180)) throw new StudentProjectError("INVALID_PLAN", "New shared projects use the 180-day domain schedule anchor.");
 
   const model = await getStudentProjectModel(connection);
 
@@ -393,13 +407,21 @@ export function evaluateStudentProjectAccess(project: IStudentProject, enrollmen
 
   const currentDay = getStudentTaskCurrentDay(enrollment, now) ?? 0;
 
-  const allowed = project.zipRequired === true && !!project.document && project.status === "published" && !!project.publishedAt && project.publishedAt <= now && project.publishedAt < enrollment.internshipEndsAt && Number.isSafeInteger(project.unlockDay) && Number.isSafeInteger(project.dueDay) && project.unlockDay >= 1 && project.dueDay >= project.unlockDay && project.dueDay <= enrollment.durationDays && project.domainKey === normalizeStudentProjectDomain(enrollment.domain) && ((project.scheduleScope === "shared" && project.durationDays === 30 && project.dueDay <= 30) || (project.scheduleScope === "plan" && project.planCode === enrollment.planCode && project.durationDays === enrollment.durationDays)) && project.unlockDay <= currentDay;
+  const sharedSchedule = project.scheduleScope === "shared" && (project.curriculumVersion === STUDENT_PROJECT_DOMAIN_CURRICULUM ? project.durationDays === 180 && project.planCode === "SIX_MONTHS" : project.durationDays === 30 && project.planCode === "ONE_MONTH");
+  const planSchedule = project.scheduleScope === "plan" && project.planCode === enrollment.planCode && project.durationDays === enrollment.durationDays;
+  const curriculumAllowed = enrollment.projectCurriculum === STUDENT_PROJECT_CURRICULUM
+    ? project.curriculumVersion === STUDENT_PROJECT_CURRICULUM && project.projectType === "final" && project.scheduleScope === "plan" && project.sequence === 1 && project.unlockDay === getStudentProjectFinalUnlockDay(enrollment.durationDays)
+    : enrollment.projectCurriculum === STUDENT_PROJECT_DOMAIN_CURRICULUM
+      ? project.curriculumVersion === STUDENT_PROJECT_DOMAIN_CURRICULUM
+    : !project.curriculumVersion || project.curriculumVersion === STUDENT_PROJECT_DOMAIN_CURRICULUM;
+  const allowed = project.zipRequired === true && !!project.document && project.status === "published" && !!project.publishedAt && project.publishedAt <= now && project.publishedAt < enrollment.internshipEndsAt && Number.isSafeInteger(project.unlockDay) && Number.isSafeInteger(project.dueDay) && project.unlockDay >= 1 && project.dueDay >= project.unlockDay && project.dueDay <= enrollment.durationDays && project.domainKey === normalizeStudentProjectDomain(enrollment.domain) && (sharedSchedule || planSchedule) && curriculumAllowed && project.unlockDay <= enrollment.durationDays;
 
   const unlockAt = new Date(Math.max(enrollment.internshipStartedAt.getTime() + (project.unlockDay - 1) * 86400000, project.publishedAt?.getTime() ?? 0));
 
   const dueAt = new Date(Math.min(enrollment.internshipEndsAt.getTime(), enrollment.internshipStartedAt.getTime() + project.dueDay * 86400000));
 
-  return { allowed, currentDay, unlockAt, dueAt, overdue: now >= dueAt, canSubmit: allowed && enrollment.internshipStatus === "active" && enrollment.dashboardStatus === "active" && now >= unlockAt && now < dueAt };
+  const unlocked = allowed && currentDay >= project.unlockDay && now >= unlockAt;
+  return { allowed, unlocked, currentDay, unlockAt, dueAt, overdue: now >= dueAt, canSubmit: unlocked && enrollment.internshipStatus === "active" && enrollment.dashboardStatus === "active" && now < dueAt };
 
 }
 
@@ -410,6 +432,8 @@ export function serializeStudentProject(project: IStudentProject, enrollment: St
   if (!access.allowed) return null;
 
   const { projectId, title, description, instructions, domain, planCode, durationDays, unlockDay, dueDay, sequence, difficulty, learningObjectives, deliverables, technologies, milestones, resources, evaluationRubric, maximumPoints, passingPoints, repositoryRequired, demoRequired, requiredForCompletion, allowResubmission, maximumAttempts } = project;
+
+  if (!access.unlocked) return { projectId, title, description: `Unlocks on Day ${unlockDay}.`, instructions: "", domain, planCode, durationDays, unlockDay, dueDay, sequence, difficulty, learningObjectives: [], deliverables: [], technologies: [], milestones: [], resources: [], evaluationRubric: [], maximumPoints, passingPoints, repositoryRequired, demoRequired, requiredForCompletion, allowResubmission, maximumAttempts, projectType: project.projectType, scheduleScope: project.scheduleScope, zipRequired: project.zipRequired, document: null, access };
 
   return { projectId, title, description, instructions, domain, planCode, durationDays, unlockDay, dueDay, sequence, difficulty, learningObjectives, deliverables, technologies, milestones, resources, evaluationRubric, maximumPoints, passingPoints, repositoryRequired, demoRequired, requiredForCompletion, allowResubmission, maximumAttempts, projectType: project.projectType, scheduleScope: project.scheduleScope, zipRequired: project.zipRequired, document: project.document ? { fileName: project.document.fileName, sizeBytes: project.document.sizeBytes, contentType: project.document.contentType } : null, access };
 
@@ -429,13 +453,20 @@ export async function listAvailableStudentProjects(connection: Connection, enrol
 
   const model = await getStudentProjectModel(connection);
 
+  const curriculumFilter = enrollment.projectCurriculum === STUDENT_PROJECT_DOMAIN_CURRICULUM
+    ? { curriculumVersion: STUDENT_PROJECT_DOMAIN_CURRICULUM }
+    : enrollment.projectCurriculum === STUDENT_PROJECT_CURRICULUM
+      ? { curriculumVersion: STUDENT_PROJECT_CURRICULUM }
+      : { $and: [{ $or: [{ curriculumVersion: { $exists: false } }, { curriculumVersion: STUDENT_PROJECT_DOMAIN_CURRICULUM }] }] };
+
   const filter = {
 
+    ...curriculumFilter,
     domainKey: normalizeStudentProjectDomain(enrollment.domain),
 
     $or: [
 
-      { scheduleScope: "shared" as const, durationDays: 30, dueDay: { $lte: 30 } },
+      { scheduleScope: "shared" as const, ...(enrollment.projectCurriculum === STUDENT_PROJECT_DOMAIN_CURRICULUM ? { durationDays: 180, planCode: "SIX_MONTHS" } : { durationDays: 30, planCode: "ONE_MONTH", dueDay: { $lte: 30 } }) },
 
       { scheduleScope: "plan" as const, planCode: enrollment.planCode, durationDays: enrollment.durationDays }
 
@@ -447,7 +478,7 @@ export async function listAvailableStudentProjects(connection: Connection, enrol
 
     publishedAt: { $lte: now, $lt: enrollment.internshipEndsAt },
 
-    unlockDay: { $gte: 1, $lte: currentDay },
+    unlockDay: { $gte: 1, $lte: enrollment.durationDays },
 
     dueDay: { $lte: enrollment.durationDays },
 
@@ -455,7 +486,7 @@ export async function listAvailableStudentProjects(connection: Connection, enrol
 
   };
 
-  const [records, total] = await Promise.all([model.find(filter).select("+document").sort({ unlockDay: 1, sequence: 1, _id: 1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(8000).exec(), model.countDocuments(filter).maxTimeMS(8000).exec()]);
+  const [records, total] = await Promise.all([model.find(filter as never).select("+document").sort({ unlockDay: 1, sequence: 1, _id: 1 }).skip((page - 1) * limit).limit(limit).maxTimeMS(8000).exec(), model.countDocuments(filter as never).maxTimeMS(8000).exec()]);
 
   return { projects: records.map(record => serializeStudentProject(record, enrollment, now)).filter(value => value !== null), total, page, limit, totalPages: Math.ceil(total / limit), currentDay, planCode: enrollment.planCode, durationDays: enrollment.durationDays, generatedAt: now.toISOString() };
 

@@ -3732,6 +3732,7 @@ export async function approveStudentOperations(
       }
       student.enrollmentId = new mongoose.Types.ObjectId();
       student.assessmentCurriculum = "five-day";
+      student.projectCurriculum = "domain-curriculum-v2";
       student.enrolledDomain = student.applicationDomain || student.selectionAssessmentDomain;
     }
     student.studentOpsApprovalStatus =

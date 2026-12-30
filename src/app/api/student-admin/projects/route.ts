@@ -13,12 +13,13 @@ import Internship, { INTERNSHIP_PLAN_PRICES, INTERNSHIP_PLAN_DURATIONS, INTERNSH
 import { requireStudentAdminPermissions, isStudentAdminAuthError, createStudentAdminAuthErrorResponse } from "@/lib/student-admin-auth";
 
 import { StudentProjectError, STUDENT_PROJECT_PLAN_CONFIG, STUDENT_PROJECT_STATUSES, normalizeStudentProjectDomain, type CreateStudentProjectInput, type UpdateStudentProjectInput, type StudentProjectStatus } from "@/models/StudentProject";
+import { projectMalwareScannerConfigured } from "@/services/project-malware-scanner";
 
 const PROJECT_SUBMISSION_STATUSES = ["submitted", "approved", "rejected"] as const;
 
 type ProjectSubmissionStatus = typeof PROJECT_SUBMISSION_STATUSES[number];
 
-import { createProject, updateProject, publishProject, archiveProject, listAdminProjects, listProjectReviews, reviewProject } from "@/services/project.service";
+import { createProject, updateProject, publishProject, archiveProject, listAdminProjects, getAdminProjectStats, listProjectReviews, reviewProject } from "@/services/project.service";
 
 export const runtime = "nodejs";
 
@@ -468,12 +469,29 @@ function projectInput(body: JsonRecord, creating: boolean) {
   }
 
   if (creating) {
-    if (result.scheduleScope === undefined) result.scheduleScope = "shared";
-    if (result.scheduleScope === "shared" && result.planCode === undefined) result.planCode = "ONE_MONTH";
-    if (result.requiredForCompletion === undefined) result.requiredForCompletion = true;
-    if (result.allowResubmission === undefined) result.allowResubmission = true;
+    if (!result.document) fail("A project instructions PDF is required.");
+    const scope = result.scheduleScope ?? "shared";
+    const code = scope === "shared" ? "SIX_MONTHS" : result.planCode;
+    const plan = typeof code === "string" ? STUDENT_PROJECT_PLAN_CONFIG[code as keyof typeof STUDENT_PROJECT_PLAN_CONFIG] : undefined;
+    if (!plan) fail("Select a canonical internship plan.");
+    const unlockDay = result.unlockDay ?? 1;
+    const dueDay = result.dueDay ?? (scope === "shared" ? 30 : plan.durationDays);
+    if (typeof unlockDay !== "number" || typeof dueDay !== "number" || unlockDay > dueDay || dueDay > plan.durationDays) fail("Unlock and due days must fit the selected domain curriculum.");
+    result.projectType ??= "mini";
+    result.scheduleScope = scope;
+    result.planCode = code;
+    result.unlockDay = unlockDay;
+    result.dueDay = dueDay;
+    result.sequence ??= 1;
+    result.difficulty ??= "beginner";
+    result.description ??= "See the attached project instructions PDF.";
+    result.instructions ??= "Complete the project described in the attached PDF and submit one ZIP archive.";
+    result.title ??= String((result.document as JsonRecord).fileName).replace(/\.pdf$/i, "").slice(0, 180) || "Project";
+    result.requiredForCompletion ??= true;
+    result.allowResubmission ??= true;
+    result.maximumAttempts ??= 10;
   }
-  if (creating) for (const key of ["title", "description", "instructions", "domain", "planCode", "unlockDay", "dueDay", "difficulty"]) if (!(key in result)) fail(`Missing ${key}.`);
+  if (creating) for (const key of ["title", "description", "instructions", "domain", "planCode", "unlockDay", "dueDay", "difficulty", "document"]) if (!(key in result)) fail("Missing " + key + ".");
 
   if (result.planCode !== undefined && !Object.prototype.hasOwnProperty.call(STUDENT_PROJECT_PLAN_CONFIG, String(result.planCode))) fail("Invalid plan.");
 
@@ -487,7 +505,7 @@ function projectInput(body: JsonRecord, creating: boolean) {
 
     const plan = STUDENT_PROJECT_PLAN_CONFIG[result.planCode as keyof typeof STUDENT_PROJECT_PLAN_CONFIG];
 
-    if (result.scheduleScope === "shared" && plan.durationDays !== 30) fail("Shared projects require the 30-day schedule anchor.");
+    if (result.scheduleScope === "shared" && (result.planCode !== "SIX_MONTHS" || plan.durationDays !== 180)) fail("Shared projects require the domain curriculum schedule anchor.");
 
     if (Number(result.unlockDay) > plan.durationDays || Number(result.dueDay) > plan.durationDays) fail("Project schedule exceeds the selected plan.");
 
@@ -568,7 +586,7 @@ export async function GET(request: NextRequest) {
 
     if (reviews && !canEvaluate) fail("Main Admin evaluation permission required.", 403, "PERMISSION_DENIED");
 
-    if (reviews && (q.has("domain") || q.has("planCode"))) fail("Submission domain and plan filters are not supported.");
+    if (reviews && q.has("planCode")) fail("Submission plan filtering is not supported.");
 
     if (status !== "all" && !(reviews ? (PROJECT_SUBMISSION_STATUSES as readonly string[]) : (STUDENT_PROJECT_STATUSES as readonly string[])).includes(status)) fail("Invalid status.");
 
@@ -576,16 +594,17 @@ export async function GET(request: NextRequest) {
 
     const domains = await catalog();
 
-    const common = { domains, activeDomains: domains, plans: Object.values(STUDENT_PROJECT_PLAN_CONFIG), permissions: { manage: true, evaluate: canEvaluate, publish: admin.effectivePermissions.settings === true, archive: admin.effectivePermissions.settings === true }, capabilities: { automaticAssignment: true, manualAssignment: false, privateArchiveUpload: false, manualReview: canEvaluate, pdfMetadata: true, automaticCompletion: false, automaticProgressSynchronization: false, automaticCertificateApproval: false }, generatedAt: new Date().toISOString() };
+    const common = { domains, activeDomains: domains, plans: Object.values(STUDENT_PROJECT_PLAN_CONFIG), permissions: { manage: admin.effectivePermissions.manageInternshipProjects === true, evaluate: canEvaluate, publish: admin.effectivePermissions.settings === true, archive: admin.effectivePermissions.settings === true }, capabilities: { automaticAssignment: true, manualAssignment: false, privateArchiveUpload: true, malwareScanConfigured: projectMalwareScannerConfigured(), manualReview: canEvaluate, pdfMetadata: true, automaticCompletion: false, automaticProgressSynchronization: false, automaticCertificateApproval: false }, generatedAt: new Date().toISOString() };
 
-    if (reviews) { const result = await listProjectReviews(request, { page, limit, status: status === "all" ? undefined : status as ProjectSubmissionStatus }); await requireStudentAdminPermissions(request, ["internships", "manageInternshipProjects", "evaluateInternshipProjects"]); return ok(id, { ...result, ...common, records: result.submissions, assignments: result.submissions, pagination: { page, limit, total: result.total, totalPages: result.totalPages } }); }
+    if (reviews) { const result = await listProjectReviews(request, { page, limit, status: status === "all" ? undefined : status as ProjectSubmissionStatus, domain: q.has("domain") ? text(q.get("domain"), 180) : undefined }); await requireStudentAdminPermissions(request, ["internships", "manageInternshipProjects", "evaluateInternshipProjects"]); return ok(id, { ...result, ...common, records: result.submissions, assignments: result.submissions, pagination: { page, limit, total: result.total, totalPages: result.totalPages } }); }
 
     const result = await listAdminProjects(request, { page, limit, status: status === "all" ? undefined : status as StudentProjectStatus, domain: q.has("domain") ? text(q.get("domain"), 180) : undefined, planCode: q.has("planCode") ? text(q.get("planCode"), 20) : undefined });
 
     const projects = result.projects.map(publicProject);
 
     await requireStudentAdminPermissions(request, ["internships", "manageInternshipProjects"]);
-    return ok(id, { ...result, ...common, projects, records: projects, pagination: { page, limit, total: result.total, totalPages: result.totalPages } });
+    const stats = view === "overview" ? await getAdminProjectStats(request) : undefined;
+    return ok(id, { ...result, ...common, ...(stats ? { stats } : {}), projects, records: projects, pagination: { page, limit, total: result.total, totalPages: result.totalPages } });
 
   } catch (error) { return errorResponse(id, error); }
 

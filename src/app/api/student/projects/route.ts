@@ -7,6 +7,7 @@ import { StudentOperationsServiceError } from "@/services/student-operations.ser
 import { StudentTaskModelError, getStudentTaskPlan } from "@/models/StudentTask";
 
 import { listStudentProjects, getStudentProject, submitProject, listMyProjectSubmissions } from "@/services/project.service";
+import { projectMalwareScannerConfigured } from "@/services/project-malware-scanner";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -316,7 +317,7 @@ function optionalUrl(value: unknown, field: string) {
   } catch { fail("INVALID_URL", "Valid HTTPS links are required."); }
   return new URL(text).href;
 }
-const capabilities = Object.freeze({ fileSubmission: true, directFileUpload: false, requiresVerifiedUpload: true, sharedCurriculum: true, manualReview: true, automaticCompletion: false, automaticCertificateApproval: false, automaticProgressSynchronization: false, maximumArchiveBytes: 50 * 1024 * 1024, maximumAttempts: 10 });
+const capabilities = Object.freeze({ fileSubmission: true, directFileUpload: false, requiresVerifiedUpload: true, malwareScanConfigured: projectMalwareScannerConfigured(), sharedCurriculum: true, manualReview: true, automaticCompletion: false, automaticCertificateApproval: false, automaticProgressSynchronization: false, maximumArchiveBytes: 50 * 1024 * 1024, maximumAttempts: 10 });
 const planRules = { ONE_MONTH: [30, 499, 1], THREE_MONTHS: [90, 999, 3], SIX_MONTHS: [180, 1699, 6] } as const;
 function verifiedPlan(code: unknown, duration: unknown) {
   const plan = getStudentTaskPlan(code);
@@ -343,7 +344,7 @@ export async function GET(request: NextRequest) {
       const data = await getStudentProject(request, projectId(id));
       if (!data.project) fail("NOT_FOUND", "Project unavailable.", 404);
       const projectPlan = verifiedPlan(data.project.planCode, data.project.durationDays);
-      if (data.project.zipRequired !== true || !data.project.document || !data.project.access.allowed || (data.project.scheduleScope === "shared" ? projectPlan.durationDays !== 30 : data.project.scheduleScope !== "plan")) fail("PROJECT_UNAVAILABLE", "Project evidence requires verification.", 409);
+      if (data.project.zipRequired !== true || !data.project.document || !data.project.access.allowed || data.project.access.unlocked !== true || (data.project.scheduleScope === "shared" ? !((projectPlan.code === "ONE_MONTH" && projectPlan.durationDays === 30) || (projectPlan.code === "SIX_MONTHS" && projectPlan.durationDays === 180)) : data.project.scheduleScope !== "plan")) fail("PROJECT_UNAVAILABLE", "Project evidence requires verification.", 409);
       return success(requestId, { ...data, projectPlan, capabilities });
     }
     if (id !== null || !["library", "submissions"].includes(view)) fail("INVALID_QUERY", "Invalid project view.");
@@ -355,7 +356,7 @@ export async function GET(request: NextRequest) {
     }
     const data = await listStudentProjects(request, { page, limit });
     const plan = verifiedPlan(data.planCode, data.durationDays);
-    if (!Number.isSafeInteger(data.currentDay) || data.currentDay < 1 || data.currentDay > plan.durationDays || data.projects.some(project => !project || project.zipRequired !== true || !project.document || !project.access.allowed || (project.scheduleScope === "shared" ? project.durationDays !== 30 || project.planCode !== "ONE_MONTH" : project.scheduleScope !== "plan" || project.planCode !== plan.code || project.durationDays !== plan.durationDays))) fail("PROJECT_UNAVAILABLE", "Project evidence requires verification.", 409);
+    if (!Number.isSafeInteger(data.currentDay) || data.currentDay < 1 || data.currentDay > plan.durationDays || data.projects.some(project => !project || project.zipRequired !== true || !project.access.allowed || (project.access.unlocked === true ? !project.document : project.document !== null) || (project.scheduleScope === "shared" ? !((project.durationDays === 30 && project.planCode === "ONE_MONTH") || (project.durationDays === 180 && project.planCode === "SIX_MONTHS")) : project.scheduleScope !== "plan" || project.planCode !== plan.code || project.durationDays !== plan.durationDays))) fail("PROJECT_UNAVAILABLE", "Project evidence requires verification.", 409);
     return success(requestId, { ...data, plan, capabilities });
   } catch (error) { return handleError(error, requestId); }
 }

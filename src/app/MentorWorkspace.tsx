@@ -1,7 +1,7 @@
 "use client";
 import {useEffect,useState,useRef} from "react";
 import {MessagesSquare,Send,CheckCheck,ArrowLeft} from "lucide-react";
-type Thread={_id:string,name:string,internId:string,domain:string,plan:string,start:string,end:string,days:number,seq:number,studentUnread:number,adminUnread:number,resolved:boolean,waiting:boolean};
+type Thread={_id:string,name:string,internId:string,domain:string,plan:string,start:string,end:string,days:number,seq:number,studentUnread:number,adminUnread:number,resolved:boolean,waiting:boolean,currentDay:number};
 type Message={seq:number,admin:boolean,author:string,text:string,sent:string};
 type Chat={active:boolean,thread:Thread|null,mentor?:string,messages:Message[],more:boolean};
 type Inbox={stats:Record<string,number>,domains:string[],rows:Thread[],count:number};
@@ -67,7 +67,7 @@ function Conversation({admin,id,url,revision,refresh}:{admin:boolean,id:string,u
  <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 p-4">
  <div><b>{admin?t?.name:data?.mentor||"Mentor Connect"}</b>
  <p className="text-sm text-slate-500">{admin&&t?t.internId+" · "+t.domain+" · "+t.plan.replaceAll("_"," "):"CyberNet Technology"}</p>
- {admin&&t&&<p className="text-xs text-slate-500">{new Date(t.start).toLocaleDateString()} – {new Date(t.end).toLocaleDateString()} · Day {Math.min(t.days,1+Math.floor((Date.now()-Date.parse(t.start))/86400000))}</p>}</div>
+ {admin&&t&&<p className="text-xs text-slate-500">{new Date(t.start).toLocaleDateString()} – {new Date(t.end).toLocaleDateString()} · Day {t.currentDay}</p>}</div>
  {unread>0&&<button disabled={!!pending} className={field} onClick={()=>act("read")}><CheckCheck size={15} className="inline"/> {unread} unread · Mark read</button>}
  {admin&&t?<button disabled={!!pending} className={field} onClick={()=>act(t.resolved?"reopen":"resolve")}>{t.resolved?"Reopen":"Resolve"}</button>:t?.resolved&&<span>Resolved</span>}
  </header>

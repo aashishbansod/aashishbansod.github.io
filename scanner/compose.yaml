@@ -2,11 +2,29 @@ services:
   clamav:
     image: clamav/clamav:1.5
     restart: unless-stopped
+    init: true
     environment:
       CLAMAV_NO_MILTERD: "true"
-      FRESHCLAM_CHECKS: "1"
+      FRESHCLAM_CHECKS: "4"
     volumes:
       - clamav-database:/var/lib/clamav
+      - ./clamd.conf:/etc/clamav/clamd.conf:ro
+    mem_limit: 5g
+    mem_reservation: 4g
+    cpus: 3.0
+    pids_limit: 256
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD-SHELL", "clamdscan --ping=1 --quiet || exit 1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30m
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
     networks:
       - scan-private
 
@@ -26,7 +44,12 @@ services:
         condition: service_healthy
     read_only: true
     tmpfs:
-      - /tmp:size=16m,noexec,nosuid,nodev
+      - /tmp:size=128m,noexec,nosuid,nodev
+    mem_limit: 768m
+    mem_reservation: 256m
+    cpus: 1.0
+    pids_limit: 128
+    stop_grace_period: 10s
     cap_drop:
       - ALL
     security_opt:
@@ -34,6 +57,11 @@ services:
     networks:
       - scan-private
       - api-edge
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
 
 volumes:
   clamav-database:

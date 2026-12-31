@@ -14,8 +14,8 @@ const key = value("PROJECT_MALWARE_SCANNER_API_KEY");
 assert.ok(/^https:\/\//.test(endpoint) || /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):4319\/scan$/.test(endpoint));
 assert.ok(key.length >= 32);
 
-async function scan(bytes, type, bearer = key) {
-  return fetch(endpoint, { method: "POST", redirect: "error", headers: { authorization: `Bearer ${bearer}`, "content-type": type, "x-content-sha256": createHash("sha256").update(bytes).digest("hex") }, body: bytes, signal: AbortSignal.timeout(60_000) });
+async function scan(bytes, type, bearer = key, digest = createHash("sha256").update(bytes).digest("hex")) {
+  return fetch(endpoint, { method: "POST", redirect: "error", headers: { authorization: `Bearer ${bearer}`, "content-type": type, "x-content-sha256": digest }, body: bytes, signal: AbortSignal.timeout(60_000) });
 }
 
 const { PDFDocument } = createRequire(import.meta.url)("pdf-lib");
@@ -39,6 +39,11 @@ for (const type of ["application/pdf", "application/zip"]) {
   assert.equal(result.verdict, "infected");
 }
 assert.equal((await scan(pdf, "application/pdf", randomBytes(48).toString("base64url"))).status, 401);
+const original = Buffer.from("integrity source fixture");
+const altered = Buffer.from("integrity changed fixture");
+const originalDigest = createHash("sha256").update(original).digest("hex");
+assert.equal((await scan(altered, "application/zip", key, originalDigest)).status, 400, "changed upload bytes must fail digest verification");
+assert.equal((await scan(original, "application/zip", key, "not-a-sha256-digest")).status, 400, "malformed digest must be rejected");
 const health = await fetch(new URL("/healthz", endpoint));
 assert.equal(health.status, 200);
-console.log("Live ClamAV scan passed: clean PDF, clean ZIP, EICAR PDF, EICAR ZIP, invalid key, and health probe.");
+console.log("Live ClamAV checks passed: clean PDF/ZIP, EICAR PDF/ZIP, invalid key, digest mismatch, malformed digest, and health.");

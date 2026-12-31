@@ -1,6 +1,25 @@
+{
+	servers {
+		timeouts {
+			read_body 60s
+			read_body_idle 30s
+			read_header 10s
+			write 75s
+			write_idle 30s
+		}
+	}
+}
+
 {$SCANNER_HOSTNAME} {
 	request_body {
-		max_size 55MB
+		max_size 50MiB
 	}
-	reverse_proxy scanner-api:4319
+	reverse_proxy scanner-api:4319 {
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 50s
+			read_timeout 60s
+			write_timeout 60s
+		}
+	}
 }

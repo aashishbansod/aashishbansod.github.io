@@ -4,8 +4,10 @@ import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 
-const MAX_BYTES = 50 * 1024 * 1024;
-const TYPES = new Set(["application/pdf", "application/zip"]);
+const LIMITS = new Map([
+  ["application/pdf", 10 * 1024 * 1024],
+  ["application/zip", 50 * 1024 * 1024],
+]);
 
 function digestEqual(a, b) {
   if (!/^[a-f0-9]{64}$/.test(a) || !/^[a-f0-9]{64}$/.test(b)) return false;
@@ -92,18 +94,19 @@ export function createScannerServer({ apiKey = process.env.SCANNER_API_KEY, scan
     if (req.method !== "POST" || req.url !== "/scan") return json(res, 404, { error: "not_found" });
     if (!authorized(req.headers.authorization, apiKey)) return json(res, 401, { error: "unauthorized" });
     const contentType = req.headers["content-type"];
-    if (!TYPES.has(contentType)) return json(res, 415, { error: "unsupported_media_type" });
+    const maxBytes = LIMITS.get(contentType);
+    if (!maxBytes) return json(res, 415, { error: "unsupported_media_type" });
     const expectedDigest = req.headers["x-content-sha256"];
     if (typeof expectedDigest !== "string" || !/^[a-f0-9]{64}$/.test(expectedDigest)) return json(res, 400, { error: "invalid_digest" });
     const declared = Number(req.headers["content-length"]);
-    if (!Number.isSafeInteger(declared) || declared < 1 || declared > MAX_BYTES) return json(res, 413, { error: "file_too_large" });
+    if (!Number.isSafeInteger(declared) || declared < 1 || declared > maxBytes) return json(res, 413, { error: "file_too_large" });
 
     const parts = [];
     let size = 0;
     try {
       for await (const part of req) {
         size += part.length;
-        if (size > MAX_BYTES || size > declared) return json(res, 413, { error: "file_too_large" });
+        if (size > maxBytes || size > declared) return json(res, 413, { error: "file_too_large" });
         parts.push(part);
       }
       if (size !== declared) return json(res, 400, { error: "incomplete_body" });

@@ -4,6 +4,7 @@ services:
   caddy:
     image: caddy:2
     restart: unless-stopped
+    init: true
     environment:
       SCANNER_HOSTNAME: ${SCANNER_HOSTNAME:?Set SCANNER_HOSTNAME to the public scanner DNS name}
     ports:
@@ -17,6 +18,20 @@ services:
     depends_on:
       scanner-api:
         condition: service_started
+    mem_limit: 256m
+    mem_reservation: 64m
+    cpus: 0.5
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
     networks:
       - api-edge
 

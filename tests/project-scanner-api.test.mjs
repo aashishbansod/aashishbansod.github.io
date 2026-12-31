@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { test } from "node:test";
 import { createScannerServer } from "../scanner/server.mjs";
 
@@ -15,6 +16,21 @@ async function withServer(scan, run) {
 
 function requestBody(base, bytes, key = apiKey, digest = createHash("sha256").update(bytes).digest("hex"), type = "application/zip") {
   return fetch(`${base}/scan`, { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": type, "x-content-sha256": digest }, body: bytes });
+}
+
+function declaredOversizeRequest(base, size, type) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(base + "/scan", { method: "POST", headers: { authorization: `Bearer ${apiKey}`, "content-type": type, "content-length": String(size), "x-content-sha256": "0".repeat(64) } }, response => {
+      response.once("end", () => {
+        req.destroy();
+        resolve(response.statusCode);
+      });
+      response.resume();
+    });
+    req.setTimeout(2_000, () => req.destroy(new Error("scanner limit response timed out")));
+    req.once("error", reject);
+    req.flushHeaders();
+  });
 }
 
 test("scanner API returns a digest-bound clean verdict and rejects invalid bearer keys", async () => {
@@ -55,6 +71,15 @@ test("scanner API rejects altered bytes and malformed digest before scanning", a
     assert.equal(altered.status, 400);
     const malformed = await fetch(`${base}/scan`, { method: "POST", headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/zip", "x-content-sha256": "not-a-digest" }, body: bytes });
     assert.equal(malformed.status, 400);
+    assert.equal(calls, 0);
+  });
+});
+
+test("scanner API applies separate PDF and ZIP size ceilings before ClamAV", async () => {
+  let calls = 0;
+  await withServer(async () => { calls++; return "clean"; }, async base => {
+    assert.equal(await declaredOversizeRequest(base, 10 * 1024 * 1024 + 1, "application/pdf"), 413);
+    assert.equal(await declaredOversizeRequest(base, 50 * 1024 * 1024 + 1, "application/zip"), 413);
     assert.equal(calls, 0);
   });
 });

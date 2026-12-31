@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import "./globals.css";
+import ScrollMotion from "@/components/ui/ScrollMotion";
 
 const SITE_URL = "https://www.cncareers.me";
 const SITE_NAME = "CyberNet Careers";
@@ -119,6 +120,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
     <html lang="en-IN">
       <body>
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: safeJsonLd(structuredData) }} />
+        <ScrollMotion />
         {children}
       </body>
     </html>

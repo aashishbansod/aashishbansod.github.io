@@ -5,12 +5,12 @@ export type StructuredDataProps = Readonly<{
   path?: string;
   title?: string;
   description?: string;
-  kind?: "WebPage" | "AboutPage" | "ProfilePage" | "CollectionPage";
+  kind?: "WebPage" | "AboutPage" | "ProfilePage";
   includeEntities?: boolean;
   noIndex?: boolean;
 }>;
 
-const PUBLIC_PATHS = new Set(["/", "/about", "/founder", "/internships"]);
+const PUBLIC_PATHS = new Set(["/", "/about", "/founder"]);
 
 export default function StructuredData({
   path = "/",
@@ -36,7 +36,7 @@ export default function StructuredData({
   const summary = description?.trim() || (pathname === "/" ? SITE.description : "");
   if (!name || !summary || name.length > 300 || summary.length > 2000) return null;
 
-  const pageType = pathname === "/founder" ? "ProfilePage" : pathname === "/about" ? "AboutPage" : pathname === "/internships" ? "CollectionPage" : "WebPage";
+  const pageType = pathname === "/founder" ? "ProfilePage" : pathname === "/about" ? "AboutPage" : "WebPage";
   if (kind !== "WebPage" && kind !== pageType) return null;
 
   const subject = { "@id": pathname === "/founder" ? FOUNDER.id : COMPANY.id };

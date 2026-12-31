@@ -5,7 +5,6 @@ const PUBLIC_ROUTES = [
   "/",
   "/about",
   "/founder",
-  "/internships",
   "/apply",
   "/certificate",
   "/contact",

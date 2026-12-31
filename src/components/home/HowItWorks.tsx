@@ -6,7 +6,11 @@ type ProcessIcon =
   | "selection"
   | "payment"
   | "review"
-  | "dashboard";
+  | "dashboard"
+  | "login"
+  | "training"
+  | "completion"
+  | "certificate";
 
 type ProcessStep = Readonly<{
   id: ProcessIcon;
@@ -19,13 +23,19 @@ const steps = [
     id: "application",
     title: "Apply and Verify Email",
     description:
-      "Submit your internship application with accurate personal and academic details, then verify your registered email address.",
+      "Submit your application and confirm your registered email with the verification code.",
   },
   {
     id: "approval",
     title: "Main Admin Approval",
     description:
-      "The Main Admin reviews your application. Once approved, your initial student login credentials are sent to your registered email address.",
+      "The Main Admin reviews your application. Approved applicants receive a temporary Applicant ID and credentials with the existing 72-hour validity.",
+  },
+  {
+    id: "login",
+    title: "Applicant Login",
+    description:
+      "Sign in with your temporary applicant credentials to continue to the selection assessment.",
   },
   {
     id: "assessment",
@@ -43,19 +53,37 @@ const steps = [
     id: "payment",
     title: "Complete Secure Payment",
     description:
-      "Complete your selected plan payment through Razorpay. Successful server-side payment verification automatically moves your profile to Student Operations review.",
+      "Complete your selected plan payment through Razorpay. The server verifies the captured payment before enrollment review begins.",
   },
   {
-    id: "review",
-    title: "Student Operations Review",
+    id: "completion",
+    title: "Student Admin Profile Review",
     description:
-      "Student Operations reviews your profile after successful payment verification. No separate Student Operations approval is required before payment.",
+      "Student Admin reviews your profile after successful payment verification. Payment does not activate dashboard access or guarantee enrollment approval.",
   },
   {
     id: "dashboard",
-    title: "Activate Your Student Dashboard",
+    title: "Permanent Intern ID and Credentials",
     description:
-      "After Student Operations approval and credential issuance, access your student dashboard to begin structured learning, practical projects and internship activities.",
+      "After Student Admin approval, your permanent Intern ID and separate dashboard credentials are issued to your registered email.",
+  },
+  {
+    id: "training",
+    title: "Complete Internship Training",
+    description:
+      "Work through the activities and requirements for your selected 30-day, 90-day or 180-day internship plan.",
+  },
+  {
+    id: "review",
+    title: "Completion and Eligibility Review",
+    description:
+      "Required progress and completion evidence must be verified before certificate eligibility can be approved.",
+  },
+  {
+    id: "certificate",
+    title: "Authorized Certificate Issuance",
+    description:
+      "An eligible student receives a verifiable certificate only after the required Main Admin approval and issuance checks.",
   },
 ] as const satisfies readonly ProcessStep[];
 
@@ -132,6 +160,39 @@ function ProcessSymbol({ icon }: { icon: ProcessIcon }) {
           <path d="m12 15 2.5 2.5L19 12" />
         </>
       )}
+
+      {icon === "login" && (
+        <>
+          <rect x="3" y="4" width="18" height="16" rx="3" />
+          <path d="M10 8h7M10 12h7M10 16h4" />
+          <circle cx="7" cy="9" r="1" />
+          <circle cx="7" cy="15" r="1" />
+        </>
+      )}
+
+      {icon === "training" && (
+        <>
+          <path d="m3 8 9-5 9 5-9 5-9-5Z" />
+          <path d="M6 10v5c3.5 3 8.5 3 12 0v-5" />
+          <path d="M21 8v6" />
+        </>
+      )}
+
+      {icon === "certificate" && (
+        <>
+          <rect x="4" y="3" width="16" height="13" rx="2" />
+          <path d="M8 7h8M8 10h5" />
+          <circle cx="12" cy="17" r="3" />
+          <path d="m10 19.3-1 2.7 3-1 3 1-1-2.7" />
+        </>
+      )}
+
+      {icon === "completion" && (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m7.5 12 3 3 6-6" />
+        </>
+      )}
     </svg>
   );
 }
@@ -141,6 +202,7 @@ export default function HowItWorks() {
     <section
       id="process"
       aria-labelledby="process-heading"
+      data-scroll-reveal
       className="relative isolate w-full scroll-mt-24 overflow-hidden bg-white px-5 py-16 sm:px-6 sm:py-20 lg:px-8 lg:py-24"
     >
       <div
@@ -155,7 +217,7 @@ export default function HowItWorks() {
       </div>
 
       <div className="mx-auto flex w-full max-w-7xl flex-col items-center">
-        <header className="mx-auto flex w-full max-w-3xl flex-col items-center text-center">
+        <header data-scroll-reveal className="mx-auto flex w-full max-w-3xl flex-col items-center text-center">
           <div className="inline-flex max-w-full items-center justify-center gap-2.5 rounded-full border border-blue-200 bg-blue-50 px-4 py-2">
             <span
               aria-hidden="true"
@@ -178,10 +240,9 @@ export default function HowItWorks() {
           </h2>
 
           <p className="mx-auto mt-5 max-w-2xl text-pretty text-sm leading-relaxed text-slate-600 sm:text-base sm:leading-7 lg:text-lg">
-            Follow a structured seven-step process from
-            application and assessment to secure payment,
-            Student Operations approval and dashboard
-            activation with CyberNet Careers.
+            Follow the full 11-step path from application and
+            assessment through verified payment, authorized
+            enrollment, internship completion and certificate review.
           </p>
 
           <div
@@ -201,6 +262,8 @@ export default function HowItWorks() {
             return (
               <li
                 key={step.id}
+                data-scroll-reveal
+                data-reveal-delay={String(index % 5)}
                 className={[
                   "flex min-w-0 sm:col-span-2",
                   isFinalStep
@@ -212,9 +275,9 @@ export default function HowItWorks() {
                   aria-labelledby={`process-step-${step.id}`}
                   className={[
                     "group relative flex h-full w-full flex-col items-center",
-                    "overflow-hidden rounded-2xl border px-6 pb-8 pt-7",
+                    "overflow-hidden rounded-3xl border px-6 pb-8 pt-7",
                     "text-center shadow-sm sm:px-7",
-                    "transition-[border-color,box-shadow] duration-300",
+                    "transition-[border-color,box-shadow,transform] duration-500",
                     "motion-safe:transition-all motion-safe:hover:-translate-y-1",
                     "motion-reduce:transition-none",
                     isFinalStep

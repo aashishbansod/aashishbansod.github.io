@@ -7,6 +7,7 @@ import type {
 } from "react";
 
 import Link from "next/link";
+import Navbar from "@/components/home/Navbar";
 
 import {
   AlertCircle,
@@ -1638,7 +1639,7 @@ export default function ApplyPage() {
 
       
 
-      <section className="border-b border-slate-200 bg-white">
+      <section data-scroll-reveal className="border-b border-slate-200 bg-white">
         <div className="mx-auto w-full max-w-5xl px-4 py-8 text-center sm:px-6 sm:py-12 lg:px-8 lg:py-14">
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-xl shadow-blue-600/20 sm:h-16 sm:w-16">
             <BriefcaseBusiness className="h-7 w-7" />
@@ -1691,9 +1692,9 @@ export default function ApplyPage() {
 
       
 
-      <section className="px-3 py-5 sm:px-6 sm:py-10 lg:px-8">
+      <section data-scroll-reveal className="px-3 py-5 sm:px-6 sm:py-10 lg:px-8">
         <div className="mx-auto w-full max-w-5xl">
-          <div className="rounded-3xl border border-slate-200 bg-white p-3 shadow-[0_25px_80px_-45px_rgba(15,23,42,0.35)] sm:rounded-[2rem] sm:p-6 md:p-7 lg:p-9">
+          <div data-scroll-reveal className="public-glass-surface rounded-3xl p-3 sm:rounded-[2rem] sm:p-6 md:p-7 lg:p-9">
             
 
             <div className="mb-5 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:mb-6 sm:rounded-3xl sm:p-6">
@@ -2268,36 +2269,6 @@ export default function ApplyPage() {
           </div>
 
           
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs font-bold text-slate-500">
-            <Link
-              href="/internships"
-              className="transition hover:text-blue-600"
-            >
-              View Internships
-            </Link>
-
-            <span className="text-slate-300">
-              •
-            </span>
-
-            <Link
-              href="/certificate"
-              className="transition hover:text-blue-600"
-            >
-              Certificate Verification
-            </Link>
-
-            <span className="text-slate-300">
-              •
-            </span>
-
-            <Link
-              href="/contact"
-              className="transition hover:text-blue-600"
-            >
-              Contact
-            </Link>
-          </div>
         </div>
       </section>
 
@@ -2338,39 +2309,7 @@ export default function ApplyPage() {
 }
 
 function Header() {
-  return (
-    <header className="sticky top-0 z-50 border-b border-slate-200/80 bg-white/95 backdrop-blur-xl">
-      <div className="mx-auto flex min-h-16 w-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-        <Link
-          href="/"
-          aria-label="CyberNet Careers home"
-          className="flex min-w-0 items-center gap-2 sm:gap-3"
-        >
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-[10px] font-black text-white shadow-lg shadow-blue-600/20">
-            CN
-          </span>
-
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-black tracking-tight sm:text-base">
-              CyberNet Careers
-            </span>
-
-            <span className="hidden text-[9px] font-bold uppercase tracking-[0.18em] text-slate-500 sm:block">
-              Internship & Student Portal
-            </span>
-          </span>
-        </Link>
-
-        <Link
-          href="/"
-          className="inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-100 sm:gap-2 sm:px-3.5 sm:text-sm"
-        >
-          Home
-          <ArrowRight className="h-4 w-4" />
-        </Link>
-      </div>
-    </header>
-  );
+  return <Navbar />;
 }
 
 function FormSection({

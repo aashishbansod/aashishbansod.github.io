@@ -14,9 +14,17 @@ export async function checkPublicVerificationBrowser() {
   let source;
   try {
     source = await build({ absWorkingDir: process.cwd(), tsconfigRaw: { compilerOptions: { jsx: "react-jsx" } }, entryPoints: [entry], bundle: true, write: false, jsx: "automatic", define: { "process.env.NODE_ENV": '"production"' }, plugins: [{ name: "workspace-alias", setup(buildContext) {
-      buildContext.onResolve({ filter: /^@\// }, args => ({ path: `${resolve(process.cwd(), "src", args.path.slice(2))}.ts` }));
+      buildContext.onResolve({ filter: /^@\/components\/home\/Navbar$/ }, () => ({ path: "test-navbar", namespace: "verification-test" }));
+      buildContext.onResolve({ filter: /^@\// }, args => {
+        const base = resolve(process.cwd(), "src", args.path.slice(2));
+        const path = [".ts", ".tsx", ".js", ".jsx"].map(extension => `${base}${extension}`).find(candidate => fs.existsSync(candidate));
+        return path ? { path } : { errors: [{ text: `Unable to resolve workspace source: ${args.path}` }] };
+      });
       buildContext.onResolve({ filter: /^next\/link$/ }, () => ({ path: "next-link", namespace: "verification-test" }));
-      buildContext.onLoad({ filter: /.*/, namespace: "verification-test" }, () => ({ loader: "tsx", resolveDir: process.cwd(), contents: `import React from "react"; export default function Link({ href, children, ...props }) { return <a href={href} {...props}>{children}</a>; }` }));
+      buildContext.onResolve({ filter: /^next\/navigation$/ }, () => ({ path: "next-navigation", namespace: "verification-test" }));
+      buildContext.onLoad({ filter: /^next-link$/, namespace: "verification-test" }, () => ({ loader: "tsx", resolveDir: process.cwd(), contents: `import React from "react"; export default function Link({ href, children, ...props }) { return <a href={href} {...props}>{children}</a>; }` }));
+      buildContext.onLoad({ filter: /^next-navigation$/, namespace: "verification-test" }, () => ({ loader: "js", contents: `export function usePathname() { return "/certificate"; }` }));
+      buildContext.onLoad({ filter: /^test-navbar$/, namespace: "verification-test" }, () => ({ loader: "tsx", contents: `export default function Navbar() { return null; }` }));
     } }] });
   } finally {
     fs.rmSync(entry, { force: true });

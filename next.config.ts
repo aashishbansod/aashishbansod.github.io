@@ -10,6 +10,16 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   reactStrictMode: true,
 
+  async redirects() {
+    return [
+      {
+        source: "/internships",
+        destination: "/#internships",
+        permanent: true,
+      },
+    ];
+  },
+
   typescript: {
     ignoreBuildErrors: false,
   },

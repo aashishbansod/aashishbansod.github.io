@@ -12,30 +12,44 @@ const benefits: readonly Benefit[] = [
   {
     number: "01",
     icon: "learning",
-    title: "Practical Learning",
+    title: "Structured Learning",
     description:
-      "Develop practical technology skills through structured learning, modern development tools and industry-oriented software development workflows.",
+      "Follow a guided technology learning path with clear activities, development tools and day-wise learning goals.",
   },
   {
     number: "02",
-    icon: "assessment",
-    title: "Skill Assessment",
+    icon: "learning",
+    title: "Daily Practical Tasks",
     description:
-      "Complete a structured entrance assessment after Main Admin approval. Qualified students can select an internship plan in their assigned domain.",
+      "Practice implementation through assigned tasks, instructions and review feedback during your internship.",
   },
   {
     number: "03",
-    icon: "projects",
-    title: "Real Projects",
+    icon: "learning",
+    title: "Coding Exercises",
     description:
-      "Apply your knowledge through practical development projects, strengthen problem-solving skills and build your professional technology portfolio.",
+      "Build problem-solving and programming skills with domain-focused coding exercises and reviewed submissions.",
   },
   {
     number: "04",
+    icon: "assessment",
+    title: "Weekly Assessments",
+    description:
+      "Check your understanding through scheduled assessments across the selected internship duration.",
+  },
+  {
+    number: "05",
+    icon: "projects",
+    title: "Real Projects",
+    description:
+      "Apply your learning through the projects assigned for your program and receive a manual review.",
+  },
+  {
+    number: "06",
     icon: "certificate",
     title: "Verified Completion",
     description:
-      "Earn a verifiable internship certificate after achieving 100% required student progress and satisfying all applicable completion and approval requirements.",
+      "A certificate may be issued after 100% required progress, verified completion evidence and the required Main Admin approval.",
   },
 ];
 
@@ -96,6 +110,7 @@ export default function Benefits() {
     <section
       id="benefits"
       aria-labelledby="benefits-heading"
+      data-scroll-reveal
       className="relative isolate w-full scroll-mt-24 overflow-hidden border-t border-slate-100 bg-white px-5 py-16 sm:px-6 sm:py-20 lg:px-8 lg:py-24"
     >
       <div
@@ -110,7 +125,7 @@ export default function Benefits() {
       </div>
 
       <div className="mx-auto flex w-full max-w-7xl flex-col items-center">
-        <header className="mx-auto flex w-full max-w-3xl flex-col items-center text-center">
+        <header data-scroll-reveal className="mx-auto flex w-full max-w-3xl flex-col items-center text-center">
           <div className="inline-flex max-w-full items-center justify-center gap-2.5 rounded-full border border-blue-200 bg-blue-50 px-4 py-2">
             <span
               aria-hidden="true"
@@ -148,14 +163,16 @@ export default function Benefits() {
 
         <ul
           aria-label="CyberNet Careers internship benefits"
-          className="mx-auto mt-10 grid w-full max-w-6xl auto-rows-fr grid-cols-1 gap-5 sm:mt-12 sm:grid-cols-2 sm:gap-6 lg:mt-14 lg:grid-cols-4"
+          className="mx-auto mt-10 grid w-full max-w-6xl auto-rows-fr grid-cols-1 gap-5 sm:mt-12 sm:grid-cols-2 sm:gap-6 lg:mt-14 lg:grid-cols-3"
         >
           {benefits.map((benefit) => (
             <li
               key={benefit.number}
+              data-scroll-reveal
+              data-reveal-delay={String((Number(benefit.number) - 1) % 5)}
               className="flex min-w-0"
             >
-              <article className="group relative flex h-full w-full flex-col items-center overflow-hidden rounded-2xl border border-slate-200 bg-white px-6 pb-8 pt-7 text-center shadow-sm transition-[border-color,box-shadow] duration-300 hover:border-blue-200 hover:shadow-xl hover:shadow-blue-600/[0.07] motion-safe:transition-all motion-safe:hover:-translate-y-1 motion-reduce:transition-none sm:px-7 lg:px-5">
+              <article className="group relative flex h-full w-full flex-col items-center overflow-hidden rounded-3xl border border-blue-100/80 bg-white/90 px-6 pb-8 pt-7 text-center shadow-[0_14px_45px_-34px_rgba(15,23,42,0.35)] transition-[border-color,box-shadow,transform] duration-500 hover:border-blue-300 hover:shadow-xl hover:shadow-blue-600/[0.09] motion-safe:transition-all motion-safe:hover:-translate-y-1 motion-reduce:transition-none sm:px-7 lg:px-5">
                 <span
                   aria-hidden="true"
                   className="absolute right-4 top-4 text-xs font-bold tabular-nums tracking-widest text-slate-400"

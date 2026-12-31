@@ -17,11 +17,11 @@ export default function Hero() {
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 overflow-hidden"
       >
-        <div className="absolute left-1/2 top-1/2 h-[360px] w-[360px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-blue-500/[0.07] blur-[100px] sm:h-[520px] sm:w-[520px] lg:h-[680px] lg:w-[680px]" />
+        <div className="public-orb-drift absolute left-1/2 top-1/2 h-[360px] w-[360px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-blue-500/[0.07] blur-[100px] sm:h-[520px] sm:w-[520px] lg:h-[680px] lg:w-[680px]" />
 
-        <div className="absolute -left-48 top-1/3 h-96 w-96 rounded-full bg-blue-400/[0.04] blur-[100px]" />
+        <div className="public-orb-drift absolute -left-48 top-1/3 h-96 w-96 rounded-full bg-blue-400/[0.045] blur-[100px]" />
 
-        <div className="absolute -right-48 top-1/3 h-96 w-96 rounded-full bg-cyan-400/[0.04] blur-[100px]" />
+        <div className="public-orb-drift absolute -right-48 top-1/3 h-96 w-96 rounded-full bg-sky-400/[0.045] blur-[100px]" />
 
         <div
           className="absolute inset-0 opacity-50"
@@ -38,12 +38,12 @@ export default function Hero() {
       </div>
 
       <div className="relative z-10 mx-auto flex w-full max-w-7xl flex-col items-center justify-center px-5 py-16 text-center sm:px-8 sm:py-20 lg:px-12 lg:py-24">
-        <div className="inline-flex max-w-full items-center justify-center gap-2.5 rounded-full border border-blue-200 bg-white/95 px-4 py-2.5 text-xs font-semibold text-blue-700 shadow-sm shadow-blue-600/5 sm:px-5 sm:text-sm">
+        <div data-scroll-reveal className="inline-flex max-w-full items-center justify-center gap-2.5 rounded-full border border-blue-200 bg-white/95 px-4 py-2.5 text-xs font-semibold text-blue-700 shadow-sm shadow-blue-600/5 sm:px-5 sm:text-sm">
           <span
             aria-hidden="true"
             className="relative flex size-2.5 shrink-0"
           >
-            <span className="absolute inset-0 rounded-full bg-blue-400 opacity-40 motion-safe:animate-ping" />
+            <span className="public-status-breathe absolute inset-0 rounded-full bg-blue-400/35" />
 
             <span className="relative size-2.5 rounded-full bg-blue-600" />
           </span>
@@ -53,16 +53,18 @@ export default function Hero() {
 
         <h1
           id="hero-heading"
+          data-scroll-reveal
+          data-reveal-delay="1"
           className="mx-auto mt-8 w-full max-w-6xl text-balance text-[clamp(2.4rem,6.5vw,5.25rem)] font-black leading-[1.08] tracking-[-0.05em] text-slate-950 sm:mt-10"
         >
           <span className="block">
             Start Your{" "}
-            <span className="relative inline-block text-blue-600">
+            <span className="public-gradient-flow relative inline-block bg-gradient-to-r from-blue-800 via-blue-600 to-sky-500 bg-clip-text text-transparent">
               Tech Career
 
               <span
                 aria-hidden="true"
-                className="absolute -bottom-1 left-[12%] h-1 w-[76%] rounded-full bg-blue-600 sm:-bottom-2 sm:h-1.5"
+                className="absolute -bottom-1 left-[12%] h-1 w-[76%] rounded-full bg-gradient-to-r from-blue-700 to-sky-400 sm:-bottom-2 sm:h-1.5"
               />
             </span>
           </span>
@@ -72,14 +74,14 @@ export default function Hero() {
           </span>
         </h1>
 
-        <p className="mx-auto mt-7 max-w-[680px] text-pretty text-base font-normal leading-relaxed text-slate-600 sm:mt-9 sm:text-lg sm:leading-8 lg:text-xl">
+        <p data-scroll-reveal data-reveal-delay="2" className="mx-auto mt-7 max-w-[680px] text-pretty text-base font-normal leading-relaxed text-slate-600 sm:mt-9 sm:text-lg sm:leading-8 lg:text-xl">
           Build practical technology skills through structured
           software development internships, entrance assessments
           and real-world projects with CyberNet Careers, an
           initiative of CyberNet Technology (CNT).
         </p>
 
-        <div className="mx-auto mt-9 flex w-full max-w-sm flex-col items-stretch justify-center gap-3 sm:mt-10 sm:max-w-none sm:flex-row sm:items-center sm:gap-4">
+        <div data-scroll-reveal data-reveal-delay="3" className="mx-auto mt-9 flex w-full max-w-sm flex-col items-stretch justify-center gap-3 sm:mt-10 sm:max-w-none sm:flex-row sm:items-center sm:gap-4">
           <Link
             href="/apply"
             aria-label="Apply for a CyberNet Careers internship"
@@ -131,6 +133,8 @@ export default function Hero() {
 
         <ul
           aria-label="Internship highlights"
+          data-scroll-reveal
+          data-reveal-delay="4"
           className="mx-auto mt-10 flex w-full max-w-2xl flex-wrap items-center justify-center gap-x-7 gap-y-4 sm:mt-12 sm:gap-x-10"
         >
           {highlights.map((highlight) => (

@@ -30,26 +30,26 @@ export function EnrollmentSkeleton() {
 export function EnrollmentCard({ domain, payment, children, summary }: {
   domain: string; payment?: boolean; children: ReactNode; summary: ReactNode;
 }) {
-  return <main className="mx-auto max-w-5xl px-4 py-7 text-slate-950 sm:px-8 sm:py-12">
-    <p className="mb-3 text-xs font-bold uppercase tracking-[.16em] text-blue-700">Internship enrollment</p>
+  return <main className="mx-auto max-w-6xl px-4 py-6 text-slate-950 sm:px-8 sm:py-10">
+    <p className="mb-2 text-[11px] font-bold uppercase tracking-[.18em] text-blue-700">Internship enrollment</p>
     <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">{payment ? "Review and pay" : "Choose your plan"}</h1>
-    <div className="mt-6 grid items-start gap-6 lg:grid-cols-[1.35fr_1fr]">
-      <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
-        <div className="relative isolate overflow-hidden bg-gradient-to-br from-blue-700 to-blue-950 p-6 text-white sm:p-8">
+    <div className="mt-5 grid items-start gap-5 lg:grid-cols-[1.35fr_1fr]">
+      <section className="overflow-hidden rounded-[1.75rem] border border-slate-200 bg-white shadow-[0_24px_64px_-42px_rgba(15,23,42,.32)]">
+        <div className="relative isolate overflow-hidden bg-gradient-to-br from-blue-700 via-blue-800 to-slate-950 p-6 text-white sm:p-8">
           <svg aria-hidden="true" className="absolute -right-7 -top-4 -z-10 h-52 w-56 text-sky-300/35" viewBox="0 0 200 200" fill="none">
             {Array.from({length: 12}, (_, i) => <path key={i} d="M0 190 Q100 180 100 95 T210 0" transform={`translate(${i*7} ${i*5})`} stroke="currentColor" strokeWidth="1.5"/>)}
           </svg>
-          <p className="mb-2 text-sm text-blue-100">Approved domain</p>
-          <h2 className="break-words text-2xl font-semibold tracking-tight">{domain}</h2>
-          {!payment && <p className="mt-3 max-w-sm text-sm leading-6 text-blue-50">Build practical skills through daily tasks, weekly assessments and project work.</p>}
+          <p className="mb-2 text-[11px] font-bold uppercase tracking-[.16em] text-blue-100">Approved domain</p>
+          <h2 className="break-words text-2xl font-semibold tracking-tight sm:text-3xl">{domain}</h2>
+          {!payment && <p className="mt-3 max-w-lg text-sm leading-6 text-blue-50">Daily tasks <span aria-hidden="true">·</span> Coding <span aria-hidden="true">·</span> Weekly assessments <span aria-hidden="true">·</span> Project review</p>}
         </div>
-        <div className="p-5 sm:p-7">{children}</div>
+        <div className="p-5 sm:p-7 lg:p-8">{children}</div>
       </section>
-      <aside className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm sm:p-7">
-        <h2 className="mb-5 text-lg font-bold">Fee summary</h2>
+      <aside className="rounded-[1.75rem] border border-slate-200 bg-white p-5 shadow-[0_24px_64px_-42px_rgba(15,23,42,.32)] sm:p-7 lg:sticky lg:top-6">
+        <h2 className="mb-5 text-lg font-bold">{payment ? "Payment summary" : "Fee summary"}</h2>
         {summary}
         <div className="mt-5 space-y-2 border-t border-slate-100 pt-5 text-sm leading-6 text-slate-600">
-          <p>Enrollment requires profile approval after payment. Employment is not guaranteed.</p>
+          <p>Student Admin approval is required after payment. Employment is not guaranteed.</p>
           <p>Request a refund within 7 calendar days of payment. <Link className="inline-flex items-center font-semibold text-blue-700 underline underline-offset-4" href="/terms-and-conditions#refund" target="_blank" rel="noopener noreferrer">Refund terms<ArrowUpRight size={14}/></Link></p>
         </div>
       </aside>

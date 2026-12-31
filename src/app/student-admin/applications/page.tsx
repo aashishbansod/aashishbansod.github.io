@@ -133,6 +133,8 @@ interface Student {
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   paymentVerifiedAt?: string;
+  reviewDeadlineAt?: string | null;
+  reviewOverdue?: boolean;
   paymentReviewQueuedAt?: string;
   paymentVerificationSource?: string;
   paymentGatewayOrderStatus?: string;
@@ -1018,6 +1020,7 @@ function Applications() {
                 }}>
                 <option value="newest">Latest payment</option>
                 <option value="oldest">Earliest payment</option>
+                <option value="review-deadline">Review deadline</option>
                 <option value="name">Name A–Z</option>
               </select>
               <EnrollmentFilters domain={domain} plan={planFilter} disabled={submitting} onFilter={(next, code) => {
@@ -1144,6 +1147,7 @@ function Applications() {
                         <td className="px-4 py-4">
                           <p className="mb-1 text-xs text-slate-500">{formatDate(student.paymentVerifiedAt)}</p>
                           <Status value={verifiedPayment(student) ? "verified" : student.paymentReconciliationRequired === true ? "reconciliation_required" : "unverified"} />
+                          {reviewStatus(student) === "pending" && <p className={`mt-1 text-xs font-semibold ${student.reviewOverdue ? "text-red-700" : "text-slate-500"}`}>{student.reviewOverdue ? "Review overdue" : "Review by"} {formatDate(student.reviewDeadlineAt || undefined)}</p>}
                           <p className="mt-1 text-xs font-medium">
                             {typeof student.paymentAmount === "number" &&
                             Number.isFinite(student.paymentAmount)
@@ -1354,6 +1358,8 @@ function Applications() {
                     label="Verified at"
                     value={formatDate(selected.paymentVerifiedAt)}
                   />
+                  <Field label="48-hour review target" value={formatDate(selected.reviewDeadlineAt || undefined)} />
+                  <Field label="Review deadline" value={selected.reviewOverdue ? "Overdue · pending review" : reviewStatus(selected) === "pending" ? "Within target" : "Not pending"} />
                   <Field
                     label="Reconciliation required"
                     value={selected.paymentReconciliationRequired === true ? "Yes" : selected.paymentReconciliationRequired === false ? "No" : "Not reported"}

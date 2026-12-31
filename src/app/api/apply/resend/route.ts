@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import nodemailer from "nodemailer";
 import connectDB from "@/lib/mongodb";
+import { buildApplicationOtpEmail } from "@/lib/application-otp-email";
 import Application from "@/models/Application";
 import EmailVerification from "@/models/EmailVerification";
 
@@ -29,10 +30,6 @@ function validEmail(email: string) {
 function maskEmail(email: string) {
   const [name, domain] = email.split("@");
   return `${name.slice(0, 2)}********@${domain}`;
-}
-
-function escapeHtml(value: string) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
 }
 
 async function readBody(request: NextRequest): Promise<unknown> {
@@ -103,13 +100,13 @@ export async function POST(request: NextRequest) {
     try {
       const claim = await EmailVerification.updateOne({ _id: session._id, email, otpHash: session.otpHash, verifiedAt: null, lastSentAt: { $lte: new Date(now.getTime() - COOLDOWN * 1000) }, resendCount: { $gte: 0, $lt: MAX_RESENDS }, "pendingApplication.email": email }, { $set: { otpHash, attempts: 0, maxAttempts: MAX_ATTEMPTS, expiresAt, lastSentAt: now }, $inc: { resendCount: 1 } }, { runValidators: true }).exec();
       if (claim.modifiedCount !== 1) return fail("Verification session changed. Please wait before retrying.", "OTP_SESSION_CHANGED", 409);
-      const name = session.pendingApplication.fullName;
+      const message = buildApplicationOtpEmail(session.pendingApplication.fullName, otp, expiryMinutes);
       const delivery = await transporter.sendMail({
         from: process.env.EMAIL_FROM?.trim() || `CyberNet Careers <${process.env.SMTP_USER?.trim()}>`,
         to: email,
-        subject: "CyberNet Careers | Email Verification OTP",
-        text: `Hello ${name},\n\nYour verification code is ${otp}. It expires in ${expiryMinutes} minutes. Never share this code.`,
-        html: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CyberNet Careers Email Verification</title></head><body style="margin:0;padding:24px 12px;background:#f4f8ff;font-family:Arial,Helvetica,sans-serif;color:#0f172a"><main style="width:100%;max-width:600px;margin:0 auto;background:#fff;border:1px solid #dbe7ff;border-radius:16px;overflow:hidden"><header style="padding:24px;text-align:center;background:#2563eb;color:#fff;font-size:22px;font-weight:800">CyberNet Careers</header><section style="padding:28px 24px;text-align:center"><h1 style="margin:0;text-align:center;font-size:25px">Verify Your Email</h1><p style="color:#475569;line-height:1.6">Hello ${escapeHtml(name)}, use this verification code to continue your application.</p><div style="margin:24px 0;padding:24px;text-align:center;background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px"><div style="font-size:11px;letter-spacing:2px;color:#64748b;font-weight:700">VERIFICATION CODE</div><div style="margin-top:12px;color:#2563eb;font-size:34px;font-weight:800;letter-spacing:8px">${otp}</div></div><p style="color:#475569">This code expires in <strong>${expiryMinutes} minutes</strong>.</p><p style="padding:14px;background:#f8fafc;border-radius:10px;color:#334155;line-height:1.6">Never share this one-time code. If you did not request it, ignore this email.</p></section><footer style="padding:18px;text-align:center;background:#f8fafc;color:#64748b;font-size:12px">Automated email — please do not reply.</footer></main></body></html>`,
+        subject: message.subject,
+        text: message.text,
+        html: message.html,
       });
       if (!delivery.accepted.length) throw new Error("Email not accepted");
     } catch {

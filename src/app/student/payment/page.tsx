@@ -797,6 +797,7 @@ function PaymentPageContent() {
     <dl className="divide-y divide-slate-100 text-sm">
       <div className="flex flex-wrap justify-between gap-3 pb-5"><dt className="text-slate-600">Applicant</dt><dd className="break-all font-semibold">{studentName}</dd></div>
       <div className="flex flex-wrap items-center justify-between gap-3 pt-5"><dt className="text-slate-600">Internship plan</dt><dd className="font-semibold">{duration} · {planCode === "ONE_MONTH" ? 30 : planCode === "THREE_MONTHS" ? 90 : 180} days</dd></div>
+      {orderId && checkoutSecondsLeft !== null && <div className="flex flex-wrap items-center justify-between gap-3 pt-5"><dt className="text-slate-600">Checkout expires in</dt><dd className="font-semibold tabular-nums text-blue-800">{Math.floor(checkoutSecondsLeft / 60)}:{String(checkoutSecondsLeft % 60).padStart(2, "0")}</dd></div>}
     </dl>
     {state === "ready" && (orderId ? canRelease : canChangePlan) && <button type="button" disabled={!profileReady}
       className="mt-4 text-sm font-semibold text-blue-700 underline underline-offset-4 disabled:opacity-50"

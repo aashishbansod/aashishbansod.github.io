@@ -281,6 +281,7 @@ export default function AboutPage() {
         >
           <section
             aria-labelledby="about-heading"
+            data-scroll-reveal
             className="relative isolate overflow-hidden border-b border-slate-100 bg-white"
           >
             <div
@@ -399,6 +400,7 @@ export default function AboutPage() {
 
           <section
             aria-labelledby="technology-heading"
+            data-scroll-reveal
             className="border-b border-slate-100 bg-slate-50"
           >
             <div className={sectionClass}>
@@ -580,10 +582,10 @@ export default function AboutPage() {
 
               <div className="mx-auto mt-8 flex w-full max-w-sm flex-col items-stretch justify-center gap-3 sm:max-w-none sm:flex-row sm:items-center">
                 <Link
-                  href="/internships"
+                  href="/#internships"
                   className={primaryButtonClass}
                 >
-                  Internship Programs
+                  Internship Domains
                   <ArrowIcon />
                 </Link>
 

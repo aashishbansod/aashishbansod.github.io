@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Navbar from "@/components/home/Navbar";
 import {
   useCallback,
   useEffect,
@@ -11,7 +11,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  ArrowLeft,
   BadgeCheck,
   BriefcaseBusiness,
   CalendarDays,
@@ -572,46 +571,20 @@ export default function CertificatePage() {
         aria-hidden="true"
       />
       <div
-        className="pointer-events-none absolute -left-32 top-36 h-72 w-72 rounded-full bg-blue-100/70 blur-3xl"
+        className="public-orb-drift pointer-events-none absolute -left-32 top-36 h-72 w-72 rounded-full bg-blue-100/70 blur-3xl"
         aria-hidden="true"
       />
       <div
-        className="pointer-events-none absolute -right-32 bottom-20 h-80 w-80 rounded-full bg-sky-100/70 blur-3xl"
+        className="public-orb-drift pointer-events-none absolute -right-32 bottom-20 h-80 w-80 rounded-full bg-sky-100/70 blur-3xl"
         aria-hidden="true"
       />
 
-      <header className="relative z-10 border-b border-slate-200/80 bg-white/85 px-4 py-4 backdrop-blur-xl sm:px-6">
-        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4">
-          <Link
-            href="/"
-            className="inline-flex min-w-0 items-center gap-3 rounded-xl focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-100"
-          >
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-700 text-white shadow-sm shadow-blue-700/20">
-              <ShieldCheck size={21} aria-hidden="true" />
-            </span>
-            <span className="min-w-0">
-              <span className="block truncate text-sm font-extrabold tracking-tight text-slate-950 sm:text-base">
-                CyberNet Technology
-              </span>
-              <span className="block text-[10px] font-semibold uppercase tracking-[0.18em] text-blue-700 sm:text-[11px]">
-                Official Verification
-              </span>
-            </span>
-          </Link>
-
-          <Link
-            href="/"
-            className="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 shadow-sm transition hover:border-blue-200 hover:text-blue-700 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-100 sm:px-4 sm:text-sm"
-          >
-            <ArrowLeft size={16} aria-hidden="true" />
-            Home
-          </Link>
-        </div>
-      </header>
+      <div className="relative z-20"><Navbar /></div>
 
       <section
         className="relative z-10 flex flex-1 items-center justify-center px-4 py-10 sm:px-6 sm:py-14 lg:py-16"
         aria-labelledby="certificate-verification-title"
+        data-scroll-reveal
       >
         <div className="mx-auto w-full max-w-3xl">
           <div className="mb-6 text-center sm:mb-8">
@@ -630,7 +603,7 @@ export default function CertificatePage() {
             </p>
           </div>
 
-          <div className="rounded-[28px] border border-white/80 bg-white/95 p-4 shadow-[0_24px_70px_-28px_rgba(15,23,42,0.28)] ring-1 ring-slate-200/80 backdrop-blur sm:p-7 lg:p-8">
+          <div data-scroll-reveal className="public-glass-surface rounded-[28px] p-4 ring-1 ring-slate-200/80 sm:p-7 lg:p-8">
             <div className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 via-white to-sky-50 p-5 sm:p-6">
               <div className="flex flex-col items-center text-center">
                 <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-700 text-white shadow-lg shadow-blue-700/20">

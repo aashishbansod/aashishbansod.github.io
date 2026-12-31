@@ -23,7 +23,7 @@ const navItems: readonly NavItem[] = [
   { label: "Contact", href: "/contact" },
 ];
 
-const NAV_HEIGHT = 76;
+const NAV_HEIGHT = 72;
 
 const focusClass =
   "outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-4";
@@ -279,12 +279,12 @@ function Navigation({ pathname }: { pathname: string }) {
     <header
       ref={headerRef}
       className={[
-        "sticky inset-x-0 top-0 z-[80] w-full",
-        "border-b bg-white/95 backdrop-blur-xl",
-        "transition-shadow duration-200 motion-reduce:transition-none",
+        "sticky top-3 z-[80] mx-auto w-[calc(100%-1.25rem)] max-w-[1440px]",
+        "overflow-visible rounded-2xl border bg-white/85 backdrop-blur-2xl",
+        "transition-[background-color,box-shadow,border-color] duration-500 motion-reduce:transition-none",
         isScrolled
-          ? "border-slate-200 shadow-md shadow-slate-950/5"
-          : "border-slate-100",
+          ? "border-blue-100/90 shadow-xl shadow-slate-950/[0.08]"
+          : "border-white/90 shadow-lg shadow-blue-950/[0.045]",
       ].join(" ")}
     >
       <div
@@ -292,7 +292,7 @@ function Navigation({ pathname }: { pathname: string }) {
         className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-blue-500/70 to-transparent"
       />
 
-      <div className="mx-auto grid h-[76px] w-full max-w-[1440px] grid-cols-[1fr_auto] items-center gap-4 px-4 sm:px-6 lg:px-8 xl:grid-cols-[1fr_auto_1fr] xl:gap-5">
+      <div className="mx-auto grid h-[72px] w-full grid-cols-[1fr_auto] items-center gap-4 px-4 sm:px-6 lg:px-8 xl:grid-cols-[1fr_auto_1fr] xl:gap-5">
         <Link
           href="/"
           aria-label="CyberNet Careers — CyberNet Technology Systems home"
@@ -469,7 +469,7 @@ function Navigation({ pathname }: { pathname: string }) {
       <div
         id="mobile-navigation"
         hidden={!menuOpen}
-        className="absolute inset-x-0 top-full max-h-[calc(100dvh-76px)] overflow-y-auto overscroll-contain border-t border-slate-200 bg-white shadow-xl xl:hidden"
+        className="absolute inset-x-0 top-[calc(100%+0.5rem)] max-h-[calc(100dvh-5.5rem)] overflow-y-auto overscroll-contain rounded-2xl border border-blue-100 bg-white/95 shadow-2xl shadow-slate-950/10 backdrop-blur-2xl xl:hidden"
       >
         <div className="mx-auto w-full max-w-xl px-5 pb-7 pt-5 sm:px-6">
           <div className="mb-4 border-b border-slate-100 pb-4 text-center">

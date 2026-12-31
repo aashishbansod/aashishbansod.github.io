@@ -612,13 +612,13 @@ function LoginForm({ next }: { next: string | null }) {
 
     <main className="relative flex min-h-[100dvh] items-center justify-center overflow-hidden bg-gradient-to-br from-slate-50 via-white to-blue-50 px-4 py-10">
 
-      <div aria-hidden="true" className="pointer-events-none absolute -left-32 -top-32 h-80 w-80 rounded-full bg-blue-400/15 blur-3xl" />
+      <div aria-hidden="true" className="public-orb-drift pointer-events-none absolute -left-32 -top-32 h-80 w-80 rounded-full bg-blue-400/15 blur-3xl" />
 
-      <div aria-hidden="true" className="pointer-events-none absolute -bottom-40 -right-24 h-96 w-96 rounded-full bg-cyan-400/15 blur-3xl" />
+      <div aria-hidden="true" className="public-orb-drift pointer-events-none absolute -bottom-40 -right-24 h-96 w-96 rounded-full bg-sky-400/15 blur-3xl" />
 
-      <section aria-labelledby="login-title" className="relative w-full max-w-md">
+      <section data-scroll-reveal aria-labelledby="login-title" className="relative w-full max-w-md">
 
-        <div className="rounded-[32px] border border-slate-200/80 bg-white/95 p-7 shadow-[0_24px_80px_rgba(15,23,42,0.10)] backdrop-blur-xl sm:p-10">
+        <div className="public-glass-surface rounded-[32px] p-7 sm:p-10">
 
           <header className="text-center">
 

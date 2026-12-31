@@ -23,7 +23,7 @@ type SocialLink = Readonly<{
 
 const navigationLinks: readonly NavigationLink[] = [
   { label: "Home", href: "/" },
-  { label: "Internships", href: "/internships" },
+  { label: "Internships", href: "/#internships" },
   { label: "About CNT", href: "/about" },
   { label: "Our Founder", href: "/founder" },
   { label: "Contact", href: "/contact" },

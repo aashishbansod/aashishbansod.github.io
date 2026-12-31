@@ -62,6 +62,7 @@ export default function HomePage() {
 
           <section
             aria-labelledby="career-cta-heading"
+            data-scroll-reveal
             className="relative isolate overflow-hidden border-t border-slate-200 bg-slate-50 px-4 py-16 sm:px-6 sm:py-20 lg:px-8 lg:py-24"
           >
             <div
@@ -69,7 +70,7 @@ export default function HomePage() {
               className="pointer-events-none absolute inset-0 -z-10 bg-[radial-gradient(ellipse_at_top,rgba(37,99,235,0.08),transparent_65%)]"
             />
 
-            <div className="mx-auto flex w-full max-w-4xl flex-col items-center text-center">
+            <div data-scroll-reveal className="mx-auto flex w-full max-w-4xl flex-col items-center text-center">
               <span className="inline-flex items-center gap-2 rounded-full border border-blue-200 bg-blue-50 px-4 py-2 text-xs font-semibold uppercase tracking-widest text-blue-700">
                 <span
                   aria-hidden="true"
@@ -103,12 +104,6 @@ export default function HomePage() {
                   <span aria-hidden="true">→</span>
                 </Link>
 
-                <Link
-                  href="/internships"
-                  className="inline-flex min-h-12 items-center justify-center rounded-xl border border-slate-300 bg-white px-7 py-3.5 text-sm font-semibold text-slate-900 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600"
-                >
-                  Explore Internships
-                </Link>
               </div>
 
               <p className="mt-6 max-w-xl text-sm leading-relaxed text-slate-500">

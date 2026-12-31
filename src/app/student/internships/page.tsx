@@ -134,10 +134,10 @@ export default function InternshipsPage() {
       <fieldset disabled={saving} className="space-y-3">
         <legend className="mb-4 font-semibold">Program duration</legend>
         {!options.length && <p className="text-sm">No plans are open for this domain right now. <Link href="/contact" className="text-blue-700 underline">Contact support</Link></p>}
-        {options.map(item => <label key={item.internshipId} className="flex cursor-pointer items-center gap-3 rounded-2xl border border-slate-200 p-4 transition hover:border-blue-400 has-[:checked]:border-blue-700 has-[:checked]:bg-blue-50 has-[:focus-visible]:ring-2">
+        {options.map(item => <label key={item.internshipId} className="group flex cursor-pointer items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 transition hover:border-blue-400 hover:shadow-sm has-[:checked]:border-blue-700 has-[:checked]:bg-blue-50 has-[:checked]:shadow-sm has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-blue-300">
           <input type="radio" name="plan" required checked={choice === item.internshipId} onChange={() => { setChoice(item.internshipId); setError(""); }} className="size-5 accent-blue-700"/>
           <span className="grow font-semibold">{item.days / 30} {item.days === 30 ? "month" : "months"}<span className="block text-sm font-normal text-slate-600">{item.days} days</span></span>
-          <strong className="text-lg">₹{item.price}</strong>
+          <span className="flex flex-col items-end gap-1"><strong className="text-lg">₹{item.price}</strong>{choice === item.internshipId && <span className="text-[10px] font-bold uppercase tracking-wide text-blue-700">Selected</span>}</span>
         </label>)}
         {recorded ? <p className="flex items-center gap-2 pt-3 text-sm text-slate-600"><Check size={17}/>Date of birth on file</p> : options.length > 0 &&
           <label className="block pt-3 text-sm font-semibold"><span className="flex items-center gap-2"><CalendarDays size={17}/> Date of birth</span>

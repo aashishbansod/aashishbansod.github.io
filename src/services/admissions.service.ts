@@ -65,7 +65,7 @@ function verifiedAdmissions(now: Date, filters: Filters = {}): PipelineStage[] {
 export async function listAdmissions(query: Filters & {page: number; limit: number; sort?: string}) {
   const order: Record<string, 1 | -1> = query.sort === "name"
     ? { fullName: 1, _id: 1 }
-    : { paymentVerifiedAt: query.sort === "oldest" ? 1 : -1, _id: 1 };
+    : { paymentVerifiedAt: query.sort === "oldest" || query.sort === "review-deadline" ? 1 : -1, _id: 1 };
   await connectDB();
   const [data] = await Student.aggregate([
     ...verifiedAdmissions(new Date(), query),

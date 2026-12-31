@@ -6,6 +6,8 @@ import nodemailer from "nodemailer";
 
 import connectDB from "@/lib/mongodb";
 
+import { buildApplicationOtpEmail } from "@/lib/application-otp-email";
+
 import Application from "@/models/Application";
 
 import EmailVerification from "@/models/EmailVerification";
@@ -235,22 +237,6 @@ function normalizePhone(value: unknown): string {
   if (/^91[6-9]\d{9}$/.test(digits)) return `+${digits}`;
 
   return digits;
-
-}
-
-function escapeHtml(value: string): string {
-
-  return value
-
-    .replaceAll("&", "&amp;")
-
-    .replaceAll("<", "&lt;")
-
-    .replaceAll(">", "&gt;")
-
-    .replaceAll('"', "&quot;")
-
-    .replaceAll("'", "&#039;");
 
 }
 
@@ -490,83 +476,28 @@ function createTransporter() {
 }
 
 async function sendOtpEmail(
-
   email: string,
-
   fullName: string,
-
   otp: string,
-
-  internship: PublicInternship,
-
 ): Promise<void> {
-
   const transporter = createTransporter();
-
   const smtpUser = cleanString(process.env.SMTP_USER);
-
   const from = cleanString(process.env.EMAIL_FROM) || `CyberNet Careers <${smtpUser}>`;
-
-  const safeName = escapeHtml(fullName);
-
-  const safeOtp = escapeHtml(otp);
-
-  const safeTitle = escapeHtml(internship.title);
-
-  const safeDomain = escapeHtml(internship.domain);
-
-  const expiry = `${OTP_EXPIRE_MINUTES} minutes`;
+  const message = buildApplicationOtpEmail(fullName, otp, OTP_EXPIRE_MINUTES);
 
   try {
-
     const delivery = await transporter.sendMail({
-
       from,
-
       to: email,
-
-      subject: "CyberNet Careers | Email Verification OTP",
-
-      text: [
-
-        `Hello ${fullName},`,
-
-        "",
-
-        "Your CyberNet Careers email verification code is:",
-
-        "",
-
-        otp,
-
-        "",
-
-        `Internship domain: ${internship.domain}`,
-
-        `Program: ${internship.title}`,
-
-        `This OTP expires in ${expiry}.`,
-
-        "Never share this OTP with anyone.",
-
-        "Your application is registered only after successful email verification.",
-
-
-        "CyberNet Careers",
-
-      ].join("\n"),
-
-      html: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CyberNet Careers Email Verification</title></head><body style="margin:0;padding:24px 12px;background:#f4f8ff;font-family:Arial,Helvetica,sans-serif;color:#0f172a"><main style="width:100%;max-width:600px;margin:0 auto;background:#fff;border:1px solid #dbe7ff;border-radius:16px;overflow:hidden"><header style="padding:24px;text-align:center;background:#2563eb;color:#fff;font-size:22px;font-weight:800">CyberNet Careers</header><section style="padding:28px 24px;text-align:center"><h1 style="margin:0;text-align:center;font-size:25px">Verify Your Email</h1><p style="color:#475569;line-height:1.6">Hello ${safeName}, use this verification code to continue your application.</p><div style="margin:24px 0;padding:24px;text-align:center;background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px"><div style="font-size:11px;letter-spacing:2px;color:#64748b;font-weight:700">VERIFICATION CODE</div><div style="margin-top:12px;color:#2563eb;font-size:34px;font-weight:800;letter-spacing:8px">${safeOtp}</div></div><p style="color:#475569">This OTP expires in <strong>${expiry}</strong>.</p><p style="padding:14px;background:#f8fafc;border-radius:10px;color:#334155;line-height:1.6"><strong>Internship domain:</strong><br>${safeDomain}<br><br><strong>Program:</strong><br>${safeTitle}</p><p style="color:#9a3412;background:#fff7ed;padding:12px;border-radius:8px">Never share this OTP.</p></section><footer style="padding:18px;text-align:center;background:#f8fafc;color:#64748b;font-size:12px">Automated email — please do not reply.</footer></main></body></html>`,
-
+      subject: message.subject,
+      text: message.text,
+      html: message.html,
     });
 
     if (!delivery.accepted.length) throw new Error("Email not accepted");
   } finally {
-
     transporter.close();
-
   }
-
 }
 
 function duplicateKey(error: unknown): boolean {
@@ -1061,7 +992,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       return fail("Unable to initialize verification.", "OTP_SESSION_SAVE_FAILED", 503, { requestId });
     }
     try {
-      await sendOtpEmail(email, fullName, otp, internship);
+      await sendOtpEmail(email, fullName, otp);
     } catch {
       console.error("[APPLY] OTP email delivery failed", { requestId });
       return fail("Unable to send verification email. Please retry after the cooldown.", "OTP_EMAIL_FAILED", 503, { requestId, cooldown: OTP_RESEND_COOLDOWN_SECONDS });

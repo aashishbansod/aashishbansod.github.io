@@ -458,6 +458,7 @@ export default function FounderPage() {
         >
           <section
             aria-labelledby="founder-heading"
+            data-scroll-reveal
             className="relative isolate overflow-hidden border-b border-slate-100 bg-white"
           >
             <div
@@ -865,10 +866,10 @@ export default function FounderPage() {
 
                   <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
                     <Link
-                      href="/internships"
+                      href="/#internships"
                       className={primaryButtonClass}
                     >
-                      Internship Programs
+                      Internship Domains
                       <ArrowIcon />
                     </Link>
 

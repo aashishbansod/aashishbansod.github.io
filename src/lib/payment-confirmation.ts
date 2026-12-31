@@ -4,7 +4,7 @@ import connectDB from "@/lib/db";
 import Application from "@/models/Application";
 import Payment, { hasVerifiedPaymentEvidence } from "@/models/Payment";
 import Student, { getStudentInternshipPlan, hasStudentVerifiedPayment, hasStudentPassedAssessment } from "@/models/Student";
-import { canStudentOperationsApprove, getStudentOperationsModel } from "@/models/StudentOperations";
+import { canStudentOperationsApprove, getStudentOperationsModel, hasStudentOperationsApproval } from "@/models/StudentOperations";
 
 export const confirmationCookie = "cn_payment_confirmation";
 export const confirmationLifetime = 15 * 60;
@@ -42,10 +42,35 @@ export async function readConfirmation(token: string) {
       ledger.internshipId !== student.internshipId || ledger.selectionAttemptId !== String(student.selectionAttemptId) ||
       ledger.selectionAssessmentId !== String(student.selectionAssessmentId)) return null;
 
-  const receipt = { domain: student.applicationDomain, plan: getStudentInternshipPlan(ledger.planCode)?.name,
-    paymentId: ledger.paymentId, amount: ledger.amount, reviewReady: false };
-  if (student.operationsSyncStatus !== "synced" || student.studentOpsApprovalStatus !== "pending" ||
-      student.studentOpsStatus !== "pending-review" || student.dashboardLoginEnabled || !student.paymentReviewQueuedAt) return receipt;
+  const verifiedAt = ledger.verifiedAt instanceof Date && Number.isFinite(ledger.verifiedAt.getTime())
+    ? ledger.verifiedAt
+    : student.paymentVerifiedAt instanceof Date && Number.isFinite(student.paymentVerifiedAt.getTime())
+      ? student.paymentVerifiedAt
+      : null;
+  if (!verifiedAt) return null;
+  const reviewDeadlineAt = new Date(verifiedAt.getTime() + 48 * 60 * 60 * 1000);
+  const receipt = {
+    name: student.fullName,
+    applicationId: student.applicationId,
+    domain: student.applicationDomain,
+    plan: getStudentInternshipPlan(ledger.planCode)?.name,
+    durationDays: getStudentInternshipPlan(ledger.planCode)?.days,
+    paymentId: ledger.paymentId,
+    amount: ledger.amount,
+    verifiedAt: verifiedAt.toISOString(),
+    reviewDeadlineAt: reviewDeadlineAt.toISOString(),
+    reviewOverdue: student.studentOpsApprovalStatus === "pending" && Date.now() > reviewDeadlineAt.getTime(),
+    reviewStatus: student.studentOpsApprovalStatus === "approved" ? "approved"
+      : student.studentOpsApprovalStatus === "rejected" ? "rejected" : "syncing",
+    reviewReady: false,
+    internId: null as string | null,
+    credentialEmailSent: false,
+    receiptEmailStatus: ledger.receiptEmailStatus,
+  };
+  if (student.operationsSyncStatus !== "synced") return receipt;
+  if (student.studentOpsApprovalStatus === "pending" &&
+      (student.studentOpsStatus !== "pending-review" || student.dashboardLoginEnabled || !student.paymentReviewQueuedAt)) return receipt;
+  if (student.studentOpsApprovalStatus === "rejected") return receipt;
   try {
     const Operations = await getStudentOperationsModel();
     const [application, mirrors] = await Promise.all([
@@ -59,6 +84,15 @@ export async function readConfirmation(token: string) {
       mirror.applicantId === student.applicantId && mirror.applicationId === student.applicationId &&
       mirror.paymentRecordId === String(ledger._id) && mirror.razorpayPaymentId === ledger.paymentId &&
       mirror.razorpayOrderId === orderId && mirror.selectionAttemptId === ledger.selectionAttemptId);
+    if (receipt.reviewReady) receipt.reviewStatus = "pending";
+    if (student.studentOpsApprovalStatus === "approved" && student.operationsSyncStatus === "synced" &&
+        mirrors.length === 1 && mirror && hasStudentOperationsApproval(mirror) &&
+        mirror.operationsStatus === "active" &&
+        /^CNT-(?!APP(?:LICANT)?-)[A-Z0-9]{2,16}-[0-9]{4}-[0-9]{4,12}$/.test(String(student.dashboardStudentId ?? "")) &&
+        student.dashboardCredentialsGenerated === true) {
+      receipt.internId = String(student.dashboardStudentId);
+      receipt.credentialEmailSent = student.dashboardCredentialsEmailSent === true;
+    }
   } catch {
     // The ledger remains authoritative while the review database is unavailable.
   }

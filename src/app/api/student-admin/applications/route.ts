@@ -465,7 +465,7 @@ function parseListQuery(
   }
   const domain = queryValue(request, "domain").normalize("NFKC").trim();
   const sort = queryValue(request, "sort") || "newest";
-  if (!["newest","oldest","name"].includes(sort)) throw new RouteError("INVALID_SORT", "Unsupported application order.", 400);
+  if (!["newest","oldest","name","review-deadline"].includes(sort)) throw new RouteError("INVALID_SORT", "Unsupported application order.", 400);
   const internshipPlanCode = queryValue(request, "internshipPlanCode");
   if (domain.length > 180 || (internshipPlanCode && !Object.hasOwn(INTERNSHIP_PLANS, internshipPlanCode))) {
     throw new RouteError("INVALID_FILTER", "Choose a valid domain and plan.");
@@ -1160,6 +1160,11 @@ async function publicListData(
       if (!raw) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
       const record = publicStudent({ ...raw, id: listed.id });
       if (!record) throw new RouteError("INVALID_STUDENT_RECORD", "Invalid student record.", 500);
+      const verifiedAt = timestamp(raw.paymentVerifiedAt);
+      const reviewDeadlineAt = verifiedAt === null ? null : new Date(verifiedAt + 48 * 60 * 60 * 1000).toISOString();
+      record.reviewDeadlineAt = reviewDeadlineAt;
+      record.reviewOverdue = raw.studentOpsApprovalStatus === "pending" && verifiedAt !== null &&
+        verifiedAt + 48 * 60 * 60 * 1000 < Date.now();
       const eligibility = getReviewEligibility(raw, reviewer);
       const reasons = eligibility.reasons as string[];
       if (eligibility.validPlan === true && normalizeStatus(raw.paymentStatus) === "paid") {

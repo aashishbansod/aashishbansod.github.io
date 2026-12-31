@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import Navbar from "@/components/home/Navbar";
 
 const SITE_URL = "https://www.cncareers.me";
 const EMAIL = "cybernet.tech.india@gmail.com";
@@ -129,47 +130,12 @@ export default function ContactPage() {
         }}
       />
 
-      {/* Header */}
-      <header className="sticky top-0 z-50 border-b border-slate-200/80 bg-white/95 backdrop-blur-xl">
-        <div className="mx-auto flex min-h-16 w-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-          {/* Brand */}
-          <Link
-            href="/"
-            aria-label="CyberNet Careers home"
-            className="group flex min-w-0 items-center gap-3 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
-          >
-            <span
-              aria-hidden="true"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-[11px] font-black text-white shadow-lg shadow-blue-600/20 transition-transform duration-200 group-hover:scale-105"
-            >
-              CN
-            </span>
-
-            <span className="min-w-0">
-              <span className="block truncate text-sm font-black tracking-tight text-slate-950 sm:text-base">
-                CyberNet Careers
-              </span>
-
-              <span className="hidden truncate text-[9px] font-bold uppercase tracking-[0.18em] text-slate-500 sm:block">
-                Internship & Student Portal
-              </span>
-            </span>
-          </Link>
-
-          {/* Home */}
-          <Link
-            href="/"
-            className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition-all duration-200 hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 sm:text-sm"
-          >
-            Home
-            <ArrowIcon />
-          </Link>
-        </div>
-      </header>
+      <Navbar />
 
       {/* Hero */}
       <section
         aria-labelledby="contact-title"
+        data-scroll-reveal
         className="relative isolate border-b border-slate-200 bg-white"
       >
         {/* Decorative background */}
@@ -177,7 +143,7 @@ export default function ContactPage() {
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
         >
-          <div className="absolute left-1/2 top-[-180px] h-[420px] w-[680px] -translate-x-1/2 rounded-full bg-blue-500/[0.06] blur-[110px]" />
+          <div className="public-orb-drift absolute left-1/2 top-[-180px] h-[420px] w-[680px] -translate-x-1/2 rounded-full bg-blue-500/[0.06] blur-[110px]" />
         </div>
 
         <div className="mx-auto max-w-5xl px-4 py-14 text-center sm:px-6 sm:py-18 lg:px-8 lg:py-20">
@@ -213,7 +179,7 @@ export default function ContactPage() {
       </section>
 
       {/* Main */}
-      <section className="px-4 py-10 sm:px-6 sm:py-14 lg:px-8 lg:py-16">
+      <section data-scroll-reveal className="px-4 py-10 sm:px-6 sm:py-14 lg:px-8 lg:py-16">
         <div className="mx-auto w-full max-w-4xl">
           {/* Contact Card */}
           <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-[0_24px_80px_-42px_rgba(15,23,42,0.35)]">
@@ -334,7 +300,7 @@ export default function ContactPage() {
             </span>
 
             <Link
-              href="/internships"
+              href="/#internships"
               className="transition-colors hover:text-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
               Internships

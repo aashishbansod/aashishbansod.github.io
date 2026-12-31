@@ -15,6 +15,7 @@ import {
   BadgeCheck,
   BriefcaseBusiness,
   CalendarDays,
+  Copy,
   CheckCircle2,
   CircleAlert,
   Clock3,
@@ -24,6 +25,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { normalizePermanentInternId } from "@/lib/public-credential-policy";
 
 const ID_PATTERN =
   /^CN-CERT-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/;
@@ -36,19 +38,16 @@ const PLAN_CONFIG = Object.freeze({
     code: "ONE_MONTH",
     label: "1 Month",
     durationDays: 30,
-    amount: 499,
   },
   THREE_MONTHS: {
     code: "THREE_MONTHS",
     label: "3 Months",
     durationDays: 90,
-    amount: 999,
   },
   SIX_MONTHS: {
     code: "SIX_MONTHS",
     label: "6 Months",
     durationDays: 180,
-    amount: 1699,
   },
 });
 
@@ -62,17 +61,39 @@ type VerifiedCertificate = {
   planCode: PlanCode;
   planLabel: string;
   days: number;
-  amount: number;
   issuedAt: string;
   completedAt: string;
+  startAt: string;
+  endAt: string;
   expiryAt: string | null;
+  internshipStatus: "completed";
+  verifiedAt: string;
+  verificationReference: string;
+};
+
+type VerifiedInternship = {
+  name: string;
+  internId: string;
+  domain: string;
+  planLabel: string;
+  days: number;
+  mode: string | null;
+  startAt: string;
+  endAt: string;
+  status: "active" | "completed" | "expired" | "suspended";
+  certificateId: string | null;
+  certificateIssueDate: string | null;
+  certificateStatus: string;
+  verifiedAt: string;
+  verificationReference: string;
 };
 
 type VerificationState =
   | { type: "idle" }
   | { type: "loading" }
   | { type: "error"; message: string }
-  | { type: "verified"; certificate: VerifiedCertificate };
+  | { type: "verified"; certificate: VerifiedCertificate }
+  | { type: "verified-internship"; internship: VerifiedInternship };
 
 function asObject(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -107,6 +128,14 @@ function safeTimestamp(value: unknown): string {
   return value;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isValidDate(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
 function isPlanCode(value: unknown): value is PlanCode {
   return (
     typeof value === "string" &&
@@ -121,14 +150,6 @@ function formatDate(value: string): string {
     year: "numeric",
     timeZone: "Asia/Kolkata",
   }).format(new Date(value));
-}
-
-function formatCurrency(value: number): string {
-  return new Intl.NumberFormat("en-IN", {
-    style: "currency",
-    currency: "INR",
-    maximumFractionDigits: 0,
-  }).format(value);
 }
 
 function parseCertificate(
@@ -153,6 +174,8 @@ function parseCertificate(
 
   const issuedAt = safeTimestamp(certificate.issueDate);
   const completedAt = safeTimestamp(certificate.internshipCompletedAt);
+  const startAt = safeTimestamp(certificate.internshipStartedAt);
+  const endAt = safeTimestamp(certificate.internshipEndsAt);
   const expiryAt =
     certificate.expiryDate == null
       ? null
@@ -160,9 +183,13 @@ function parseCertificate(
 
   const issuedTime = Date.parse(issuedAt);
   const completedTime = Date.parse(completedAt);
+  const startTime = Date.parse(startAt);
+  const endTime = Date.parse(endAt);
   const now = Date.now();
 
   if (
+    endTime - startTime !== plan.durationDays * 86_400_000 ||
+    completedTime < endTime ||
     completedTime > issuedTime ||
     issuedTime > now ||
     (expiryAt !== null && Date.parse(expiryAt) <= now)
@@ -181,10 +208,50 @@ function parseCertificate(
     planCode: certificate.internshipPlanCode,
     planLabel: plan.label,
     days: plan.durationDays,
-    amount: plan.amount,
     issuedAt,
     completedAt,
+    startAt,
+    endAt,
     expiryAt,
+    internshipStatus: "completed",
+    verifiedAt: safeTimestamp(certificate.verifiedAt),
+    verificationReference: safeText(certificate.verificationReference, 80),
+  };
+}
+
+function parseInternship(value: unknown, requestedId: string): VerifiedInternship {
+  const record = asObject(value);
+  const status = record.status ?? record.internshipStatus;
+  const planCode = record.internshipPlanCode;
+  if (record.internId !== requestedId ||
+      !["active", "completed", "expired"].includes(String(status)) || !isPlanCode(planCode) ||
+      record.organization !== "CyberNet Technology" || !isNonEmptyString(record.verificationReference)) {
+    throw new Error(status === "suspended" ? "This internship is suspended and cannot be verified as active." : "This internship credential could not be verified.");
+  }
+  const plan = PLAN_CONFIG[planCode];
+  const startAt = record.internshipStartDate;
+  const endAt = record.internshipEndDate;
+  const verifiedAt = record.verifiedAt;
+  if (record.internshipDurationDays !== plan.durationDays || record.internshipPlan !== plan.label ||
+      !isValidDate(startAt) || !isValidDate(endAt) || !isValidDate(verifiedAt) ||
+      new Date(endAt).getTime() - new Date(startAt).getTime() !== plan.durationDays * 86_400_000) {
+    throw new Error("Internship enrollment details could not be confirmed.");
+  }
+  return {
+    name: isNonEmptyString(record.studentName) ? safeText(record.studentName, 120) : "Verified student",
+    internId: requestedId,
+    domain: safeText(record.internshipDomain, 150),
+    planLabel: plan.label,
+    days: plan.durationDays,
+    mode: isNonEmptyString(record.internshipMode) ? safeText(record.internshipMode, 40) : null,
+    startAt,
+    endAt,
+    status: status as VerifiedInternship["status"],
+    certificateId: record.certificateId == null ? null : safeText(record.certificateId, 64),
+    certificateIssueDate: record.certificateIssueDate == null ? null : safeTimestamp(record.certificateIssueDate),
+    certificateStatus: safeText(record.certificateStatus, 30),
+    verifiedAt,
+    verificationReference: safeText(record.verificationReference, 80),
   };
 }
 
@@ -213,6 +280,10 @@ function normalizeErrorMessage(
       return "This certificate has expired.";
     }
 
+    if (payload.status === "pending") {
+      return "This certificate is not issued yet and cannot be verified as authentic.";
+    }
+
     return "This certificate could not be verified.";
   }
 
@@ -220,13 +291,17 @@ function normalizeErrorMessage(
 }
 
 export default function CertificatePage() {
+  const [method, setMethod] = useState<"internship" | "certificate">("certificate");
   const [certificateId, setCertificateId] = useState("");
+  const [internId, setInternId] = useState("");
+  const [copied, setCopied] = useState(false);
   const [state, setState] = useState<VerificationState>({ type: "idle" });
   const activeRequest = useRef<AbortController | null>(null);
   const mounted = useRef(true);
 
   const loading = state.type === "loading";
   const certificate = state.type === "verified" ? state.certificate : null;
+  const internship = state.type === "verified-internship" ? state.internship : null;
   const error = state.type === "error" ? state.message : "";
 
   const normalizedId = useMemo(
@@ -350,6 +425,53 @@ export default function CertificatePage() {
     }
   }, []);
 
+  const verifyInternship = useCallback(async (rawValue: string, updateUrl = true) => {
+    const identifier = rawValue.trim().toUpperCase();
+    activeRequest.current?.abort();
+    activeRequest.current = null;
+    if (normalizePermanentInternId(identifier) !== identifier) {
+      setInternId(identifier.slice(0, 60));
+      setState({ type: "error", message: "Enter a valid permanent CyberNet Intern ID." });
+      return;
+    }
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setInternId(identifier);
+    setState({ type: "loading" });
+    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const query = new URLSearchParams({ internId: identifier });
+      const response = await fetch(`/api/internships/verify?${query}`, {
+        method: "GET", cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+        headers: { Accept: "application/json" }, signal: controller.signal,
+      });
+      if (activeRequest.current !== controller || controller.signal.aborted) return;
+      const payload = asObject(await response.json().catch(() => null));
+      if (!response.ok || payload.success !== true || payload.verified !== true) {
+        if (response.status === 429) throw new Error("Too many verification requests. Please retry shortly.");
+        if (response.status === 503) throw new Error("Verification is temporarily unavailable. Please retry.");
+        if (payload.status === "suspended") throw new Error("This internship is suspended and cannot be verified as active.");
+        if (payload.status === "pending") throw new Error("This enrollment is pending and is not yet an active internship credential.");
+        throw new Error("This internship credential could not be verified.");
+      }
+      const verifiedInternship = parseInternship(payload.credential, identifier);
+      if (!mounted.current || activeRequest.current !== controller) return;
+      setState({ type: "verified-internship", internship: verifiedInternship });
+      if (updateUrl) {
+        const url = new URL(window.location.href);
+        url.search = "";
+        url.searchParams.set("internId", identifier);
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    } catch (cause: unknown) {
+      if (!mounted.current || activeRequest.current !== controller) return;
+      setState({ type: "error", message: controller.signal.aborted ? "Verification timed out. Please retry." : cause instanceof Error ? cause.message : "Verification is temporarily unavailable." });
+    } finally {
+      window.clearTimeout(timeout);
+      if (activeRequest.current === controller) activeRequest.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
 
@@ -360,9 +482,20 @@ export default function CertificatePage() {
 
       const params = new URLSearchParams(window.location.search);
       const values = params.getAll("certificateId");
+      const internValues = params.getAll("internId");
 
-      if (values.length === 1 && values[0].length <= 64) {
+      if (values.length === 0 && internValues.length === 1 && internValues[0].length <= 60) {
+        const identifier = internValues[0].trim().toUpperCase();
+        setMethod("internship");
+        setInternId(identifier);
+        void verifyInternship(identifier, false);
+      } else if (internValues.length > 0 || (values.length === 1 && values[0].length <= 64)) {
+        if (internValues.length > 0 || values.length !== 1) {
+          setState({ type: "error", message: "Invalid credential verification link." });
+          return;
+        }
         const identifier = values[0].trim().toUpperCase();
+        setMethod("certificate");
         setCertificateId(identifier.slice(0, MAX_CERTIFICATE_ID_LENGTH));
 
         if (ID_PATTERN.test(identifier)) {
@@ -386,11 +519,23 @@ export default function CertificatePage() {
       activeRequest.current?.abort();
       activeRequest.current = null;
     };
-  }, [verify]);
+  }, [verify, verifyInternship]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void verify(certificateId);
+    if (method === "internship") void verifyInternship(internId);
+    else void verify(certificateId);
+  }
+
+  function changeMethod(next: "internship" | "certificate") {
+    activeRequest.current?.abort();
+    activeRequest.current = null;
+    setMethod(next);
+    setState({ type: "idle" });
+    setCopied(false);
+    const url = new URL(window.location.href);
+    url.search = "";
+    window.history.replaceState(null, "", `${url.pathname}${url.hash}`);
   }
 
   function handleIdChange(value: string) {
@@ -404,6 +549,20 @@ export default function CertificatePage() {
     if (state.type !== "idle") {
       setState({ type: "idle" });
     }
+  }
+
+  function handleInternIdChange(value: string) {
+    setInternId(value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 60));
+    if (state.type !== "idle") setState({ type: "idle" });
+  }
+
+  async function copyVerificationLink() {
+    if (!certificate) return;
+    const url = new URL("/certificate", window.location.origin);
+    url.searchParams.set("certificateId", certificate.id);
+    await navigator.clipboard.writeText(url.toString());
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
   }
 
   return (
@@ -464,10 +623,10 @@ export default function CertificatePage() {
               id="certificate-verification-title"
               className="mx-auto mt-5 max-w-2xl text-3xl font-black tracking-[-0.035em] text-slate-950 sm:text-4xl lg:text-[44px] lg:leading-[1.08]"
             >
-              Verify a CyberNet certificate
+              Verify a CyberNet credential
             </h1>
             <p className="mx-auto mt-3 max-w-xl text-sm leading-6 text-slate-600 sm:text-base">
-              Confirm the authenticity and current status of an internship certificate issued through the CyberNet Technology student portal.
+              Verify a permanent internship identity or an officially issued certificate against current CyberNet records.
             </p>
           </div>
 
@@ -478,11 +637,16 @@ export default function CertificatePage() {
                   <ShieldCheck size={29} strokeWidth={2.1} aria-hidden="true" />
                 </div>
                 <h2 className="mt-4 text-xl font-extrabold tracking-tight text-slate-950 sm:text-2xl">
-                  Certificate Verification
+                  {method === "internship" ? "Internship ID Verification" : "Certificate Verification"}
                 </h2>
                 <p className="mt-1.5 max-w-md text-sm leading-6 text-slate-600">
-                  Enter the certificate ID exactly as shown on the issued certificate or open its QR verification link.
+                  {method === "internship" ? "Confirm the permanent Intern ID and current internship standing." : "Enter the certificate ID exactly as shown on the issued certificate or open its QR verification link."}
                 </p>
+              </div>
+
+              <div className="mx-auto mt-5 grid max-w-xl grid-cols-2 rounded-xl border border-blue-100 bg-white p-1" role="tablist" aria-label="Credential verification method">
+                <button type="button" role="tab" aria-selected={method === "internship"} onClick={() => changeMethod("internship")} className={`rounded-lg px-3 py-3 text-xs font-bold transition sm:text-sm ${method === "internship" ? "bg-blue-700 text-white shadow-sm" : "text-slate-600 hover:bg-blue-50 hover:text-blue-800"}`}>Internship ID</button>
+                <button type="button" role="tab" aria-selected={method === "certificate"} onClick={() => changeMethod("certificate")} className={`rounded-lg px-3 py-3 text-xs font-bold transition sm:text-sm ${method === "certificate" ? "bg-blue-700 text-white shadow-sm" : "text-slate-600 hover:bg-blue-50 hover:text-blue-800"}`}>Certificate ID</button>
               </div>
 
               <form
@@ -492,10 +656,10 @@ export default function CertificatePage() {
                 aria-busy={loading}
               >
                 <label
-                  htmlFor="certificate-id"
+                  htmlFor={method === "internship" ? "internship-id" : "certificate-id"}
                   className="mb-2 block text-left text-sm font-bold text-slate-800"
                 >
-                  Certificate ID
+                  {method === "internship" ? "Permanent Intern ID" : "Certificate ID"}
                 </label>
                 <div className="flex flex-col gap-3 sm:flex-row">
                   <div className="relative min-w-0 flex-1">
@@ -505,18 +669,18 @@ export default function CertificatePage() {
                       aria-hidden="true"
                     />
                     <input
-                      id="certificate-id"
-                      name="certificateId"
+                      id={method === "internship" ? "internship-id" : "certificate-id"}
+                      name={method === "internship" ? "internId" : "certificateId"}
                       type="text"
-                      value={certificateId}
-                      onChange={(event) => handleIdChange(event.target.value)}
+                      value={method === "internship" ? internId : certificateId}
+                      onChange={(event) => method === "internship" ? handleInternIdChange(event.target.value) : handleIdChange(event.target.value)}
                       disabled={loading}
-                      maxLength={MAX_CERTIFICATE_ID_LENGTH}
+                      maxLength={method === "internship" ? 60 : MAX_CERTIFICATE_ID_LENGTH}
                       autoComplete="off"
                       autoCapitalize="characters"
                       spellCheck={false}
                       inputMode="text"
-                      placeholder="CN-CERT-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+                      placeholder={method === "internship" ? "CNT-DOMAIN-2026-0001" : "CN-CERT-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"}
                       aria-invalid={Boolean(error)}
                       aria-describedby={error ? "verification-error" : "certificate-id-help"}
                       className="h-14 w-full rounded-xl border border-slate-300 bg-white pl-11 pr-4 font-mono text-xs font-semibold tracking-tight text-slate-900 outline-none transition placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:border-blue-600 focus:ring-4 focus:ring-blue-100 disabled:cursor-not-allowed disabled:bg-slate-50 sm:text-sm"
@@ -524,7 +688,7 @@ export default function CertificatePage() {
                   </div>
                   <button
                     type="submit"
-                    disabled={loading || !ID_PATTERN.test(normalizedId)}
+                    disabled={loading || (method === "internship" ? normalizePermanentInternId(internId) !== internId : !ID_PATTERN.test(normalizedId))}
                     className="inline-flex h-14 shrink-0 items-center justify-center gap-2 rounded-xl bg-blue-700 px-6 text-sm font-bold text-white shadow-md shadow-blue-700/20 transition hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-200 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-[168px]"
                   >
                     {loading ? (
@@ -532,14 +696,14 @@ export default function CertificatePage() {
                     ) : (
                       <Search size={18} aria-hidden="true" />
                     )}
-                    {loading ? "Verifying…" : "Verify Certificate"}
+                    {loading ? "Verifying…" : method === "internship" ? "Verify Intern ID" : "Verify Certificate"}
                   </button>
                 </div>
                 <p
                   id="certificate-id-help"
                   className="mt-2 text-left text-xs leading-5 text-slate-500"
                 >
-                  Verification checks the live CyberNet certificate record and current issuance status.
+                  {method === "internship" ? "Applicant IDs are not permanent internship credentials. Enrollment and payment are checked against current authoritative records." : "Verification checks the live issued certificate record and current status. QR verification links remain supported."}
                 </p>
               </form>
             </div>
@@ -590,7 +754,7 @@ export default function CertificatePage() {
                     Certificate is authentic
                   </h2>
                   <p className="mx-auto mt-1 max-w-lg text-sm leading-6 text-slate-600">
-                    This certificate matches an active issued record in the CyberNet Technology verification system.
+                    This issued certificate belongs to a completed internship and matches current CyberNet records.
                   </p>
                 </div>
 
@@ -616,11 +780,10 @@ export default function CertificatePage() {
                     label="Internship Plan"
                     value={`${certificate.planLabel} · ${certificate.days} days`}
                   />
-                  <DetailCard
-                    icon={<ShieldCheck size={17} aria-hidden="true" />}
-                    label="Plan Fee"
-                    value={formatCurrency(certificate.amount)}
-                  />
+                  <DetailCard icon={<ShieldCheck size={17} aria-hidden="true" />} label="Organization" value="CyberNet Technology" />
+                  <DetailCard icon={<CalendarDays size={17} aria-hidden="true" />} label="Internship Start" value={formatDate(certificate.startAt)} />
+                  <DetailCard icon={<CalendarDays size={17} aria-hidden="true" />} label="Internship End" value={formatDate(certificate.endAt)} />
+                  <DetailCard icon={<BadgeCheck size={17} aria-hidden="true" />} label="Internship Status" value="Completed" />
                   <DetailCard
                     icon={<CalendarDays size={17} aria-hidden="true" />}
                     label="Completed On"
@@ -645,10 +808,45 @@ export default function CertificatePage() {
                     wide
                     mono
                   />
+                  <DetailCard icon={<CheckCircle2 size={17} aria-hidden="true" />} label="Certificate Status" value="Issued · Verified" />
+                  <DetailCard icon={<CalendarDays size={17} aria-hidden="true" />} label="Verified At" value={`${formatDate(certificate.verifiedAt)} IST`} />
+                  <DetailCard icon={<Hash size={17} aria-hidden="true" />} label="Verification Reference" value={certificate.verificationReference} wide mono />
+                </div>
+
+                <div className="flex flex-col items-center gap-3 border-t border-emerald-100 bg-emerald-50/50 px-5 py-4 sm:flex-row sm:justify-between">
+                  <p className="text-xs leading-5 text-slate-600">This result verifies the issued certificate record only. It is not a public PDF download.</p>
+                  <button type="button" onClick={() => void copyVerificationLink()} className="inline-flex h-10 shrink-0 items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 text-xs font-bold text-emerald-800 hover:bg-emerald-50"><Copy size={15} aria-hidden="true" />{copied ? "Link copied" : "Copy official link"}</button>
                 </div>
 
                 <div className="border-t border-slate-100 bg-slate-50/80 px-5 py-4 text-center text-xs leading-5 text-slate-500 sm:px-6">
                   Always compare the certificate name, intern ID, internship domain and certificate ID with the original document.
+                </div>
+              </section>
+            )}
+
+            {internship && !loading && (
+              <section className={`mt-5 overflow-hidden rounded-2xl border bg-white ${internship.status === "expired" ? "border-amber-200" : "border-emerald-200"}`} aria-label="Verified internship details">
+                <div className={`border-b px-5 py-6 text-center sm:px-7 ${internship.status === "expired" ? "border-amber-100 bg-amber-50" : "border-emerald-100 bg-gradient-to-r from-emerald-50 via-white to-emerald-50"}`} role="status" aria-live="polite">
+                  <div className={`mx-auto flex h-12 w-12 items-center justify-center rounded-full text-white ${internship.status === "expired" ? "bg-amber-600" : "bg-emerald-600"}`}><CheckCircle2 size={25} aria-hidden="true" /></div>
+                  <div className={`mt-3 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-extrabold uppercase tracking-[0.16em] ${internship.status === "expired" ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-800"}`}><BadgeCheck size={13} aria-hidden="true" />Enrollment verified · {internship.status}</div>
+                  <h2 className="mt-2 text-xl font-black tracking-tight text-slate-950 sm:text-2xl">Permanent internship identity verified</h2>
+                  <p className="mx-auto mt-1 max-w-lg text-sm leading-6 text-slate-600">The Intern ID matches an approved enrollment and verified payment record. Internship status is shown separately from certificate issuance.</p>
+                </div>
+                <div className="grid gap-3 p-4 sm:grid-cols-2 sm:p-6">
+                  <DetailCard icon={<BadgeCheck size={17} aria-hidden="true" />} label="Student Name" value={internship.name} wide />
+                  <DetailCard icon={<Hash size={17} aria-hidden="true" />} label="Permanent Intern ID" value={internship.internId} />
+                  <DetailCard icon={<ShieldCheck size={17} aria-hidden="true" />} label="Organization" value="CyberNet Technology" />
+                  <DetailCard icon={<BriefcaseBusiness size={17} aria-hidden="true" />} label="Internship Domain" value={internship.domain} />
+                  <DetailCard icon={<Clock3 size={17} aria-hidden="true" />} label="Internship Plan" value={`${internship.planLabel} · ${internship.days} days`} />
+                  {internship.mode && <DetailCard icon={<BriefcaseBusiness size={17} aria-hidden="true" />} label="Internship Mode" value={internship.mode} />}
+                  <DetailCard icon={<CalendarDays size={17} aria-hidden="true" />} label="Start Date" value={formatDate(internship.startAt)} />
+                  <DetailCard icon={<CalendarDays size={17} aria-hidden="true" />} label="End Date" value={formatDate(internship.endAt)} />
+                  <DetailCard icon={<BadgeCheck size={17} aria-hidden="true" />} label="Current Internship Status" value={internship.status} />
+                  <DetailCard icon={<CalendarDays size={17} aria-hidden="true" />} label="Verified At" value={`${formatDate(internship.verifiedAt)} IST`} />
+                  <DetailCard icon={<Hash size={17} aria-hidden="true" />} label="Verification Reference" value={internship.verificationReference} wide mono />
+                  <DetailCard icon={<ShieldCheck size={17} aria-hidden="true" />} label="Certificate Status" value={internship.certificateStatus} />
+                  {internship.certificateId && <DetailCard icon={<Hash size={17} aria-hidden="true" />} label="Official Certificate ID" value={internship.certificateId} wide mono />}
+                  {internship.certificateIssueDate && <DetailCard icon={<CalendarDays size={17} aria-hidden="true" />} label="Certificate Issue Date" value={formatDate(internship.certificateIssueDate)} />}
                 </div>
               </section>
             )}

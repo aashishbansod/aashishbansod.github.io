@@ -1,7 +1,6 @@
 "use client";
 
 import PlacementLock from "@/app/student/placement/PlacementLock";
-import {studentPlacementReleased} from "@/lib/placement-access";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -24,7 +23,11 @@ async function request(url: string, signal: AbortSignal, payload?: Row): Promise
   const response = await fetch(url, { method: payload ? "POST" : "GET", credentials: "same-origin", cache: "no-store", signal, headers: { Accept: "application/json", ...(payload ? { "Content-Type": "application/json" } : {}) }, ...(payload ? { body: JSON.stringify(payload) } : {}) });
   const body = object(await response.json().catch(() => null));
   const data = object(body?.data);
-  if (!response.ok || body?.success !== true || !data) throw new Error(text(body?.message, response.status === 401 ? "Your session has expired. Please sign in again." : "Placement service unavailable. Please refresh."));
+  if (!response.ok || body?.success !== true || !data) {
+    const error = new Error(text(body?.message, response.status === 401 ? "Your session has expired. Please sign in again." : "Placement service unavailable. Please refresh."));
+    Object.assign(error, { code: body?.code });
+    throw error;
+  }
   return data;
 }
 function decode(data: Row, id: string): Detail {
@@ -36,11 +39,11 @@ function decode(data: Row, id: string): Detail {
 }
 function Facts({ rows }: { rows: [string, string][] }) { return <dl className="grid gap-4 sm:grid-cols-2">{rows.map(([name, value]) => <div key={name} className="min-w-0 rounded-xl bg-slate-50 p-3"><dt className="text-xs text-slate-500">{name}</dt><dd className="mt-1 break-words text-sm font-medium">{value}</dd></div>)}</dl>; }
 function ExternalLink({ value, name }: { value: unknown; name: string }) { const url = https(value); return url ? <a href={url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="break-all text-sm text-blue-700 underline">{name}</a> : null; }
-export default function StudentPlacementDetailPage(){return studentPlacementReleased ? <ReleasedPage/> : <PlacementLock/>}
+export default function StudentPlacementDetailPage(){return <ReleasedPage/>}
 function ReleasedPage() { const params = useParams<{ id: string }>(); return <PlacementWorkspace key={params.id} id={params.id} />; }
 function PlacementWorkspace({ id }: { id: string }) {
   const [revision, setRevision] = useState(0);
-  const [state, setState] = useState<{ revision: number; detail?: Detail; error?: string } | null>(null);
+  const [state, setState] = useState<{ revision: number; detail?: Detail; error?: string; locked?: boolean } | null>(null);
   const [resume, setResume] = useState("");
   const [portfolio, setPortfolio] = useState("");
   const [letter, setLetter] = useState("");
@@ -52,7 +55,7 @@ function PlacementWorkspace({ id }: { id: string }) {
   const [notice, setNotice] = useState("");
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   const mutation = useRef<AbortController | null>(null);
-  useEffect(() => { if (!validId(id, "CN-PLC")) return; const controller = new AbortController(); request(`${endpoint}?${new URLSearchParams({ view: "detail", placementId: id })}`, controller.signal).then(data => { if (!controller.signal.aborted) { const detail = decode(data, id); setVerifiedAt(Date.now()); setState({ revision, detail }); } }).catch((cause: unknown) => { if (!controller.signal.aborted) setState({ revision, error: cause instanceof Error ? cause.message : "Unable to load placement." }); }); return () => controller.abort(); }, [id, revision]);
+  useEffect(() => { if (!validId(id, "CN-PLC")) return; const controller = new AbortController(); request(`${endpoint}?${new URLSearchParams({ view: "detail", placementId: id })}`, controller.signal).then(data => { if (!controller.signal.aborted) { const detail = decode(data, id); setVerifiedAt(Date.now()); setState({ revision, detail }); } }).catch((cause: unknown) => { if (!controller.signal.aborted) setState({ revision, locked: Boolean(cause && typeof cause === "object" && Reflect.get(cause, "code") === "PLACEMENT_LOCKED"), error: cause instanceof Error ? cause.message : "Unable to load placement." }); }); return () => controller.abort(); }, [id, revision]);
   useEffect(() => () => mutation.current?.abort(), []);
   useEffect(() => {
     const refresh = () => { if (!mutation.current && document.visibilityState === "visible") setRevision(value => value + 1); };
@@ -63,6 +66,7 @@ function PlacementWorkspace({ id }: { id: string }) {
     return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); window.removeEventListener("online", refresh); };
   }, []);
   const current = state?.revision === revision ? state : null;
+  if (current?.locked) return <PlacementLock/>;
   const detail = current?.detail;
   const p = detail?.placement, a = detail?.application, access = object(p?.access);
   const canApply = !!detail && !a && access?.canApply === true && detail.capabilities.applications === true;

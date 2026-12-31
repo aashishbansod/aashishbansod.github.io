@@ -64,9 +64,11 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const actor = { id: String(admin.insertedId), role: "Admin" };
   Object.assign(process.env, { SMTP_HOST: "localhost", SMTP_USER: "test@example.org", SMTP_PASS: randomBytes(12).toString("hex") });
   let otp;
+  const otpEmails = [];
   t.mock.method(load("nodemailer"), "createTransport", () => ({
     async sendMail(message) {
-      otp = message.text.match(/^\d{6}$/m)?.[0];
+      otpEmails.push(message);
+      otp = message.text.match(/\b\d{6}\b/)?.[0];
       return { accepted: [message.to] };
     },
     close() {},
@@ -91,6 +93,17 @@ test("approval, login, assessment, simulated capture, review and dashboard login
   const submitted = await post(apply, form);
   assert.ok(submitted.ok, await submitted.text());
   assert.ok(otp);
+  assert.equal(/payment/i.test(otpEmails[0].text + otpEmails[0].html), false);
+  assert.match(otpEmails[0].html, /<main style="width:100%;max-width:600px;margin:0 auto/);
+  assert.match(otpEmails[0].html, /<section style="padding:28px 24px;text-align:center">/);
+  const EmailVerification = load("../src/models/EmailVerification.ts").default;
+  await EmailVerification.updateOne({ email: form.email }, { $set: { lastSentAt: new Date(Date.now() - 61000) } }).exec();
+  const resend = load("../src/app/api/apply/resend/route.ts").POST;
+  const resent = await post(resend, { email: form.email });
+  assert.equal(resent.status, 200, await resent.text());
+  assert.equal(/payment/i.test(otpEmails[1].text + otpEmails[1].html), false);
+  assert.match(otpEmails[1].html, /<main style="width:100%;max-width:600px;margin:0 auto/);
+  assert.match(otpEmails[1].html, /<section style="padding:28px 24px;text-align:center">/);
   const verification = await post(verify, { email: form.email, otp });
   assert.equal(verification.status, 201, await verification.text());
   assert.equal((await post(apply, form)).status, 409);

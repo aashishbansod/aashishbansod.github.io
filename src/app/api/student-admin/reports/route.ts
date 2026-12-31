@@ -3,9 +3,10 @@ import { NextRequest, NextResponse } from "next/server";
 import connectDB from "@/lib/db";
 import { connectStudentDB } from "@/lib/student-db";
 import {
-  STUDENT_ADMIN_AUTH_COOKIE_NAME,
-  verifyAuthToken,
-} from "@/lib/auth";
+  createStudentAdminAuthErrorResponse,
+  isStudentAdminAuthError,
+  requireStudentAdminPermissions,
+} from "@/lib/student-admin-auth";
 import Payment from "@/models/Payment";
 import { getStudentOperationsModel } from "@/models/StudentOperations";
 import getCertificateModel from "@/models/Certificate";
@@ -20,7 +21,7 @@ const MAX_SEARCH_LENGTH = 120;
 type PlainRecord = Record<string, unknown>;
 type AdminIdentity = {
   id: string;
-  identifier: string;
+  permissions: Record<string, boolean>;
   role: "Student Operations Admin";
 };
 
@@ -68,35 +69,10 @@ function fail(requestId: string, status: number, code: string, message: string):
 }
 
 async function authenticate(request: NextRequest): Promise<AdminIdentity> {
-  const token = clean(request.cookies.get(STUDENT_ADMIN_AUTH_COOKIE_NAME)?.value, 8192);
-  if (!token) throw new ReportError("Student Operations Admin login is required.", 401, "UNAUTHORIZED");
-
-  let payload: unknown;
-  try {
-    payload = await verifyAuthToken(token);
-  } catch {
-    throw new ReportError("Your Student Operations session is invalid or expired.", 401, "INVALID_SESSION");
-  }
-
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    throw new ReportError("Your Student Operations session is invalid.", 401, "INVALID_SESSION");
-  }
-
-  const claims = payload as PlainRecord;
-  if (
-    clean(claims.role, 30) !== "admin" ||
-    clean(claims.adminRole, 100) !== "Student Operations Admin" ||
-    clean(claims.sessionType, 80) !== "student-admin"
-  ) {
-    throw new ReportError("Only an authenticated Student Operations Admin can access reports.", 403, "FORBIDDEN");
-  }
-
-  const id = clean(claims.id, 150);
-  if (!id) throw new ReportError("Administrator identity is invalid.", 401, "INVALID_ADMIN_ID");
-
+  const admin = await requireStudentAdminPermissions(request, ["reports"]);
   return {
-    id,
-    identifier: clean(claims.identifier, 254),
+    id: admin.id,
+    permissions: admin.effectivePermissions,
     role: "Student Operations Admin",
   };
 }
@@ -108,6 +84,25 @@ function parseRange(value: string | null): number {
     throw new ReportError(`Range must be between 1 and ${MAX_RANGE_DAYS} days.`, 400, "INVALID_RANGE");
   }
   return parsed;
+}
+
+function parseCustomRange(from: string | null, to: string | null, now: Date): { from: Date; to: Date } | null {
+  if (from === null && to === null) return null;
+  if (from === null || to === null || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    throw new ReportError("Provide both report dates in YYYY-MM-DD format.", 400, "INVALID_DATE_RANGE");
+  }
+  const start = new Date(`${from}T00:00:00+05:30`);
+  const end = new Date(`${to}T23:59:59.999+05:30`);
+  const fromCalendar = new Date(`${from}T00:00:00.000Z`);
+  const toCalendar = new Date(`${to}T00:00:00.000Z`);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || !Number.isFinite(fromCalendar.getTime()) || !Number.isFinite(toCalendar.getTime()) || fromCalendar.toISOString().slice(0, 10) !== from || toCalendar.toISOString().slice(0, 10) !== to || end < start || start > now) {
+    throw new ReportError("The custom report range is invalid or includes a future date.", 400, "INVALID_DATE_RANGE");
+  }
+  const cappedEnd = end > now ? now : end;
+  if (cappedEnd.getTime() - start.getTime() > MAX_RANGE_DAYS * 24 * 60 * 60 * 1000) {
+    throw new ReportError(`Custom report ranges cannot exceed ${MAX_RANGE_DAYS} days.`, 400, "INVALID_DATE_RANGE");
+  }
+  return { from: start, to: cappedEnd };
 }
 
 function safeCount(value: unknown): number {
@@ -124,7 +119,29 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-async function loadReport(rangeDays: number, search: string) {
+function verifiedCaptureMatch(now: Date): PlainRecord {
+  return {
+    archivedAt: null,
+    status: "success",
+    currency: "INR",
+    gatewayPaymentStatus: "captured",
+    gatewayOrderStatus: "paid",
+    verifiedAt: { $type: "date", $lte: now },
+    reconciliationRequired: { $ne: true },
+    checkoutClosure: { $in: [null, ""] },
+    checkoutClosedAt: null,
+    totalRefundedAmountInPaise: 0,
+    totalRefundedAmount: 0,
+    verificationSource: { $in: ["razorpay_checkout", "razorpay_webhook", "admin_reconciliation"] },
+    $or: [
+      { planCode: "ONE_MONTH", planDurationDays: 30, amount: 499 },
+      { planCode: "THREE_MONTHS", planDurationDays: 90, amount: 999 },
+      { planCode: "SIX_MONTHS", planDurationDays: 180, amount: 1699 },
+    ],
+  };
+}
+
+async function loadReport(rangeDays: number, search: string, includePayments: boolean, customRange: { from: Date; to: Date } | null) {
   const [Operations, Certificate, studentConnection] = await Promise.all([
     getStudentOperationsModel(),
     getCertificateModel(),
@@ -137,7 +154,8 @@ async function loadReport(rangeDays: number, search: string) {
   }
 
   const now = new Date();
-  const rangeStart = new Date(now.getTime() - rangeDays * 24 * 60 * 60 * 1000);
+  const rangeStart = customRange?.from ?? new Date(now.getTime() - rangeDays * 24 * 60 * 60 * 1000);
+  const rangeEnd = customRange?.to ?? now;
   const searchFilter: PlainRecord = search
     ? {
         $or: [
@@ -164,13 +182,11 @@ async function loadReport(rangeDays: number, search: string) {
     completedInternships,
     studentsByTrack,
     studentTrend,
-    totalPayments,
+    paymentStatusRows,
     successfulPayments,
-    pendingPayments,
-    failedPayments,
-    refundedPayments,
     revenueResult,
     monthlyRevenue,
+    revenueBreakdowns,
     totalCertificates,
     issuedCertificates,
     pendingCertificates,
@@ -181,9 +197,16 @@ async function loadReport(rangeDays: number, search: string) {
     codingDraft,
     codingArchived,
     codingByDifficulty,
+    taskTotals,
+    taskSubmissionTotals,
+    codingSubmissionTotals,
+    weeklyAssessmentTotals,
+    projectTotals,
+    attendanceTotals,
+    mentorTotals,
   ] = await Promise.all([
     studentCollection.countDocuments(searchFilter),
-    studentCollection.countDocuments({ ...searchFilter, createdAt: { $gte: rangeStart, $lte: now } }),
+    studentCollection.countDocuments({ ...searchFilter, createdAt: { $gte: rangeStart, $lte: rangeEnd } }),
     studentCollection.countDocuments({ ...searchFilter, dashboardStatus: "active", dashboardLoginEnabled: true }),
     studentCollection.countDocuments({ ...searchFilter, operationsApprovalStatus: "approved" }),
     studentCollection.countDocuments({ ...searchFilter, operationsApprovalStatus: { $in: ["pending", "pending-review"] } }),
@@ -195,24 +218,54 @@ async function loadReport(rangeDays: number, search: string) {
       { $limit: 12 },
     ]).toArray(),
     studentCollection.aggregate([
-      { $match: { ...searchFilter, createdAt: { $gte: rangeStart, $lte: now } } },
-      { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, count: { $sum: 1 } } },
+      { $match: { ...searchFilter, createdAt: { $gte: rangeStart, $lte: rangeEnd } } },
+      { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: "Asia/Kolkata" } }, count: { $sum: 1 } } },
       { $sort: { _id: 1 } },
     ]).toArray(),
-    Payment.countDocuments(paymentFilter).exec(),
-    Payment.countDocuments({ ...paymentFilter, status: "success" }).exec(),
-    Payment.countDocuments({ ...paymentFilter, status: "pending" }).exec(),
-    Payment.countDocuments({ ...paymentFilter, status: "failed" }).exec(),
-    Payment.countDocuments({ ...paymentFilter, status: "refunded" }).exec(),
-    Payment.aggregate([
-      { $match: { ...paymentFilter, status: "success" } },
+    includePayments ? Payment.aggregate([
+      { $match: paymentFilter },
+      { $sort: { createdAt: -1, _id: -1 } },
+      { $group: { _id: { $ifNull: ["$orderId", { $toString: "$_id" }] }, status: { $first: "$status" }, reconciliationRequired: { $max: { $cond: [{ $eq: ["$reconciliationRequired", true] }, 1, 0] } } } },
+      { $group: {
+        _id: null,
+        total: { $sum: 1 },
+        pending: { $sum: { $cond: [{ $eq: ["$status", "pending"] }, 1, 0] } },
+        failed: { $sum: { $cond: [{ $eq: ["$status", "failed"] }, 1, 0] } },
+        refunded: { $sum: { $cond: [{ $eq: ["$status", "refunded"] }, 1, 0] } },
+        reconciled: { $sum: { $cond: [{ $eq: ["$reconciliationRequired", 1] }, 1, 0] } },
+      } },
+    ]).exec() : Promise.resolve([]),
+    includePayments ? Payment.aggregate([
+      { $match: verifiedCaptureMatch(now) },
+      { $sort: { verifiedAt: 1, _id: 1 } },
+      { $group: { _id: "$orderId" } },
+      { $count: "count" },
+    ]).exec() : Promise.resolve([]),
+    includePayments ? Payment.aggregate([
+      { $match: verifiedCaptureMatch(now) },
+      { $sort: { verifiedAt: 1, _id: 1 } },
+      { $group: { _id: "$orderId", amount: { $first: "$amount" } } },
       { $group: { _id: null, revenue: { $sum: "$amount" } } },
-    ]).exec(),
-    Payment.aggregate([
-      { $match: { ...paymentFilter, status: "success", createdAt: { $gte: rangeStart, $lte: now } } },
-      { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } }, revenue: { $sum: "$amount" }, count: { $sum: 1 } } },
+    ]).exec() : Promise.resolve([]),
+    includePayments ? Payment.aggregate([
+      { $match: { ...verifiedCaptureMatch(now), verifiedAt: { $gte: rangeStart, $lte: rangeEnd } } },
+      { $sort: { verifiedAt: 1, _id: 1 } },
+      { $group: { _id: "$orderId", amount: { $first: "$amount" }, planCode: { $first: "$planCode" }, domain: { $first: "$internship" }, verifiedAt: { $first: "$verifiedAt" } } },
+      { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$verifiedAt", timezone: "Asia/Kolkata" } }, revenue: { $sum: "$amount" }, count: { $sum: 1 } } },
       { $sort: { _id: 1 } },
-    ]).exec(),
+    ]).exec() : Promise.resolve([]),
+    includePayments ? Payment.aggregate([
+      { $match: verifiedCaptureMatch(now) },
+      { $sort: { verifiedAt: 1, _id: 1 } },
+      { $group: { _id: "$orderId", amount: { $first: "$amount" }, planCode: { $first: "$planCode" }, domain: { $first: "$internship" }, verifiedAt: { $first: "$verifiedAt" } } },
+      { $facet: {
+        byPlan: [{ $group: { _id: "$planCode", revenue: { $sum: "$amount" }, payments: { $sum: 1 } } }, { $sort: { _id: 1 } }],
+        byDomain: [{ $group: { _id: { $ifNull: ["$domain", "Unassigned"] }, revenue: { $sum: "$amount" }, payments: { $sum: 1 } } }, { $sort: { revenue: -1, _id: 1 } }, { $limit: 100 }],
+        daily: [{ $match: { verifiedAt: { $gte: rangeStart, $lte: rangeEnd } } }, { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$verifiedAt", timezone: "Asia/Kolkata" } }, revenue: { $sum: "$amount" }, payments: { $sum: 1 } } }, { $sort: { _id: 1 } }],
+        weekly: [{ $match: { verifiedAt: { $gte: rangeStart, $lte: rangeEnd } } }, { $group: { _id: { $dateToString: { format: "%G-W%V", date: "$verifiedAt", timezone: "Asia/Kolkata" } }, revenue: { $sum: "$amount" }, payments: { $sum: 1 } } }, { $sort: { _id: 1 } }],
+        monthly: [{ $match: { verifiedAt: { $gte: rangeStart, $lte: rangeEnd } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$verifiedAt", timezone: "Asia/Kolkata" } }, revenue: { $sum: "$amount" }, payments: { $sum: 1 } } }, { $sort: { _id: 1 } }],
+      } },
+    ]).exec() : Promise.resolve([]),
     certificateCollection.countDocuments({}),
     certificateCollection.countDocuments({ status: "issued" }),
     certificateCollection.countDocuments({ status: "pending" }),
@@ -226,6 +279,27 @@ async function loadReport(rangeDays: number, search: string) {
       { $group: { _id: "$difficulty", count: { $sum: 1 } } },
       { $sort: { _id: 1 } },
     ]).toArray(),
+    studentConnection.collection("student_tasks").aggregate([
+      { $group: { _id: null, total: { $sum: 1 }, published: { $sum: { $cond: [{ $eq: ["$status", "published"] }, 1, 0] } } } },
+    ]).toArray(),
+    studentConnection.collection("student_submissions").aggregate([
+      { $group: { _id: null, total: { $sum: 1 }, pending: { $sum: { $cond: [{ $in: ["$status", ["submitted", "under-review"]] }, 1, 0] } }, approved: { $sum: { $cond: [{ $eq: ["$status", "approved"] }, 1, 0] } }, rejected: { $sum: { $cond: [{ $eq: ["$status", "rejected"] }, 1, 0] } } } },
+    ]).toArray(),
+    studentConnection.collection("coding_submissions").aggregate([
+      { $group: { _id: null, total: { $sum: 1 }, pendingEvaluation: { $sum: { $cond: [{ $in: ["$evaluationStatus", ["pending", "running"]] }, 1, 0] } }, completedEvaluation: { $sum: { $cond: [{ $eq: ["$evaluationStatus", "completed"] }, 1, 0] } }, manualReviewPending: { $sum: { $cond: [{ $eq: ["$reviewStatus", "pending"] }, 1, 0] } }, approved: { $sum: { $cond: [{ $eq: ["$reviewStatus", "approved"] }, 1, 0] } } } },
+    ]).toArray(),
+    studentConnection.collection("weekly_assessment_attempts").aggregate([
+      { $group: { _id: null, total: { $sum: 1 }, completed: { $sum: { $cond: [{ $eq: ["$status", "submitted"] }, 1, 0] } }, inProgress: { $sum: { $cond: [{ $eq: ["$status", "in-progress"] }, 1, 0] } }, expired: { $sum: { $cond: [{ $eq: ["$status", "expired"] }, 1, 0] } } } },
+    ]).toArray(),
+    studentConnection.collection("student_project_submissions").aggregate([
+      { $group: { _id: null, total: { $sum: 1 }, pending: { $sum: { $cond: [{ $in: ["$status", ["submitted", "under-review"]] }, 1, 0] } }, approved: { $sum: { $cond: [{ $eq: ["$status", "approved"] }, 1, 0] } }, rejected: { $sum: { $cond: [{ $eq: ["$status", "rejected"] }, 1, 0] } } } },
+    ]).toArray(),
+    studentCollection.aggregate([
+      { $group: { _id: null, students: { $sum: 1 }, presentDays: { $sum: { $ifNull: ["$attendanceDaysPresent", 0] } }, absentDays: { $sum: { $ifNull: ["$attendanceDaysAbsent", 0] } }, active: { $sum: { $cond: [{ $eq: ["$dashboardStatus", "active"] }, 1, 0] } }, completed: { $sum: { $cond: [{ $eq: ["$operationsStatus", "completed"] }, 1, 0] } }, certificateEligible: { $sum: { $cond: [{ $and: [{ $eq: ["$completionApprovalStatus", "approved"] }, { $eq: ["$overallProgressPercentage", 100] }] }, 1, 0] } } } },
+    ]).toArray(),
+    studentConnection.collection("mentor_conversations").aggregate([
+      { $group: { _id: null, conversations: { $sum: 1 }, unresolved: { $sum: { $cond: [{ $eq: ["$resolved", false] }, 1, 0] } }, unread: { $sum: { $ifNull: ["$adminUnread", 0] } } } },
+    ]).toArray(),
   ]);
 
   const studentStatsByCertificate = await studentCollection.aggregate([
@@ -235,6 +309,14 @@ async function loadReport(rangeDays: number, search: string) {
   ]).toArray();
 
   const paymentRevenue = safeAmount(revenueResult[0]?.revenue);
+  const revenueBreakdown = (revenueBreakdowns[0] ?? {}) as PlainRecord;
+  const taskStats = (taskTotals[0] ?? {}) as PlainRecord;
+  const taskSubmissionStats = (taskSubmissionTotals[0] ?? {}) as PlainRecord;
+  const codingSubmissionStats = (codingSubmissionTotals[0] ?? {}) as PlainRecord;
+  const weeklyStats = (weeklyAssessmentTotals[0] ?? {}) as PlainRecord;
+  const projectStats = (projectTotals[0] ?? {}) as PlainRecord;
+  const attendanceStats = (attendanceTotals[0] ?? {}) as PlainRecord;
+  const mentorStats = (mentorTotals[0] ?? {}) as PlainRecord;
   const codingDifficulty = Object.fromEntries(
     codingByDifficulty.map((item: PlainRecord) => [clean(item._id, 30) || "unknown", safeCount(item.count)]),
   );
@@ -247,17 +329,26 @@ async function loadReport(rangeDays: number, search: string) {
       approvedStudents: safeCount(approvedStudents),
       pendingApprovals: safeCount(pendingApprovals),
       completedInternships: safeCount(completedInternships),
+      attendance: { presentDays: safeCount(attendanceStats.presentDays), absentDays: safeCount(attendanceStats.absentDays), students: safeCount(attendanceStats.students) },
+      internshipProgress: { active: safeCount(attendanceStats.active), completed: safeCount(attendanceStats.completed), certificateEligible: safeCount(attendanceStats.certificateEligible) },
     },
     payments: {
-      total: safeCount(totalPayments),
-      successful: safeCount(successfulPayments),
-      pending: safeCount(pendingPayments),
-      failed: safeCount(failedPayments),
-      refunded: safeCount(refundedPayments),
-      revenue: paymentRevenue,
+      available: includePayments,
+      total: includePayments ? safeCount(paymentStatusRows[0]?.total) : null,
+      successful: includePayments ? safeCount((successfulPayments as PlainRecord[] | null)?.[0]?.count) : null,
+      pending: includePayments ? safeCount(paymentStatusRows[0]?.pending) : null,
+      failed: includePayments ? safeCount(paymentStatusRows[0]?.failed) : null,
+      refunded: includePayments ? safeCount(paymentStatusRows[0]?.refunded) : null,
+      reconciled: includePayments ? safeCount(paymentStatusRows[0]?.reconciled) : null,
+      revenue: includePayments ? paymentRevenue : null,
       currency: "INR",
-      revenueInRange: monthlyRevenue.reduce((sum: number, item: PlainRecord) => sum + safeAmount(item.revenue), 0),
-      monthlyRevenue: monthlyRevenue.map((item: PlainRecord) => ({ month: clean(item._id, 7), revenue: safeAmount(item.revenue), payments: safeCount(item.count) })),
+      revenueInRange: includePayments ? monthlyRevenue.reduce((sum: number, item: PlainRecord) => sum + safeAmount(item.revenue), 0) : null,
+      monthlyRevenue: includePayments ? monthlyRevenue.map((item: PlainRecord) => ({ month: clean(item._id, 7), revenue: safeAmount(item.revenue), payments: safeCount(item.count) })) : [],
+      revenueByPlan: includePayments && Array.isArray(revenueBreakdown.byPlan) ? revenueBreakdown.byPlan.map((item: PlainRecord) => ({ planCode: clean(item._id, 32), revenue: safeAmount(item.revenue), payments: safeCount(item.payments) })) : [],
+      revenueByDomain: includePayments && Array.isArray(revenueBreakdown.byDomain) ? revenueBreakdown.byDomain.map((item: PlainRecord) => ({ domain: clean(item._id, 160) || "Unassigned", revenue: safeAmount(item.revenue), payments: safeCount(item.payments) })) : [],
+      dailyRevenue: includePayments && Array.isArray(revenueBreakdown.daily) ? revenueBreakdown.daily.map((item: PlainRecord) => ({ period: clean(item._id, 16), revenue: safeAmount(item.revenue), payments: safeCount(item.payments) })) : [],
+      weeklyRevenue: includePayments && Array.isArray(revenueBreakdown.weekly) ? revenueBreakdown.weekly.map((item: PlainRecord) => ({ period: clean(item._id, 16), revenue: safeAmount(item.revenue), payments: safeCount(item.payments) })) : [],
+      monthlyRevenueByVerifiedAt: includePayments && Array.isArray(revenueBreakdown.monthly) ? revenueBreakdown.monthly.map((item: PlainRecord) => ({ period: clean(item._id, 16), revenue: safeAmount(item.revenue), payments: safeCount(item.payments) })) : [],
     },
     certificates: {
       total: safeCount(totalCertificates),
@@ -273,31 +364,34 @@ async function loadReport(rangeDays: number, search: string) {
       draftQuestions: safeCount(codingDraft),
       archivedQuestions: safeCount(codingArchived),
       byDifficulty: codingDifficulty,
-      submissions: null,
-      submissionStatsAvailable: false,
+      submissions: { total: safeCount(codingSubmissionStats.total), pendingEvaluation: safeCount(codingSubmissionStats.pendingEvaluation), completedEvaluation: safeCount(codingSubmissionStats.completedEvaluation), manualReviewPending: safeCount(codingSubmissionStats.manualReviewPending), approved: safeCount(codingSubmissionStats.approved) },
+      submissionStatsAvailable: true,
     },
     tasks: {
-      available: false,
-      totalTasks: null,
-      publishedTasks: null,
-      pendingReviews: null,
-      approvedSubmissions: null,
-      totalSubmissions: null,
-      message: "Task and submission collections are not configured. Task statistics are intentionally omitted until their actual models are available.",
+      available: true,
+      totalTasks: safeCount(taskStats.total),
+      publishedTasks: safeCount(taskStats.published),
+      pendingReviews: safeCount(taskSubmissionStats.pending),
+      approvedSubmissions: safeCount(taskSubmissionStats.approved),
+      rejectedSubmissions: safeCount(taskSubmissionStats.rejected),
+      totalSubmissions: safeCount(taskSubmissionStats.total),
     },
+    weeklyAssessments: { totalAttempts: safeCount(weeklyStats.total), completed: safeCount(weeklyStats.completed), inProgress: safeCount(weeklyStats.inProgress), expired: safeCount(weeklyStats.expired) },
+    projects: { submissions: safeCount(projectStats.total), pendingReviews: safeCount(projectStats.pending), approved: safeCount(projectStats.approved), rejected: safeCount(projectStats.rejected) },
+    mentorConnect: { conversations: safeCount(mentorStats.conversations), unresolved: safeCount(mentorStats.unresolved), unreadMessages: safeCount(mentorStats.unread) },
     charts: {
       studentRegistrations: studentTrend.map((item: PlainRecord) => ({ date: clean(item._id, 10), count: safeCount(item.count) })),
       trackDistribution: studentsByTrack.map((item: PlainRecord) => ({ track: clean(item._id, 120) || "Unassigned", count: safeCount(item.count) })),
     },
-    range: { days: rangeDays, from: rangeStart.toISOString(), to: now.toISOString() },
+    range: { days: Math.ceil((rangeEnd.getTime() - rangeStart.getTime()) / (24 * 60 * 60 * 1000)), from: rangeStart.toISOString(), to: rangeEnd.toISOString(), timeZone: "Asia/Kolkata" },
     generatedAt: now.toISOString(),
     sources: {
       students: "student_operations",
       payments: "main_careers",
       certificates: "student_operations",
       codingQuestions: "student_operations.codingquestions",
-      tasks: "not_configured",
-      codingSubmissions: "not_configured",
+      tasks: "student_operations.student_tasks_and_student_submissions",
+      codingSubmissions: "student_operations.coding_submissions",
     },
   };
 }
@@ -309,17 +403,21 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const admin = await authenticate(request);
     const params = request.nextUrl.searchParams;
     const rangeDays = parseRange(params.get("range"));
+    const customRange = parseCustomRange(params.get("from"), params.get("to"), new Date());
     const search = clean(params.get("search"), MAX_SEARCH_LENGTH);
-    const report = await loadReport(rangeDays, search);
+    const report = await loadReport(rangeDays, search, admin.permissions.payments === true, customRange);
 
     return json(requestId, {
       success: true,
       message: "Student Operations reports loaded successfully.",
       data: report,
-      viewer: admin,
+      viewer: { role: admin.role, financialReports: admin.permissions.payments === true },
       requestId,
     });
   } catch (error) {
+    if (isStudentAdminAuthError(error)) {
+      return secure(createStudentAdminAuthErrorResponse(error, requestId), requestId);
+    }
     if (error instanceof ReportError) {
       return fail(requestId, error.status, error.code, error.message);
     }

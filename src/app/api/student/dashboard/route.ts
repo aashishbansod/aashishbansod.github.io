@@ -1,4 +1,4 @@
-import {studentPlacementReleased} from "@/lib/placement-access";
+import { isPlacementModuleEnabled } from "@/lib/placement-access.server";
 import "server-only";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
@@ -1260,6 +1260,7 @@ function buildAttendance(student: SafeRecord, workspace: Workspace, now: Date) {
 function buildPermissions(
   student: SafeRecord,
   workspace: Workspace,
+  placementModuleEnabled: boolean,
 ) {
   const stored = asRecord(
     student.permissions,
@@ -1294,7 +1295,7 @@ function buildPermissions(
       stored.projects !== false &&
       capabilities.projectWorkspace !== false,
     placement:
-      studentPlacementReleased && workspace.active &&
+      placementModuleEnabled && workspace.active &&
       stored.placement !== false &&
       capabilities.placementWorkspace !== false,
     certificates:
@@ -1393,10 +1394,12 @@ function buildProfile(
   workspace: Workspace,
   now: Date,
   sessionExpiresAt: string,
+  placementModuleEnabled: boolean,
 ) {
   const permissions = buildPermissions(
     student,
     workspace,
+    placementModuleEnabled,
   );
   const attendance = buildAttendance(
     student,
@@ -1854,7 +1857,8 @@ async function loadTodayTaskFeed(student: SafeRecord, workspace: Workspace, now:
   };
 }
 async function buildVerifiedProfile(student: SafeRecord, workspace: Workspace, now: Date, sessionExpiresAt: string) {
-  const profile = buildProfile(student, workspace, now, sessionExpiresAt);
+  const placementModuleEnabled = await isPlacementModuleEnabled();
+  const profile = buildProfile(student, workspace, now, sessionExpiresAt, placementModuleEnabled);
   const feedPromise = profile.permissions.tasks && workspace.active
     ? loadTodayTaskFeed(student, workspace, now).catch(() => null)
     : Promise.resolve(null);

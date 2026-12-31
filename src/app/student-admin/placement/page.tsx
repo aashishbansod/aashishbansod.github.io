@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import PlacementLock from "@/app/student/placement/PlacementLock";
 
 const API = "/api/student-admin/placement";
 const categories = [
@@ -27,7 +28,11 @@ const secondary = "rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-
 async function request(url: string, init: RequestInit = {}) {
   const response = await fetch(url, { ...init, credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json", ...(init.body ? { "Content-Type": "application/json" } : {}) } });
   const data = await response.json().catch(() => null);
-  if (!response.ok || data?.success !== true) throw new Error(typeof data?.message === "string" ? data.message : `Request failed (${response.status}).`);
+  if (!response.ok || data?.success !== true) {
+    const error = new Error(typeof data?.message === "string" ? data.message : `Request failed (${response.status}).`);
+    Object.assign(error, { code: data?.code });
+    throw error;
+  }
   return data;
 }
 
@@ -43,6 +48,7 @@ export default function PlacementPage() {
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [locked, setLocked] = useState(false);
   const [notice, setNotice] = useState("");
   const [editor, setEditor] = useState<Fields | null>(null);
   const [editing, setEditing] = useState<Question | null>(null);
@@ -68,10 +74,16 @@ export default function PlacementPage() {
       setData(result);
       if (page > Math.max(1, result.totalPages)) setPage(Math.max(1, result.totalPages));
     }).catch((err: unknown) => {
-      if (active) { setData(null); setError(controller.signal.aborted ? "Request timed out. Retry." : err instanceof Error ? err.message : "Unable to load questions."); }
+      if (active) {
+        setData(null);
+        if (err && typeof err === "object" && Reflect.get(err, "code") === "PLACEMENT_LOCKED") setLocked(true);
+        else setError(controller.signal.aborted ? "Request timed out. Retry." : err instanceof Error ? err.message : "Unable to load questions.");
+      }
     }).finally(() => { if (active) setLoading(false); window.clearTimeout(timeout); });
     return () => { active = false; controller.abort(); window.clearTimeout(timeout); window.clearTimeout(start); };
   }, [category, domain, difficulty, status, query, page, revision]);
+
+  if (locked) return <PlacementLock/>;
 
   function open(item?: Question) {
     setError(""); setNotice(""); setEditing(item ?? null);

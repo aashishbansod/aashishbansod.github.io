@@ -796,7 +796,7 @@ export default function AdminCertificatesPage() {
         {approvalMessage && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">{approvalMessage}</div>}
         {approvalError && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{approvalError}</div>}
         {error && (
-          <div className="flex flex-col gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <div role="alert" className="flex flex-col gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
               <Icon name="alert" className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
               <div>

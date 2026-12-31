@@ -23,6 +23,7 @@ type SettingsDocument = Document & {
   paymentAlerts: boolean;
   certificateAlerts: boolean;
   maintenanceMode: boolean;
+  placementModuleEnabled: boolean;
   updatedBy?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -44,6 +45,7 @@ type SettingsUpdate = Partial<
     | "paymentAlerts"
     | "certificateAlerts"
     | "maintenanceMode"
+    | "placementModuleEnabled"
   >
 >;
 const SETTINGS_KEY = "admin";
@@ -61,6 +63,7 @@ const DEFAULT_SETTINGS = {
   paymentAlerts: true,
   certificateAlerts: true,
   maintenanceMode: false,
+  placementModuleEnabled: false,
 } as const;
 const INTERNSHIP_PLANS = Object.freeze(Object.entries(INTERNSHIP_PLAN_CONFIGURATION).map(([code, plan]) => Object.freeze({ code, name: plan.name, durationMonths: plan.durationMonths, durationDays: plan.durationDays, amount: plan.amount, amountInPaise: plan.amountInPaise, currency: plan.currency })));
 const FLOW_LIMITS = Object.freeze({
@@ -267,6 +270,10 @@ const settingsSchema = new Schema<SettingsDocument>(
       default: true,
     },
     maintenanceMode: {
+      type: Boolean,
+      default: false,
+    },
+    placementModuleEnabled: {
       type: Boolean,
       default: false,
     },
@@ -665,6 +672,7 @@ function serializeSettings(
     paymentAlerts: settings.paymentAlerts,
     certificateAlerts: settings.certificateAlerts,
     maintenanceMode: settings.maintenanceMode,
+    placementModuleEnabled: settings.placementModuleEnabled === true,
     createdAt: toIsoDate(settings.createdAt),
     updatedAt: toIsoDate(settings.updatedAt),
     updatedBy: settings.updatedBy,
@@ -706,6 +714,7 @@ function validateSettingsBody(
     "paymentAlerts",
     "certificateAlerts",
     "maintenanceMode",
+    "placementModuleEnabled",
   ]);
   const updates: SettingsUpdate = {};
   if ("companyName" in body) {
@@ -762,6 +771,7 @@ function validateSettingsBody(
     "paymentAlerts",
     "certificateAlerts",
     "maintenanceMode",
+    "placementModuleEnabled",
   ] as const;
   for (const field of booleanFields) {
     if (field in body) {
@@ -1664,6 +1674,7 @@ export async function GET(
             "admin",
           ].includes(normalizeRole(admin.role)),
           manageMaintenanceMode: isSuperAdmin(admin),
+          managePlacementModule: isSuperAdmin(admin),
           manageStudentOperationsAdmins: isSuperAdmin(admin),
           manageStudentOperationsPermissions: isSuperAdmin(admin),
         },
@@ -1706,6 +1717,16 @@ export async function PUT(
     ) {
       throw new RouteError(
         "Only Super Admin can change maintenance mode.",
+        403,
+        "SUPER_ADMIN_REQUIRED"
+      );
+    }
+    if (
+      updates.placementModuleEnabled !== undefined &&
+      !isSuperAdmin(admin)
+    ) {
+      throw new RouteError(
+        "Only Super Admin can change Placement availability.",
         403,
         "SUPER_ADMIN_REQUIRED"
       );

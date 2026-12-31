@@ -31,7 +31,7 @@ type AdminDto = {
   role: string;
   designation: string;
   department: string;
-  capabilities: { manageStudentAdmins: boolean };
+  capabilities: { manageStudentAdmins: boolean; reports: boolean; financialReports: boolean };
 };
 
 type DatabaseUsage = {
@@ -190,7 +190,11 @@ async function loadAdmin(userId: string, expectedRole: string): Promise<AdminDto
     role: admin.role,
     designation: textOf(admin.designation),
     department: textOf(admin.department),
-    capabilities: { manageStudentAdmins: admin.role === "Super Admin" },
+    capabilities: {
+      manageStudentAdmins: admin.role === "Super Admin",
+      reports: admin.role === "Super Admin" || admin.permissions?.reports === true,
+      financialReports: admin.role === "Super Admin" || admin.permissions?.payments === true,
+    },
   };
 }
 
@@ -319,14 +323,23 @@ async function getPaymentStats(db: Db): Promise<PaymentStats> {
         { $eq: ["$planDurationDays", plan.days] },
       ] })) },
     ] } } },
+    { $sort: { verifiedAt: 1, _id: 1 } },
+    { $group: {
+      _id: "$orderId",
+      status: { $first: "$status" },
+      checkoutClosure: { $first: "$checkoutClosure" },
+      verified: { $max: { $cond: ["$verified", 1, 0] } },
+      reconciliationRequired: { $max: { $cond: [{ $eq: ["$reconciliationRequired", true] }, 1, 0] } },
+      amount: { $first: "$amount" },
+    } },
     { $group: {
       _id: null,
       total: { $sum: 1 },
       pending: { $sum: { $cond: [{ $and: [{ $in: ["$status", PAYMENT_PENDING_STATUSES] }, { $eq: [{ $ifNull: ["$checkoutClosure", ""] }, ""] }] }, 1, 0] } },
-      paid: { $sum: { $cond: ["$verified", 1, 0] } },
-      failed: { $sum: { $cond: [{ $in: ["$status", [...PAYMENT_FAILED_STATUSES, "expired"]] }, 1, 0] } },
-      approvalPending: { $sum: { $cond: [{ $eq: ["$reconciliationRequired", true] }, 1, 0] } },
-      revenue: { $sum: { $cond: ["$verified", "$amount", 0] } },
+      paid: { $sum: { $cond: [{ $eq: ["$verified", 1] }, 1, 0] } },
+      failed: { $sum: { $cond: [{ $and: [{ $eq: ["$verified", 0] }, { $in: ["$status", [...PAYMENT_FAILED_STATUSES, "expired"]] }] }, 1, 0] } },
+      approvalPending: { $sum: { $cond: [{ $eq: ["$reconciliationRequired", 1] }, 1, 0] } },
+      revenue: { $sum: { $cond: [{ $eq: ["$verified", 1] }, "$amount", 0] } },
     } },
   ], queryOptions()).toArray();
   const row = rows[0];
@@ -572,6 +585,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
     const admin = await loadAdmin(payload.id, payload.adminRole);
     if (!admin) return fail("Admin account is unavailable, inactive, or not authorized for Main Admin analytics.", 403, "ADMIN_FORBIDDEN");
+    const view = request.nextUrl.searchParams.get("view");
+    if (view !== null && view !== "reports") return fail("Unsupported dashboard view.", 400, "INVALID_VIEW");
+    if (view === "reports" && !admin.capabilities.reports) return fail("Reports permission is required for analytics.", 403, "REPORTS_FORBIDDEN");
 
     const db = getDatabase();
     const now = new Date();
@@ -580,13 +596,24 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       getApplicationStats(db),
       getAssessmentStats(db),
       getInternshipStats(db),
-      getPaymentStats(db),
+      admin.capabilities.financialReports
+        ? getPaymentStats(db)
+        : Promise.resolve({ total: 0, pending: 0, paid: 0, failed: 0, approvalPending: 0, revenue: 0 }),
       getStudentStats(db, now),
       getCertificateCount(db),
       admin.role === "Super Admin" ? getDatabaseUsage() : Promise.resolve({ connected: true, metricsAvailable: false, databaseName: "", dataSizeBytes: 0, storageSizeBytes: 0, indexSizeBytes: 0, totalSizeBytes: 0, collections: 0, objects: 0, refreshedAt: now.toISOString() }),
       getPlanFlow(db, now),
       getApplicantCredentialStats(db, now),
     ]);
+    const visiblePayments = admin.capabilities.financialReports ? payments : { total: 0, pending: 0, paid: 0, failed: 0, approvalPending: 0, revenue: 0 };
+    const visiblePlanFlow = admin.capabilities.financialReports ? planFlow : {
+      ...planFlow,
+      paymentPending: 0,
+      paid: 0,
+      verifiedPaid: 0,
+      paidWithoutVerifiedPlan: 0,
+      plans: planFlow.plans.map(plan => ({ ...plan, paymentPending: 0, paid: 0, verifiedPaid: 0 })),
+    };
 
     const stats: DashboardStats = {
       ...EMPTY_STATS,
@@ -596,17 +623,17 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       internships: internships.total,
       pendingApplications: applications.pending,
       assessmentPending: assessments.pending + assessments.active,
-      payments: payments.total,
-      paymentPending: payments.pending,
-      paymentPaid: payments.paid,
-      paymentFailed: payments.failed,
-      paymentApprovalPending: payments.approvalPending,
+      payments: visiblePayments.total,
+      paymentPending: visiblePayments.pending,
+      paymentPaid: visiblePayments.paid,
+      paymentFailed: visiblePayments.failed,
+      paymentApprovalPending: visiblePayments.approvalPending,
       activeStudents: students.active,
       expiredStudents: students.expired,
       recentlyActiveStudents: students.recentlyActive,
       expiringWithin3Days: students.expiring,
       certificates,
-      revenue: payments.revenue,
+      revenue: visiblePayments.revenue,
       activeInternships: internships.active,
       approvedApplications: applications.approved,
       rejectedApplications: applications.rejected,
@@ -616,6 +643,24 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
     const currentAdmin = await loadAdmin(payload.id, payload.adminRole);
     if (!currentAdmin) return fail("Main Admin authorization changed.", 403, "ADMIN_FORBIDDEN");
+    if (view === "reports" && !currentAdmin.capabilities.reports) return fail("Reports permission is required for analytics.", 403, "REPORTS_FORBIDDEN");
+    const finalStats = currentAdmin.capabilities.financialReports ? stats : {
+      ...stats,
+      payments: 0,
+      paymentPending: 0,
+      paymentPaid: 0,
+      paymentFailed: 0,
+      paymentApprovalPending: 0,
+      revenue: 0,
+    };
+    const finalPlanFlow = currentAdmin.capabilities.financialReports ? visiblePlanFlow : {
+      ...visiblePlanFlow,
+      paymentPending: 0,
+      paid: 0,
+      verifiedPaid: 0,
+      paidWithoutVerifiedPlan: 0,
+      plans: visiblePlanFlow.plans.map(plan => ({ ...plan, paymentPending: 0, paid: 0, verifiedPaid: 0 })),
+    };
     return jsonResponse({
       success: true,
       message: "Main Admin dashboard analytics loaded successfully.",
@@ -623,8 +668,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       capabilities: currentAdmin.capabilities,
       applicantCredentials,
       workflow: { loginUrl: "/login", applicantValidityHours: 72, separateInternCredentials: true, paidAdmissionIndependentOfApplicantExpiry: true, admissionAuthority: "student-admin" },
-      stats,
-      planFlow,
+      stats: finalStats,
+      planFlow: finalPlanFlow,
       database,
       meta: {
         generatedAt: now.toISOString(),

@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import PlacementLock from "@/app/student/placement/PlacementLock";
-import {studentPlacementReleased} from "@/lib/placement-access";
 import Link from "next/link";
 
 const categories = [
@@ -16,7 +15,7 @@ const categories = [
 const difficulties = ["beginner", "intermediate", "advanced"] as const;
 type Question = { questionId: string; category: string; topic: string; question: string; answer: string; difficulty: string; explanation?: string; solutionCode?: string; interviewTips?: string };
 type Result = { domain: string; questions: Question[]; total: number; page: number; limit: number; totalPages: number; categories: { category: string; count: number }[] };
-type LoadState = { key: string; data?: Result; error?: string; unauthorized?: boolean };
+type LoadState = { key: string; data?: Result; error?: string; unauthorized?: boolean; locked?: boolean };
 const panel = "rounded-2xl border border-slate-200 bg-white p-5 shadow-sm";
 const button = "rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-blue-600 disabled:opacity-40 disabled:cursor-not-allowed";
 const field = "w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600";
@@ -63,7 +62,7 @@ function QuestionCard({ item }: { item: Question }) {
     </div>}
   </article>;
 }
-export default function StudentPlacementPage(){return studentPlacementReleased ? <ReleasedPage/> : <PlacementLock/>}
+export default function StudentPlacementPage(){return <ReleasedPage/>}
 function ReleasedPage() {
   const [category, setCategory] = useState("all");
   const [difficulty, setDifficulty] = useState("all");
@@ -87,7 +86,7 @@ function ReleasedPage() {
         const body: unknown = await response.json();
         if (controller.signal.aborted) return;
         if (!response.ok) {
-          setState({ key, unauthorized: response.status === 401, error: response.status === 401 ? "Your session has expired. Please sign in again." : response.status === 403 ? "Your enrollment does not permit access to this library." : "Unable to load interview questions. Please retry." });
+          setState({ key, locked: response.status === 403 && record(body) && body.code === "PLACEMENT_LOCKED", unauthorized: response.status === 401, error: response.status === 401 ? "Your session has expired. Please sign in again." : response.status === 403 ? "Your enrollment does not permit access to this library." : "Unable to load interview questions. Please retry." });
           return;
         }
         if (!validResult(body, page)) throw new Error("Invalid response");
@@ -103,6 +102,7 @@ function ReleasedPage() {
   }, [key, category, difficulty, search, page]);
   const current = state?.key === key ? state : null;
   const data = current?.data;
+  if (current?.locked) return <PlacementLock/>;
   return <main className="mx-auto max-w-7xl space-y-6 p-4 text-slate-900 sm:p-6">
     <header className="rounded-2xl bg-gradient-to-br from-blue-950 to-blue-700 p-6 text-white sm:p-8">
       <p className="text-sm font-medium text-blue-100">CyberNet Technology · Career preparation</p>

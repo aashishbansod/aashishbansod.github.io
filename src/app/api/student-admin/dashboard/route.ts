@@ -12,6 +12,7 @@ import { getProjectSubmissionModel } from "@/models/ProjectSubmission";
 import { getPlacementApplicationModel } from "@/models/PlacementApplication";
 import { getCertificateModel, getEffectiveCertificateStatus, getCertificateEmailDeliveryKey } from "@/models/Certificate";
 import { getCertificateEmailJobModel } from "@/models/CertificateEmailJob";
+import { isPlacementModuleEnabled } from "@/lib/placement-access.server";
 import { STUDENT_ADMIN_PERMISSION_KEYS } from "@/lib/permissions";
 import {
   requireStudentAdminPermissions,
@@ -1701,13 +1702,14 @@ async function revalidateViewer(request: NextRequest, original: AuthenticatedStu
 
 async function loadModuleStatistics(admin: AuthenticatedStudentAdmin) {
   const permissions = admin.effectivePermissions;
+  const placementModuleEnabled = await isPlacementModuleEnabled();
   const jobs = [
     { key: "weeklyAssessmentsDraft", allowed: permissions.internships && permissions.manageInternshipAssessments, run: async () => (await getWeeklyAssessmentModel()).countDocuments({ assessmentType: "mcq", scheduleMode: "enrollment", status: "draft" }).maxTimeMS(8000).exec() },
     { key: "weeklyAssessmentsPublished", allowed: permissions.internships && permissions.manageInternshipAssessments, run: async () => (await getWeeklyAssessmentModel()).countDocuments({ assessmentType: "mcq", scheduleMode: "enrollment", status: "published", isLocked: false }).maxTimeMS(8000).exec() },
     { key: "tasksPendingReview", allowed: permissions.internships && permissions.manageInternshipTasks && permissions.evaluateInternshipTasks, run: async () => getStudentSubmissionModel(await connectStudentDB()).countDocuments({ status: { $in: ["submitted", "under-review"] } }).maxTimeMS(8000).exec() },
     { key: "codingPendingEvaluation", allowed: permissions.internships && permissions.manageInternshipCoding && permissions.evaluateInternshipCoding, run: async () => (await getCodingSubmissionModel()).countDocuments({ evaluationStatus: { $in: ["pending", "running"] } }).maxTimeMS(8000).exec() },
     { key: "projectsPendingReview", allowed: permissions.internships && permissions.manageInternshipProjects && permissions.evaluateInternshipProjects, run: async () => (await getProjectSubmissionModel()).countDocuments({ status: { $in: ["pending", "under-review"] } }).maxTimeMS(8000).exec() },
-    { key: "placementApplicationsPending", allowed: permissions.internships && permissions.manageInternshipPlacement, run: async () => (await getPlacementApplicationModel()).countDocuments({ status: "applied" }).maxTimeMS(8000).exec() },
+    { key: "placementApplicationsPending", allowed: placementModuleEnabled && permissions.internships && permissions.manageInternshipPlacement, run: async () => (await getPlacementApplicationModel()).countDocuments({ status: "applied" }).maxTimeMS(8000).exec() },
     { key: "certificateRequestsPending", allowed: permissions.certificates && permissions.reviewCertificates, run: async () => (await getCertificateModel()).countDocuments({ status: "pending", workflowStatus: { $in: ["eligibility-review", "form-submitted", "form-under-review", "form-verified", "awaiting-pdf", "pdf-verified"] } }).maxTimeMS(8000).exec() },
   ];
   const values: Record<string, number | null> = {};

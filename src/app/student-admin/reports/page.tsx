@@ -37,6 +37,10 @@ import {
 
 type UnknownRecord = Record<string, unknown>;
 
+function aggregateCount(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
 type PlanCode =
   | "ONE_MONTH"
   | "THREE_MONTHS"
@@ -51,7 +55,6 @@ type SourceKey =
   | "coding"
   | "assessments"
   | "projects"
-  | "placement"
   | "certificates";
 
 type SourceStatus =
@@ -215,13 +218,6 @@ const SOURCES: Record<SourceKey, SourceConfiguration> = {
       "/api/student-admin/projects?view=overview&page=1&limit=1",
     href: "/student-admin/projects",
     permissions: ["internships", "manageInternshipProjects"],
-  },
-  placement: {
-    label: "Interview Preparation",
-    description: "Personal and technical interview question bank",
-    endpoint: "/api/student-admin/placement?page=1&limit=1",
-    href: "/student-admin/placement",
-    permissions: ["students", "internships", "manageInternshipPlacement"],
   },
   certificates: {
     label: "Certificates",
@@ -650,26 +646,6 @@ const METRICS: readonly MetricDefinition[] = [
       "assignmentStatistics.approved",
       "statistics.approvedAssignments",
       "stats.approvedAssignments",
-    ],
-  },
-  {
-    id: "interviewQuestions",
-    label: "Interview Questions",
-    source: "placement",
-    paths: [
-      "statistics.total",
-      "stats.total",
-      "pagination.total",
-      "total",
-    ],
-  },
-  {
-    id: "publishedInterviewQuestions",
-    label: "Published Interview Questions",
-    source: "placement",
-    paths: [
-      "statistics.published",
-      "stats.published",
     ],
   },
   {
@@ -1269,7 +1245,7 @@ async function fetchSource(
       };
     }
 
-    const data = key === "placement" ? payload : asRecord(payload.data);
+    const data = asRecord(payload.data);
 
     if (Object.keys(data).length === 0) {
       return {
@@ -1294,16 +1270,12 @@ async function fetchSource(
         if (!result.ok) return null;
         const body = await readResponse(result);
         if (body.success !== true) return null;
-        const record = key === "placement" ? body : asRecord(body.data);
+        const record = asRecord(body.data);
         return readNumber(record, ["total", "pagination.total"]);
       } catch {
         return null;
       }
     };
-    if (key === "placement") {
-      const published = await count("/api/student-admin/placement?page=1&limit=1&status=published");
-      retained.statistics = { ...asRecord(retained.statistics), published };
-    }
     if (key === "projects" && readPath(data, "permissions.evaluate") === true) {
       const base = "/api/student-admin/projects?view=submissions&page=1&limit=1";
       const total = await count(base);
@@ -1964,6 +1936,11 @@ export default function StudentAdminReportsPage() {
   >("ALL");
 
   const [search, setSearch] = useState("");
+  const [reportRange, setReportRange] = useState("30");
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+  const [aggregateReport, setAggregateReport] = useState<UnknownRecord | null>(null);
+  const [aggregateError, setAggregateError] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [accessDenied, setAccessDenied] = useState(false);
@@ -2126,6 +2103,51 @@ export default function StudentAdminReportsPage() {
           return;
         }
 
+        const aggregateParams = new URLSearchParams();
+        if (reportRange === "custom") {
+          if (!customFrom || !customTo) {
+            setAggregateReport(null);
+            setAggregateError("Choose both dates and apply a valid custom range.");
+          } else {
+            aggregateParams.set("from", customFrom);
+            aggregateParams.set("to", customTo);
+          }
+        } else {
+          aggregateParams.set("range", reportRange);
+        }
+        if (reportRange !== "custom" || (customFrom && customTo)) {
+          try {
+            const aggregateResponse = await fetch(`/api/student-admin/reports?${aggregateParams}`, {
+              credentials: "same-origin",
+              cache: "no-store",
+              redirect: "error",
+              headers: { Accept: "application/json" },
+              signal: controller.signal,
+            });
+            const aggregatePayload = await readResponse(aggregateResponse);
+            if (aggregateResponse.status === 401) {
+              clearAccess("Your session has expired. Please sign in again.", true);
+              return;
+            }
+            if (aggregateResponse.status === 403) {
+              setAggregateReport(null);
+              setAggregateError("Aggregate report access is restricted by your current permissions.");
+            } else if (!aggregateResponse.ok || aggregatePayload.success !== true) {
+              throw new Error(typeof aggregatePayload.message === "string" ? aggregatePayload.message : "Aggregate reports are unavailable.");
+            } else {
+              const data = asRecord(aggregatePayload.data);
+              if (Object.keys(data).length === 0) throw new Error("Aggregate report response is incomplete.");
+              setAggregateReport(data);
+              setAggregateError("");
+            }
+          } catch (cause) {
+            if (isCurrent()) {
+              setAggregateReport(null);
+              setAggregateError(cause instanceof Error ? cause.message : "Aggregate reports are unavailable.");
+            }
+          }
+        }
+
         const remaining = SOURCE_KEYS.filter(
           (key) => key !== "dashboard",
         );
@@ -2257,7 +2279,7 @@ export default function StudentAdminReportsPage() {
         }
       }
     },
-    [],
+    [reportRange, customFrom, customTo],
   );
 
   useEffect(() => {
@@ -2384,6 +2406,17 @@ export default function StudentAdminReportsPage() {
     report.dashboard.status === "ready" &&
     metrics.some((metric) => metric.value !== null);
 
+  const aggregateOverview = asRecord(aggregateReport?.overview);
+  const aggregatePayments = asRecord(aggregateReport?.payments);
+  const aggregateTasks = asRecord(aggregateReport?.tasks);
+  const aggregateCoding = asRecord(aggregateReport?.coding);
+  const aggregateProjects = asRecord(aggregateReport?.projects);
+  const aggregateAssessments = asRecord(aggregateReport?.weeklyAssessments);
+  const dailyRevenue = Array.isArray(aggregatePayments.dailyRevenue)
+    ? aggregatePayments.dailyRevenue.map(asRecord).filter((item) => typeof item.period === "string" && typeof item.revenue === "number" && Number.isFinite(item.revenue) && item.revenue >= 0)
+    : [];
+  const maxDailyRevenue = Math.max(0, ...dailyRevenue.map((item) => Number(item.revenue)));
+
   const filteredMetrics = useMemo(() => {
     const query = search.trim().toLowerCase();
 
@@ -2400,7 +2433,6 @@ export default function StudentAdminReportsPage() {
         "coding",
         "assessments",
         "projects",
-        "placement",
       ],
       certificates: ["certificates"],
       integrity: SOURCE_KEYS,
@@ -2539,6 +2571,19 @@ export default function StudentAdminReportsPage() {
       );
     }
 
+    if (aggregateReport) {
+      const aggregateFinance = asRecord(aggregateReport.payments);
+      rows.push(
+        ["Training", "Total task submissions", aggregateCount(asRecord(aggregateReport.tasks).totalSubmissions), "Count", "Selected date range", "Aggregate API"],
+        ["Training", "Pending task reviews", aggregateCount(asRecord(aggregateReport.tasks).pendingReviews), "Count", "Selected date range", "Aggregate API"],
+        ["Training", "Coding submissions", aggregateCount(asRecord(asRecord(aggregateReport.coding).submissions).total), "Count", "Selected date range", "Aggregate API"],
+        ["Training", "Completed weekly assessments", aggregateCount(asRecord(aggregateReport.weeklyAssessments).completed), "Count", "Selected date range", "Aggregate API"],
+        ["Projects", "Submitted projects", aggregateCount(asRecord(aggregateReport.projects).submissions), "Count", "Selected date range", "Aggregate API"],
+        ["Certificates", "Issued certificates", aggregateCount(asRecord(aggregateReport.certificates).issued), "Count", "All current records", "Aggregate API"],
+        ["Finance", "Verified captured revenue", aggregateFinance.available === true && typeof aggregateFinance.revenue === "number" ? aggregateFinance.revenue : null, "INR", "Verified captured orders", aggregateFinance.available === true ? "Aggregate API" : "Restricted"],
+      );
+    }
+
     rows.push(
       [
         "Metadata",
@@ -2559,9 +2604,9 @@ export default function StudentAdminReportsPage() {
       [
         "Metadata",
         "Report period",
-        "API default reporting period",
+        reportRange === "custom" ? `${customFrom} to ${customTo} Asia/Kolkata` : `Last ${reportRange} days`,
         "",
-        "Unfiltered aggregate",
+        "Selected reporting window",
         "",
       ],
     );
@@ -2644,21 +2689,21 @@ export default function StudentAdminReportsPage() {
   return (
     <main className="min-h-screen bg-[#f4f7fc] px-4 py-6 text-slate-900 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-[1600px] space-y-6">
-        <header className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
-          <div className="relative overflow-hidden bg-slate-950 p-6 text-white sm:p-8">
+        <header className="overflow-hidden rounded-3xl border border-blue-100 bg-gradient-to-br from-white via-blue-50 to-white text-slate-950 shadow-sm">
+          <div className="relative overflow-hidden p-6 sm:p-8">
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute -right-24 -top-32 h-96 w-96 rounded-full bg-blue-600/20 blur-3xl"
+              className="pointer-events-none absolute -right-24 -top-32 h-96 w-96 rounded-full bg-blue-500/10 blur-3xl"
             />
 
             <div className="relative flex flex-col justify-between gap-6 xl:flex-row xl:items-center">
               <div className="flex items-start gap-4">
-                <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-blue-600 shadow-lg">
+                  <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-blue-700 text-white shadow-lg">
                   <FileBarChart2 size={27} />
                 </span>
 
                 <div>
-                  <p className="text-[10px] font-extrabold uppercase tracking-[0.22em] text-blue-300">
+                  <p className="text-[10px] font-extrabold uppercase tracking-[0.22em] text-blue-700">
                     CyberNet Careers
                   </p>
 
@@ -2666,7 +2711,7 @@ export default function StudentAdminReportsPage() {
                     Reports & Analytics
                   </h1>
 
-                  <p className="mt-2 max-w-2xl text-xs leading-6 text-slate-300 sm:text-sm">
+                  <p className="mt-2 max-w-2xl text-xs leading-6 text-slate-600 sm:text-sm">
                     Centralized Student Operations reporting
                     across admissions, verified payments,
                     internship plans, learning performance,
@@ -2680,7 +2725,7 @@ export default function StudentAdminReportsPage() {
                   type="button"
                   disabled={loading || refreshing}
                   onClick={() => void loadReports(true)}
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 text-xs font-bold text-white transition hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-blue-200 bg-white px-4 text-xs font-bold text-blue-800 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <RefreshCw
                     size={15}
@@ -2709,6 +2754,15 @@ export default function StudentAdminReportsPage() {
                 >
                   <ArrowDownToLine size={15} />
                   Export CSV
+                </button>
+                <button
+                  type="button"
+                  disabled={!canExport}
+                  onClick={() => window.print()}
+                  title="Open the secure browser print dialog and choose Save as PDF"
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-blue-200 bg-white px-4 text-xs font-bold text-blue-800 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Save PDF
                 </button>
               </div>
             </div>
@@ -2746,6 +2800,34 @@ export default function StudentAdminReportsPage() {
             </label>
           </div>
         </header>
+
+        <section aria-label="Report scope and live aggregates" className="rounded-2xl border border-blue-100 bg-white p-4 shadow-sm sm:p-5">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="min-w-44 flex-1 text-xs font-bold text-slate-700">Reporting period
+              <select aria-label="Reporting period" value={reportRange} onChange={(event) => setReportRange(event.target.value)} className="mt-1 block w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium">
+                <option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="180">Last 180 days</option><option value="365">Last 365 days</option><option value="custom">Custom IST range</option>
+              </select>
+            </label>
+            {reportRange === "custom" && <>
+              <label className="text-xs font-bold text-slate-700">From (IST)<input aria-label="Report start date" type="date" value={customFrom} max={customTo || undefined} onChange={(event) => setCustomFrom(event.target.value)} className="mt-1 block rounded-xl border border-slate-300 px-3 py-2 text-sm" /></label>
+              <label className="text-xs font-bold text-slate-700">To (IST)<input aria-label="Report end date" type="date" value={customTo} min={customFrom || undefined} max={new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" })} onChange={(event) => setCustomTo(event.target.value)} className="mt-1 block rounded-xl border border-slate-300 px-3 py-2 text-sm" /></label>
+            </>}
+            <p className="ml-auto text-xs text-slate-500">Times and date buckets use Asia/Kolkata. Placement is excluded while locked.</p>
+          </div>
+          {aggregateError && <p role="status" className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">{aggregateError}</p>}
+          {aggregateReport && <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <MetricCard label="Enrolled students" value={aggregateCount(aggregateOverview.totalStudents)} description="Live Student Operations records" icon={Users} tone="blue" />
+            <MetricCard label="Active internships" value={aggregateCount(aggregateOverview.activeStudents)} description="Authorized dashboard enrollments" icon={Activity} tone="emerald" />
+            <MetricCard label="Task submissions" value={aggregateCount(aggregateTasks.totalSubmissions)} description={`${aggregateCount(aggregateTasks.pendingReviews)} awaiting review`} icon={BookOpenCheck} tone="violet" />
+            <MetricCard label="Project submissions" value={aggregateCount(aggregateProjects.submissions)} description={`${aggregateCount(aggregateProjects.pendingReviews)} awaiting review`} icon={FolderKanban} tone="amber" />
+          </div>}
+          {aggregateReport && <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+            <div className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs font-bold text-slate-600">Verified captured revenue</p><p className="mt-2 text-xl font-black text-slate-950">{aggregatePayments.available === true && typeof aggregatePayments.revenue === "number" ? MONEY_FORMAT.format(aggregatePayments.revenue) : "Restricted"}</p><p className="mt-1 text-xs text-slate-500">Deduplicated by gateway order; only captured, verified and unreconciled payments.</p></div>
+            <div className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs font-bold text-slate-600">Payment queue</p><p className="mt-2 text-sm font-semibold">Pending {aggregatePayments.available === true ? aggregateCount(aggregatePayments.pending) : "Restricted"} · Failed {aggregatePayments.available === true ? aggregateCount(aggregatePayments.failed) : "Restricted"}</p><p className="mt-1 text-xs text-slate-500">Refunded {aggregatePayments.available === true ? aggregateCount(aggregatePayments.refunded) : "Restricted"} · Reconciliation {aggregatePayments.available === true ? aggregateCount(aggregatePayments.reconciled) : "Restricted"}</p></div>
+            <div className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs font-bold text-slate-600">Training activity</p><p className="mt-2 text-sm font-semibold">Coding {aggregateCount(asRecord(aggregateCoding.submissions).total)} · Weekly assessments {aggregateCount(aggregateAssessments.completed)}</p><p className="mt-1 text-xs text-slate-500">Manual review and submitted assessment counts.</p></div>
+            <div className="rounded-xl border border-slate-100 bg-slate-50 p-4"><p className="text-xs font-bold text-slate-600">Daily verified revenue</p>{dailyRevenue.length ? <div className="mt-3 flex h-12 items-end gap-1" aria-label="Daily revenue chart">{dailyRevenue.slice(-30).map((item) => <span key={String(item.period)} title={`${item.period}: ${MONEY_FORMAT.format(Number(item.revenue))}`} className="min-w-1 flex-1 rounded-t bg-blue-600" style={{ height: `${Math.max(4, maxDailyRevenue ? Number(item.revenue) / maxDailyRevenue * 100 : 0)}%` }} />)}</div> : <p className="mt-2 text-sm text-slate-500">No verified revenue in this range.</p>}</div>
+          </div>}
+        </section>
 
         {pageError ? (
           <div
@@ -3245,17 +3327,6 @@ export default function StudentAdminReportsPage() {
               ],
             )}
 
-            {renderPanel(
-              "placement",
-              "Interview Preparation",
-              "Career readiness",
-              "Six-category interview preparation library. Self-practice is not a certificate requirement.",
-              GraduationCap,
-              [
-                "interviewQuestions",
-                "publishedInterviewQuestions",
-              ],
-            )}
           </section>
         ) : null}
 

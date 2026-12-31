@@ -8,6 +8,7 @@ import {
   evaluateCertificateEligibility,
   serializePublicCertificate,
 } from "@/models/Certificate";
+import { consumePublicVerificationRequest } from "@/lib/public-verification-rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -181,6 +182,16 @@ export async function GET(request: NextRequest) {
       !/^[A-Za-z0-9_-]+$/.test(reference)
     ) {
       return invalidReference(requestId);
+    }
+
+    const rateLimit = await consumePublicVerificationRequest(request);
+    if (!rateLimit.allowed) {
+      return respond(
+        { success: false, verified: false, valid: false, code: "RATE_LIMITED", message: "Too many verification requests. Please retry shortly.", data: null },
+        429,
+        requestId,
+        { "Retry-After": String(rateLimit.retryAfterSeconds) },
+      );
     }
 
     const Certificate = await getCertificateModel();

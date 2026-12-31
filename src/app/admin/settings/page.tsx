@@ -50,6 +50,7 @@ type SettingsState = {
   paymentAlerts: boolean;
   certificateAlerts: boolean;
   maintenanceMode: boolean;
+  placementModuleEnabled: boolean;
 };
 
 type ApiMeta = {
@@ -63,6 +64,7 @@ type ApiMeta = {
 type Capabilities = {
   manageSettings: boolean;
   manageMaintenanceMode: boolean;
+  managePlacementModule: boolean;
   manageStudentOperationsAdmins: boolean;
   manageStudentOperationsPermissions: boolean;
 };
@@ -120,11 +122,13 @@ const DEFAULT_SETTINGS: SettingsState = {
   paymentAlerts: true,
   certificateAlerts: true,
   maintenanceMode: false,
+  placementModuleEnabled: false,
 };
 
 const DEFAULT_CAPABILITIES: Capabilities = {
   manageSettings: false,
   manageMaintenanceMode: false,
+  managePlacementModule: false,
   manageStudentOperationsAdmins: false,
   manageStudentOperationsPermissions: false,
 };
@@ -550,6 +554,7 @@ function normalizeSettings(
     "paymentAlerts",
     "certificateAlerts",
     "maintenanceMode",
+    "placementModuleEnabled",
   ] as const;
 
   const result = { ...DEFAULT_SETTINGS };
@@ -589,6 +594,8 @@ function normalizeCapabilities(
       value.manageSettings === true,
     manageMaintenanceMode:
       value.manageMaintenanceMode === true,
+    managePlacementModule:
+      value.managePlacementModule === true,
     manageStudentOperationsAdmins:
       value.manageStudentOperationsAdmins === true,
     manageStudentOperationsPermissions:
@@ -3445,6 +3452,12 @@ export default function AdminSettingsPage() {
     ) {
       return;
     }
+    if (
+      key === "placementModuleEnabled" &&
+      !capabilities.managePlacementModule
+    ) {
+      return;
+    }
 
     setSettings((current) => ({
       ...current,
@@ -3477,6 +3490,10 @@ export default function AdminSettingsPage() {
         capabilities.manageMaintenanceMode
           ? DEFAULT_SETTINGS.maintenanceMode
           : savedSettings.maintenanceMode,
+      placementModuleEnabled:
+        capabilities.managePlacementModule
+          ? DEFAULT_SETTINGS.placementModuleEnabled
+          : savedSettings.placementModuleEnabled,
     });
 
     setNotice({
@@ -3542,6 +3559,17 @@ export default function AdminSettingsPage() {
 
       return;
     }
+    if (
+      settings.placementModuleEnabled !==
+        savedSettings.placementModuleEnabled &&
+      !capabilities.managePlacementModule
+    ) {
+      setNotice({
+        type: "error",
+        message: "Only an authorized Super Admin can change Placement availability.",
+      });
+      return;
+    }
 
     if (
       settings.maintenanceMode !==
@@ -3556,6 +3584,17 @@ export default function AdminSettingsPage() {
       if (!confirmed) {
         return;
       }
+    }
+    if (
+      settings.placementModuleEnabled !==
+      savedSettings.placementModuleEnabled
+    ) {
+      const confirmed = window.confirm(
+        settings.placementModuleEnabled
+          ? "Enable the Student and Student Admin Placement modules?"
+          : "Lock the Student and Student Admin Placement modules?"
+      );
+      if (!confirmed) return;
     }
 
     const normalized: SettingsState = {
@@ -4126,7 +4165,15 @@ export default function AdminSettingsPage() {
                       }
                     />
 
-                    {!capabilities.manageMaintenanceMode && (
+                    <PreferenceRow
+                      title="Placement module"
+                      description="Keep Placement locked across Student and Student Admin portals until a Super Admin enables it. Existing Placement records are preserved."
+                      checked={settings.placementModuleEnabled}
+                      disabled={!canEdit || !capabilities.managePlacementModule}
+                      onChange={(value) => updateSetting("placementModuleEnabled", value)}
+                    />
+
+                    {!capabilities.manageMaintenanceMode && !capabilities.managePlacementModule && (
                       <div className="flex items-center gap-2 border-t border-slate-100 px-5 py-3 text-xs font-medium text-amber-700">
                         <LockKeyhole size={14} />
                         Super Admin permission required
@@ -4398,6 +4445,10 @@ export default function AdminSettingsPage() {
                           "Manage maintenance mode",
                         allowed:
                           capabilities.manageMaintenanceMode,
+                      },
+                      {
+                        title: "Manage Placement availability",
+                        allowed: capabilities.managePlacementModule,
                       },
                       {
                         title:

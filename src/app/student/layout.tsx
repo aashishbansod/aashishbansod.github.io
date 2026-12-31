@@ -136,10 +136,10 @@ const NAVIGATION_GROUPS: readonly NavigationGroup[] = [
         label: "Mentor", href: "/student/mentor", icon: "mentor", description: "Private internship support", available: true,
       },
       {
-        label: studentPlacementReleased ? "Placement Preparation" : "Placement · Locked",
+        label: "Placement Preparation",
         href: "/student/placement",
         icon: "placement",
-        description: studentPlacementReleased ? "Interview preparation resources" : "Coming soon",
+        description: "Interview preparation resources",
         available: true,
       },
     ],

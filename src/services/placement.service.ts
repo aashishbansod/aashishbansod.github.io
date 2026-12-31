@@ -1,4 +1,3 @@
-import {studentPlacementReleased} from "@/lib/placement-access";
 import "server-only";
 import type { NextRequest } from "next/server";
 import connectDB from "@/lib/db";
@@ -15,6 +14,7 @@ import { getStudentTaskPlan, normalizeStudentTaskDomain, assertStudentTaskEnroll
 
 import { PlacementError, getPlacementModel, ensurePlacementIndexes, createPlacement as createRecord, updatePlacement as updateRecord, transitionPlacement as transitionRecord, listAvailablePlacements, serializePlacement, PLACEMENT_STATUSES, type PlacementActor, type PlacementAction, type PlacementStatus, type CreatePlacementInput, type UpdatePlacementInput } from "@/models/Placement";
 import { applyForPlacement, reviewPlacementApplication, withdrawPlacementApplication, listStudentPlacementApplications, listAdminPlacementApplications, getPlacementApplicationModel, serializePlacementApplication, type ApplyPlacementInput, type ReviewPlacementApplicationInput, type PlacementApplicationStatus } from "@/models/PlacementApplication";
+import { isPlacementModuleEnabled } from "@/lib/placement-access.server";
 
 const QUERY_TIMEOUT = 8000;
 const DAY_MS = 86400000;
@@ -305,7 +305,7 @@ async function authenticate(request: NextRequest) {
   const user = await getVerifiedStudentDashboardFromToken(cookies[0].value);
   if (!token || !user || token.role !== "student" || token.sessionType !== "student-dashboard" || user.id !== token.sub || user.identifier !== token.identifier || user.sessionVersion !== token.sessionVersion || typeof token.sessionVersion !== "number" || !Number.isSafeInteger(token.sessionVersion) || token.sessionVersion < 0) return fail("INVALID_SESSION", "Invalid dashboard session.", 401);
   try {
-    if (!studentPlacementReleased) return fail("PLACEMENT_LOCKED","Placement is coming soon.",403);
+    if (!(await isPlacementModuleEnabled())) return fail("PLACEMENT_LOCKED", "Placement is coming soon.", 403);
     const access = await requireStudentOperationsTrainingAccess({ mainStudentId: token.sub, sessionVersion: token.sessionVersion, issuedAt: new Date(token.iat * 1000) }, "placement");
     return { user, token, access };
   } catch (error) {
@@ -328,15 +328,19 @@ function versionCheck(version: number) {
 async function actorFor(request: NextRequest, mainOnly = false): Promise<PlacementActor> {
   assertOrigin(request);
   const cookies = request.cookies.getAll(ADMIN_AUTH_COOKIE_NAME);
+  let actor: PlacementActor;
   if (cookies.length) {
     if (cookies.length !== 1 || !cookies[0].value) fail("INVALID_SESSION", "Invalid administrator session.", 401);
     const user = await getVerifiedMainAdminFromToken(cookies[0].value);
     if (!user) return fail("PERMISSION_DENIED", "Verified Main Admin authorization required.", 403);
-    return { id: user.id, role: "Main Admin", authenticated: true, active: true, mainAdminApproved: true };
+    actor = { id: user.id, role: "Main Admin", authenticated: true, active: true, mainAdminApproved: true };
+  } else {
+    if (mainOnly) fail("MAIN_ADMIN_REQUIRED", "Main Admin authorization required.", 403);
+    const admin = await requireStudentAdminPermissions(request, ["students", "internships", "manageInternshipPlacement"]);
+    actor = { id: admin.id, role: "Student Operations Admin", authenticated: true, active: true, mainAdminApproved: admin.mainAdminApproved, permissions: admin.effectivePermissions };
   }
-  if (mainOnly) fail("MAIN_ADMIN_REQUIRED", "Main Admin authorization required.", 403);
-  const admin = await requireStudentAdminPermissions(request, ["students", "internships", "manageInternshipPlacement"]);
-  return { id: admin.id, role: "Student Operations Admin", authenticated: true, active: true, mainAdminApproved: admin.mainAdminApproved, permissions: admin.effectivePermissions };
+  if (!(await isPlacementModuleEnabled())) fail("PLACEMENT_LOCKED", "Placement is coming soon.", 403);
+  return actor;
 }
 async function adminContext(request: NextRequest, mainOnly = false) {
   const actor = await actorFor(request, mainOnly);
